@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### CI - 2026-12-03
+- **The gate's ruff pin moves to 0.17.6.** `pyproject.toml` (the `dev` group and ruff's `required-version`), `uv.lock`, and `sbom.cdx.json` now name ruff 0.17.6. Dev tooling only: the daemon, the CLI, and the release binary are unchanged.
+
 ### Build - 2026-12-03
 - **Toolchain pin moves to Zig 0.17.1 and the codebase adopts Zig 0.17 idioms.** `minimum_zig_version` in `build.zig.zon`, `ZIG_TARBALL_SHA256` in `scripts/lib.sh`, and `sbom.cdx.json` now pin Zig 0.17.1. `build.zig` moves onto the 0.17 build-system APIs (`b.root`, `b.fmt`, `b.pathList`, `b.graph.cwdRelativePath`, `std.lang.Optimize` `.debug`/`.fast`, comptime `@import("build.zig.zon").version`, explicit `dependOnFileContents`/`dependOnDirectoryMetadata` for pure configure caching) and replaces the removed `CheckObject` step with `src/elf_check.zig`, a host-native `std.elf` verifier enforcing the same PIE, full RELRO, `BIND_NOW`, `RW` `PT_GNU_STACK`, and no `DT_RPATH`/`DT_RUNPATH` invariants. Build scripts and workflows use `-Doptimize=fast`. Across `src/`, array repetition (`**`) moved to `@splat`, `@intFromEnum`/`@enumFromInt` to `@backingInt`/`@fromBackingInt`, hand-rolled `divCeil` in `src/piece.zig` to the `@divCeil` builtin, struct reflection to `@typeInfo(...).@"struct".field_names`/`field_types`, `std.fmt.bufPrint`/`bufPrintZ`/`allocPrint` to `std.mem.print`/`std.mem.printSentinel`/`Allocator.print`, `Allocator.dupeZ` to `Allocator.dupeSentinel`, remaining `std.mem.indexOf*` calls to `std.mem.find*`, `std.fs.path` to `std.Io.Dir.path`, `std.unicode.utf8Decode` to `utf8Decode2`/`3`/`4`, and `builtin.{os,cpu,abi}` to `builtin.target.*`. No daemon, CLI, or wire-format behavior changes.
 
