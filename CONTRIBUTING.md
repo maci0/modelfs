@@ -11,7 +11,7 @@ both at once:
 
 | Tool | Floor | Pinned in |
 |---|---|---|
-| Zig | exactly 0.16.0 | `minimum_zig_version` in [build.zig.zon](build.zig.zon) (setup-zig reads it; the build rejects other versions) |
+| Zig | exactly 0.17.1 | `minimum_zig_version` in [build.zig.zon](build.zig.zon) (setup-zig reads it; the build rejects other versions) |
 | Python | 3.12 | [.python-version](.python-version) (setup-uv reads it) |
 | uv | 0.12.13 or newer | `[tool.uv] required-version` in [pyproject.toml](pyproject.toml); CI installs 0.12.13 itself through setup-uv's `version` input |
 | ruff, mypy | exact | `[dependency-groups] dev` in [pyproject.toml](pyproject.toml), hash-locked in [uv.lock](uv.lock) |
@@ -30,7 +30,7 @@ packages on every host: install `dpkg-deb` (the `dpkg` package), or `binutils`
 `zstd` executable.
 
 Zig itself is not packaged here: install exactly `minimum_zig_version` from
-[build.zig.zon](build.zig.zon) (0.16.0) from https://ziglang.org/download/ and
+[build.zig.zon](build.zig.zon) (0.17.1) from https://ziglang.org/download/ and
 put it on `PATH`; `require_zig` in [scripts/lib.sh](scripts/lib.sh) rejects any
 other version by name. Then:
 
@@ -124,7 +124,7 @@ for this host's architecture, and skips it on any other machine. To run that
 job's checks by hand on an x86_64 Linux host:
 
 ```bash
-zig build test -Dtarget=x86_64-linux-musl -Doptimize=ReleaseFast -Dfuse-static
+zig build test -Dtarget=x86_64-linux-musl -Doptimize=fast -Dfuse-static
 ./scripts/build_static.sh x86_64-linux-musl --prefix .scratch/static
 .scratch/static/modelfs-x86_64-linux-musl version
 ```
@@ -246,7 +246,7 @@ A release is these steps, kept in sync:
    announcing:
 
    ```bash
-   zig build -Doptimize=ReleaseFast && ./zig-out/bin/modelfs version
+   zig build -Doptimize=fast && ./zig-out/bin/modelfs version
    ```
 
 Release artifacts are reproducible: non-Debug builds are stripped of the debug

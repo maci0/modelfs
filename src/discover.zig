@@ -265,6 +265,10 @@ pub const Catalog = struct {
     /// inflight slots. Guarded by have_mu like the have cache. Bounded so
     /// a many-file cold start cannot grow it with the live map.
     probe_inflight: std.ArrayList(ProbeInflight) = .empty,
+    /// Signaled under `have_mu` whenever `probeRelease` removes an entry so
+    /// concurrent `fillFromPeers` waiters wake immediately instead of polling
+    /// with sleeps.
+    probe_cond: std.Io.Condition = .init,
 
     /// Addresses whose /have probe has failed since the peer last answered,
     /// keyed by (ip, port) and guarded by have_mu like the have cache. The
@@ -274,6 +278,9 @@ pub const Catalog = struct {
     /// success clears the entry and logs recovery. No TTL: a peer that stays
     /// down logs exactly once until it answers again. Bounded like fetch_down.
     probe_down: std.ArrayList(AddrDown) = .empty,
+    /// Atomic mirror of `probe_down.items.len` so `clearProbeDown` skips
+    /// locking `have_mu` in the steady state when no peer is marked down.
+    probe_down_len: std.atomic.Value(usize) = .init(0),
 
     /// Addresses whose /data (HTTP) piece fetch failed since the peer last
     /// served a piece, keyed by (ip, port) and guarded by have_mu like the
@@ -284,6 +291,9 @@ pub const Catalog = struct {
     /// (broken cache backend, flaky transfer) would otherwise flood the
     /// journal with one warn per piece. Bounded like probe_down.
     fetch_down: std.ArrayList(AddrDown) = .empty,
+    /// Atomic mirror of `fetch_down.items.len` so `clearFetchDown` skips
+    /// locking `have_mu` in the steady state when no peer is marked down.
+    fetch_down_len: std.atomic.Value(usize) = .init(0),
 
     /// Last publish write/rename errno (0 on success or a config skip).
     /// discLoop feeds this into Store.noteOriginIo so an idle node with a
@@ -415,10 +425,13 @@ pub const Catalog = struct {
     /// First failure for (ip, port) since the last clear: true so the caller
     /// logs once. Repeats return false and ride their counter. Cap eviction
     /// drops the (ip, port)-least entry, so a still-down peer may log once more.
-    fn noteAddrDown(self: *Catalog, list: *std.ArrayList(AddrDown), ip: []const u8, port: u16) bool {
+    fn noteAddrDown(self: *Catalog, list: *std.ArrayList(AddrDown), len_atomic: *std.atomic.Value(usize), ip: []const u8, port: u16) bool {
         const gpa = self.gpa;
         self.have_mu.lockUncancelable(self.io);
-        defer self.have_mu.unlock(self.io);
+        defer {
+            len_atomic.store(list.items.len, .release);
+            self.have_mu.unlock(self.io);
+        }
         for (list.items) |e| {
             if (e.port == port and std.mem.eql(u8, e.ip, ip)) return false;
         }
@@ -437,10 +450,14 @@ pub const Catalog = struct {
     }
 
     /// True when an entry was removed so the caller can log recovery.
-    fn clearAddrDown(self: *Catalog, list: *std.ArrayList(AddrDown), ip: []const u8, port: u16) bool {
+    fn clearAddrDown(self: *Catalog, list: *std.ArrayList(AddrDown), len_atomic: *std.atomic.Value(usize), ip: []const u8, port: u16) bool {
+        if (len_atomic.load(.acquire) == 0) return false;
         const gpa = self.gpa;
         self.have_mu.lockUncancelable(self.io);
-        defer self.have_mu.unlock(self.io);
+        defer {
+            len_atomic.store(list.items.len, .release);
+            self.have_mu.unlock(self.io);
+        }
         for (list.items, 0..) |e, i| {
             if (e.port != port or !std.mem.eql(u8, e.ip, ip)) continue;
             gpa.free(list.items[i].ip);
@@ -460,13 +477,13 @@ pub const Catalog = struct {
     /// clears its entry. The casualty is a function of the address set,
     /// not of which worker locked have_mu first.
     pub fn noteProbeDown(self: *Catalog, ip: []const u8, port: u16) bool {
-        return self.noteAddrDown(&self.probe_down, ip, port);
+        return self.noteAddrDown(&self.probe_down, &self.probe_down_len, ip, port);
     }
 
     /// True when a /have probe-down mark was removed so the caller can log
     /// recovery.
     pub fn clearProbeDown(self: *Catalog, ip: []const u8, port: u16) bool {
-        return self.clearAddrDown(&self.probe_down, ip, port);
+        return self.clearAddrDown(&self.probe_down, &self.probe_down_len, ip, port);
     }
 
     /// Records a failed /data (HTTP) piece fetch from (ip, port). True only
@@ -480,13 +497,13 @@ pub const Catalog = struct {
     /// entry. Same total order as probe_down, so insert order cannot pick
     /// the casualty.
     pub fn noteFetchDown(self: *Catalog, ip: []const u8, port: u16) bool {
-        return self.noteAddrDown(&self.fetch_down, ip, port);
+        return self.noteAddrDown(&self.fetch_down, &self.fetch_down_len, ip, port);
     }
 
     /// True when a /data fetch-down mark was removed so the caller can log
     /// recovery.
     pub fn clearFetchDown(self: *Catalog, ip: []const u8, port: u16) bool {
-        return self.clearAddrDown(&self.fetch_down, ip, port);
+        return self.clearAddrDown(&self.fetch_down, &self.fetch_down_len, ip, port);
     }
 
     /// Caches one /have answer: a 200 bitmap, or a healthy 404 stored as
@@ -498,17 +515,21 @@ pub const Catalog = struct {
         const gpa = self.gpa;
         self.have_mu.lockUncancelable(self.io);
         defer self.have_mu.unlock(self.io);
-        for (self.have_cache.items, 0..) |e, i| {
+        for (self.have_cache.items, 0..) |*e, i| {
             if (e.port != port or !std.mem.eql(u8, e.rel, rel) or !std.mem.eql(u8, e.ip, ip)) continue;
-            const b = gpa.dupe(u8, bits) catch {
-                // OOM drops the cache line rather than keeping stale bits.
-                freeHaveEntry(gpa, self.have_cache.orderedRemove(i));
-                return;
-            };
-            gpa.free(e.bits);
-            self.have_cache.items[i].bits = b;
-            self.have_cache.items[i].expires_ms = now_ms +| have_ttl_ms;
-            self.have_cache.items[i].piece_size = piece_size;
+            if (e.bits.len == bits.len) {
+                @memcpy(e.bits, bits);
+            } else {
+                const b = gpa.dupe(u8, bits) catch {
+                    // OOM drops the cache line rather than keeping stale bits.
+                    freeHaveEntry(gpa, self.have_cache.orderedRemove(i));
+                    return;
+                };
+                gpa.free(e.bits);
+                e.bits = b;
+            }
+            e.expires_ms = now_ms +| have_ttl_ms;
+            e.piece_size = piece_size;
             return;
         }
         if (self.have_cache.items.len >= have_cache_cap) {
@@ -575,8 +596,30 @@ pub const Catalog = struct {
             if (!std.mem.eql(u8, e.rel, rel)) continue;
             gpa.free(self.probe_inflight.items[i].rel);
             _ = self.probe_inflight.orderedRemove(i);
+            self.probe_cond.broadcast(self.io);
             return;
         }
+    }
+
+    /// Blocks until `rel` leaves `probe_inflight` or `timeout_ms` elapses.
+    /// Uses `probe_cond.waitTimeout` through the injected `Io` so concurrent
+    /// `fillFromPeers` waiters wake immediately on `probeRelease` without
+    /// sleep polling while honoring the bounded singleflight wait ceiling.
+    pub fn probeWait(self: *Catalog, rel: []const u8, timeout_ms: i64) void {
+        if (timeout_ms <= 0) return;
+        self.have_mu.lockUncancelable(self.io);
+        defer self.have_mu.unlock(self.io);
+        var in_flight = false;
+        for (self.probe_inflight.items) |e| {
+            if (std.mem.eql(u8, e.rel, rel)) {
+                in_flight = true;
+                break;
+            }
+        }
+        if (!in_flight) return;
+        self.probe_cond.waitTimeout(self.io, &self.have_mu, .{
+            .duration = .{ .raw = .fromMilliseconds(timeout_ms), .clock = .awake },
+        }) catch {};
     }
 
     /// IPv4 dotted-quad cap (INET_ADDRSTRLEN minus the NUL). pushPath only
@@ -1004,7 +1047,7 @@ pub const Catalog = struct {
     /// prefix and digits-only suffix keeps a planted name of any other shape
     /// out of the unlink set.
     fn isStagingName(name: []const u8) bool {
-        const mark = std.mem.indexOf(u8, name, ".tmp") orelse return false;
+        const mark = std.mem.find(u8, name, ".tmp") orelse return false;
         const prefix = name[0..mark];
         if (prefix.len == 0) return false;
         for (prefix) |ch| {
@@ -1227,6 +1270,25 @@ pub const Catalog = struct {
         try std.testing.expectEqual(@as(f64, 1_570_000_000.0), cat.paths.items[0].ewma_bps);
     }
 
+    /// Completes one successful peer piece fetch in a single `mu` window:
+    /// decrements `inflight` by 1 and blends a finite positive `bps` sample
+    /// into `ewma_bps` (combining `inflight(-1)` + `updateGoodput` into one
+    /// lock acquisition and linear path scan).
+    pub fn finishFetch(self: *Catalog, ip: []const u8, port: u16, bps: f64) void {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        const p = self.pathByAddr(ip, port) orelse return;
+        const old = p.inflight.load(.monotonic);
+        p.inflight.store(old -| 1, .monotonic);
+        if (std.math.isFinite(bps) and bps > 0) {
+            if (p.ewma_bps <= 1) {
+                p.ewma_bps = bps;
+            } else {
+                p.ewma_bps = 0.3 * bps + 0.7 * p.ewma_bps;
+            }
+        }
+    }
+
     pub fn inflight(self: *Catalog, ip: []const u8, port: u16, delta: i32) u32 {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
@@ -1413,7 +1475,7 @@ test "have cache stores, replaces, evicts at cap, and frees" {
     var i: usize = 0;
     while (i < Catalog.have_cache_cap) : (i += 1) {
         var name_buf: [32]u8 = undefined;
-        const name = try std.fmt.bufPrint(&name_buf, "f{d}.bin", .{i});
+        const name = try std.mem.print(&name_buf, "f{d}.bin", .{i});
         const put_at = t0 - @as(i64, @intCast(Catalog.have_cache_cap - i));
         cat.havePut(name, "10.1.0.1", 18080, &.{@intCast(i)}, 0, put_at);
     }
@@ -1444,7 +1506,7 @@ test "have cache evicts equal-TTL ties by key, never by insert order" {
             var i: usize = first.len;
             while (i < Catalog.have_cache_cap) : (i += 1) {
                 var name_buf: [32]u8 = undefined;
-                const name = std.fmt.bufPrint(&name_buf, "n{d:0>2}.bin", .{i}) catch unreachable;
+                const name = std.mem.print(&name_buf, "n{d:0>2}.bin", .{i}) catch unreachable;
                 cat.havePut(name, "10.0.0.1", 18080, &.{1}, 0, t0);
             }
             cat.havePut("spill.bin", "10.0.0.1", 18080, &.{1}, 0, t0);
@@ -1541,7 +1603,7 @@ test "probeTryClaim cap overflow still lets the caller probe" {
     var i: usize = 0;
     while (i < Catalog.probe_inflight_cap) : (i += 1) {
         var name_buf: [16]u8 = undefined;
-        const name = std.fmt.bufPrint(&name_buf, "f{d}.bin", .{i}) catch unreachable;
+        const name = std.mem.print(&name_buf, "f{d}.bin", .{i}) catch unreachable;
         try std.testing.expectEqual(Catalog.ProbeClaim.claimed, cat.probeTryClaim(name));
     }
     try std.testing.expectEqual(Catalog.ProbeClaim.overflow, cat.probeTryClaim("spill.bin"));
@@ -1557,7 +1619,7 @@ test "probeTryClaim cap overflow still lets the caller probe" {
     i = 0;
     while (i < Catalog.probe_inflight_cap) : (i += 1) {
         var name_buf: [16]u8 = undefined;
-        const name = std.fmt.bufPrint(&name_buf, "f{d}.bin", .{i}) catch unreachable;
+        const name = std.mem.print(&name_buf, "f{d}.bin", .{i}) catch unreachable;
         cat.probeRelease(name);
     }
 }
@@ -1638,14 +1700,14 @@ test "validId gates the lease file name and JSON document" {
 }
 
 test "validId reserves filename space for atomic lease staging" {
-    try std.testing.expect(validId("x" ** 246));
-    try std.testing.expect(!validId("x" ** 247));
-    try std.testing.expect(!validId("x" ** 255));
-    try std.testing.expect(!validId("x" ** 4096));
+    try std.testing.expect(validId(&@as([246]u8, @splat('x'))));
+    try std.testing.expect(!validId(&@as([247]u8, @splat('x'))));
+    try std.testing.expect(!validId(&@as([255]u8, @splat('x'))));
+    try std.testing.expect(!validId(&@as([4096]u8, @splat('x'))));
 }
 
-const seed_id_max = fuzzcorpus.entry("x" ** 246);
-const seed_id_overlong = fuzzcorpus.entry("x" ** 247);
+const seed_id_max = fuzzcorpus.entry(&@as([246]u8, @splat('x')));
+const seed_id_overlong = fuzzcorpus.entry(&@as([247]u8, @splat('x')));
 const seed_id_plain = fuzzcorpus.entry("spark1");
 const seed_id_dotted = fuzzcorpus.entry("node-9.a");
 const seed_id_punct = fuzzcorpus.entry("x~!@#$%^&*()+=[]{};',<>?|`");
@@ -1729,27 +1791,27 @@ test "sweepLeases removes stale claims, keeps fresh and own" {
     const origin_d = try sys.scratchDir(&ob, "modelfs-disc-sweep");
     defer sys.deleteTree(std.testing.io, origin_d);
     var cbuf: [160]u8 = undefined;
-    const cluster_d = try std.fmt.bufPrint(&cbuf, "{s}/.cluster", .{origin_d});
+    const cluster_d = try std.mem.print(&cbuf, "{s}/.cluster", .{origin_d});
     try std.testing.expectEqual(@as(i32, 0), sys.mkdirAll(cluster_d, 0o755));
 
     const lease_json = "{\"id\":\"x\",\"until\":1,\"addrs\":[]}";
     var zbuf: [192]u8 = undefined;
     // stale peer lease: swept
     var old_buf: [192]u8 = undefined;
-    const old_fp = try std.fmt.bufPrint(&old_buf, "{s}/dead.json", .{cluster_d});
+    const old_fp = try std.mem.print(&old_buf, "{s}/dead.json", .{cluster_d});
     try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zbuf, old_fp), lease_json));
     // fresh peer lease: kept
     var new_buf: [192]u8 = undefined;
-    const new_fp = try std.fmt.bufPrint(&new_buf, "{s}/alive.json", .{cluster_d});
+    const new_fp = try std.mem.print(&new_buf, "{s}/alive.json", .{cluster_d});
     try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zbuf, new_fp), lease_json));
     // abandoned staging file: swept
     var tmpf_buf: [192]u8 = undefined;
-    const tmp_fp = try std.fmt.bufPrint(&tmpf_buf, "{s}/crashed.json.tmp", .{cluster_d});
+    const tmp_fp = try std.mem.print(&tmpf_buf, "{s}/crashed.json.tmp", .{cluster_d});
     try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zbuf, tmp_fp), "half"));
     // own lease: kept (self-id skip). Left at write mtime so it is the
     // origin-clock sample the cutoff uses; aged after the first sweep.
     var me_buf: [192]u8 = undefined;
-    const me_fp = try std.fmt.bufPrint(&me_buf, "{s}/me.json", .{cluster_d});
+    const me_fp = try std.mem.print(&me_buf, "{s}/me.json", .{cluster_d});
     try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zbuf, me_fp), lease_json));
 
     // Age dead.json and crashed.json.tmp beyond the sweep cutoff. me.json
@@ -1791,22 +1853,22 @@ test "sweepLeases unlinks stale names as a set, not readdir arrival order" {
     const origin_d = try sys.scratchDir(&ob, "modelfs-disc-sweep-order");
     defer sys.deleteTree(std.testing.io, origin_d);
     var cbuf: [160]u8 = undefined;
-    const cluster_d = try std.fmt.bufPrint(&cbuf, "{s}/.cluster", .{origin_d});
+    const cluster_d = try std.mem.print(&cbuf, "{s}/.cluster", .{origin_d});
     try std.testing.expectEqual(@as(i32, 0), sys.mkdirAll(cluster_d, 0o755));
 
     const lease_json = "{\"id\":\"x\",\"until\":1,\"addrs\":[]}";
     var zbuf: [192]u8 = undefined;
     var zzz_buf: [192]u8 = undefined;
-    const zzz_fp = try std.fmt.bufPrint(&zzz_buf, "{s}/zzz.json", .{cluster_d});
+    const zzz_fp = try std.mem.print(&zzz_buf, "{s}/zzz.json", .{cluster_d});
     try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zbuf, zzz_fp), lease_json));
     var mmm_buf: [192]u8 = undefined;
-    const mmm_fp = try std.fmt.bufPrint(&mmm_buf, "{s}/mmm.json", .{cluster_d});
+    const mmm_fp = try std.mem.print(&mmm_buf, "{s}/mmm.json", .{cluster_d});
     try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zbuf, mmm_fp), lease_json));
     var aaa_buf: [192]u8 = undefined;
-    const aaa_fp = try std.fmt.bufPrint(&aaa_buf, "{s}/aaa.json", .{cluster_d});
+    const aaa_fp = try std.mem.print(&aaa_buf, "{s}/aaa.json", .{cluster_d});
     try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zbuf, aaa_fp), lease_json));
     var me_buf: [192]u8 = undefined;
-    const me_fp = try std.fmt.bufPrint(&me_buf, "{s}/me.json", .{cluster_d});
+    const me_fp = try std.mem.print(&me_buf, "{s}/me.json", .{cluster_d});
     try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zbuf, me_fp), lease_json));
 
     const sweep_now = sys.nowSec(std.testing.io);
@@ -1836,19 +1898,19 @@ test "sweepLeases ages origin mtimes against our own lease, not CLOCK_REALTIME" 
     const origin_d = try sys.scratchDir(&ob, "modelfs-disc-sweep-skew");
     defer sys.deleteTree(std.testing.io, origin_d);
     var cbuf: [160]u8 = undefined;
-    const cluster_d = try std.fmt.bufPrint(&cbuf, "{s}/.cluster", .{origin_d});
+    const cluster_d = try std.mem.print(&cbuf, "{s}/.cluster", .{origin_d});
     try std.testing.expectEqual(@as(i32, 0), sys.mkdirAll(cluster_d, 0o755));
 
     const lease_json = "{\"id\":\"x\",\"until\":1,\"addrs\":[]}";
     var zbuf: [192]u8 = undefined;
     var me_buf: [192]u8 = undefined;
-    const me_fp = try std.fmt.bufPrint(&me_buf, "{s}/me.json", .{cluster_d});
+    const me_fp = try std.mem.print(&me_buf, "{s}/me.json", .{cluster_d});
     try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zbuf, me_fp), lease_json));
     var new_buf: [192]u8 = undefined;
-    const new_fp = try std.fmt.bufPrint(&new_buf, "{s}/alive.json", .{cluster_d});
+    const new_fp = try std.mem.print(&new_buf, "{s}/alive.json", .{cluster_d});
     try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zbuf, new_fp), lease_json));
     var old_buf: [192]u8 = undefined;
-    const old_fp = try std.fmt.bufPrint(&old_buf, "{s}/dead.json", .{cluster_d});
+    const old_fp = try std.mem.print(&old_buf, "{s}/dead.json", .{cluster_d});
     try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zbuf, old_fp), lease_json));
 
     const sweep_now = sys.nowSec(std.testing.io);
@@ -1877,7 +1939,7 @@ test "sweepLeases skips cleanup without an origin clock reference" {
     const origin_d = try sys.scratchDir(&ob, "modelfs-disc-sweep-no-clock");
     defer sys.deleteTree(std.testing.io, origin_d);
     var cbuf: [160]u8 = undefined;
-    const cluster_d = try std.fmt.bufPrint(&cbuf, "{s}/.cluster", .{origin_d});
+    const cluster_d = try std.mem.print(&cbuf, "{s}/.cluster", .{origin_d});
     try std.testing.expectEqual(@as(i32, 0), sys.mkdirAll(cluster_d, 0o755));
 
     var cat = Catalog.init(gpa, std.testing.io, origin_d, "me", &.{}, &.{}, &.{});
@@ -1887,7 +1949,7 @@ test "sweepLeases skips cleanup without an origin clock reference" {
     var path_buf: [192]u8 = undefined;
     var zbuf: [192]u8 = undefined;
     for (names, 0..) |name, i| {
-        const path = try std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ cluster_d, name });
+        const path = try std.mem.print(&path_buf, "{s}/{s}", .{ cluster_d, name });
         try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zbuf, path), "{}"));
         const stamp = if (i == 0) nas_now else nas_now - 2 * Catalog.sweep_min_age_secs;
         try std.testing.expectEqual(@as(i32, 0), sys.touchPath(std.testing.io, path, stamp));
@@ -1896,16 +1958,16 @@ test "sweepLeases skips cleanup without an origin clock reference" {
     cat.sweepLeases();
     var st: c.struct_stat = undefined;
     for (names) |name| {
-        const path = try std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ cluster_d, name });
+        const path = try std.mem.print(&path_buf, "{s}/{s}", .{ cluster_d, name });
         try std.testing.expectEqual(@as(i32, 0), sys.statPath(try sys.toZ(&zbuf, path), &st));
     }
 
     cat.publish(nas_now);
-    const own_path = try std.fmt.bufPrint(&path_buf, "{s}/me.json", .{cluster_d});
+    const own_path = try std.mem.print(&path_buf, "{s}/me.json", .{cluster_d});
     try std.testing.expectEqual(@as(i32, 0), sys.touchPath(std.testing.io, own_path, nas_now));
     cat.sweepLeases();
     for (names, 0..) |name, i| {
-        const path = try std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ cluster_d, name });
+        const path = try std.mem.print(&path_buf, "{s}/{s}", .{ cluster_d, name });
         const rc = sys.statPath(try sys.toZ(&zbuf, path), &st);
         if (i == 0) try std.testing.expectEqual(@as(i32, 0), rc) else try std.testing.expect(rc != 0);
     }
@@ -2078,7 +2140,7 @@ fn fuzzParseV4One(_: void, smith: *std.testing.Smith) anyerror!void {
     const ours = parseV4(s, &quad);
 
     var zbuf: [buf.len + 1]u8 = undefined;
-    const z = std.fmt.bufPrintZ(&zbuf, "{s}", .{s}) catch unreachable;
+    const z = std.mem.printSentinel(&zbuf, "{s}", .{s}, 0) catch unreachable;
     var ref: c.struct_in_addr = undefined;
     const rc = c.inet_pton(c.AF_INET, z.ptr, &ref);
     try std.testing.expectEqual(ours, rc == 1);
@@ -2173,14 +2235,14 @@ test "publish supports the longest valid cluster id" {
     var ob: [128]u8 = undefined;
     const origin_d = try sys.scratchDir(&ob, "modelfs-disc-long-id");
     defer sys.deleteTree(std.testing.io, origin_d);
-    const id = "x" ** 246;
+    const id = &@as([246]u8, @splat('x'));
     const addrs = [_]proto.LeaseAddr{.{ .ip = "127.0.0.1", .port = proto.default_port }};
     var cat = Catalog.init(gpa, std.testing.io, origin_d, id, &addrs, &.{}, &.{});
     defer cat.deinit();
     cat.publish(100);
     try std.testing.expectEqual(@as(i32, 0), cat.publish_rc);
     var pbuf: [c.PATH_MAX]u8 = undefined;
-    const path = try std.fmt.bufPrintZ(&pbuf, "{s}/.cluster/{s}.json", .{ origin_d, id });
+    const path = try std.mem.printSentinel(&pbuf, "{s}/.cluster/{s}.json", .{ origin_d, id }, 0);
     const blob = try sys.readFileAlloc(gpa, path, 4096);
     defer gpa.free(blob);
     const parsed = try proto.parseLease(gpa, blob);
@@ -2209,10 +2271,10 @@ test "publish stages a parseable lease, leaves no tmp, and replaces in place" {
     var zbuf: [192]u8 = undefined;
     var stbuf: c.struct_stat = undefined;
     var pbuf: [192]u8 = undefined;
-    const lease_fp = try std.fmt.bufPrint(&pbuf, "{s}/.cluster/me.json", .{origin_d});
+    const lease_fp = try std.mem.print(&pbuf, "{s}/.cluster/me.json", .{origin_d});
     try std.testing.expect(sys.statPath(try sys.toZ(&zbuf, lease_fp), &stbuf) == 0);
     var tbuf: [192]u8 = undefined;
-    const tmp_fp = try std.fmt.bufPrint(&tbuf, "{s}/.cluster/me.json.tmp", .{origin_d});
+    const tmp_fp = try std.mem.print(&tbuf, "{s}/.cluster/me.json.tmp", .{origin_d});
     try std.testing.expect(sys.statPath(try sys.toZ(&zbuf, tmp_fp), &stbuf) != 0);
 
     const blob = try sys.readFileAlloc(gpa, try sys.toZ(&zbuf, lease_fp), 4096);
@@ -2248,7 +2310,7 @@ test "publish stages a parseable lease, leaves no tmp, and replaces in place" {
     // trips -- from every node on every tick). The lazy retry it replaced must
     // still rebuild the control directory when it is genuinely gone.
     var cbuf2: [160]u8 = undefined;
-    const cluster_d = try std.fmt.bufPrint(&cbuf2, "{s}/.cluster", .{origin_d});
+    const cluster_d = try std.mem.print(&cbuf2, "{s}/.cluster", .{origin_d});
     sys.deleteTree(std.testing.io, cluster_d);
     cat2.publish(pub_now);
     const blob3 = try sys.readFileAlloc(gpa, try sys.toZ(&zbuf, lease_fp), 4096);
@@ -2265,13 +2327,13 @@ test "publish unlinks the staging file when rename fails" {
     defer sys.deleteTree(std.testing.io, origin_d);
 
     var cbuf: [160]u8 = undefined;
-    const cluster_d = try std.fmt.bufPrint(&cbuf, "{s}/.cluster", .{origin_d});
+    const cluster_d = try std.mem.print(&cbuf, "{s}/.cluster", .{origin_d});
     try std.testing.expectEqual(@as(i32, 0), sys.mkdirAll(cluster_d, 0o755));
     // Destination is a directory: rename(me.json.tmp, me.json) fails and
     // must not leave the staging file (a retry every tick would refresh
     // mtime so sweepLeases never aged it out).
     var lbuf: [192]u8 = undefined;
-    const lease_fp = try std.fmt.bufPrint(&lbuf, "{s}/me.json", .{cluster_d});
+    const lease_fp = try std.mem.print(&lbuf, "{s}/me.json", .{cluster_d});
     try std.testing.expectEqual(@as(i32, 0), sys.mkdirAll(lease_fp, 0o755));
 
     const addrs = [_]proto.LeaseAddr{.{ .ip = "10.0.0.1", .port = 18080, .mbps = 0 }};
@@ -2287,7 +2349,7 @@ test "publish unlinks the staging file when rename fails" {
     var zbuf: [192]u8 = undefined;
     var stbuf: c.struct_stat = undefined;
     var tbuf: [192]u8 = undefined;
-    const tmp_fp = try std.fmt.bufPrint(&tbuf, "{s}/me.json.tmp", .{cluster_d});
+    const tmp_fp = try std.mem.print(&tbuf, "{s}/me.json.tmp", .{cluster_d});
     try std.testing.expect(sys.statPath(try sys.toZ(&zbuf, tmp_fp), &stbuf) != 0);
 }
 
@@ -2313,7 +2375,7 @@ test "walkLeases visits parsed leases and skips hidden corrupt and missing" {
     {
         var fb: [192]u8 = undefined;
         var zb: [192]u8 = undefined;
-        const cluster_fp = try std.fmt.bufPrint(&fb, "{s}/.cluster", .{origin_d});
+        const cluster_fp = try std.mem.print(&fb, "{s}/.cluster", .{origin_d});
         try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zb, cluster_fp), "not-a-dir"));
         const Empty = struct {
             pub fn visit(_: *@This(), _: []const u8, _: std.json.Parsed(proto.Lease)) void {
@@ -2328,20 +2390,20 @@ test "walkLeases visits parsed leases and skips hidden corrupt and missing" {
     }
 
     var cbuf: [160]u8 = undefined;
-    const cluster_d = try std.fmt.bufPrint(&cbuf, "{s}/.cluster", .{origin_d});
+    const cluster_d = try std.mem.print(&cbuf, "{s}/.cluster", .{origin_d});
     try std.testing.expectEqual(@as(i32, 0), sys.mkdirAll(cluster_d, 0o755));
 
     var zbuf: [192]u8 = undefined;
     var pbuf: [192]u8 = undefined;
-    const live_fp = try std.fmt.bufPrint(&pbuf, "{s}/spark9.json", .{cluster_d});
+    const live_fp = try std.mem.print(&pbuf, "{s}/spark9.json", .{cluster_d});
     try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zbuf, live_fp), "{\"id\":\"spark9\",\"until\":4102444800,\"addrs\":[]}"));
     // Leading-dot names cannot be a validId lease; Catalog.refresh already
     // skipped them and `modelfs peers` now shares that skip.
-    const hidden_fp = try std.fmt.bufPrint(&pbuf, "{s}/.hidden.json", .{cluster_d});
+    const hidden_fp = try std.mem.print(&pbuf, "{s}/.hidden.json", .{cluster_d});
     try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zbuf, hidden_fp), "{\"id\":\"hidden\",\"until\":4102444800,\"addrs\":[]}"));
-    const corrupt_fp = try std.fmt.bufPrint(&pbuf, "{s}/corrupt.json", .{cluster_d});
+    const corrupt_fp = try std.mem.print(&pbuf, "{s}/corrupt.json", .{cluster_d});
     try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zbuf, corrupt_fp), "{oops"));
-    const not_json_fp = try std.fmt.bufPrint(&pbuf, "{s}/notes.txt", .{cluster_d});
+    const not_json_fp = try std.mem.print(&pbuf, "{s}/notes.txt", .{cluster_d});
     try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zbuf, not_json_fp), "x"));
 
     const Acc = struct {
@@ -2378,7 +2440,7 @@ test "refresh skips self and expired leases" {
     const origin_d = try sys.scratchDir(&ob, "modelfs-disc");
     defer sys.deleteTree(std.testing.io, origin_d);
     var cbuf: [160]u8 = undefined;
-    const cluster_d = try std.fmt.bufPrint(&cbuf, "{s}/.cluster", .{origin_d});
+    const cluster_d = try std.mem.print(&cbuf, "{s}/.cluster", .{origin_d});
     try std.testing.expectEqual(@as(i32, 0), sys.mkdirAll(cluster_d, 0o755));
 
     const leases = [_]struct { name: []const u8, json: []const u8 }{
@@ -2392,7 +2454,7 @@ test "refresh skips self and expired leases" {
     var zbuf: [192]u8 = undefined;
     for (leases) |l| {
         var pbuf: [192]u8 = undefined;
-        const fp = try std.fmt.bufPrint(&pbuf, "{s}/{s}", .{ cluster_d, l.name });
+        const fp = try std.mem.print(&pbuf, "{s}/{s}", .{ cluster_d, l.name });
         try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zbuf, fp), l.json));
     }
 
@@ -2499,7 +2561,7 @@ test "refresh drops undialable lease addresses" {
     const origin_d = try sys.scratchDir(&ob, "modelfs-disc-addr");
     defer sys.deleteTree(std.testing.io, origin_d);
     var cbuf: [160]u8 = undefined;
-    const cluster_d = try std.fmt.bufPrint(&cbuf, "{s}/.cluster", .{origin_d});
+    const cluster_d = try std.mem.print(&cbuf, "{s}/.cluster", .{origin_d});
     try std.testing.expectEqual(@as(i32, 0), sys.mkdirAll(cluster_d, 0o755));
 
     // A forged lease off shared storage: its first address carries CR plus
@@ -2510,7 +2572,7 @@ test "refresh drops undialable lease addresses" {
     // undialable. Only the trailing dotted quad with a real port survives.
     var zbuf: [192]u8 = undefined;
     var pbuf: [192]u8 = undefined;
-    const fp = try std.fmt.bufPrint(&pbuf, "{s}/forged.json", .{cluster_d});
+    const fp = try std.mem.print(&pbuf, "{s}/forged.json", .{cluster_d});
     const forged = "{\"id\":\"forged\",\"until\":4102444800,\"addrs\":[" ++
         "{\"ip\":\"10.0.0.1\\r2026-08-26 ERROR forged\",\"port\":18080,\"mbps\":0}," ++
         "{\"ip\":\"spark9.example\",\"port\":18080,\"mbps\":0}," ++
@@ -2540,7 +2602,7 @@ test "refresh skips lease ids that fail validId" {
     const origin_d = try sys.scratchDir(&ob, "modelfs-disc-id");
     defer sys.deleteTree(std.testing.io, origin_d);
     var cbuf: [160]u8 = undefined;
-    const cluster_d = try std.fmt.bufPrint(&cbuf, "{s}/.cluster", .{origin_d});
+    const cluster_d = try std.mem.print(&cbuf, "{s}/.cluster", .{origin_d});
     try std.testing.expectEqual(@as(i32, 0), sys.mkdirAll(cluster_d, 0o755));
 
     const leases = [_]struct { name: []const u8, json: []const u8 }{
@@ -2552,7 +2614,7 @@ test "refresh skips lease ids that fail validId" {
     var zbuf: [192]u8 = undefined;
     for (leases) |l| {
         var pbuf: [192]u8 = undefined;
-        const fp = try std.fmt.bufPrint(&pbuf, "{s}/{s}", .{ cluster_d, l.name });
+        const fp = try std.mem.print(&pbuf, "{s}/{s}", .{ cluster_d, l.name });
         try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zbuf, fp), l.json));
     }
 
@@ -2574,12 +2636,12 @@ test "refresh keeps the previous peer list while .cluster is unreadable" {
     const origin_d = try sys.scratchDir(&ob, "modelfs-disc-keep");
     defer sys.deleteTree(std.testing.io, origin_d);
     var cbuf: [160]u8 = undefined;
-    const cluster_d = try std.fmt.bufPrint(&cbuf, "{s}/.cluster", .{origin_d});
+    const cluster_d = try std.mem.print(&cbuf, "{s}/.cluster", .{origin_d});
     try std.testing.expectEqual(@as(i32, 0), sys.mkdirAll(cluster_d, 0o755));
 
     var zbuf: [192]u8 = undefined;
     var pbuf: [192]u8 = undefined;
-    const fp = try std.fmt.bufPrint(&pbuf, "{s}/spark9.json", .{cluster_d});
+    const fp = try std.mem.print(&pbuf, "{s}/spark9.json", .{cluster_d});
     const live = "{\"id\":\"spark9\",\"until\":4102444800,\"addrs\":[{\"ip\":\"10.0.0.1\",\"port\":18080,\"mbps\":0}]}";
     try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zbuf, fp), live));
 
@@ -2624,12 +2686,12 @@ test "refresh keeps the previous peer list when the cluster path is too long" {
     const origin_d = try sys.scratchDir(&ob, "modelfs-disc-long");
     defer sys.deleteTree(std.testing.io, origin_d);
     var cbuf: [160]u8 = undefined;
-    const cluster_d = try std.fmt.bufPrint(&cbuf, "{s}/.cluster", .{origin_d});
+    const cluster_d = try std.mem.print(&cbuf, "{s}/.cluster", .{origin_d});
     try std.testing.expectEqual(@as(i32, 0), sys.mkdirAll(cluster_d, 0o755));
 
     var zbuf: [192]u8 = undefined;
     var pbuf: [192]u8 = undefined;
-    const fp = try std.fmt.bufPrint(&pbuf, "{s}/spark9.json", .{cluster_d});
+    const fp = try std.mem.print(&pbuf, "{s}/spark9.json", .{cluster_d});
     const live = "{\"id\":\"spark9\",\"until\":4102444800,\"addrs\":[{\"ip\":\"10.0.0.1\",\"port\":18080,\"mbps\":0}]}";
     try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zbuf, fp), live));
 
@@ -2658,27 +2720,27 @@ test "refresh skips unreadable and corrupt leases without dropping healthy peers
     const origin_d = try sys.scratchDir(&ob, "modelfs-disc-corrupt");
     defer sys.deleteTree(std.testing.io, origin_d);
     var cbuf: [160]u8 = undefined;
-    const cluster_d = try std.fmt.bufPrint(&cbuf, "{s}/.cluster", .{origin_d});
+    const cluster_d = try std.mem.print(&cbuf, "{s}/.cluster", .{origin_d});
     try std.testing.expectEqual(@as(i32, 0), sys.mkdirAll(cluster_d, 0o755));
 
     var zbuf: [192]u8 = undefined;
     var pbuf: [192]u8 = undefined;
     // Truncated JSON off shared storage (crash mid-rename is impossible with
     // staging, but a co-tenant's torn write is not): skipped, not fatal.
-    const bad_fp = try std.fmt.bufPrint(&pbuf, "{s}/corrupt.json", .{cluster_d});
+    const bad_fp = try std.mem.print(&pbuf, "{s}/corrupt.json", .{cluster_d});
     try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zbuf, bad_fp), "{oops"));
     // A directory parked at a lease name makes every read of it fail with
     // EISDIR (works even as root): the non-ENOENT warn branch, still a skip.
-    const dir_fp = try std.fmt.bufPrint(&pbuf, "{s}/dir.json", .{cluster_d});
+    const dir_fp = try std.mem.print(&pbuf, "{s}/dir.json", .{cluster_d});
     try std.testing.expectEqual(@as(i32, 0), sys.mkdirAll(dir_fp, 0o755));
     // A name that cannot even be opened (self-referential symlink: ELOOP
     // even under root) skips through the cannot-open branch -- named like
     // the read failures, silent only for the ENOENT expiry race.
     var sbuf: [192]u8 = undefined;
-    const poison_fp = try std.fmt.bufPrint(&pbuf, "{s}/poison.json", .{cluster_d});
+    const poison_fp = try std.mem.print(&pbuf, "{s}/poison.json", .{cluster_d});
     try std.testing.expectEqual(@as(i32, 0), c.symlink(try sys.toZ(&zbuf, poison_fp), try sys.toZ(&sbuf, poison_fp)));
     // One healthy lease among them: it must survive the walk.
-    const fp = try std.fmt.bufPrint(&pbuf, "{s}/spark9.json", .{cluster_d});
+    const fp = try std.mem.print(&pbuf, "{s}/spark9.json", .{cluster_d});
     const live = "{\"id\":\"spark9\",\"until\":4102444800,\"addrs\":[{\"ip\":\"10.0.0.1\",\"port\":18080,\"mbps\":0}]}";
     try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zbuf, fp), live));
 
@@ -2705,7 +2767,7 @@ test "refresh skips a planted lease symlink instead of ingesting its target" {
     const origin_d = try sys.scratchDir(&ob, "modelfs-disc-leasesym");
     defer sys.deleteTree(std.testing.io, origin_d);
     var cbuf: [160]u8 = undefined;
-    const cluster_d = try std.fmt.bufPrint(&cbuf, "{s}/.cluster", .{origin_d});
+    const cluster_d = try std.mem.print(&cbuf, "{s}/.cluster", .{origin_d});
     try std.testing.expectEqual(@as(i32, 0), sys.mkdirAll(cluster_d, 0o755));
 
     var zbuf: [192]u8 = undefined;
@@ -2716,12 +2778,12 @@ test "refresh skips a planted lease symlink instead of ingesting its target" {
     // O_NOFOLLOW must skip the link. Non-.json so refresh does not also
     // pick the target up as its own lease file.
     const live = "{\"id\":\"evil\",\"until\":4102444800,\"addrs\":[{\"ip\":\"10.9.9.9\",\"port\":18080,\"mbps\":0}]}";
-    const outside_fp = try std.fmt.bufPrint(&pbuf, "{s}/outside.lease", .{cluster_d});
+    const outside_fp = try std.mem.print(&pbuf, "{s}/outside.lease", .{cluster_d});
     try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zbuf, outside_fp), live));
-    const planted_fp = try std.fmt.bufPrint(&pbuf, "{s}/evil.json", .{cluster_d});
+    const planted_fp = try std.mem.print(&pbuf, "{s}/evil.json", .{cluster_d});
     try std.testing.expectEqual(@as(i32, 0), c.symlink("outside.lease", try sys.toZ(&sbuf, planted_fp)));
 
-    const healthy_fp = try std.fmt.bufPrint(&pbuf, "{s}/spark9.json", .{cluster_d});
+    const healthy_fp = try std.mem.print(&pbuf, "{s}/spark9.json", .{cluster_d});
     const healthy = "{\"id\":\"spark9\",\"until\":4102444800,\"addrs\":[{\"ip\":\"10.0.0.1\",\"port\":18080,\"mbps\":0}]}";
     try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zbuf, healthy_fp), healthy));
 
@@ -2751,12 +2813,12 @@ test "lease walk and sweep refuse a planted .cluster symlink" {
     var cpath: [192]u8 = undefined;
     var zbuf: [192]u8 = undefined;
     var sbuf: [192]u8 = undefined;
-    const outside_d = try std.fmt.bufPrint(&obuf, "{s}/outside", .{origin_d});
+    const outside_d = try std.mem.print(&obuf, "{s}/outside", .{origin_d});
     try std.testing.expectEqual(@as(i32, 0), sys.mkdirAll(outside_d, 0o755));
-    const victim_fp = try std.fmt.bufPrint(&vbuf, "{s}/victim.json", .{outside_d});
+    const victim_fp = try std.mem.print(&vbuf, "{s}/victim.json", .{outside_d});
     const stale = "{\"id\":\"victim\",\"until\":1,\"addrs\":[]}";
     try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zbuf, victim_fp), stale));
-    const cluster_fp = try std.fmt.bufPrint(&cpath, "{s}/.cluster", .{origin_d});
+    const cluster_fp = try std.mem.print(&cpath, "{s}/.cluster", .{origin_d});
     try std.testing.expectEqual(@as(i32, 0), c.symlink("outside", try sys.toZ(&sbuf, cluster_fp)));
 
     const addrs = [_]proto.LeaseAddr{};
@@ -2782,7 +2844,7 @@ test "refresh uses seeds only while cluster is empty" {
     const origin_d = try sys.scratchDir(&ob, "modelfs-disc-seed");
     defer sys.deleteTree(std.testing.io, origin_d);
     var cbuf: [160]u8 = undefined;
-    const cluster_d = try std.fmt.bufPrint(&cbuf, "{s}/.cluster", .{origin_d});
+    const cluster_d = try std.mem.print(&cbuf, "{s}/.cluster", .{origin_d});
 
     const seeds = [_]proto.LeaseAddr{
         .{ .ip = "10.0.0.9", .port = 19099, .mbps = 0 },
@@ -2819,7 +2881,7 @@ test "refresh uses seeds only while cluster is empty" {
     // Once a live lease exists, seeds are dropped in favor of real peers.
     var zbuf: [192]u8 = undefined;
     var pbuf: [192]u8 = undefined;
-    const fp = try std.fmt.bufPrint(&pbuf, "{s}/spark9.json", .{cluster_d});
+    const fp = try std.mem.print(&pbuf, "{s}/spark9.json", .{cluster_d});
     const live = "{\"id\":\"spark9\",\"until\":4102444800,\"addrs\":[{\"ip\":\"10.9.9.9\",\"port\":18080,\"mbps\":0}]}";
     try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zbuf, fp), live));
     cat.refresh(sys.nowSec(std.testing.io));
@@ -2836,7 +2898,7 @@ test "refresh carries learned goodput and inflight across ticks" {
     const origin_d = try sys.scratchDir(&ob, "modelfs-disc-carry");
     defer sys.deleteTree(std.testing.io, origin_d);
     var cbuf: [160]u8 = undefined;
-    const cluster_d = try std.fmt.bufPrint(&cbuf, "{s}/.cluster", .{origin_d});
+    const cluster_d = try std.mem.print(&cbuf, "{s}/.cluster", .{origin_d});
     try std.testing.expectEqual(@as(i32, 0), sys.mkdirAll(cluster_d, 0o755));
 
     // Regression: refresh rebuilt every path from cold lease priors, so the
@@ -2878,7 +2940,7 @@ test "refresh snapshot order is membership, not readdir or lease addrs order" {
     const origin_d = try sys.scratchDir(&ob, "modelfs-disc-order");
     defer sys.deleteTree(std.testing.io, origin_d);
     var cbuf: [160]u8 = undefined;
-    const cluster_d = try std.fmt.bufPrint(&cbuf, "{s}/.cluster", .{origin_d});
+    const cluster_d = try std.mem.print(&cbuf, "{s}/.cluster", .{origin_d});
     try std.testing.expectEqual(@as(i32, 0), sys.mkdirAll(cluster_d, 0o755));
 
     // Write zzz first so creation-order readdir would list it before aaa,
@@ -2886,10 +2948,10 @@ test "refresh snapshot order is membership, not readdir or lease addrs order" {
     // ahead of .1. The snapshot must still be peer-id then ip then port.
     var zbuf: [192]u8 = undefined;
     var pbuf: [192]u8 = undefined;
-    const zzz_fp = try std.fmt.bufPrint(&pbuf, "{s}/zzz.json", .{cluster_d});
+    const zzz_fp = try std.mem.print(&pbuf, "{s}/zzz.json", .{cluster_d});
     const zzz = "{\"id\":\"zzz\",\"until\":4102444800,\"addrs\":[{\"ip\":\"10.1.0.9\",\"port\":18080,\"mbps\":0},{\"ip\":\"10.1.0.1\",\"port\":18080,\"mbps\":0}]}";
     try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zbuf, zzz_fp), zzz));
-    const aaa_fp = try std.fmt.bufPrint(&pbuf, "{s}/aaa.json", .{cluster_d});
+    const aaa_fp = try std.mem.print(&pbuf, "{s}/aaa.json", .{cluster_d});
     const aaa = "{\"id\":\"aaa\",\"until\":4102444800,\"addrs\":[{\"ip\":\"10.0.0.9\",\"port\":18081,\"mbps\":0},{\"ip\":\"10.0.0.9\",\"port\":18080,\"mbps\":0}]}";
     try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zbuf, aaa_fp), aaa));
 
@@ -3072,4 +3134,38 @@ test "sweepLeases unlinks abandoned manifest staging files and keeps published o
         const p = try sys.joinZ(&sb, std.mem.span(mdir), leaf);
         try std.testing.expectEqual(@as(i32, -sys.c.ENOENT), sys.lstatPath(p, &want));
     }
+}
+
+test "probeWait wakes immediately on probeRelease and finishFetch combines inflight and goodput" {
+    const gpa = std.testing.allocator;
+    var cat = Catalog.init(gpa, std.testing.io, "/unused", "me", &.{}, &.{}, &.{});
+    defer cat.deinit();
+    try cat.paths.append(gpa, .{ .peer_id = "a", .ip = "10.0.0.1", .port = 8080, .ewma_bps = 1e8, .hops = 0 });
+
+    // finishFetch decrements inflight and updates goodput in one lock.
+    try std.testing.expectEqual(@as(u32, 1), cat.inflight("10.0.0.1", 8080, 1));
+    cat.finishFetch("10.0.0.1", 8080, 5e9);
+    try std.testing.expectEqual(@as(u32, 0), cat.paths.items[0].inflight.load(.monotonic));
+    try std.testing.expectEqual(@as(f64, 1_570_000_000.0), cat.paths.items[0].ewma_bps);
+
+    // clearProbeDown/clearFetchDown fast-path when empty, then track note/clear.
+    try std.testing.expect(!cat.clearProbeDown("10.0.0.1", 8080));
+    try std.testing.expect(!cat.clearFetchDown("10.0.0.1", 8080));
+    try std.testing.expect(cat.noteProbeDown("10.0.0.1", 8080));
+    try std.testing.expectEqual(@as(usize, 1), cat.probe_down_len.load(.acquire));
+    try std.testing.expect(cat.clearProbeDown("10.0.0.1", 8080));
+    try std.testing.expectEqual(@as(usize, 0), cat.probe_down_len.load(.acquire));
+
+    // probeWait wakes promptly when probeRelease runs instead of waiting out the timeout.
+    try std.testing.expectEqual(Catalog.ProbeClaim.claimed, cat.probeTryClaim("m.gguf"));
+    const t0 = sys.monoMs(std.testing.io);
+    const waiter = try std.Thread.spawn(.{}, struct {
+        fn run(c_ptr: *Catalog) void {
+            c_ptr.probeWait("m.gguf", 5_000);
+        }
+    }.run, .{&cat});
+    sys.sleepMs(std.testing.io, 15);
+    cat.probeRelease("m.gguf");
+    waiter.join();
+    try std.testing.expect(sys.monoMs(std.testing.io) - t0 < 2_000);
 }

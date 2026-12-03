@@ -96,7 +96,7 @@ jobs:
     steps:
       - uses: ./.github/actions/checkout-zig
       - name: Test native static release build
-        run: zig build test -Dtarget=${{ matrix.target }} -Doptimize=ReleaseFast -Dfuse-static
+        run: zig build test -Dtarget=${{ matrix.target }} -Doptimize=fast -Dfuse-static
       - name: Build and verify the static single-file binary
         run: ./scripts/build_static.sh ${{ matrix.target }} --prefix .scratch/static
       # assert_static_elf reads the program and dynamic headers, so it

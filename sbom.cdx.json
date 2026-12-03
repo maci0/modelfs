@@ -281,7 +281,7 @@
       "hashes": [
         {
           "alg": "SHA-256",
-          "content": "70e49664a74374b48b51e6f3fdfbf437f6395d42509050588bd49abe52ba3d00"
+          "content": "3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a"
         }
       ],
       "licenses": [
@@ -292,10 +292,10 @@
         }
       ],
       "name": "zig",
-      "purl": "pkg:github/ziglang/zig@0.16.0",
+      "purl": "pkg:github/ziglang/zig@0.17.1",
       "scope": "excluded",
       "type": "application",
-      "version": "0.16.0"
+      "version": "0.17.1"
     },
     {
       "hashes": [

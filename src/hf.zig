@@ -308,7 +308,7 @@ pub fn pull(
     // The privileged set, not extra_headers: a `resolve` URL redirects to a
     // signed CDN host, and the token must not follow it there.
     const auth: []const std.http.Header = if (token) |t| blk: {
-        auth_store[0] = .{ .name = "authorization", .value = try std.fmt.bufPrint(&auth_buf, "Bearer {s}", .{t}) };
+        auth_store[0] = .{ .name = "authorization", .value = try std.mem.print(&auth_buf, "Bearer {s}", .{t}) };
         break :blk auth_store[0..1];
     } else &.{};
 
@@ -338,7 +338,7 @@ pub fn pull(
         else => return error.ListingFailed,
     };
     if (listing_res.status != .ok) {
-        std.log.err("{s} listing {s}@{s} answered {d}", .{ host, repo, revision, @intFromEnum(listing_res.status) });
+        std.log.err("{s} listing {s}@{s} answered {d}", .{ host, repo, revision, @backingInt(listing_res.status) });
         return listingError(listing_res.status);
     }
 
@@ -425,7 +425,7 @@ fn fetchOne(
         .response_writer = &file_writer.interface,
     }) catch return error.DownloadFailed;
     if (res.status != .ok) {
-        std.log.err("{s} answered {d} for {s}", .{ host, @intFromEnum(res.status), entry.path });
+        std.log.err("{s} answered {d} for {s}", .{ host, @backingInt(res.status), entry.path });
         return downloadError(res.status);
     }
     file_writer.interface.flush() catch return error.WriteFailed;
@@ -640,7 +640,7 @@ test "loadToken prefers the environment and never needs a flag" {
     // A whitespace-only HF_HOME counts as unset and falls through to HOME.
     var cache_home_buf: [256]u8 = undefined;
     const cache_path = try sys.joinZ(&cache_home_buf, home, token_under_cache);
-    const cache_dir = std.fs.path.dirname(std.mem.span(cache_path)) orelse return error.TestUnexpectedValue;
+    const cache_dir = std.Io.Dir.path.dirname(std.mem.span(cache_path)) orelse return error.TestUnexpectedValue;
     _ = sys.mkdirAll(cache_dir, 0o755);
     try std.testing.expectEqual(@as(i32, 0), sys.writeFile(cache_path, "hf_from_home_cache\n"));
     try env.put(home_env, "   ");
@@ -672,7 +672,8 @@ test "loadToken distinguishes missing files from invalid token configuration" {
 
     var path_buf: [256]u8 = undefined;
     const path = try sys.joinZ(&path_buf, home, token_under_home);
-    try std.testing.expectEqual(@as(i32, 0), sys.writeFile(path, "x" ** (max_token_bytes + 1)));
+    const over_max: [max_token_bytes + 1]u8 = @splat('x');
+    try std.testing.expectEqual(@as(i32, 0), sys.writeFile(path, &over_max));
     try std.testing.expectError(error.TokenTooLarge, loadToken(gpa, &env));
 
     try env.put(token_env, "hf_override");
@@ -681,17 +682,19 @@ test "loadToken distinguishes missing files from invalid token configuration" {
     try std.testing.expectEqualStrings("hf_override", override);
     _ = env.orderedRemove(token_env);
 
-    try std.testing.expectEqual(@as(i32, 0), sys.writeFile(path, "x" ** max_token_bytes));
+    const exact_max: [max_token_bytes]u8 = @splat('x');
+    try std.testing.expectEqual(@as(i32, 0), sys.writeFile(path, &exact_max));
     const maximum = (try loadToken(gpa, &env)).?;
     defer gpa.free(maximum);
-    try std.testing.expectEqualStrings("x" ** max_token_bytes, maximum);
+    try std.testing.expectEqualStrings(&exact_max, maximum);
 
     try env.put(home_env, std.mem.span(path));
     try std.testing.expectError(error.TokenFileUnreadable, loadToken(gpa, &env));
-    try env.put(home_env, "x" ** sys.c.PATH_MAX);
+    const path_max: [sys.c.PATH_MAX]u8 = @splat('x');
+    try env.put(home_env, &path_max);
     try std.testing.expectError(error.TokenPathTooLong, loadToken(gpa, &env));
     _ = env.orderedRemove(home_env);
-    try env.put("HOME", "x" ** sys.c.PATH_MAX);
+    try env.put("HOME", &path_max);
     try std.testing.expectError(error.TokenPathTooLong, loadToken(gpa, &env));
 }
 

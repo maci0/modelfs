@@ -6,7 +6,7 @@ const fuzzcorpus = @import("fuzzcorpus.zig");
 const piece = @import("piece.zig");
 
 const unreserved_lut: [256]bool = blk: {
-    var tbl = [_]bool{false} ** 256;
+    var tbl: [256]bool = @splat(false);
     for ('a'..'z' + 1) |ch| tbl[ch] = true;
     for ('A'..'Z' + 1) |ch| tbl[ch] = true;
     for ('0'..'9' + 1) |ch| tbl[ch] = true;
@@ -200,8 +200,10 @@ pub fn headerGet2(head: []const u8, name_a: []const u8, name_b: []const u8) stru
         if (a != null and b != null) break;
         const col = std.mem.findScalar(u8, line, ':') orelse continue;
         const name = line[0..col];
-        const val = std.mem.trim(u8, line[col + 1 ..], " \t");
-        if (a == null and col == name_a.len and std.ascii.eqlIgnoreCase(name, name_a)) a = val else if (b == null and col == name_b.len and std.ascii.eqlIgnoreCase(name, name_b)) b = val;
+        if (a == null and col == name_a.len and std.ascii.eqlIgnoreCase(name, name_a))
+            a = std.mem.trim(u8, line[col + 1 ..], " \t")
+        else if (b == null and col == name_b.len and std.ascii.eqlIgnoreCase(name, name_b))
+            b = std.mem.trim(u8, line[col + 1 ..], " \t");
     }
     return .{ a, b };
 }
@@ -221,29 +223,41 @@ pub fn headerGet3(head: []const u8, name_a: []const u8, name_b: []const u8, name
         if (a != null and b != null and c != null) break;
         const col = std.mem.findScalar(u8, line, ':') orelse continue;
         const name = line[0..col];
-        const val = std.mem.trim(u8, line[col + 1 ..], " \t");
         if (a == null and col == name_a.len and std.ascii.eqlIgnoreCase(name, name_a))
-            a = val
+            a = std.mem.trim(u8, line[col + 1 ..], " \t")
         else if (b == null and col == name_b.len and std.ascii.eqlIgnoreCase(name, name_b))
-            b = val
+            b = std.mem.trim(u8, line[col + 1 ..], " \t")
         else if (c == null and col == name_c.len and std.ascii.eqlIgnoreCase(name, name_c))
-            c = val;
+            c = std.mem.trim(u8, line[col + 1 ..], " \t");
     }
     return .{ a, b, c };
+}
+
+/// Precomputes the SHA-256 digest of a bearer token or PSK for `bearerOkDigest`.
+pub fn bearerDigest(token: []const u8) [32]u8 {
+    var out: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(token, &out, .{});
+    return out;
+}
+
+/// Timing-safe bearer check against a precomputed SHA-256 digest of the
+/// expected secret. Hashing the presented token first keeps comparison
+/// constant-time (always 32 bytes) regardless of token length while avoiding
+/// re-hashing the server's static PSK on every request.
+pub fn bearerOkDigest(got: []const u8, want_hash: *const [32]u8) bool {
+    const prefix = "Bearer ";
+    if (!std.ascii.startsWithIgnoreCase(got, prefix)) return false;
+    const token = std.mem.trim(u8, got[prefix.len..], " \t");
+    const ha = bearerDigest(token);
+    return std.crypto.timing_safe.eql([32]u8, ha, want_hash.*);
 }
 
 /// Timing-safe bearer check. Tokens are hashed with SHA-256 first so a
 /// length mismatch cannot leak through a byte-by-byte compare: the
 /// comparison is always 32 bytes.
 pub fn bearerOk(got: []const u8, want: []const u8) bool {
-    const prefix = "Bearer ";
-    if (!std.ascii.startsWithIgnoreCase(got, prefix)) return false;
-    const token = std.mem.trim(u8, got[prefix.len..], " \t");
-    var ha: [32]u8 = undefined;
-    var hb: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(token, &ha, .{});
-    std.crypto.hash.sha2.Sha256.hash(want, &hb, .{});
-    return std.crypto.timing_safe.eql([32]u8, ha, hb);
+    const hb = bearerDigest(want);
+    return bearerOkDigest(got, &hb);
 }
 
 /// True when s holds a C0 byte, DEL, a UTF-8 C1 pair (U+0080..U+009F), or
@@ -256,15 +270,25 @@ pub fn bearerOk(got: []const u8, want: []const u8) bool {
 /// only one of the two gates. Incomplete UTF-8 encodings are display
 /// noise, not controls.
 pub fn containsControl(s: []const u8) bool {
-    // Skip leading printable-ASCII 8-byte chunks (the common FUSE path:
-    // `gguf/model.gguf`) so relOk does not call utf8FormatControlAt per
-    // byte. The first word with a C0, DEL, or high bit falls through to
-    // the byte loop; skipped words are all < 0x80, so no UTF-8 sequence
-    // starts in them and a multi-byte control cannot straddle the cut.
+    // Portable 16-byte SIMD fast path (SSE2 on x86_64, NEON on aarch64):
+    // interpreting bytes as signed i8 maps both C0 (0x00..0x1f) and non-ASCII
+    // (0x80..0xff, negative) to `< 0x20` in a single vector compare, paired
+    // with `== 0x7f` for DEL. Skipped chunks are strictly printable ASCII
+    // (0x20..0x7e), so no multi-byte UTF-8 control can straddle the cut.
+    // Guarded by `s.len >= 16` (matching `store.relOk`) so short strings jump
+    // straight to the scalar scan without loading vector constants.
     var i: usize = 0;
-    while (i + 8 <= s.len) : (i += 8) {
-        const w = std.mem.readInt(u64, s[i..][0..8], .little);
-        if (asciiWordHasControlOrNonAscii(w)) return containsControlBytes(s[i..]);
+    if (s.len >= 16) {
+        const Vec16u = @Vector(16, u8);
+        const Vec16i = @Vector(16, i8);
+        const min_print: Vec16i = @splat(@as(i8, 0x20));
+        const del_vec: Vec16u = @splat(@as(u8, 0x7f));
+        while (s.len - i >= 16) : (i += 16) {
+            const v: Vec16u = s[i..][0..16].*;
+            const signed: Vec16i = @bitCast(v);
+            const bad = (signed < min_print) | (v == del_vec);
+            if (@reduce(.Or, bad)) return containsControlBytes(s[i..]);
+        }
     }
     return containsControlBytes(s[i..]);
 }
@@ -296,24 +320,12 @@ test "displayName echoes printable names and withholds the rest" {
     try std.testing.expectEqualStrings("<name withheld: control bytes>", displayName("spark1\u{e0100}"));
 }
 
-/// Any byte in `w` is C0 (< 0x20), DEL (0x7f), or non-ASCII (>= 0x80).
-fn asciiWordHasControlOrNonAscii(w: u64) bool {
-    const hi: u64 = 0x8080_8080_8080_8080;
-    const sp: u64 = 0x2020_2020_2020_2020;
-    const one: u64 = 0x0101_0101_0101_0101;
-    const del: u64 = 0x7f7f_7f7f_7f7f_7f7f;
-    if (w & hi != 0) return true;
-    if ((w -% sp) & ~w & hi != 0) return true;
-    const x = w ^ del;
-    return (x -% one) & ~x & hi != 0;
-}
-
 fn containsControlBytes(s: []const u8) bool {
     var i: usize = 0;
     while (i < s.len) : (i += 1) {
         const ch = s[i];
         if (ch < 0x20 or ch == 0x7f) return true;
-        if (utf8FormatControlAt(s, i)) return true;
+        if (ch >= 0x80 and utf8FormatControlAt(s, i)) return true;
     }
     return false;
 }
@@ -493,6 +505,20 @@ pub const LeaseAddr = struct {
     mbps: u32 = 0,
 };
 
+/// Strict base-10 unsigned integer parser: accepts 1+ ASCII digits ('0'..'9')
+/// only, rejecting leading '+'/'-', '_' separators, and whitespace that
+/// `std.fmt.parseInt` allows.
+pub fn parseStrictUint(comptime T: type, s: []const u8) error{ InvalidCharacter, Overflow }!T {
+    if (s.len == 0) return error.InvalidCharacter;
+    var acc: T = 0;
+    for (s) |ch| {
+        if (ch < '0' or ch > '9') return error.InvalidCharacter;
+        acc = try std.math.mul(T, acc, 10);
+        acc = try std.math.add(T, acc, @as(T, ch - '0'));
+    }
+    return acc;
+}
+
 /// Split `HOST[:PORT]` into a `LeaseAddr`. A missing port is `default_port`.
 /// The host slice borrows `s`. An empty host (`""`, `":1234"`) is
 /// `error.BadHostPort`: every consumer inet_pton's the ip field, so the
@@ -504,7 +530,7 @@ pub const LeaseAddr = struct {
 pub fn parseHostPort(s: []const u8) !LeaseAddr {
     if (std.mem.findScalarLast(u8, s, ':')) |i| {
         if (i == 0) return error.BadHostPort;
-        const port = try std.fmt.parseInt(u16, s[i + 1 ..], 10);
+        const port = try parseStrictUint(u16, s[i + 1 ..]);
         if (port == 0) return error.ZeroPort;
         return .{ .ip = s[0..i], .port = port, .mbps = 0 };
     }
@@ -529,6 +555,64 @@ test "parseHostPort splits and defaults" {
     // Port 0 would publish an undialable lease / seed.
     try std.testing.expectError(error.ZeroPort, parseHostPort("10.0.0.9:0"));
     try std.testing.expectError(error.ZeroPort, parseHostPort("spark1:0"));
+    // Sign prefixes and underscore separators must not pass as ports.
+    try std.testing.expectError(error.InvalidCharacter, parseHostPort("10.0.0.9:+18080"));
+    try std.testing.expectError(error.InvalidCharacter, parseHostPort("10.0.0.9:18_080"));
+}
+
+test "parseStrictUint accepts digits only and detects overflow" {
+    try std.testing.expectEqual(@as(u16, 0), try parseStrictUint(u16, "0"));
+    try std.testing.expectEqual(@as(u16, 65535), try parseStrictUint(u16, "65535"));
+    try std.testing.expectError(error.Overflow, parseStrictUint(u16, "65536"));
+    try std.testing.expectError(error.InvalidCharacter, parseStrictUint(u16, ""));
+    try std.testing.expectError(error.InvalidCharacter, parseStrictUint(u16, "+10"));
+    try std.testing.expectError(error.InvalidCharacter, parseStrictUint(u16, "-1"));
+    try std.testing.expectError(error.InvalidCharacter, parseStrictUint(u16, "1_000"));
+    try std.testing.expectError(error.InvalidCharacter, parseStrictUint(u16, " 10"));
+}
+
+test "containsControl SIMD path matches scalar scan across all 16-byte lanes" {
+    var buf: [48]u8 = @splat('a');
+    // Printable ASCII across multiple vector widths.
+    for (0..buf.len + 1) |len| {
+        try std.testing.expect(!containsControl(buf[0..len]));
+    }
+    // Control bytes, boundary values, and all 256 byte values across SIMD lanes
+    // so any constant drift (e.g., min_print 0x20 vs 0x1f) fails immediately.
+    for (0..36) |pos| {
+        for ([_]u8{ 0x00, '\n', '\r', 0x1b, 0x1f, 0x20, 0x7e, 0x7f, 0x80, 0xc2 }) |b| {
+            buf[pos] = b;
+            try std.testing.expectEqual(containsControlBytes(buf[0..36]), containsControl(buf[0..36]));
+        }
+        buf[pos] = 'a';
+    }
+    for ([_]usize{ 0, 1, 15, 16, 31, 35 }) |pos| {
+        for (0..256) |v| {
+            buf[pos] = @intCast(v);
+            try std.testing.expectEqual(containsControlBytes(buf[0..36]), containsControl(buf[0..36]));
+        }
+        buf[pos] = 'a';
+    }
+    // UTF-8 format control (U+200B: E2 80 8B) straddling the 16-byte cut.
+    var straddle: [32]u8 = @splat('x');
+    straddle[15] = 0xe2;
+    straddle[16] = 0x80;
+    straddle[17] = 0x8b;
+    try std.testing.expect(containsControl(&straddle));
+    // Non-control UTF-8 straddling the 16-byte cut must pass.
+    var benign: [32]u8 = @splat('x');
+    benign[15] = 0xe3;
+    benign[16] = 0x83;
+    benign[17] = 0xa2; // U+30E2 KATAKANA LETTER MO
+    try std.testing.expect(!containsControl(&benign));
+}
+
+test "bearerOkDigest matches bearerOk" {
+    const h = bearerDigest("cluster-secret");
+    try std.testing.expect(bearerOkDigest("Bearer cluster-secret", &h));
+    try std.testing.expect(bearerOkDigest("bearer   cluster-secret\t", &h));
+    try std.testing.expect(!bearerOkDigest("Bearer wrong", &h));
+    try std.testing.expect(!bearerOkDigest("Basic cluster-secret", &h));
 }
 
 pub const Lease = struct {
@@ -678,7 +762,12 @@ fn refContainsControl(s: []const u8) bool {
         if (ch < 0x20 or ch == 0x7f) return true;
         const seq_len = std.unicode.utf8ByteSequenceLength(ch) catch continue;
         if (seq_len == 1 or i + seq_len > s.len) continue;
-        const cp = std.unicode.utf8Decode(s[i..][0..@intCast(seq_len)]) catch continue;
+        const cp = switch (seq_len) {
+            2 => std.unicode.utf8Decode2(s[i..][0..2].*) catch continue,
+            3 => std.unicode.utf8Decode3(s[i..][0..3].*) catch continue,
+            4 => std.unicode.utf8Decode4(s[i..][0..4].*) catch continue,
+            else => continue,
+        };
         if (isControlScalar(cp)) return true;
     }
     return false;
@@ -691,7 +780,12 @@ fn refFormatControlAt(s: []const u8, i: usize) bool {
     if (i >= s.len) return false;
     const seq_len = std.unicode.utf8ByteSequenceLength(s[i]) catch return false;
     if (seq_len == 1 or i + seq_len > s.len) return false;
-    const cp = std.unicode.utf8Decode(s[i..][0..@intCast(seq_len)]) catch return false;
+    const cp = switch (seq_len) {
+        2 => std.unicode.utf8Decode2(s[i..][0..2].*) catch return false,
+        3 => std.unicode.utf8Decode3(s[i..][0..3].*) catch return false,
+        4 => std.unicode.utf8Decode4(s[i..][0..4].*) catch return false,
+        else => return false,
+    };
     return isControlScalar(cp) and cp >= 0x80;
 }
 
@@ -903,13 +997,13 @@ test "range and query" {
 }
 
 test "wire integers accept leading zeros without weakening overflow checks" {
-    const zeros = "0" ** 32;
+    const zeros: *const [32]u8 = &@as([32]u8, @splat('0'));
     try std.testing.expectEqual(@as(?u64, 0), parseU64Fast(zeros));
     try std.testing.expectEqual(@as(?u64, 16), parseU64Fast(zeros ++ "16"));
     try std.testing.expectEqual(@as(?u64, std.math.maxInt(u64)), parseU64Fast(zeros ++ "18446744073709551615"));
     for ([_][]const u8{ "18446744073709551616", "100000000000000000000", "+16", "16_0", "16Mi", " 16" }) |suffix| {
         var buf: [64]u8 = undefined;
-        const value = try std.fmt.bufPrint(&buf, "{s}{s}", .{ zeros, suffix });
+        const value = try std.mem.print(&buf, "{s}{s}", .{ zeros, suffix });
         try std.testing.expect(parseU64Fast(value) == null);
     }
     const range = parseRange("bytes=" ++ zeros ++ "16-" ++ zeros ++ "31").?;
@@ -999,11 +1093,15 @@ test "headerGet3 retires fewer instructions than headerGet2 plus headerGet" {
     // warmup, so a real regression could pass and a good build could flake.
     // Assert on the minimum of repeated interleaved samples instead, which
     // tracks the best-case instruction count for each shape.
-    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    if (@import("builtin").target.os.tag != .linux) return error.SkipZigTest;
     const linux = std.os.linux;
+    // Linux UAPI `enum perf_event_read_format` (<linux/perf_event.h>).
+    const perf_format_total_time_enabled: u64 = 1 << 0;
+    const perf_format_total_time_running: u64 = 1 << 1;
     var attr = linux.perf_event_attr{
         .type = .HARDWARE,
-        .config = @intFromEnum(linux.PERF.COUNT.HW.INSTRUCTIONS),
+        .config = @backingInt(linux.PERF.COUNT.HW.INSTRUCTIONS),
+        .read_format = perf_format_total_time_enabled | perf_format_total_time_running,
         .flags = .{
             .disabled = true,
             .exclude_kernel = true,
@@ -1017,24 +1115,44 @@ test "headerGet3 retires fewer instructions than headerGet2 plus headerGet" {
     const fd: linux.fd_t = @intCast(n);
     defer _ = linux.close(fd);
 
-    const head = "GET /data?path=gguf%2Fmodel.gguf HTTP/1.1\r\nHost: 10.0.0.1:18080\r\nAuthorization: Bearer abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ\r\nRange: bytes=0-8388607\r\nX-Piece-Size: 8388608\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    const head_lit = "GET /data?path=gguf%2Fmodel.gguf HTTP/1.1\r\nHost: 10.0.0.1:18080\r\nAuthorization: Bearer abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ\r\nRange: bytes=0-8388607\r\nX-Piece-Size: 8388608\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    // Copy to a runtime buffer and pass through an opaque slice barrier each
+    // iteration so ReleaseFast cannot constant-fold or hoist the header scan
+    // out of the timed loop.
+    var head_buf = head_lit.*;
+    var head_slice: []const u8 = &head_buf;
     const inner: usize = 2000;
     var w: usize = 0;
     while (w < 200) : (w += 1) {
-        std.mem.doNotOptimizeAway(headerGet2(head, "Authorization", "Range"));
-        std.mem.doNotOptimizeAway(headerGet(head, "Content-Length"));
-        std.mem.doNotOptimizeAway(headerGet3(head, "Authorization", "Range", "Content-Length"));
+        std.mem.doNotOptimizeAway(&head_slice);
+        std.mem.doNotOptimizeAway(headerGet2(head_slice, "Authorization", "Range"));
+        std.mem.doNotOptimizeAway(headerGet(head_slice, "Content-Length"));
+        std.mem.doNotOptimizeAway(headerGet3(head_slice, "Authorization", "Range", "Content-Length"));
     }
 
     const read_count = struct {
-        fn go(pfd: linux.fd_t) u64 {
-            var buf: [8]u8 = undefined;
-            const got = linux.read(pfd, &buf, 8);
-            if (got != 8) return 0;
-            return std.mem.readInt(u64, &buf, .little);
+        fn go(pfd: linux.fd_t, prev_enabled: *u64, prev_running: *u64) ?u64 {
+            var buf: [24]u8 = undefined;
+            const got = linux.read(pfd, &buf, buf.len);
+            if (@as(isize, @bitCast(got)) != buf.len) return null;
+            const count = std.mem.readInt(u64, buf[0..8], .little);
+            const time_enabled = std.mem.readInt(u64, buf[8..16], .little);
+            const time_running = std.mem.readInt(u64, buf[16..24], .little);
+            // PERF_EVENT_IOC_RESET clears only `count`; `time_enabled` and
+            // `time_running` accumulate over the lifetime of `pfd`. Track
+            // per-window deltas so one early multiplexing blip cannot poison
+            // every subsequent clean round.
+            const d_enabled = time_enabled -| prev_enabled.*;
+            const d_running = time_running -| prev_running.*;
+            prev_enabled.* = time_enabled;
+            prev_running.* = time_running;
+            if (count == 0 or d_running == 0 or d_running != d_enabled) return null;
+            return count;
         }
     }.go;
 
+    var prev_enabled: u64 = 0;
+    var prev_running: u64 = 0;
     var min_two: u64 = std.math.maxInt(u64);
     var min_one: u64 = std.math.maxInt(u64);
     const rounds: usize = 7;
@@ -1043,25 +1161,26 @@ test "headerGet3 retires fewer instructions than headerGet2 plus headerGet" {
         // Alternate order each round so warmup favors neither shape.
         const two_first = (r % 2) == 0;
         for ([_]bool{ two_first, !two_first }) |is_two| {
-            _ = linux.ioctl(fd, linux.PERF.EVENT_IOC.RESET, 0);
-            _ = linux.ioctl(fd, linux.PERF.EVENT_IOC.ENABLE, 0);
+            try std.testing.expect(@as(isize, @bitCast(linux.ioctl(fd, linux.PERF.EVENT_IOC.RESET, 0))) >= 0);
+            try std.testing.expect(@as(isize, @bitCast(linux.ioctl(fd, linux.PERF.EVENT_IOC.ENABLE, 0))) >= 0);
             var i: usize = 0;
             while (i < inner) : (i += 1) {
+                std.mem.doNotOptimizeAway(&head_slice);
                 if (is_two) {
-                    const a, const b = headerGet2(head, "Authorization", "Range");
-                    const c = headerGet(head, "Content-Length");
+                    const a, const b = headerGet2(head_slice, "Authorization", "Range");
+                    const c = headerGet(head_slice, "Content-Length");
                     std.mem.doNotOptimizeAway(a);
                     std.mem.doNotOptimizeAway(b);
                     std.mem.doNotOptimizeAway(c);
                 } else {
-                    const a, const b, const c = headerGet3(head, "Authorization", "Range", "Content-Length");
+                    const a, const b, const c = headerGet3(head_slice, "Authorization", "Range", "Content-Length");
                     std.mem.doNotOptimizeAway(a);
                     std.mem.doNotOptimizeAway(b);
                     std.mem.doNotOptimizeAway(c);
                 }
             }
-            _ = linux.ioctl(fd, linux.PERF.EVENT_IOC.DISABLE, 0);
-            const got = read_count(fd);
+            try std.testing.expect(@as(isize, @bitCast(linux.ioctl(fd, linux.PERF.EVENT_IOC.DISABLE, 0))) >= 0);
+            const got = read_count(fd, &prev_enabled, &prev_running) orelse continue;
             if (is_two) {
                 min_two = @min(min_two, got);
             } else {
@@ -1070,7 +1189,7 @@ test "headerGet3 retires fewer instructions than headerGet2 plus headerGet" {
         }
     }
 
-    if (min_one == 0 or min_two == 0 or min_one == std.math.maxInt(u64) or min_two == std.math.maxInt(u64)) return error.SkipZigTest;
+    if (min_one == std.math.maxInt(u64) or min_two == std.math.maxInt(u64)) return error.SkipZigTest;
     try std.testing.expect(min_one < min_two);
 }
 
@@ -1299,7 +1418,12 @@ const seed_codec_raw_bytes = codecEntry("raw \xff\xfe.bin", "a+b%20c");
 const seed_codec_control = codecEntry("\x00\x1b\x7f", "%41%4");
 const seed_codec_empty = codecEntry("", "");
 const seed_codec_escapes_only = codecEntry("%%%", "%25%25%25");
-const seed_codec_expanded_utf8 = codecEntry("model.bin", "权" ** 30);
+const seed_codec_expanded_utf8 = codecEntry("model.bin", blk: {
+    const unit = "权";
+    var out: [unit.len * 30]u8 = undefined;
+    for (0..30) |i| @memcpy(out[i * unit.len ..][0..unit.len], unit);
+    break :blk &out;
+});
 
 const fuzz_codec_corpus = [_][]const u8{
     &seed_codec_plain,
@@ -1691,7 +1815,7 @@ fn fuzzExtractorsOne(_: void, smith: *std.testing.Smith) anyerror!void {
             null;
         if (matched) |n| {
             var canon: [16]u8 = undefined;
-            const rt = try std.fmt.bufPrint(&canon, "HTTP/1.1 {d}", .{n});
+            const rt = try std.mem.print(&canon, "HTTP/1.1 {d}", .{n});
             try std.testing.expect(httpStatusIs(rt, n));
             try std.testing.expect(refHttpStatusIs(rt, n));
         }
@@ -1717,7 +1841,7 @@ fn fuzzExtractorsOne(_: void, smith: *std.testing.Smith) anyerror!void {
             try std.testing.expectEqual(w.start, g.start);
             try std.testing.expectEqual(w.end, g.end);
             var canon: [64]u8 = undefined;
-            const rt = try std.fmt.bufPrint(&canon, "bytes={d}-{d}", .{ g.start, g.end });
+            const rt = try std.mem.print(&canon, "bytes={d}-{d}", .{ g.start, g.end });
             const reparsed = parseRange(rt) orelse return error.RangeRoundTripFailed;
             try std.testing.expectEqual(g.start, reparsed.start);
             try std.testing.expectEqual(g.end, reparsed.end);
@@ -1737,9 +1861,9 @@ fn fuzzExtractorsOne(_: void, smith: *std.testing.Smith) anyerror!void {
             try std.testing.expect(g.end >= g.start);
             var canon: [96]u8 = undefined;
             const rt = if (g.complete == std.math.maxInt(u64))
-                try std.fmt.bufPrint(&canon, "bytes {d}-{d}/*", .{ g.start, g.end })
+                try std.mem.print(&canon, "bytes {d}-{d}/*", .{ g.start, g.end })
             else
-                try std.fmt.bufPrint(&canon, "bytes {d}-{d}/{d}", .{ g.start, g.end, g.complete });
+                try std.mem.print(&canon, "bytes {d}-{d}/{d}", .{ g.start, g.end, g.complete });
             const reparsed = parseContentRange(rt) orelse return error.ContentRangeRoundTripFailed;
             try std.testing.expectEqual(g.start, reparsed.start);
             try std.testing.expectEqual(g.end, reparsed.end);
@@ -1761,12 +1885,12 @@ fn fuzzExtractorsOne(_: void, smith: *std.testing.Smith) anyerror!void {
     }.frame;
     if (clean(name)) {
         var dup_head: [256]u8 = undefined;
-        const dup = try std.fmt.bufPrint(&dup_head, "S\r\n{s}: first\r\n{s}: last\r\n\r\n", .{ name, name });
+        const dup = try std.mem.print(&dup_head, "S\r\n{s}: first\r\n{s}: last\r\n\r\n", .{ name, name });
         try std.testing.expectEqualStrings("first", headerGet(dup, name).?);
     }
     if (clean(name)) {
         var dup_target: [256]u8 = undefined;
-        const dup = try std.fmt.bufPrint(&dup_target, "/x?{s}=2&{s}=1", .{ name, name });
+        const dup = try std.mem.print(&dup_target, "/x?{s}=2&{s}=1", .{ name, name });
         try std.testing.expectEqualStrings("2", queryGet(dup, name).?);
     }
 

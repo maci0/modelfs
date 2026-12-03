@@ -105,7 +105,7 @@ cross_aarch64_flags() {
     # shellcheck disable=SC2034 # read by the callers of this function
     CROSS_AARCH64_FLAGS=(
         "-Dtarget=${CROSS_TARGET}"
-        "-Doptimize=ReleaseFast"
+        "-Doptimize=fast"
         "-Dfuse-include=${FUSE_INC}"
         "-Dfuse-lib=${FUSE_LIB}"
     )
@@ -119,7 +119,7 @@ cross_aarch64_flags() {
 # zig component's hash, so an inventory consumer sees which compiler bytes
 # this tree builds with.
 # shellcheck disable=SC2034 # read by run_vm_cluster_e2e.sh and scripts/sbom.py
-ZIG_TARBALL_SHA256="70e49664a74374b48b51e6f3fdfbf437f6395d42509050588bd49abe52ba3d00"
+ZIG_TARBALL_SHA256="3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a"
 
 # Named preflight for scripts that invoke `zig build`: a missing toolchain
 # otherwise dies as bash "command not found" with no pointer at setup.

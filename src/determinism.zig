@@ -28,6 +28,7 @@ const modules = [_][]const u8{
     "piece.zig",
     "proto.zig",
     "cull.zig",
+    "elf_check.zig",
     "fuzzcorpus.zig",
     "store.zig",
     "discover.zig",
@@ -93,7 +94,7 @@ fn codeLine(line: []const u8) bool {
 
 fn firstPattern(line: []const u8, patterns: []const []const u8) ?[]const u8 {
     for (patterns) |p| {
-        if (std.mem.indexOf(u8, line, p) != null) return p;
+        if (std.mem.find(u8, line, p) != null) return p;
     }
     return null;
 }
@@ -116,7 +117,7 @@ fn expectClean(name: []const u8, source: []const u8, patterns: []const []const u
 /// split rather than exempted.
 fn readModule(io: std.Io, name: []const u8) ![]u8 {
     var path_buf: [64]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "src/{s}", .{name});
+    const path = try std.mem.print(&path_buf, "src/{s}", .{name});
     return std.Io.Dir.cwd().readFileAlloc(io, path, std.testing.allocator, .limited(max_module_bytes));
 }
 
@@ -144,7 +145,7 @@ test "entropy is read through io.randomSecure, never the kernel directly" {
     // simulation can seed it and a production run keeps the CSPRNG.
     const ho = try readModule(io, "handover.zig");
     defer std.testing.allocator.free(ho);
-    try std.testing.expect(std.mem.indexOf(u8, ho, "io.randomSecure") != null);
+    try std.testing.expect(std.mem.find(u8, ho, "io.randomSecure") != null);
 }
 
 // The clock door holds one exemption from the rule above, and the
@@ -163,14 +164,14 @@ test "the clock door itself only samples the injected clock" {
     while (lines.next()) |line| {
         if (!codeLine(line)) continue;
         const p = firstPattern(line, &clock_patterns) orelse continue;
-        if (std.mem.indexOf(u8, line, "std.Io.Clock.now") != null) continue;
-        if (std.mem.indexOf(u8, line, "std.Io.sleep") != null) continue;
+        if (std.mem.find(u8, line, "std.Io.Clock.now") != null) continue;
+        if (std.mem.find(u8, line, "std.Io.sleep") != null) continue;
         if (!std.mem.eql(u8, p, "clock_gettime")) {
             std.debug.print("src/sys.zig: {s}: {s}: the clock door samples the injected clock only\n", .{ line, p });
             return error.ClockDoorLeak;
         }
         raw_reads += 1;
-        if (std.mem.indexOf(u8, line, "std.os.linux.clock_gettime") == null) {
+        if (std.mem.find(u8, line, "std.os.linux.clock_gettime") == null) {
             std.debug.print("src/sys.zig: {s}: raw clock read outside nowSecRaw\n", .{line});
             return error.ClockDoorLeak;
         }
@@ -185,9 +186,9 @@ test "the clock door itself only samples the injected clock" {
 /// `.zig` is a build-options import, which the scan does not cover.
 fn importedModule(line: []const u8) ?[]const u8 {
     const marker = "@import(\"";
-    const at = std.mem.indexOf(u8, line, marker) orelse return null;
+    const at = std.mem.find(u8, line, marker) orelse return null;
     const rest = line[at + marker.len ..];
-    const end = std.mem.indexOfScalar(u8, rest, '"') orelse return null;
+    const end = std.mem.findScalar(u8, rest, '"') orelse return null;
     const name = rest[0..end];
     if (!std.mem.endsWith(u8, name, ".zig")) return null;
     return name;
@@ -228,7 +229,7 @@ test "the scanned module list is exactly what root.zig imports" {
     // checks above pass on an empty walk.
     try std.testing.expect(seen >= modules.len);
     for (modules) |m| {
-        if (std.mem.indexOf(u8, src, m) == null) {
+        if (std.mem.find(u8, src, m) == null) {
             std.debug.print("determinism scan lists {s}, which src/root.zig does not import\n", .{m});
             return error.StaleModule;
         }
@@ -260,7 +261,7 @@ test "cluster-namespace predicate lives in proto, not discover" {
     // gate a path. A second home for it would drift from cluster_dir.
     const discover_src = @embedFile("discover.zig");
     const proto_src = @embedFile("proto.zig");
-    try std.testing.expect(std.mem.indexOf(u8, proto_src, "pub fn relIsCluster(") != null);
-    try std.testing.expect(std.mem.indexOf(u8, discover_src, "pub fn relIsCluster(") == null);
-    try std.testing.expect(std.mem.indexOf(u8, discover_src, "proto.zig") != null);
+    try std.testing.expect(std.mem.find(u8, proto_src, "pub fn relIsCluster(") != null);
+    try std.testing.expect(std.mem.find(u8, discover_src, "pub fn relIsCluster(") == null);
+    try std.testing.expect(std.mem.find(u8, discover_src, "proto.zig") != null);
 }

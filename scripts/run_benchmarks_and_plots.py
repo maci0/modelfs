@@ -8,6 +8,8 @@ regenerate the tracked docs/benchmarks.md and docs/figures/.
 
 import argparse
 import os
+import platform
+import secrets
 import shutil
 import subprocess
 import sys
@@ -27,23 +29,29 @@ from pathlib import Path
 import cli_parser
 import peer_ping
 
-BENCH_PSK = "bench_psk_key_123456789"
-
 
 class _Args(argparse.Namespace):
-    """The one flag, with the type argparse erases on its own.
-
-    Every attribute of a bare Namespace is Any, so reading one is an
-    unchecked expression; declaring the flag here gives the check the
-    type store_true already assigns it.
-    """
+    """Typed CLI arguments so mypy checks every attribute access."""
 
     update_docs: bool
+    cpu: str
 
 
-def bench_headers() -> dict[str, str]:
-    """Bearer headers naming the benchmark PSK, for every probe and fetch."""
-    return {"Authorization": f"Bearer {BENCH_PSK}"}
+@dataclass(slots=True)
+class _Provenance:
+    """Toolchain, revision, build target, and host metadata for one run."""
+
+    git_rev: str
+    zig_version: str
+    build_flags: str
+    arch: str
+    kernel: str
+    cpu_model: str
+
+
+def _bearer_headers(psk: str) -> dict[str, str]:
+    """Bearer headers naming the per-run benchmark PSK, for every probe and fetch."""
+    return {"Authorization": f"Bearer {psk}"}
 
 
 _SCRIPT = os.fspath(Path(__file__).resolve())
@@ -133,7 +141,10 @@ class _MountSpec:
 def start_mount(
     bin_path: str, origin_dir: str, psk_file: str, spec: _MountSpec
 ) -> subprocess.Popen[bytes]:
-    # argv is this tree's zig-out binary plus fixed mount flags.
+    # Scrub caller MODELFS_* knobs so inherited MODELFS_LOG, MODELFS_PSK_VALUE,
+    # or typo'd variables cannot perturb or abort benchmark mounts; pin --log err.
+    clean_env = {k: v for k, v in os.environ.items() if not k.startswith("MODELFS_")}
+    # argv is this tree's benchmark binary plus fixed mount flags.
     return subprocess.Popen(  # ruff: ignore[subprocess-without-shell-equals-true] -- resolved binary path, fixed mount flags, no shell
         [
             bin_path,
@@ -151,23 +162,87 @@ def start_mount(
             psk_file,
             "--piece",
             spec.piece,
-        ]
+            "--log",
+            "err",
+        ],
+        env=clean_env,
     )
 
 
-def build_modelfs() -> str:
-    print("=== Building modelfs binary ===")
-    # ReleaseFast: these figures document the daemon operators run (README
-    # builds -Doptimize=ReleaseFast). A Debug build carries full safety checks
-    # and no optimization, inflating per-request fixed cost and understating
-    # sendfile throughput; the piece-size sweep's shape depends on exactly
-    # that fixed cost.
+def _read_cpu_model() -> str:
+    """Best-effort CPU model line from /proc/cpuinfo (Linux)."""
+    cpuinfo = Path("/proc/cpuinfo")
+    if cpuinfo.is_file():
+        for line in cpuinfo.read_text(encoding="utf-8", errors="replace").splitlines():
+            if line.startswith(("model name", "Model", "Hardware")) and ":" in line:
+                val = line.split(":", 1)[1].strip()
+                if val:
+                    return val
+    return platform.processor() or platform.machine()
+
+
+def _collect_provenance(zig: str, cpu: str) -> _Provenance:
+    """Record exact revision, toolchain, target CPU, and host metadata."""
+    git_rev = "unknown"
+    git = shutil.which("git")
+    if git is not None:
+        gr = subprocess.run(  # ruff: ignore[subprocess-without-shell-equals-true] -- resolved git binary, fixed args, no shell
+            [git, "rev-parse", "--short", "HEAD"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+            cwd=_ROOT,
+        )
+        if gr.returncode == 0 and gr.stdout.strip():
+            git_rev = gr.stdout.strip()
+            st = subprocess.run(  # ruff: ignore[subprocess-without-shell-equals-true] -- resolved git binary, fixed args, no shell
+                [git, "status", "--porcelain"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+                cwd=_ROOT,
+            )
+            if st.returncode == 0 and st.stdout.strip():
+                git_rev = f"{git_rev}-dirty"
+    zr = subprocess.run(  # ruff: ignore[subprocess-without-shell-equals-true] -- resolved zig binary, fixed args, no shell
+        [zig, "version"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+        cwd=_ROOT,
+    )
+    zig_ver = zr.stdout.strip() if zr.returncode == 0 and zr.stdout.strip() else "unknown"
+    return _Provenance(
+        git_rev=git_rev,
+        zig_version=zig_ver,
+        build_flags=f"-Doptimize=fast -Dcpu={cpu}",
+        arch=platform.machine(),
+        kernel=platform.release(),
+        cpu_model=_read_cpu_model(),
+    )
+
+
+def build_modelfs(cpu: str) -> tuple[str, _Provenance]:
+    print(f"=== Building modelfs binary (-Doptimize=fast -Dcpu={cpu}) ===")
+    # fast + explicit -Dcpu: default 'baseline' matches shipped release ISA
+    # (SSE2 on x86_64, NEON on aarch64) instead of silently enabling host
+    # extensions like AVX2 that shipped x86_64 binaries do not use.
+    # Isolate the output per ISA level under .scratch/ via --prefix so baseline
+    # and native binaries stay clearly named and never clobber zig-out/bin/modelfs.
     zig = shutil.which("zig")
     if zig is None:
         sys.exit("zig not found on PATH -- see CONTRIBUTING.md")
+    _SCRATCH.mkdir(parents=True, exist_ok=True)
+    prefix = _SCRATCH / f"bench-bin-{cpu}"
     # argv is the resolved zig binary plus fixed build flags; no shell.
     res = subprocess.run(  # ruff: ignore[subprocess-without-shell-equals-true] -- resolved zig binary, fixed build flags, no shell
-        [zig, "build", "-Doptimize=ReleaseFast"],
+        [zig, "build", "-Doptimize=fast", f"-Dcpu={cpu}", "--prefix", os.fspath(prefix)],
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -178,34 +253,55 @@ def build_modelfs() -> str:
     if res.returncode != 0:
         print("Build failed:", res.stderr, file=sys.stderr)
         sys.exit(1)
-    bin_path = _ROOT / "zig-out" / "bin" / "modelfs"
+    bin_path = prefix / "bin" / "modelfs"
     if not bin_path.is_file():
         sys.exit(f"Binary missing at {bin_path}")
-    return os.fspath(bin_path)
+    return os.fspath(bin_path), _collect_provenance(zig, cpu)
 
 
-def make_origin_and_psk(temp_dir: str) -> tuple[str, str]:
-    """Fresh empty origin dir plus a 0600 PSK file for one benchmark run."""
+def make_origin_and_psk(temp_dir: str) -> tuple[str, str, dict[str, str]]:
+    """Fresh empty origin dir plus a 0600 per-run random PSK file and headers.
+
+    A fresh random PSK per benchmark run ensures a stale orphan daemon left
+    holding a benchmark port from an earlier crashed run immediately answers
+    HTTP 401 on /ping instead of racing `p.poll()` with HTTP 200.
+    """
     origin_dir = Path(temp_dir) / "origin"
     psk_file = Path(temp_dir) / "modelfs.psk"
     origin_dir.mkdir(parents=True, exist_ok=True)
+    psk = secrets.token_hex(16)
     # UTF-8 named: this file is the daemon's --psk input, read back byte-exact
     # by the verifier and trimmed to " \t\r\n" on both sides.
     with psk_file.open("w", encoding="utf-8") as f:
-        f.write(BENCH_PSK + "\n")
+        f.write(psk + "\n")
     psk_file.chmod(0o600)
-    return os.fspath(origin_dir), os.fspath(psk_file)
+    return os.fspath(origin_dir), os.fspath(psk_file), _bearer_headers(psk)
 
 
-def run_cluster_latency_benchmark(bin_path: str) -> tuple[list[int], list[float]]:
+def _ping_nodes(num_nodes: int, headers: dict[str, str]) -> None:
+    """Sequential /ping across the first `num_nodes` loopback listeners."""
+    for i in range(1, num_nodes + 1):
+        port = 19100 + i
+        url = f"http://127.0.0.1:{port}/ping"
+        req = urllib.request.Request(url, headers=headers)
+        with peer_ping.open_http(req, timeout=30) as resp:
+            body = resp.read()
+        if body != b"ok":
+            sys.exit(f"node on port {port}: /ping answered with an unexpected body")
+
+
+def run_cluster_latency_benchmark(
+    bin_path: str,
+) -> tuple[list[int], list[float], list[tuple[float, float]]]:
     print("=== Benchmark 1: /ping latency vs cluster size ===")
     _SCRATCH.mkdir(parents=True, exist_ok=True)
     temp_dir = tempfile.mkdtemp(prefix="bench-cluster-", dir=_SCRATCH)
     try:
-        origin_dir, psk_file = make_origin_and_psk(temp_dir)
+        origin_dir, psk_file, headers = make_origin_and_psk(temp_dir)
 
         node_counts = [1, 3, 5, 7, 9]
-        latencies_ms = []
+        latencies_ms: list[float] = []
+        latencies_range_ms: list[tuple[float, float]] = []
 
         procs = []
         # The guard opens before the first daemon spawns: a failure partway
@@ -235,154 +331,233 @@ def run_cluster_latency_benchmark(bin_path: str) -> tuple[list[int], list[float]
             # Every listener must be up before the timed sweep: poll instead
             # of a fixed sleep, whose guess would otherwise surface inside
             # the measured window as ConnectionRefused.
-            headers = bench_headers()
-            for _, port, _ in procs:
+            for p, port, _ in procs:
                 peer_ping.wait_for_ping(port, headers, 30.0)
+                if p.poll() is not None:
+                    sys.exit(
+                        f"daemon on port {port} exited during startup "
+                        "(port held by a stale process?)"
+                    )
 
+            # Warm up all listeners once, then measure 6 symmetric interleaved
+            # rounds (3 ascending, 3 descending) and retain all per-round times
+            # so host jitter is visible alongside the best-of-6 headline.
+            _ping_nodes(max(node_counts), headers)
+            samples_sec: dict[int, list[float]] = {n: [] for n in node_counts}
+            for round_idx in range(6):
+                order = node_counts if round_idx % 2 == 0 else list(reversed(node_counts))
+                for num_nodes in order:
+                    t0 = time.monotonic()
+                    _ping_nodes(num_nodes, headers)
+                    samples_sec[num_nodes].append(time.monotonic() - t0)
             for num_nodes in node_counts:
-                t0 = time.monotonic()
-                for i in range(1, num_nodes + 1):
-                    port = 19100 + i
-                    url = f"http://127.0.0.1:{port}/ping"
-                    req = urllib.request.Request(url, headers=headers)
-                    with peer_ping.open_http(req, timeout=30) as resp:
-                        body = resp.read()
-                    if body != b"ok":
-                        sys.exit(f"node on port {port}: /ping answered with an unexpected body")
-                t1 = time.monotonic()
-                elapsed_ms = round((t1 - t0) * 1000.0, 2)
-                latencies_ms.append(elapsed_ms)
-                print(f"  Nodes: {num_nodes} -> Total Latency: {elapsed_ms} ms")
+                secs = samples_sec[num_nodes]
+                lo_ms = round(min(secs) * 1000.0, 2)
+                hi_ms = round(max(secs) * 1000.0, 2)
+                latencies_ms.append(lo_ms)
+                latencies_range_ms.append((lo_ms, hi_ms))
+                print(
+                    f"  Nodes: {num_nodes} -> Total Latency: {lo_ms} ms "
+                    f"(6-round range: {lo_ms}-{hi_ms} ms)"
+                )
         finally:
             # Every spawned mount daemon must die even when a spawn or probe
             # raises; otherwise orphans hold ports and stale FUSE mounts.
             for p, _, mount_dir_str in procs:
                 stop_mount(p, mount_dir_str)
 
-        return node_counts, latencies_ms
+        return node_counts, latencies_ms, latencies_range_ms
     finally:
         shutil.rmtree(temp_dir, ignore_errors=True)
 
 
-def run_throughput_vs_piece_size_benchmark(bin_path: str) -> tuple[list[str], list[float]]:
-    print("=== Benchmark 2: throughput vs piece size ===")
+@dataclass(slots=True)
+class _EngineSweep:
+    """Everything one sweep config needs beyond its piece size."""
+
+    bin_path: str
+    origin_dir: str
+    psk_file: str
+    headers: dict[str, str]
+    temp_dir: str
+    file_mib: int
+    span_bytes: int
+
+
+def _measure_sendfile_config(
+    sweep: _EngineSweep,
+    idx: int,
+    label: str,
+    test_file: str,
+) -> list[float]:
+    """One piece-size point of Benchmark 2: hydrate 256 MiB, sync, warm up, and
+    return the 3 timed `/data` transfer durations in seconds (includes at-rest
+    BLAKE3 verification in `verifyRange` plus zero-copy `sendfile`)."""
+    cache_dir = Path(sweep.temp_dir) / f"cache_{idx}"
+    mount_dir = Path(sweep.temp_dir) / f"mount_{idx}"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    mount_dir.mkdir(parents=True, exist_ok=True)
+    port = 19600 + idx
+    p = start_mount(
+        sweep.bin_path,
+        sweep.origin_dir,
+        sweep.psk_file,
+        _MountSpec(
+            os.fspath(mount_dir),
+            os.fspath(cache_dir),
+            f"node_size_{label}",
+            port,
+            label,
+        ),
+    )
+    try:
+        headers = sweep.headers
+        peer_ping.wait_for_ping(port, headers, 30.0)
+        if p.poll() is not None:
+            sys.exit(
+                f"daemon for {label} exited during startup (port {port} held by a stale process?)"
+            )
+        mount_file_path = mount_dir / test_file
+        if not mount_file_path.exists():
+            sys.exit(f"mounted file missing before hydration for {label}: {mount_file_path}")
+        _drain_read(mount_file_path, sweep.span_bytes)
+        os.sync()
+
+        # One warmup pass plus 3 timed passes.
+        _fetch_span(port, headers, sweep.span_bytes, label, filename=test_file)
+        return _timed_passes(
+            3, lambda: _fetch_span(port, headers, sweep.span_bytes, label, filename=test_file)
+        )
+    finally:
+        stop_mount(p, os.fspath(mount_dir))
+        shutil.rmtree(Path(sweep.origin_dir) / ".cluster", ignore_errors=True)
+        shutil.rmtree(cache_dir, ignore_errors=True)
+        shutil.rmtree(mount_dir, ignore_errors=True)
+        os.sync()
+
+
+def _rate_range_mibs(mib: float, passes: list[float]) -> tuple[float, float]:
+    rates = [mib / max(sec, 0.0001) for sec in passes]
+    return round(min(rates), 2), round(max(rates), 2)
+
+
+def run_throughput_vs_piece_size_benchmark(
+    bin_path: str,
+) -> tuple[list[str], list[float], list[tuple[float, float]]]:
+    print(
+        "=== Benchmark 2: verified HTTP /data throughput vs piece size (fixed 256 MiB payload) ==="
+    )
     _SCRATCH.mkdir(parents=True, exist_ok=True)
     temp_dir = tempfile.mkdtemp(prefix="bench-size-", dir=_SCRATCH)
     try:
-        origin_dir, psk_file = make_origin_and_psk(temp_dir)
+        origin_dir, psk_file, headers = make_origin_and_psk(temp_dir)
+        chunk_labels = [c[0] for c in _PIECE_CONFIGS]
+        payload_mib = 256
+        payload_bytes = payload_mib * 1024 * 1024
+        test_file = "sendfile_256m.bin"
+        file_path = Path(origin_dir) / test_file
+        seed = os.urandom(4 * 1024 * 1024)
+        with file_path.open("wb") as f:
+            for _ in range(payload_mib // 4):
+                f.write(seed)
 
-        chunk_configs = _PIECE_CONFIGS
+        sweep = _EngineSweep(
+            bin_path=bin_path,
+            origin_dir=origin_dir,
+            psk_file=psk_file,
+            headers=headers,
+            temp_dir=temp_dir,
+            file_mib=payload_mib,
+            span_bytes=payload_bytes,
+        )
+        # Walk piece sizes in opposing orders (ascending then descending),
+        # average their best-of-3 elapsed times so every config sits at the same
+        # run midpoint (canceling linear thermal or SSD SLC-cache drift of
+        # either sign), and retain all 6 timed pass durations to report spread.
+        n_cfg = len(_PIECE_CONFIGS)
+        elapsed_sum = [0.0] * n_cfg
+        all_passes: list[list[float]] = [[] for _ in range(n_cfg)]
+        for order in (list(range(n_cfg)), list(reversed(range(n_cfg)))):
+            for idx in order:
+                label = _PIECE_CONFIGS[idx][0]
+                passes = _measure_sendfile_config(sweep, idx, label, test_file)
+                elapsed_sum[idx] += min(passes)
+                all_passes[idx].extend(passes)
 
-        chunk_labels = [c[0] for c in chunk_configs]
-        throughputs_mbps = []
-
-        for idx, (label, bytes_len) in enumerate(chunk_configs):
-            test_file = f"test_{label}.bin"
-            file_path = Path(origin_dir) / test_file
-
-            data = os.urandom(bytes_len)
-            with file_path.open("wb") as f:
-                f.write(data)
-
-            cache_dir = Path(temp_dir) / f"cache_{idx}"
-            mount_dir = Path(temp_dir) / f"mount_{idx}"
-            cache_dir.mkdir(parents=True, exist_ok=True)
-            mount_dir.mkdir(parents=True, exist_ok=True)
-            port = 19600 + idx
-            p = start_mount(
-                bin_path,
-                origin_dir,
-                psk_file,
-                _MountSpec(
-                    os.fspath(mount_dir),
-                    os.fspath(cache_dir),
-                    f"node_size_{label}",
-                    port,
-                    label,
-                ),
+        throughputs_mibs: list[float] = []
+        throughputs_range: list[tuple[float, float]] = []
+        for idx, (label, _) in enumerate(_PIECE_CONFIGS):
+            mean_sec = 0.5 * elapsed_sum[idx]
+            mibs = round(sweep.file_mib / max(mean_sec, 0.0001), 2)
+            lo_r, hi_r = _rate_range_mibs(sweep.file_mib, all_passes[idx])
+            throughputs_mibs.append(mibs)
+            throughputs_range.append((lo_r, hi_r))
+            print(
+                f"  Piece size: {label:>4} ({sweep.file_mib:>5.2f} MiB) -> "
+                f"Throughput: {mibs:>7.2f} MiB/s "
+                f"(6-pass range: {lo_r:.0f}-{hi_r:.0f} MiB/s, "
+                f"mean best-of-3: {mean_sec * 1000:>6.2f} ms)"
             )
-            try:
-                # The daemon must be serving before hydration and the timed
-                # fetch; poll its /ping instead of sleeping a constant.
-                headers = bench_headers()
-                peer_ping.wait_for_ping(port, headers, 30.0)
-
-                mount_file_path = mount_dir / test_file
-                if mount_file_path.exists():
-                    with mount_file_path.open("rb") as mf:
-                        _ = mf.read(1024)
-
-                path_enc = urllib.parse.quote(test_file, safe="")
-                data_url = f"http://127.0.0.1:{port}/data?path={path_enc}"
-                req = urllib.request.Request(
-                    data_url,
-                    headers={**headers, "Range": f"bytes=0-{len(data) - 1}"},
-                )
-
-                t0 = time.monotonic()
-                with peer_ping.open_http(req, timeout=30) as resp:
-                    got_data = resp.read()
-                t1 = time.monotonic()
-
-                if len(got_data) != len(data):
-                    sys.exit(
-                        f"Data size mismatch for {label}: got {len(got_data)}, want {len(data)}"
-                    )
-                elapsed_sec = t1 - t0
-                size_mb = bytes_len / (1024.0 * 1024.0)
-                mbps = round(size_mb / max(elapsed_sec, 0.0001), 2)
-                throughputs_mbps.append(mbps)
-                print(
-                    f"  Piece size: {label:>4} ({size_mb:>5.2f} MB) -> "
-                    f"Throughput: {mbps:>7.2f} MB/s (Elapsed: {elapsed_sec * 1000:>6.2f} ms)"
-                )
-            finally:
-                # Unmount failure must not mask benchmark results; best-effort
-                # cleanup. Runs on every exit path so a failed fetch or assert
-                # cannot orphan this mount daemon.
-                stop_mount(p, os.fspath(mount_dir))
-
-        return chunk_labels, throughputs_mbps
+        return chunk_labels, throughputs_mibs, throughputs_range
     finally:
         shutil.rmtree(temp_dir, ignore_errors=True)
 
 
-def _best_of(reps: int, fn: Callable[[], None], setup: Callable[[], None] | None = None) -> float:
-    """Smallest elapsed wall time of `reps` runs: one-shot timing on a
-    shared host records warmup noise as a real slowdown, so every timed
-    benchmark here takes the best of a few identical passes. `setup`, when
-    given, runs before each timed pass and is not measured (the write
-    benchmark uses it to remove the previous pass's file, so every pass
-    creates fresh -- a rewrite over an already-cached, already-allocated
-    file would measure the wrong thing)."""
-    best = float("inf")
+def _timed_passes(
+    reps: int, fn: Callable[[], None], setup: Callable[[], None] | None = None
+) -> list[float]:
+    """Elapsed wall times for `reps` identical runs: returning every pass lets
+    callers take `min(passes)` for the best-of-N headline while preserving the
+    full per-pass spread. `setup`, when given, runs before each timed pass and
+    is not measured (the write benchmark uses it to remove the previous pass's
+    file, so every pass creates fresh)."""
+    passes: list[float] = []
     for _ in range(reps):
         if setup is not None:
             setup()
         t0 = time.monotonic()
         fn()
-        best = min(best, time.monotonic() - t0)
-    return best
+        passes.append(time.monotonic() - t0)
+    return passes
 
 
-def _drain_read(path: Path, chunk: int = 1024 * 1024) -> None:
+def _drain_read(path: Path, expected_bytes: int, chunk: int = 1024 * 1024) -> None:
+    got = 0
     with path.open("rb") as f:
-        while f.read(chunk):
-            pass
+        while True:
+            block = f.read(chunk)
+            if not block:
+                break
+            got += len(block)
+    if got != expected_bytes:
+        sys.exit(f"read size mismatch for {path}: got {got}, want {expected_bytes}")
 
 
-def _copy_through(src: Path, dst: Path, chunk: int = 1024 * 1024) -> None:
+def _copy_through(src: Path, dst: Path, expected_bytes: int, chunk: int = 1024 * 1024) -> None:
+    written = 0
     with src.open("rb") as src_f, dst.open("wb") as dst_f:
         while True:
             block = src_f.read(chunk)
             if not block:
                 break
-            dst_f.write(block)
+            written += dst_f.write(block)
+    if written != expected_bytes or dst.stat().st_size != expected_bytes:
+        sys.exit(
+            f"write size mismatch for {dst}: wrote {written}, "
+            f"stat {dst.stat().st_size}, want {expected_bytes}"
+        )
 
 
-def _fetch_span(port: int, headers: dict[str, str], span_bytes: int, label: str) -> None:
-    """One peer-style range fetch of the first `span_bytes` of big.bin."""
-    path_enc = urllib.parse.quote("big.bin", safe="")
+def _fetch_span(
+    port: int,
+    headers: dict[str, str],
+    span_bytes: int,
+    label: str,
+    *,
+    filename: str = "big.bin",
+) -> None:
+    """One peer-style range fetch of the first `span_bytes` of `filename`."""
+    path_enc = urllib.parse.quote(filename, safe="")
     data_url = f"http://127.0.0.1:{port}/data?path={path_enc}"
     req = urllib.request.Request(
         data_url, headers={**headers, "Range": f"bytes=0-{span_bytes - 1}"}
@@ -398,28 +573,16 @@ def _fetch_span(port: int, headers: dict[str, str], span_bytes: int, label: str)
         sys.exit(f"span size mismatch for {label}: {got}")
 
 
-@dataclass(slots=True)
-class _EngineSweep:
-    """Everything one engine-sweep config needs beyond its piece size."""
-
-    bin_path: str
-    origin_dir: str
-    psk_file: str
-    temp_dir: str
-    file_mib: int
-    span_bytes: int
-
-
 def _measure_engine_config(
     sweep: _EngineSweep,
     idx: int,
     cfg: tuple[str, int],
-) -> tuple[float, float, float]:
-    label = cfg[0]
+) -> tuple[list[float], list[float], list[float]]:
     """One piece-size point of the engine sweep: mount a fresh daemon, warm
-    the cache with one full read, then time (read, write-through, HTTP span)
-    as best-of-N MB/s. Fresh cache per point: a sidecar written under a
+    each operation, and return the 3 timed elapsed-second lists for (read,
+    write-through, HTTP span). Fresh cache per point: a sidecar written under a
     different piece grid is discarded on load."""
+    label = cfg[0]
     cache_dir = Path(sweep.temp_dir) / f"cache_{idx}"
     mount_dir = Path(sweep.temp_dir) / f"mount_{idx}"
     cache_dir.mkdir(parents=True, exist_ok=True)
@@ -438,54 +601,88 @@ def _measure_engine_config(
         ),
     )
     try:
-        headers = bench_headers()
+        headers = sweep.headers
         peer_ping.wait_for_ping(port, headers, 30.0)
-        # wait_for_ping answers green against ANY listener on the port; after
-        # a crashed earlier run an orphan daemon could hold it with the same
-        # hardcoded bench PSK. The child dying on bind is the tell.
+        # The per-run random PSK rejects orphan modelfs daemons with HTTP 401;
+        # keep p.poll() as defense in depth in case a non-modelfs listener
+        # answers HTTP 200 ok while this child exited on bind.
         if p.poll() is not None:
             sys.exit(
                 f"daemon for {label} exited during startup (port {port} held by a stale process?)"
             )
 
         mounted_big = mount_dir / "big.bin"
-        # Cold pass: hydrate every piece once so the timed read is the warm
-        # NVMe path, not the origin fill.
-        _drain_read(mounted_big)
-        r_sec = _best_of(2, lambda: _drain_read(mounted_big))
+        expected_bytes = sweep.file_mib * 1024 * 1024
+        # Cold pass: hydrate every piece once, flush dirty writeback, then run
+        # one untimed warmup read to repopulate the OS page cache (hydration
+        # calls fadvise(DONTNEED) on every piece) before timing 3 passes.
+        _drain_read(mounted_big, expected_bytes)
+        os.sync()
+        _drain_read(mounted_big, expected_bytes)
+        r_passes = _timed_passes(3, lambda: _drain_read(mounted_big, expected_bytes))
 
         out = mount_dir / "written.bin"
         big = Path(sweep.origin_dir) / "big.bin"
-        # Each timed pass starts from a fresh name: a rewrite over the
-        # previous pass's file would measure an in-place overwrite with
-        # extents already allocated and pieces already cached.
-        w_sec = _best_of(
-            2,
-            lambda: _copy_through(big, out),
-            setup=lambda: out.unlink(missing_ok=True),
+
+        def _prep_write() -> None:
+            out.unlink(missing_ok=True)
+            os.sync()
+
+        # Untimed warmup pass exercises create/write/release before timing;
+        # each timed pass then starts from a fresh name via `_prep_write` after
+        # syncing dirty pages so a rewrite over the previous pass's file never
+        # measures an in-place overwrite with extents already allocated.
+        _prep_write()
+        _copy_through(big, out, expected_bytes)
+        w_passes = _timed_passes(
+            3,
+            lambda: _copy_through(big, out, expected_bytes),
+            setup=_prep_write,
         )
         out.unlink(missing_ok=True)
+        os.sync()
 
-        h_sec = _best_of(3, lambda: _fetch_span(port, headers, sweep.span_bytes, label))
+        # Untimed warmup pass primes manifest loading and TCP/worker-pool state
+        # before timing 3 HTTP range fetches.
+        _fetch_span(port, headers, sweep.span_bytes, label)
+        h_passes = _timed_passes(3, lambda: _fetch_span(port, headers, sweep.span_bytes, label))
 
-        return (
-            round(sweep.file_mib / max(r_sec, 0.0001), 2),
-            round(sweep.file_mib / max(w_sec, 0.0001), 2),
-            round((sweep.span_bytes / (1024.0 * 1024.0)) / max(h_sec, 0.0001), 2),
-        )
+        return r_passes, w_passes, h_passes
     finally:
         stop_mount(p, os.fspath(mount_dir))
+        shutil.rmtree(Path(sweep.origin_dir) / ".cluster", ignore_errors=True)
+        shutil.rmtree(cache_dir, ignore_errors=True)
+        shutil.rmtree(mount_dir, ignore_errors=True)
+        os.sync()
 
 
-def run_engine_io_vs_piece_size_benchmark(
-    bin_path: str,
-) -> tuple[list[str], list[float], list[float], list[float]]:
+@dataclass(slots=True)
+class _EngineSweepResult:
+    labels: list[str]
+    read_mibs: list[float]
+    write_mibs: list[float]
+    http_mibs: list[float]
+    read_range: list[tuple[float, float]]
+    write_range: list[tuple[float, float]]
+    http_range: list[tuple[float, float]]
+
+
+def _summarize_sweep_rates(
+    mib: float,
+    sec_sums: list[float],
+    all_passes: list[list[float]],
+) -> tuple[list[float], list[tuple[float, float]]]:
+    rates = [round(mib / max(0.5 * s, 0.0001), 2) for s in sec_sums]
+    ranges = [_rate_range_mibs(mib, passes) for passes in all_passes]
+    return rates, ranges
+
+
+def run_engine_io_vs_piece_size_benchmark(bin_path: str) -> _EngineSweepResult:
     """Engine-shaped I/O against a real multi-piece file, across piece
     sizes: warm read and write-through through the FUSE mount (what
     llama.cpp and vLLM actually do), plus a peer-style HTTP range fetch of
     a 64 MiB span. The file is a fixed 256 MiB, decoupled from the piece
-    size, so the sweep measures grid granularity rather than file size --
-    the single-piece-per-file shape of Benchmark 2 cannot show that."""
+    size, so the sweep measures grid granularity rather than file size."""
     print("=== Benchmark 3: engine I/O vs piece size (256 MiB file) ===")
     _SCRATCH.mkdir(parents=True, exist_ok=True)
     temp_dir = tempfile.mkdtemp(prefix="bench-engine-", dir=_SCRATCH)
@@ -493,14 +690,16 @@ def run_engine_io_vs_piece_size_benchmark(
         bin_path=bin_path,
         origin_dir="",
         psk_file="",
+        headers={},
         temp_dir=temp_dir,
         file_mib=256,
         span_bytes=64 * 1024 * 1024,
     )
     try:
-        origin_dir, psk_file = make_origin_and_psk(temp_dir)
+        origin_dir, psk_file, headers = make_origin_and_psk(temp_dir)
         sweep.origin_dir = origin_dir
         sweep.psk_file = psk_file
+        sweep.headers = headers
         # One 256 MiB incompressible file shared by every config: the origin
         # does not care about the piece grid, and regenerating 256 MiB of
         # urandom per point would only burn wall time.
@@ -511,22 +710,50 @@ def run_engine_io_vs_piece_size_benchmark(
                 f.write(seed)
 
         labels = [c[0] for c in _PIECE_CONFIGS]
-        read_mbps: list[float] = []
-        write_mbps: list[float] = []
-        http_mbps: list[float] = []
+        n_cfg = len(_PIECE_CONFIGS)
+        read_sec_sum, write_sec_sum, http_sec_sum = [0.0] * n_cfg, [0.0] * n_cfg, [0.0] * n_cfg
+        read_all: list[list[float]] = [[] for _ in range(n_cfg)]
+        write_all: list[list[float]] = [[] for _ in range(n_cfg)]
+        http_all: list[list[float]] = [[] for _ in range(n_cfg)]
 
-        for idx, cfg in enumerate(_PIECE_CONFIGS):
-            label = cfg[0]
-            r, w, h = _measure_engine_config(sweep, idx, cfg)
-            read_mbps.append(r)
-            write_mbps.append(w)
-            http_mbps.append(h)
+        # Two opposing-order passes (ascending then descending) averaging
+        # best-of-3 elapsed seconds so every config sits at the same midpoint
+        # (canceling linear SSD SLC-cache or thermal drift of either sign),
+        # while retaining all 6 timed pass durations per metric for spread.
+        for order in (list(range(n_cfg)), list(reversed(range(n_cfg)))):
+            for idx in order:
+                r_passes, w_passes, h_passes = _measure_engine_config(
+                    sweep, idx, _PIECE_CONFIGS[idx]
+                )
+                read_sec_sum[idx] += min(r_passes)
+                write_sec_sum[idx] += min(w_passes)
+                http_sec_sum[idx] += min(h_passes)
+                read_all[idx].extend(r_passes)
+                write_all[idx].extend(w_passes)
+                http_all[idx].extend(h_passes)
+
+        span_mib = sweep.span_bytes / (1024.0 * 1024.0)
+        read_mbps, read_range = _summarize_sweep_rates(sweep.file_mib, read_sec_sum, read_all)
+        write_mbps, write_range = _summarize_sweep_rates(sweep.file_mib, write_sec_sum, write_all)
+        http_mbps, http_range = _summarize_sweep_rates(span_mib, http_sec_sum, http_all)
+        for idx, label in enumerate(labels):
+            rr, wr, hr = read_range[idx], write_range[idx], http_range[idx]
             print(
-                f"  Piece size: {label:>4} -> warm read {r:>7.2f} MB/s, "
-                f"write-through {w:>7.2f} MB/s, HTTP span {h:>7.2f} MB/s"
+                f"  Piece size: {label:>4} -> "
+                f"warm read {read_mbps[idx]:>7.2f} ({rr[0]:.0f}-{rr[1]:.0f}) MiB/s, "
+                f"write-through {write_mbps[idx]:>7.2f} ({wr[0]:.0f}-{wr[1]:.0f}) MiB/s, "
+                f"HTTP span {http_mbps[idx]:>7.2f} ({hr[0]:.0f}-{hr[1]:.0f}) MiB/s"
             )
 
-        return labels, read_mbps, write_mbps, http_mbps
+        return _EngineSweepResult(
+            labels=labels,
+            read_mibs=read_mbps,
+            write_mibs=write_mbps,
+            http_mibs=http_mbps,
+            read_range=read_range,
+            write_range=write_range,
+            http_range=http_range,
+        )
     finally:
         shutil.rmtree(temp_dir, ignore_errors=True)
 
@@ -808,14 +1035,14 @@ def _write_bar_chart(
 class BenchmarkResults:
     """Everything one full run measured, handed to the plotter and report."""
 
+    provenance: _Provenance
     node_counts: list[int]
     latencies_ms: list[float]
+    latencies_range_ms: list[tuple[float, float]]
     chunk_labels: list[str]
-    chunk_throughputs_mbps: list[float]
-    engine_labels: list[str]
-    engine_read_mbps: list[float]
-    engine_write_mbps: list[float]
-    engine_http_mbps: list[float]
+    chunk_throughputs_mibs: list[float]
+    chunk_throughputs_range: list[tuple[float, float]]
+    engine: _EngineSweepResult
 
 
 def plot_figures(results: BenchmarkResults, out_dir: Path) -> None:
@@ -836,14 +1063,14 @@ def plot_figures(results: BenchmarkResults, out_dir: Path) -> None:
     _write_bar_chart(
         fig2_path,
         results.chunk_labels,
-        results.chunk_throughputs_mbps,
-        ["#2ca02c"] * len(results.chunk_throughputs_mbps),
+        results.chunk_throughputs_mibs,
+        ["#2ca02c"] * len(results.chunk_throughputs_mibs),
         _BarSpec(
-            "modelfs Zero-Copy HTTP Piece Throughput Across Chunk Sizes",
+            "modelfs Verified HTTP /data Throughput vs Piece Size (256 MiB Payload)",
             _Box(*_BAR_BOX),
             "Piece Chunk Size",
-            "Transfer Throughput (MB/s)",
-            "{:.0f} MB/s",
+            "Transfer Throughput (MiB/s)",
+            "{:.0f} MiB/s",
         ),
     )
     print(f"Saved Figure 2: {fig2_path}")
@@ -861,7 +1088,7 @@ def plot_figures(results: BenchmarkResults, out_dir: Path) -> None:
             "modelfs Block Fetch Latency by Storage Tier (illustrative)",
             _Box(*_TIER_BOX),
             "",
-            "Fetch Latency per 4MB Block (ms)",
+            "Fetch Latency per 4 MiB Block (ms)",
             "{:.2f} ms",
         ),
     )
@@ -870,13 +1097,13 @@ def plot_figures(results: BenchmarkResults, out_dir: Path) -> None:
     fig4_path = figures_dir / "fig4_engine_io_vs_piece_size.svg"
     _write_two_line_chart(
         fig4_path,
-        results.engine_read_mbps,
-        results.engine_write_mbps,
-        results.engine_labels,
+        results.engine.read_mibs,
+        results.engine.write_mibs,
+        results.engine.labels,
         _TwoSeriesSpec(
             "modelfs Warm Read and Write-Through vs Piece Size (256 MiB File)",
             "Piece Chunk Size",
-            "Throughput (MB/s)",
+            "Throughput (MiB/s)",
             "Warm FUSE read",
             "Write-through",
         ),
@@ -886,42 +1113,86 @@ def plot_figures(results: BenchmarkResults, out_dir: Path) -> None:
     fig5_path = figures_dir / "fig5_http_span_vs_piece_size.svg"
     _write_bar_chart(
         fig5_path,
-        results.engine_labels,
-        results.engine_http_mbps,
-        ["#ff7f0e"] * len(results.engine_http_mbps),
+        results.engine.labels,
+        results.engine.http_mibs,
+        ["#ff7f0e"] * len(results.engine.http_mibs),
         _BarSpec(
             "modelfs Peer-Style HTTP 64 MiB Range Fetch vs Piece Size (256 MiB File)",
             _Box(*_BAR_BOX),
             "Piece Chunk Size",
-            "Transfer Throughput (MB/s)",
-            "{:.0f} MB/s",
+            "Transfer Throughput (MiB/s)",
+            "{:.0f} MiB/s",
         ),
     )
     print(f"Saved Figure 5: {fig5_path}")
 
 
 def generate_report(results: BenchmarkResults, out_dir: Path) -> None:
+    prov = results.provenance
+    eng = results.engine
     latency_table = "\n".join(
-        f"| {n} | {ms} ms |"
-        for n, ms in zip(results.node_counts, results.latencies_ms, strict=True)
+        f"| {n} | {ms} ms | {lo}-{hi} ms |"
+        for n, ms, (lo, hi) in zip(
+            results.node_counts,
+            results.latencies_ms,
+            results.latencies_range_ms,
+            strict=True,
+        )
     )
     sweep_table = "\n".join(
-        f"| {label} | {mbps:.0f} MB/s |"
-        for label, mbps in zip(results.chunk_labels, results.chunk_throughputs_mbps, strict=True)
+        f"| {label} | {mibs:.0f} MiB/s | {lo:.0f}-{hi:.0f} MiB/s |"
+        for label, mibs, (lo, hi) in zip(
+            results.chunk_labels,
+            results.chunk_throughputs_mibs,
+            results.chunk_throughputs_range,
+            strict=True,
+        )
     )
     engine_table = "\n".join(
-        f"| {label} | {read:.0f} MB/s | {write:.0f} MB/s |"
-        for label, read, write in zip(
-            results.engine_labels,
-            results.engine_read_mbps,
-            results.engine_write_mbps,
+        f"| {label} | {read:.0f} MiB/s ({r_lo:.0f}-{r_hi:.0f}) "
+        f"| {write:.0f} MiB/s ({w_lo:.0f}-{w_hi:.0f}) |"
+        for label, read, (r_lo, r_hi), write, (w_lo, w_hi) in zip(
+            eng.labels,
+            eng.read_mibs,
+            eng.read_range,
+            eng.write_mibs,
+            eng.write_range,
             strict=True,
         )
     )
     span_table = "\n".join(
-        f"| {label} | {mbps:.0f} MB/s |"
-        for label, mbps in zip(results.engine_labels, results.engine_http_mbps, strict=True)
+        f"| {label} | {mibs:.0f} MiB/s | {lo:.0f}-{hi:.0f} MiB/s |"
+        for label, mibs, (lo, hi) in zip(
+            eng.labels,
+            eng.http_mibs,
+            eng.http_range,
+            strict=True,
+        )
     )
+
+    first_n, first_ms = results.node_counts[0], results.latencies_ms[0]
+    last_n, last_ms = results.node_counts[-1], results.latencies_ms[-1]
+    per_peer_ms = round(last_ms / max(last_n, 1), 2)
+
+    b2_peak_idx = max(
+        range(len(results.chunk_throughputs_mibs)),
+        key=results.chunk_throughputs_mibs.__getitem__,
+    )
+    b2_peak_label = results.chunk_labels[b2_peak_idx]
+    b2_peak_val = results.chunk_throughputs_mibs[b2_peak_idx]
+
+    w_min = min(eng.write_mibs)
+    w_max = max(eng.write_mibs)
+    r_min = min(eng.read_mibs)
+    r_max = max(eng.read_mibs)
+
+    b4_peak_idx = max(
+        range(len(eng.http_mibs)),
+        key=eng.http_mibs.__getitem__,
+    )
+    b4_peak_label = eng.labels[b4_peak_idx]
+    b4_peak_val = eng.http_mibs[b4_peak_idx]
+
     report_date = datetime.now(UTC).date().isoformat()
     report_content = f"""# Benchmarks
 
@@ -929,41 +1200,50 @@ def generate_report(results: BenchmarkResults, out_dir: Path) -> None:
 |---|---|
 | Status | Generated by `scripts/run_benchmarks_and_plots.py`; edit that, not this file |
 | Date | {report_date} |
+| Commit | `{prov.git_rev}` |
+| Toolchain | Zig `{prov.zig_version}` (`{prov.build_flags}`) |
+| Host | `{prov.arch}`, Linux `{prov.kernel}`, {prov.cpu_model} |
 | Topology | **{max(results.node_counts)} instances on one host, TCP loopback.** Not a cluster |
 
 Loopback removes the NIC, the switch, and the remote page cache, so these numbers
-bound the software rather than a deployment. Read them as ceilings and ratios.
+bound the software rather than a deployment. All throughput figures are binary
+mebibytes per second (`MiB/s`, 1 MiB = 1,048,576 bytes). Read them as ceilings
+and ratios.
 
 ---
 
 ## 1. Peer query latency vs cluster size
 
-Total `/ping` round-trip time across the first N live instances:
+Total `/ping` round-trip time across the first N live instances (best of 6
+symmetric interleaved rounds after warmup; range shows min-max across all 6
+rounds):
 
-| Instances | Total |
-|---|---|
+| Instances | Total | Range (6 rounds) |
+|---|---|---|
 {latency_table}
 
-Total query time stays sub-millisecond from two instances upward, so the
-per-peer cost falls as the cluster grows instead of scaling linearly. Every
-daemon is polled to readiness before the timed sweep. On top of this,
-`/have` bitmaps are cached for 2 s per peer and path (see
-[architecture.md](architecture.md)).
+Total query time scales from {first_ms} ms ({first_n} instance) to {last_ms} ms
+({last_n} instances, ~{per_peer_ms} ms per peer). Every daemon is polled to
+readiness before the timed sweep. On top of this, `/have` bitmaps are cached
+for 2 s per peer and path (see [architecture.md](architecture.md)).
 
 ![Query latency vs cluster size](figures/fig1_cluster_latency_scaling.svg)
 
 ## 2. Throughput vs piece size
 
-Zero-copy `sendfile` streaming:
+Verified HTTP `/data` transfer (at-rest BLAKE3 verification in `verifyRange`
+followed by zero-copy `sendfile` streaming) of a fixed 256 MiB cached payload
+(mean of ascending and descending sweeps, each best of 3 passes after warmup
+and `sync`; range shows min-max across all 6 timed passes):
 
-| Piece | Throughput |
-|---|---|
+| Piece | Throughput | Range (6 passes) |
+|---|---|---|
 {sweep_table}
 
-Throughput climbs with piece size and then wobbles, which is per-request fixed
-cost being amortised against page-cache and socket-buffer effects rather than a
-clean curve. 8 MiB is the default piece: it was the peak on this host, and a miss
-costs the reader the whole piece before the read returns.
+Highest measured throughput on this host landed at `{b2_peak_label}` ({b2_peak_val:.0f} MiB/s).
+8 MiB is the default piece size: it balances per-piece metadata/hashing overhead
+against cold-miss stall latency (a miss hydrates the whole piece before the read
+returns).
 
 ![Throughput vs piece size](figures/fig2_throughput_vs_piece_size.svg)
 
@@ -971,35 +1251,41 @@ costs the reader the whole piece before the read returns.
 
 The shape engines actually produce: a fixed 256 MiB file (decoupled from the
 piece size, so this sweep measures grid granularity rather than file size),
-read warm through the FUSE mount after one hydrating pass, and written
-through the mount -- each timed pass starting from a fresh name -- with the
-best of 2 passes (3 for the fetch below):
+read warm through the FUSE mount after one hydrating pass, `sync`, and an
+untimed warmup read, and written through the mount after one untimed warmup
+write -- each timed pass starting from a fresh name after `sync` -- taking the
+mean of ascending and descending sweeps (each best of 3 passes after warmup;
+parentheses show min-max across all 6 timed passes):
 
-| Piece | Warm FUSE read | Write-through |
+| Piece | Warm FUSE read (6-pass range) | Write-through (6-pass range) |
 |---|---|---|
 {engine_table}
 
-Warm reads ride the host page cache and memory bandwidth, so they bound this
-software rather than the disk and they wobble run to run. Write-through is the
-stable line: the origin pwrite plus the cache copy dominate, and the piece
-grid barely moves them at this file size.
+Warm reads ranged from {r_min:.0f} to {r_max:.0f} MiB/s, bounded by host page
+cache and memory bandwidth. Write-through ranged from {w_min:.0f} to
+{w_max:.0f} MiB/s across the piece grid: at `256K`-`1M` (where 1 MiB FUSE write
+chunks cover whole pieces) writes pay the origin `pwrite` plus local cache copy,
+digest, and sidecar update, whereas at `2M`-`256M` sub-piece writes on fresh
+files write through to the origin and skip unmarkable local cache writes
+(`Store.shouldCopyWriteLocked`).
 
 ![Engine I/O vs piece size](figures/fig4_engine_io_vs_piece_size.svg)
 
 ## 4. Peer-style HTTP range fetch vs piece size
 
 A 64 MiB `Range` against the same 256 MiB file -- the transfer a fetching
-peer issues -- across the same piece sizes:
+peer issues -- across the same piece sizes (mean of ascending and descending
+sweeps, each best of 3 passes after warmup; range shows min-max across all 6
+timed passes):
 
-| Piece | Throughput |
-|---|---|
+| Piece | Throughput | Range (6 passes) |
+|---|---|---|
 {span_table}
 
-One file, many pieces. On this host the span slows as the piece grows -- the
-opposite corner from Benchmark 2, where bigger single-piece files fetched
-faster. Read the two sweeps together: piece size trades one-piece fetch speed
-against streaming across a real file's grid, and the 8 MiB default is the
-one-piece sendfile peak on this host, not a span-optimum.
+Highest measured span throughput on this host landed at `{b4_peak_label}` ({b4_peak_val:.0f} MiB/s).
+At piece sizes larger than the 64 MiB span, at-rest BLAKE3 verification hashes
+the entire covered piece before streaming the requested range, which lowers
+effective span throughput past `64M`.
 
 ![HTTP span vs piece size](figures/fig5_http_span_vs_piece_size.svg)
 
@@ -1040,24 +1326,31 @@ def main() -> None:
         "(default: write to .scratch/benchmarks/, since every run records "
         "the local machine's numbers)",
     )
+    parser.add_argument(
+        "--cpu",
+        choices=("baseline", "native"),
+        default="baseline",
+        help="Zig -Dcpu target for the benchmark binary (default: baseline, "
+        "matching shipped release builds)",
+    )
     # Parse before the FUSE preflight so --help and unknown flags never
     # die as "cannot run benchmarks: /dev/fuse is missing".
     args = parser.parse_args(namespace=_Args())
     require_fuse()
     out_dir = _ROOT / "docs" if args.update_docs else _SCRATCH / "benchmarks"
-    bin_path = build_modelfs()
-    node_counts, latencies_ms = run_cluster_latency_benchmark(bin_path)
-    chunk_labels, chunk_throughputs = run_throughput_vs_piece_size_benchmark(bin_path)
-    e_labels, e_read, e_write, e_http = run_engine_io_vs_piece_size_benchmark(bin_path)
+    bin_path, provenance = build_modelfs(args.cpu)
+    node_counts, latencies_ms, latencies_range_ms = run_cluster_latency_benchmark(bin_path)
+    chunk_labels, chunk_throughputs, chunk_range = run_throughput_vs_piece_size_benchmark(bin_path)
+    engine_res = run_engine_io_vs_piece_size_benchmark(bin_path)
     results = BenchmarkResults(
+        provenance=provenance,
         node_counts=node_counts,
         latencies_ms=latencies_ms,
+        latencies_range_ms=latencies_range_ms,
         chunk_labels=chunk_labels,
-        chunk_throughputs_mbps=chunk_throughputs,
-        engine_labels=e_labels,
-        engine_read_mbps=e_read,
-        engine_write_mbps=e_write,
-        engine_http_mbps=e_http,
+        chunk_throughputs_mibs=chunk_throughputs,
+        chunk_throughputs_range=chunk_range,
+        engine=engine_res,
     )
     plot_figures(results, out_dir)
     generate_report(results, out_dir)

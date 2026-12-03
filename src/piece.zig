@@ -19,11 +19,6 @@ pub fn sidecarPieceSize(blob: []const u8) ?u32 {
     return if (ps != 0) ps else null;
 }
 
-fn divCeil(n: u64, d: u64) u64 {
-    std.debug.assert(d != 0);
-    return @divFloor(n, d) + @intFromBool(n % d != 0);
-}
-
 /// Piece count for a file, clamped at u32 max. piece_size 0 or an empty
 /// file is 0; a sparse truncate near i64 max must not panic or wrap the
 /// bitfield to a size too small to name the file.
@@ -33,7 +28,7 @@ pub fn count(file_size: u64, piece_size: u32) u32 {
     // so the quotient can exceed u32: clamp like indexAt instead of letting
     // the cast panic (safe builds) or wrap (release builds) into a bitfield
     // too small for the file, whose bits then persist via saveBits.
-    return @intCast(@min(divCeil(file_size, @as(u64, piece_size)), @as(u64, std.math.maxInt(u32))));
+    return @intCast(@min(@divCeil(file_size, @as(u64, piece_size)), @as(u64, std.math.maxInt(u32))));
 }
 
 /// The pwrite address of piece `idx`. A u64 product of two u32 values cannot
@@ -91,10 +86,7 @@ fn tailValidBits(lo: u32, span: u32, nbits: u32) ?u6 {
 /// has a tail no sidecar bit can mark. `cover` of that tail collapses to an
 /// empty span; callers must not treat that as "already filled".
 pub fn trackedEnd(file_size: u64, piece_size: u32) u64 {
-    const n = count(file_size, piece_size);
-    if (n == 0) return 0;
-    const last = n - 1;
-    return offset(last, piece_size) + @as(u64, len(file_size, last, piece_size));
+    return @min(file_size, @as(u64, std.math.maxInt(u32)) * @as(u64, piece_size));
 }
 
 /// Byte window [off, off+len). Named fields so cover/fullCover/rangeTracked
@@ -129,7 +121,7 @@ pub fn cover(span: Span, file_size: u64, piece_size: u32) struct { start: u32, e
 pub fn fullCover(span: Span, piece_size: u32) struct { start: u32, end: u32 } {
     if (span.len == 0 or piece_size == 0) return .{ .start = 0, .end = 0 };
     const ps: u64 = piece_size;
-    const first = divCeil(span.off, ps);
+    const first = @divCeil(span.off, ps);
     const stop = @divFloor(span.off +| span.len, ps);
     if (first >= stop) return .{ .start = 0, .end = 0 };
     return .{
@@ -144,7 +136,7 @@ pub const Bitfield = struct {
 
     pub fn bytesLen(nbits: u32) usize {
         // ceil(nbits / 8)
-        return @divFloor(@as(usize, nbits) + 7, 8);
+        return @divCeil(@as(usize, nbits), 8);
     }
 
     /// Clears pad bits above nbits in the final byte so phantom pieces can
@@ -171,13 +163,16 @@ pub const Bitfield = struct {
     /// so filled()/lastSet() never count phantom pieces. On allocation
     /// failure the field is left untouched.
     pub fn resize(self: *Bitfield, gpa: std.mem.Allocator, nbits: u32) !void {
+        if (nbits == self.nbits) return;
         const old_bytes = bytesLen(self.nbits);
         const new_bytes = bytesLen(nbits);
-        const bytes = try gpa.realloc(self.bytes, new_bytes);
-        self.bytes = bytes;
-        if (new_bytes > old_bytes) @memset(bytes[old_bytes..], 0);
+        if (new_bytes != old_bytes) {
+            const bytes = try gpa.realloc(self.bytes, new_bytes);
+            self.bytes = bytes;
+            if (new_bytes > old_bytes) @memset(bytes[old_bytes..], 0);
+        }
         self.nbits = nbits;
-        clearPadBits(bytes, nbits);
+        clearPadBits(self.bytes, nbits);
     }
 
     pub fn get(self: Bitfield, i: u32) bool {
@@ -275,6 +270,38 @@ pub const Bitfield = struct {
                     }
                 }
             }
+        }
+        return null;
+    }
+
+    /// Lowest set piece index `>= from`, or `null` if none remain below
+    /// `self.nbits`. Word-at-a-time forward scan using `@ctz` (mirroring
+    /// `lastSet`) so sparse bitfields skip empty 64-bit words in O(1).
+    pub fn nextSet(self: Bitfield, from: u32) ?u32 {
+        if (from >= self.nbits) return null;
+        var byte_i: usize = @as(usize, from) / 8;
+        const start_bit: u3 = @intCast(from % 8);
+        if (start_bit != 0) {
+            const lo: u32 = @intCast(byte_i * 8);
+            var b = self.bytes[byte_i] & (~@as(u8, 0) << start_bit);
+            if (tailValidBits(lo, 8, self.nbits)) |valid|
+                b &= (@as(u8, 1) << @as(u3, @intCast(valid))) - 1;
+            if (b != 0) return lo + @as(u32, @ctz(b));
+            byte_i += 1;
+        }
+        while (byte_i + 8 <= self.bytes.len) : (byte_i += 8) {
+            const lo: u32 = @intCast(byte_i * 8);
+            var w = std.mem.readInt(u64, self.bytes[byte_i..][0..8], .little);
+            if (tailValidBits(lo, 64, self.nbits)) |valid|
+                w &= (@as(u64, 1) << valid) - 1;
+            if (w != 0) return lo + @as(u32, @ctz(w));
+        }
+        while (byte_i < self.bytes.len) : (byte_i += 1) {
+            const lo: u32 = @intCast(byte_i * 8);
+            var b = self.bytes[byte_i];
+            if (tailValidBits(lo, 8, self.nbits)) |valid|
+                b &= (@as(u8, 1) << @as(u3, @intCast(valid))) - 1;
+            if (b != 0) return lo + @as(u32, @ctz(b));
         }
         return null;
     }
@@ -484,7 +511,7 @@ pub const Overlap = struct {
 /// Lexicographical order for 32-byte digests. Big-endian u64 comparisons
 /// evaluate 8 bytes at a time and produce identical ordering to byte-by-byte
 /// comparison, while resolving 99.6% of random digests on the first compare.
-fn digestOrder(a: *const [digest_len]u8, b: *const [digest_len]u8) std.math.Order {
+pub fn digestOrder(a: *const [digest_len]u8, b: *const [digest_len]u8) std.math.Order {
     const a0 = std.mem.readInt(u64, a[0..8], .big);
     const b0 = std.mem.readInt(u64, b[0..8], .big);
     if (a0 < b0) return .lt;
@@ -504,17 +531,11 @@ fn digestOrder(a: *const [digest_len]u8, b: *const [digest_len]u8) std.math.Orde
     return .eq;
 }
 
-/// Equality test for 32-byte digests using 64-bit word XORs.
-fn digestEql(a: *const [digest_len]u8, b: *const [digest_len]u8) bool {
-    const a0 = std.mem.readInt(u64, a[0..8], .little);
-    const b0 = std.mem.readInt(u64, b[0..8], .little);
-    const a1 = std.mem.readInt(u64, a[8..16], .little);
-    const b1 = std.mem.readInt(u64, b[8..16], .little);
-    const a2 = std.mem.readInt(u64, a[16..24], .little);
-    const b2 = std.mem.readInt(u64, b[16..24], .little);
-    const a3 = std.mem.readInt(u64, a[24..32], .little);
-    const b3 = std.mem.readInt(u64, b[24..32], .little);
-    return ((a0 ^ b0) | (a1 ^ b1) | (a2 ^ b2) | (a3 ^ b3)) == 0;
+/// Equality test for 32-byte digests via portable SIMD vector compare.
+pub fn digestEql(a: *const [digest_len]u8, b: *const [digest_len]u8) bool {
+    const va: @Vector(digest_len, u8) = a.*;
+    const vb: @Vector(digest_len, u8) = b.*;
+    return @reduce(.And, va == vb);
 }
 
 /// Digest ordering for the shared-content merge.
@@ -547,29 +568,9 @@ pub fn manifestOverlapPrepared(
     b_dig: []const ManifestEntry,
 ) Overlap {
     var ov = Overlap{};
-    // Aligned pass: both entry lists are ascending by idx.
-    if (a.piece_size == b.piece_size) {
-        var i: usize = 0;
-        var j: usize = 0;
-        while (i < a.entries.len and j < b.entries.len) {
-            if (a.entries[i].idx == b.entries[j].idx) {
-                if (digestEql(&a.entries[i].hash, &b.entries[j].hash)) ov.aligned += 1;
-                i += 1;
-                j += 1;
-            } else if (a.entries[i].idx < b.entries[j].idx) {
-                i += 1;
-            } else {
-                j += 1;
-            }
-        }
-    }
-    ov.identical = a.piece_size == b.piece_size and
-        a.file_size == b.file_size and
-        trackedEnd(a.file_size, a.piece_size) == a.file_size and
-        a.entries.len == count(a.file_size, a.piece_size) and
-        a.entries.len == b.entries.len and
-        ov.aligned == a.entries.len;
-    // Shared pass: merge-intersect the digest-sorted copies.
+    // Single merge pass over the digest-sorted copies (each equal-digest run is
+    // sorted ascending by idx via digestSorted): counts shared distinct digests,
+    // aligned same-index same-digest pairs, and shifted digests in one pass.
     var i: usize = 0;
     var j: usize = 0;
     while (i < a_dig.len and j < b_dig.len) {
@@ -581,21 +582,22 @@ pub fn manifestOverlapPrepared(
                 // the same piece hash (padding, duplicated tensors) must
                 // not inflate "shared digest(s)" once per occurrence.
                 ov.shared += 1;
-                const h = a_dig[i].hash;
+                const h = &a_dig[i].hash;
                 var ai = i;
                 var bj = j;
                 i += 1;
                 j += 1;
-                while (i < a_dig.len and digestEql(&a_dig[i].hash, &h)) i += 1;
-                while (j < b_dig.len and digestEql(&b_dig[j].hash, &h)) j += 1;
+                while (i < a_dig.len and digestEql(&a_dig[i].hash, h)) i += 1;
+                while (j < b_dig.len and digestEql(&b_dig[j].hash, h)) j += 1;
                 var aligned = false;
                 if (a.piece_size == b.piece_size) {
                     while (ai < i and bj < j) {
                         if (a_dig[ai].idx == b_dig[bj].idx) {
+                            ov.aligned += 1;
                             aligned = true;
-                            break;
-                        }
-                        if (a_dig[ai].idx < b_dig[bj].idx) {
+                            ai += 1;
+                            bj += 1;
+                        } else if (a_dig[ai].idx < b_dig[bj].idx) {
                             ai += 1;
                         } else {
                             bj += 1;
@@ -606,6 +608,12 @@ pub fn manifestOverlapPrepared(
             },
         }
     }
+    ov.identical = a.piece_size == b.piece_size and
+        a.file_size == b.file_size and
+        trackedEnd(a.file_size, a.piece_size) == a.file_size and
+        a.entries.len == count(a.file_size, a.piece_size) and
+        a.entries.len == b.entries.len and
+        ov.aligned == a.entries.len;
     return ov;
 }
 
@@ -620,9 +628,9 @@ test "manifestOverlapPrepared counts aligned, shared, and identical content" {
             return manifestOverlapPrepared(a, b, ca, cb);
         }
     };
-    const h0 = [_]u8{0x11} ** digest_len;
-    const h1 = [_]u8{0x22} ** digest_len;
-    const h2 = [_]u8{0x33} ** digest_len;
+    const h0: [digest_len]u8 = @splat(0x11);
+    const h1: [digest_len]u8 = @splat(0x22);
+    const h2: [digest_len]u8 = @splat(0x33);
     var a_entries = [_]ManifestEntry{
         .{ .idx = 0, .hash = h0 },
         .{ .idx = 1, .hash = h1 },
@@ -797,9 +805,9 @@ test "digest matches published blake3 vectors" {
 test "manifest encode decode round trip" {
     const gpa = std.testing.allocator;
     const entries = [_]ManifestEntry{
-        .{ .idx = 0, .hash = [_]u8{0x11} ** digest_len },
-        .{ .idx = 3, .hash = [_]u8{0x22} ** digest_len },
-        .{ .idx = 7, .hash = [_]u8{0x33} ** digest_len },
+        .{ .idx = 0, .hash = @splat(0x11) },
+        .{ .idx = 3, .hash = @splat(0x22) },
+        .{ .idx = 7, .hash = @splat(0x33) },
     };
     var buf: [256]u8 = undefined;
     const blob = try manifestEncode(4096, 40960, &entries, &buf);
@@ -811,7 +819,7 @@ test "manifest encode decode round trip" {
     try std.testing.expectEqual(@as(u32, 0), m.entries[0].idx);
     try std.testing.expectEqual(@as(u32, 3), m.entries[1].idx);
     try std.testing.expectEqual(@as(u32, 7), m.entries[2].idx);
-    try std.testing.expectEqualSlices(u8, &([_]u8{0x33} ** digest_len), &m.entries[2].hash);
+    try std.testing.expectEqualSlices(u8, &@as([digest_len]u8, @splat(0x33)), &m.entries[2].hash);
     try std.testing.expect(m.identity == null);
     // encode must reject an undersized buffer without a partial write.
     try std.testing.expectError(error.NoSpaceLeft, manifestEncode(4096, 40960, &entries, buf[0..10]));
@@ -819,7 +827,7 @@ test "manifest encode decode round trip" {
 
 test "manifest identity trailer round trips; other extras are corrupt" {
     const gpa = std.testing.allocator;
-    const entries = [_]ManifestEntry{.{ .idx = 0, .hash = [_]u8{0x11} ** digest_len }};
+    const entries = [_]ManifestEntry{.{ .idx = 0, .hash = @splat(0x11) }};
     var body_buf: [256]u8 = undefined;
     const body = try manifestEncode(1, 8, &entries, &body_buf);
     var id: [manifest_identity_len]u8 = undefined;
@@ -848,12 +856,12 @@ test "manifest decode rejects corrupt and non-manifest blobs" {
     try std.testing.expect((try manifestDecode(gpa, "NOPE1234")) == null);
     try std.testing.expect((try manifestDecode(gpa, "")) == null);
     // Present magic with a short body: torn publish.
-    try std.testing.expectError(error.BadManifest, manifestDecode(gpa, "MFSM\x00\x10\x00\x00" ++ "\x00" ** 8));
+    try std.testing.expectError(error.BadManifest, manifestDecode(gpa, "MFSM\x00\x10\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"));
     // Duplicate indices.
     {
         const entries = [_]ManifestEntry{
-            .{ .idx = 1, .hash = [_]u8{0x11} ** digest_len },
-            .{ .idx = 1, .hash = [_]u8{0x22} ** digest_len },
+            .{ .idx = 1, .hash = @splat(0x11) },
+            .{ .idx = 1, .hash = @splat(0x22) },
         };
         var buf: [256]u8 = undefined;
         const blob = try manifestEncode(1, 8, &entries, &buf);
@@ -861,14 +869,14 @@ test "manifest decode rejects corrupt and non-manifest blobs" {
     }
     // Index past the grid's piece count.
     {
-        const entries = [_]ManifestEntry{.{ .idx = 9, .hash = [_]u8{0x11} ** digest_len }};
+        const entries = [_]ManifestEntry{.{ .idx = 9, .hash = @splat(0x11) }};
         var buf: [256]u8 = undefined;
         const blob = try manifestEncode(1, 8, &entries, &buf);
         try std.testing.expectError(error.BadManifest, manifestDecode(gpa, blob));
     }
     // Zero piece size is refused even with a valid body shape.
     {
-        const entries = [_]ManifestEntry{.{ .idx = 0, .hash = [_]u8{0x11} ** digest_len }};
+        const entries = [_]ManifestEntry{.{ .idx = 0, .hash = @splat(0x11) }};
         var buf: [256]u8 = undefined;
         const blob = try manifestEncode(1, 8, &entries, &buf);
         std.mem.writeInt(u32, blob[4..8], 0, .little);
@@ -910,14 +918,14 @@ test "tailValidBits survives the max-clamped final word" {
 
 test "ceil division stays exact at u64 limits" {
     const max = std.math.maxInt(u64);
-    try std.testing.expectEqual(@as(u64, 0), divCeil(0, 2));
-    try std.testing.expectEqual(@as(u64, 1), divCeil(1, 2));
-    try std.testing.expectEqual(@as(u64, 1), divCeil(2, 2));
-    try std.testing.expectEqual(@as(u64, 2), divCeil(3, 2));
-    try std.testing.expectEqual(max, divCeil(max, 1));
-    try std.testing.expectEqual(@as(u64, 1) << 63, divCeil(max, 2));
-    try std.testing.expectEqual(@as(u64, 1), divCeil(max, max));
-    try std.testing.expectEqual(@as(u64, 2), divCeil(max, max - 1));
+    try std.testing.expectEqual(@as(u64, 0), @divCeil(@as(u64, 0), 2));
+    try std.testing.expectEqual(@as(u64, 1), @divCeil(@as(u64, 1), 2));
+    try std.testing.expectEqual(@as(u64, 1), @divCeil(@as(u64, 2), 2));
+    try std.testing.expectEqual(@as(u64, 2), @divCeil(@as(u64, 3), 2));
+    try std.testing.expectEqual(max, @divCeil(max, 1));
+    try std.testing.expectEqual(@as(u64, 1) << 63, @divCeil(max, 2));
+    try std.testing.expectEqual(@as(u64, 1), @divCeil(max, max));
+    try std.testing.expectEqual(@as(u64, 2), @divCeil(max, max - 1));
 }
 
 test "count clamps instead of overflowing u32" {
@@ -1281,7 +1289,7 @@ const seed_sidecar_clean = decodeEntry(&sidecarBody(4096, 40960, &.{ 0x05, 0x80 
 const seed_sidecar_pad_corrupt = decodeEntry(&sidecarBody(4096, 40960, &.{ 0x05, 0xff }), 5);
 const seed_sidecar_stale_geo = decodeEntry(&sidecarBody(4096, 40960, &.{ 0x05, 0x80 }), 4);
 const seed_sidecar_short_body = decodeEntry(&sidecarBody(8, 520, &.{ 0xff, 0xff, 0xff }), 3);
-const seed_sidecar_bad_magic = decodeEntry("XXXX\x00\x10\x00\x00" ++ "\x00" ** 8 ++ "\x01", 3);
+const seed_sidecar_bad_magic = decodeEntry("XXXX\x00\x10\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01", 3);
 const seed_sidecar_truncated_header = decodeEntry("MFS1\x00", 1);
 const seed_sidecar_empty = decodeEntry("", 0);
 
@@ -1363,6 +1371,7 @@ const seed_ops_grow_set = fuzzcorpus.entry(&.{ 0x22, 0x2a, 0x06 });
 const seed_ops_shrink = fuzzcorpus.entry(&.{ 0x23, 0x2f, 0x37, 0x03 });
 const seed_ops_mixed = fuzzcorpus.entry(&.{ 0x08, 0x22, 0x1a, 0x23, 0x11, 0x2b });
 const seed_ops_pad_shape = fuzzcorpus.entry(&.{ 0x22, 0x08, 0x12, 0x1c }); // stops at nbits=5, a pad-bit boundary
+const seed_ops_shrink_underflow = fuzzcorpus.entry(&.{ 0x02, 0x0b }); // grows nbits=1->2, then shrinks by 3
 
 const fuzz_persist_corpus = [_][]const u8{
     &seed_ops_sets,
@@ -1370,6 +1379,7 @@ const fuzz_persist_corpus = [_][]const u8{
     &seed_ops_shrink,
     &seed_ops_mixed,
     &seed_ops_pad_shape,
+    &seed_ops_shrink_underflow,
 };
 
 /// The sidecar is a persistence pair, not just a parser: writers build the
@@ -1386,7 +1396,7 @@ fn fuzzBitfieldPersistOne(_: void, smith: *std.testing.Smith) anyerror!void {
 
     var bf = try Bitfield.init(gpa, 1);
     defer bf.deinit(gpa);
-    var expect = [_]bool{false} ** bits_cap;
+    var expect: [bits_cap]bool = @splat(false);
     var nbits: u32 = 1;
 
     var ops_buf: [24]u8 = undefined;
@@ -1411,7 +1421,7 @@ fn fuzzBitfieldPersistOne(_: void, smith: *std.testing.Smith) anyerror!void {
                 }
             },
             else => if (nbits > 1) {
-                nbits = @max(1, nbits - 1 - idx % 5);
+                nbits = @max(1, nbits -| (1 + idx % 5));
                 try bf.resize(gpa, nbits);
             },
         }
@@ -1462,41 +1472,41 @@ fn manifestSeed(ps: u32, fs: u64, entries: []const ManifestEntry) [manifestLen(e
 }
 
 const seed_manifest_clean = fuzzcorpus.entry(&manifestSeed(1, 8, &.{
-    .{ .idx = 0, .hash = [_]u8{0x11} ** digest_len },
-    .{ .idx = 2, .hash = [_]u8{0x22} ** digest_len },
+    .{ .idx = 0, .hash = @splat(0x11) },
+    .{ .idx = 2, .hash = @splat(0x22) },
 }));
 const seed_manifest_empty = fuzzcorpus.entry(&manifestSeed(1, 8, &.{}));
 const seed_manifest_corrupt_magic = fuzzcorpus.entry(&blk: {
-    var b = manifestSeed(1, 8, &.{.{ .idx = 0, .hash = [_]u8{0x11} ** digest_len }});
+    var b = manifestSeed(1, 8, &.{.{ .idx = 0, .hash = @splat(0x11) }});
     b[0] = 'X';
     break :blk b;
 });
 const seed_manifest_truncated = fuzzcorpus.entry(&blk: {
     var b = manifestSeed(1, 8, &.{
-        .{ .idx = 0, .hash = [_]u8{0x11} ** digest_len },
-        .{ .idx = 1, .hash = [_]u8{0x22} ** digest_len },
+        .{ .idx = 0, .hash = @splat(0x11) },
+        .{ .idx = 1, .hash = @splat(0x22) },
     });
     break :blk b[0..20].*;
 });
 const seed_manifest_zero_ps = fuzzcorpus.entry(&blk: {
-    var b = manifestSeed(1, 8, &.{.{ .idx = 0, .hash = [_]u8{0x11} ** digest_len }});
+    var b = manifestSeed(1, 8, &.{.{ .idx = 0, .hash = @splat(0x11) }});
     std.mem.writeInt(u32, b[4..8], 0, .little);
     break :blk b;
 });
 const seed_manifest_dup_idx = fuzzcorpus.entry(&manifestSeed(1, 8, &.{
-    .{ .idx = 1, .hash = [_]u8{0x11} ** digest_len },
-    .{ .idx = 1, .hash = [_]u8{0x22} ** digest_len },
+    .{ .idx = 1, .hash = @splat(0x11) },
+    .{ .idx = 1, .hash = @splat(0x22) },
 }));
 const seed_manifest_desc_idx = fuzzcorpus.entry(&manifestSeed(1, 8, &.{
-    .{ .idx = 2, .hash = [_]u8{0x11} ** digest_len },
-    .{ .idx = 0, .hash = [_]u8{0x22} ** digest_len },
+    .{ .idx = 2, .hash = @splat(0x11) },
+    .{ .idx = 0, .hash = @splat(0x22) },
 }));
 const seed_manifest_oob_idx = fuzzcorpus.entry(&manifestSeed(1, 8, &.{
-    .{ .idx = 8, .hash = [_]u8{0x11} ** digest_len },
+    .{ .idx = 8, .hash = @splat(0x11) },
 }));
 const seed_manifest_absent = fuzzcorpus.entry("");
 const seed_manifest_with_id = fuzzcorpus.entry(&blk: {
-    const body = manifestSeed(1, 8, &.{.{ .idx = 0, .hash = [_]u8{0x11} ** digest_len }});
+    const body = manifestSeed(1, 8, &.{.{ .idx = 0, .hash = @splat(0x11) }});
     var b: [body.len + manifest_identity_len]u8 = undefined;
     @memcpy(b[0..body.len], &body);
     @memset(b[body.len..], 0);
@@ -1564,4 +1574,105 @@ fn fuzzManifestDecodeOne(_: void, smith: *std.testing.Smith) anyerror!void {
 
 test "fuzz manifest decode honors the codec oracle" {
     try std.testing.fuzz({}, fuzzManifestDecodeOne, .{ .corpus = &fuzz_manifest_corpus });
+}
+
+test "Bitfield.resize skips reallocation when byte count is unchanged" {
+    const gpa = std.testing.allocator;
+    var bf = try Bitfield.init(gpa, 1);
+    defer bf.deinit(gpa);
+    bf.set(0);
+    const p0 = bf.bytes.ptr;
+
+    // Growing within the same single backing byte keeps the allocation intact.
+    try bf.resize(gpa, 8);
+    try std.testing.expectEqual(p0, bf.bytes.ptr);
+    try std.testing.expectEqual(@as(u32, 8), bf.nbits);
+    bf.set(7);
+
+    // Same-nbits resize is a no-op.
+    try bf.resize(gpa, 8);
+    try std.testing.expectEqual(p0, bf.bytes.ptr);
+    try std.testing.expect(bf.get(7));
+
+    // Shrinking within the same byte keeps the allocation and clears pad bits.
+    try bf.resize(gpa, 4);
+    try std.testing.expectEqual(p0, bf.bytes.ptr);
+    try std.testing.expect(bf.get(0));
+    try std.testing.expectEqual(@as(u8, 0x01), bf.bytes[0]);
+
+    // Growing past the byte boundary allocates the new byte zero-filled.
+    try bf.resize(gpa, 9);
+    try std.testing.expectEqual(@as(usize, 2), bf.bytes.len);
+    try std.testing.expect(bf.get(0));
+    try std.testing.expect(!bf.get(8));
+}
+
+test "trackedEnd matches piece grid across normal and clamped sizes" {
+    try std.testing.expectEqual(@as(u64, 0), trackedEnd(0, 16));
+    try std.testing.expectEqual(@as(u64, 0), trackedEnd(100, 0));
+    try std.testing.expectEqual(@as(u64, 17), trackedEnd(17, 16));
+    try std.testing.expectEqual(@as(u64, 32), trackedEnd(32, 16));
+    const cap = @as(u64, std.math.maxInt(u32)) * 16;
+    try std.testing.expectEqual(cap, trackedEnd(cap + 1024, 16));
+}
+
+test "digestEql SIMD compare matches std.mem.eql across all 32 lanes" {
+    var base: [digest_len]u8 = undefined;
+    for (&base, 0..) |*b, i| b.* = @intCast(i * 7 + 3);
+    try std.testing.expect(digestEql(&base, &base));
+
+    const zero: [digest_len]u8 = @splat(0x00);
+    const ones: [digest_len]u8 = @splat(0xff);
+    try std.testing.expect(!digestEql(&zero, &ones));
+    try std.testing.expect(digestEql(&zero, &zero));
+    try std.testing.expect(digestEql(&ones, &ones));
+
+    // Flip a single bit in each of the 32 lanes individually (covers both
+    // 16-byte SSE2/NEON halves and verifies @reduce(.And) vs .Or).
+    for (0..digest_len) |lane| {
+        var mutated = base;
+        mutated[lane] ^= 0x01;
+        try std.testing.expectEqual(std.mem.eql(u8, &base, &mutated), digestEql(&base, &mutated));
+        try std.testing.expect(!digestEql(&base, &mutated));
+    }
+
+    // Verify 4-byte-aligned ManifestEntry.hash fields (non-16-byte aligned).
+    const entries = [_]ManifestEntry{
+        .{ .idx = 0, .hash = base },
+        .{ .idx = 1, .hash = base },
+    };
+    try std.testing.expect(digestEql(&entries[0].hash, &entries[1].hash));
+    var diff_entry = entries[1];
+    diff_entry.hash[31] ^= 0x80;
+    try std.testing.expect(!digestEql(&entries[0].hash, &diff_entry.hash));
+}
+
+test "Bitfield.nextSet scans words and ignores pad bits" {
+    const gpa = std.testing.allocator;
+    // Empty bitfield.
+    var empty = try Bitfield.init(gpa, 0);
+    defer empty.deinit(gpa);
+    try std.testing.expectEqual(@as(?u32, null), empty.nextSet(0));
+
+    // Multi-word sparse bitfield with partial tail byte (133 bits -> 17 bytes, 3 pad bits).
+    var bf = try Bitfield.init(gpa, 133);
+    defer bf.deinit(gpa);
+    try std.testing.expectEqual(@as(?u32, null), bf.nextSet(0));
+
+    bf.set(5);
+    bf.set(7);
+    bf.set(64);
+    bf.set(130);
+    // Corrupt pad bits above nbits=133 in the tail byte: nextSet must ignore them.
+    bf.bytes[16] |= 0b1110_0000;
+
+    try std.testing.expectEqual(@as(?u32, 5), bf.nextSet(0));
+    try std.testing.expectEqual(@as(?u32, 5), bf.nextSet(5));
+    try std.testing.expectEqual(@as(?u32, 7), bf.nextSet(6));
+    try std.testing.expectEqual(@as(?u32, 64), bf.nextSet(8));
+    try std.testing.expectEqual(@as(?u32, 64), bf.nextSet(64));
+    try std.testing.expectEqual(@as(?u32, 130), bf.nextSet(65));
+    try std.testing.expectEqual(@as(?u32, null), bf.nextSet(131));
+    try std.testing.expectEqual(@as(?u32, null), bf.nextSet(133));
+    try std.testing.expectEqual(@as(?u32, null), bf.nextSet(std.math.maxInt(u32)));
 }

@@ -12,7 +12,7 @@
 required-version = ">=0.12.13"
 
 # The gate's Python tooling (scripts/check.sh: ruff, mypy). The Zig code has
-# no third-party dependencies; zig (0.16) and shellcheck come from the system
+# no third-party dependencies; zig (0.17) and shellcheck come from the system
 # and are intentionally not listed. Exact pins: a range would let `uv lock`
 # float a newer ruff/mypy without a diff here. Bump a pin, run `uv lock`,
 # then `python3 scripts/sbom.py --write`. uv.lock carries every artifact's

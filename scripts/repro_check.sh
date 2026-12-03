@@ -96,7 +96,7 @@ run_repro() {
         fi
     done
     if [[ "${has_opt}" -eq 0 ]]; then
-        build_args+=("-Doptimize=ReleaseFast")
+        build_args+=("-Doptimize=fast")
     fi
     build_args+=("$@")
 

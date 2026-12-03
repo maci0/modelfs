@@ -40,6 +40,10 @@ pub const State = struct {
     /// handover (`fuse_session_exit` only sets a flag). CLOEXEC; not inherited.
     wakeup_r: c_int = -1,
     wakeup_w: c_int = -1,
+    /// True when `serve` flipped `fuse_fd` to `O_NONBLOCK` so `ioRead` can
+    /// read directly in 1 syscall when requests are queued and only fall back
+    /// to `poll(&pfds, 2, -1)` on `EAGAIN`.
+    fuse_nonblock: bool = false,
     /// Set by SIGUSR2: the session loop exits without unmounting so
     /// `execHandover` can hand the FUSE and listen fds to a new image.
     handover_asked: std.atomic.Value(bool) = .init(false),
@@ -75,6 +79,10 @@ pub const State = struct {
     /// handler, which is what lets the lazy fill below be race-free.
     read_taken: std.atomic.Value(u16) = .init(0),
     read_bufs: [read_slots]?[]u8 = @splat(null),
+    /// Set by `deinit` when a stuck peer handler outlived the drain and
+    /// sub-structures were intentionally leaked, so `teardownMount` does not
+    /// free `State` even if that handler exits right after `deinit` returns.
+    leaked: bool = false,
 
     /// `path` is owned here and aliased as the `paths` key.
     const Node = struct { path: []u8, nlookup: u64 };
@@ -166,16 +174,17 @@ pub const State = struct {
         for (self.workers.items) |t| t.join();
         self.workers.deinit(self.gpa);
         var waited: u32 = 0;
-        while (self.server.http_inflight.load(.monotonic) != 0 and waited < 400) : (waited += 1) {
+        while (self.server.isBusy() and waited < 400) : (waited += 1) {
             sys.sleepMs(self.io, 100);
         }
-        if (self.server.http_inflight.load(.monotonic) != 0) {
-            // A detached handler outlived the drain (stalled peer sink
+        if (self.server.isBusy()) {
+            // A detached handler or worker outlived the drain (stalled peer sink
             // resets its 30s send timeout on every chunk; an NFS-hung
             // originPread never returns). Freeing State here hands that
             // thread freed memory the moment its current syscall unwinds.
             // Leak the whole tree instead, mirroring Store.deinit's
             // stuck-handler policy; process exit reclaims it.
+            self.leaked = true;
             std.log.warn("shutdown: peer handler still inflight after drain; leaking mount state", .{});
             return;
         }
@@ -282,7 +291,7 @@ test "mf_create honors O_EXCL at the origin and keeps the legacy truncate" {
     // sentinel-terminated like the real thing): relFromFuse strips the
     // leading slash and originPath resolves the rest under the origin.
     var rel_buf: [64:0]u8 = undefined;
-    const rel = try std.fmt.bufPrintZ(&rel_buf, "/excl.bin", .{});
+    const rel = try std.mem.printSentinel(&rel_buf, "/excl.bin", .{}, 0);
 
     // fuse_file_info is opaque to translate-c, so the test speaks the same
     // raw dialect as the accessors: a zeroed byte buffer whose first int32
@@ -303,7 +312,7 @@ test "mf_create honors O_EXCL at the origin and keeps the legacy truncate" {
     var sb: sys.c.struct_stat = undefined;
     var zb: [256]u8 = undefined;
     var pb: [256]u8 = undefined;
-    const zp = try sys.toZ(&zb, try std.fmt.bufPrint(&pb, "{s}/excl.bin", .{origin_d}));
+    const zp = try sys.toZ(&zb, try std.mem.print(&pb, "{s}/excl.bin", .{origin_d}));
     try std.testing.expectEqual(@as(i32, 0), sys.statPath(zp, &sb));
     try std.testing.expectEqual(@as(c_uint, 0o644), @as(c_uint, @intCast(sb.st_mode & 0o7777)));
 
@@ -552,30 +561,36 @@ test "truncate to a larger size records the new size while a read holds xfer" {
     defer st.store.releaseFile(file);
 
     // Hold xfer across the truncate, as a concurrent peer /data sendfile or
-    // FUSE read does, so truncateWithClose takes its in-place arm.
+    // FUSE read does, so truncateWithClose takes its in-place arm. Grow across
+    // an 8-piece byte boundary (16 -> 160 bytes = 1 -> 10 pieces = 1 -> 2
+    // bitfield bytes) to prove truncateWithClose does not realloc bits.bytes
+    // under the active transfer.
     st.store.beginXfer(file);
+    const old_bits_ptr = file.bits.bytes.ptr;
+    const old_nbits = file.bits.nbits;
     {
-        // 32 bytes on the piece_size 16 grid is two more pieces.
-        var grown: [32]u8 = undefined;
+        var grown: [160]u8 = undefined;
         for (&grown, 0..) |*c, i| c.* = @intCast('0' + i % 10);
-        try std.testing.expectEqual(@as(isize, 32), sys.pwriteAll(ofd, &grown, 0));
+        try std.testing.expectEqual(@as(isize, 160), sys.pwriteAll(ofd, &grown, 0));
     }
     defer st.store.endXfer(file);
 
-    try std.testing.expectEqual(@as(c_int, 0), truncateWithClose("/grow.bin", 32, null, sys.closeWrite));
+    try std.testing.expectEqual(@as(c_int, 0), truncateWithClose("/grow.bin", 160, null, sys.closeWrite));
     st.store.lockContentAndState(file);
-    // The recorded size must follow the origin, not stay at the old length.
-    try std.testing.expectEqual(@as(u64, 32), file.size);
+    // The recorded size must follow the origin, not stay at the old length,
+    // while the bitfield storage stays un-reallocated while xfer is held.
+    try std.testing.expectEqual(@as(u64, 160), file.size);
     try std.testing.expectEqual(@as(u32, 0), file.hashes.count());
-    try std.testing.expect(file.bits.nbits == piece.count(32, 16));
+    try std.testing.expectEqual(old_bits_ptr, file.bits.bytes.ptr);
+    try std.testing.expectEqual(old_nbits, file.bits.nbits);
     st.store.unlockContentAndState(file);
 
     // And the grown bytes must be readable at their real offset, not cut off
     // at the pre-truncate length.
-    var out: [32]u8 = undefined;
-    try std.testing.expectEqual(@as(c_int, 32), mf_read("/grow.bin", &out, out.len, 0, null));
-    try std.testing.expectEqual(@as(c_int, 16), mf_read("/grow.bin", out[16..].ptr, 16, 16, null));
-    var want: [32]u8 = undefined;
+    var out: [160]u8 = undefined;
+    try std.testing.expectEqual(@as(c_int, 160), mf_read("/grow.bin", &out, out.len, 0, null));
+    try std.testing.expectEqual(@as(c_int, 144), mf_read("/grow.bin", out[16..].ptr, 144, 16, null));
+    var want: [160]u8 = undefined;
     for (&want, 0..) |*c, i| c.* = @intCast('0' + i % 10);
     try std.testing.expectEqualSlices(u8, &want, &out);
 }
@@ -725,7 +740,7 @@ const DirSink = struct {
         if (self.quota == 0) return false;
         self.quota -= 1;
         var buf: [300]u8 = undefined;
-        const line = std.fmt.bufPrint(&buf, "{d}:{s},", .{ ordinal, name }) catch return false;
+        const line = std.mem.print(&buf, "{d}:{s},", .{ ordinal, name }) catch return false;
         self.out.appendSlice(self.gpa, line) catch return false;
         return true;
     }
@@ -838,10 +853,10 @@ test "readdir omits names relOk would refuse" {
     var zbuf: [sys.c.PATH_MAX]u8 = undefined;
     var pbuf: [sys.c.PATH_MAX]u8 = undefined;
     for (files) |name| {
-        const fp = try std.fmt.bufPrint(&pbuf, "{s}/{s}", .{ scratch, name });
+        const fp = try std.mem.print(&pbuf, "{s}/{s}", .{ scratch, name });
         try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zbuf, fp), "x"));
     }
-    const cluster_p = try std.fmt.bufPrint(&pbuf, "{s}/{s}", .{ scratch, proto.cluster_dir });
+    const cluster_p = try std.mem.print(&pbuf, "{s}/{s}", .{ scratch, proto.cluster_dir });
     try std.testing.expectEqual(@as(i32, 0), sys.mkdirAll(cluster_p, 0o755));
 
     const dir = sys.opendirNoFollow(try sys.toZ(&zbuf, scratch)) orelse
@@ -904,8 +919,8 @@ test "rename flag passthrough keeps NOREPLACE and EXCHANGE semantics" {
     var bz: [192]u8 = undefined;
     var za: [192]u8 = undefined;
     var zb: [192]u8 = undefined;
-    const a_fp = try std.fmt.bufPrint(&az, "{s}/a.bin", .{scratch});
-    const b_fp = try std.fmt.bufPrint(&bz, "{s}/b.bin", .{scratch});
+    const a_fp = try std.mem.print(&az, "{s}/a.bin", .{scratch});
+    const b_fp = try std.mem.print(&bz, "{s}/b.bin", .{scratch});
     const a_z = try sys.toZ(&za, a_fp);
     const b_z = try sys.toZ(&zb, b_fp);
     try std.testing.expectEqual(@as(i32, 0), sys.writeFile(a_z, "AAA"));
@@ -960,16 +975,20 @@ fn mf_open(path: [*c]const u8, fi: ?*fuse.fuse_file_info) callconv(.c) c_int {
     var rel: []const u8 = "";
     const rerr = resolveRel(p, -sys.c.ENOENT, &rel);
     if (rerr != 0) return rerr;
-    var ost: sys.c.struct_stat = undefined;
-    // Return the captured errno, like getattr/read do: re-reading errno here
-    // would report whatever ran between the failed stat and this return.
-    const rc = st.store.statOrigin(rel, &ost);
-    if (rc != 0) {
-        countMetaErr(st, rc);
-        return rc;
-    }
-    if ((ost.st_mode & sys.c.S_IFMT) == sys.c.S_IFLNK) return -sys.c.ELOOP;
-    if ((ost.st_mode & sys.c.S_IFMT) == sys.c.S_IFREG) {
+    var attempt: u32 = 0;
+    while (true) : (attempt += 1) {
+        const base = st.store.snapshotWriteBase(rel);
+        defer if (base.file) |bf| st.store.releaseFile(bf);
+        var ost: sys.c.struct_stat = undefined;
+        // Return the captured errno, like getattr/read do: re-reading errno here
+        // would report whatever ran between the failed stat and this return.
+        const rc = st.store.statOrigin(rel, &ost);
+        if (rc != 0) {
+            countMetaErr(st, rc);
+            return rc;
+        }
+        if ((ost.st_mode & sys.c.S_IFMT) == sys.c.S_IFLNK) return -sys.c.ELOOP;
+        if ((ost.st_mode & sys.c.S_IFMT) != sys.c.S_IFREG) return 0;
         if ((fiFlags(fi) & sys.c.O_TRUNC) != 0) return mf_truncate(path, 0, fi);
         const size = sys.sizeFromStat(ost.st_size) orelse {
             // The read path counts this same unusable origin size as
@@ -980,7 +999,7 @@ fn mf_open(path: [*c]const u8, fi: ?*fuse.fuse_file_info) callconv(.c) c_int {
             std.log.warn("origin size unusable for {s}; failing open", .{rel});
             return -sys.c.EIO;
         };
-        const file = st.store.getIdentified(rel, size, store_mod.OriginId.fromStat(ost), sys.monoSec(st.io)) catch |err| {
+        const opened = st.store.getIdentifiedGuarded(base, rel, size, store_mod.OriginId.fromStat(ost), sys.monoSec(st.io)) catch |err| {
             // Every read of this file traverses this open, so an entry that
             // cannot be built is a mount-wide stall the client sees as
             // ENOMEM on the first open. Counted like fileForRead counts the
@@ -988,6 +1007,17 @@ fn mf_open(path: [*c]const u8, fi: ?*fuse.fuse_file_info) callconv(.c) c_int {
             _ = st.store.stats.opens_err.fetchAdd(1, .monotonic);
             std.log.warn("cache entry open failed for {s} ({t}); failing open", .{ rel, err });
             return -sys.c.ENOMEM;
+        };
+        const file = switch (opened) {
+            .entry => |f| f,
+            .raced => {
+                if (attempt + 1 < 4) continue;
+                // Concurrent mutation persisted across retries: the origin
+                // file exists, so succeed open without applying a stale stat
+                // or inserting a zombie entry (next read/open observes the
+                // settled state).
+                return 0;
+            },
         };
         defer st.store.releaseFile(file);
         const fd = st.store.openCache(file);
@@ -999,8 +1029,8 @@ fn mf_open(path: [*c]const u8, fi: ?*fuse.fuse_file_info) callconv(.c) c_int {
             // the read path that already degrades.
             std.log.warn("cache open failed for {s} (errno {d}); reads will use origin until the cache recovers", .{ rel, -fd });
         }
+        return 0;
     }
-    return 0;
 }
 
 fn mf_create(path: [*c]const u8, mode: fuse.mode_t, fi: ?*fuse.fuse_file_info) callconv(.c) c_int {
@@ -1033,27 +1063,20 @@ fn mf_create(path: [*c]const u8, mode: fuse.mode_t, fi: ?*fuse.fuse_file_info) c
         return rc;
     }
     const cr = sys.closeWrite(fd);
-    // O_TRUNC replaced the origin bytes at this path. Cache identity is the
-    // path, so a leftover sidecar at the previous size would decode cleanly
-    // after a crash and a same-size rewrite -- the same resurrection
-    // unlink/rename already prevent via forget. Drop trust before warmup so
-    // an OOM on get cannot leave the old marks on disk. Pins and data stay:
-    // the path is still the operator's pin target, and unmarked pieces
-    // refill over the truncated origin. Distrust even when close failed:
-    // the truncate already landed, and a leftover sidecar would resurrect
-    // pre-create marks over the new inode.
-    st.store.distrust(rel);
+    // O_TRUNC replaced the origin bytes at this path. Detach any pre-existing
+    // live entry and unlink data/ + meta/ (preserving pin/) so a closeWrite
+    // error or warmup failure can never leave a stale pre-create file.size in
+    // RAM and detached entries stay isolated on unlinked orphan inodes.
+    st.store.detachAndDistrust(rel);
     if (cr != 0) return cr;
     // The origin create above already landed: failing the syscall here (entry
     // warmup OOM) would tell the caller the create failed over a file that
-    // exists and was possibly truncated. Warmup is best-effort; the next
-    // open/read rebuilds the entry.
-    if (st.store.getIdentified(rel, 0, .{}, sys.monoSec(st.io))) |file| {
-        st.store.releaseFile(file);
-    } else |err| {
+    // exists and was possibly truncated. Warmup samples the real post-create
+    // origin stat and backs off on any concurrent write/open/unlink race.
+    st.store.warmupCreated(rel, sys.monoSec(st.io)) catch |err| {
         _ = st.store.stats.create_warmup_err.fetchAdd(1, .monotonic);
         std.log.warn("cache entry warmup failed for {s} ({t}); rebuilding on next open", .{ rel, err });
-    }
+    };
     return 0;
 }
 
@@ -1097,7 +1120,7 @@ fn hydratePiece(st: *State, file: *store_mod.Store.Cached, idx: u32, scratch: []
     var piece_len: u32 = 0;
     var discard_retries: u32 = 0;
     while (true) {
-        if (file.dead.load(.acquire)) return 0;
+        if (file.dead.load(.acquire) or file.invalPending()) return 0;
         const cl = st.store.beginFill(file, idx, sys.monoSec(st.io)) catch |err| {
             std.log.warn("fill claim failed for {s} piece {d} ({t}); failing read", .{ file.rel, idx, err });
             return -sys.c.ENOMEM;
@@ -1166,7 +1189,8 @@ fn hydratePiece(st: *State, file: *store_mod.Store.Cached, idx: u32, scratch: []
             // the same size legitimately changes bytes, and origin wins.
             piece.digest(buf, &filled_digest);
         }
-        const rc = st.store.completeFill(file, idx, buf, filled_digest, sys.monoSec(st.io));
+        var marked = false;
+        const rc = st.store.completeFillMarked(file, idx, buf, filled_digest, sys.monoSec(st.io), &marked);
         if (rc != 0) {
             // Cache-write refusal leaves the piece unmarked. serveHydrated
             // tries the origin before returning this errno to the reader.
@@ -1176,10 +1200,11 @@ fn hydratePiece(st: *State, file: *store_mod.Store.Cached, idx: u32, scratch: []
             std.log.warn("cache write refused {s} piece {d} (errno {d}); piece unmarked", .{ file.rel, idx, -rc });
             return rc;
         }
-        // Caller (ensureRange via mf_read) holds xfer; punchPiece refuses while
-        // xfer is nonzero, and touchRangeFilled already stamped the span, so
-        // the bit probe needs no lock (same contract as hydrateRange).
-        if (file.bits.get(idx)) break;
+        if (marked) break;
+        // Entry died or was invalidated under active `xfer` while this fill
+        // was in flight: return 0 immediately so `readServedClaimed` falls
+        // back to origin instead of stalling 2 ms or returning spurious -EIO.
+        if (file.dead.load(.acquire) or file.invalPending()) return 0;
         // A local write-through discarded this fill (peer bytes would have
         // overwritten it). One origin retry is the intended recovery; looping
         // past that would stall this FUSE worker for as long as writers keep
@@ -1218,30 +1243,31 @@ fn hydratePiece(st: *State, file: *store_mod.Store.Cached, idx: u32, scratch: []
 /// check instead of racing a concurrent truncate on an unlocked file.size
 /// read.
 fn ensureRange(st: *State, file: *store_mod.Store.Cached, span: piece.Span, file_size: u64) i32 {
+    if (file.dead.load(.acquire) or file.invalPending()) return 0;
+    // Ranges extending past `piece.trackedEnd` bypass the cache in
+    // `readServedClaimed` and read directly from origin; do not hydrate
+    // prefix pieces that the read will ignore.
+    if (!piece.rangeTracked(span, file_size, st.store.piece_size)) return 0;
     const cov = piece.cover(span, file_size, st.store.piece_size);
     if (cov.start >= cov.end) return 0;
-    // Caller (mf_read) already holds xfer: one stamp + allSet covers the
-    // span, then unlocked bit walks are safe because punchPiece refuses
-    // while xfer is nonzero. Warm paths that reached serveHydrated with
-    // ready=false still short-circuit here without per-piece hasPiece.
-    if (st.store.touchRangeFilled(file, span, file_size, sys.monoSec(st.io))) return 0;
-    // One reusable buffer for every hydrated piece in the range, allocated
-    // only when some covered piece actually lacks its bit: warm reads (every
-    // piece cached) previously paid a piece-sized alloc/free per call.
-    var scratch: ?[]u8 = null;
-    defer if (scratch) |s| st.gpa.free(s);
+    // One reusable piece-sized buffer from the store's byte-budgeted pool,
+    // claimed lazily only when some covered piece actually lacks its bit.
+    var hbuf: ?store_mod.Store.HydrateBuf = null;
+    defer if (hbuf) |hb| hb.release();
     var i = cov.start;
     while (i < cov.end) : (i += 1) {
-        if (file.bits.get(i)) continue;
-        if (scratch == null)
-            scratch = st.gpa.alloc(u8, st.store.piece_size) catch {
+        if (file.dead.load(.acquire) or file.invalPending()) return 0;
+        if (st.store.bitSet(file, i)) continue;
+        if (hbuf == null) {
+            hbuf = st.store.claimHydrateBuf() orelse {
                 // Same operator-trace contract as hydratePiece's claim OOM
                 // and serveData's hydration-buffer OOM: the reader sees
                 // ENOMEM and reads_err moves, so the journal must name why.
                 std.log.warn("hydration buffer alloc failed for {s}; failing read", .{file.rel});
                 return -sys.c.ENOMEM;
             };
-        const rc = hydratePiece(st, file, i, scratch.?);
+        }
+        const rc = hydratePiece(st, file, i, hbuf.?.bytes);
         if (rc != 0) return rc;
     }
     return 0;
@@ -1269,16 +1295,15 @@ fn serveHydrated(
     const rc = if (ready) 0 else ensureRange(st, file, span, file_size);
     if (rc == 0) {
         var cache_hit = false;
-        // mf_read leaves file.mu held only on the warm path, where the size
-        // sample and the bit check already ran under it. The miss path
-        // unlocked before ensureRange, so it takes the lock here.
-        // Warm path already holds xfer (mf_read's beginXfer) and file.mu, so
-        // it uses the claimed-free pread. The miss path arrives unlocked and
-        // unclaimed; readServed takes both.
+        // Both arms already hold xfer (mf_read's beginXfer). The warm path
+        // also keeps file.mu held into readServedHeld; the miss path unlocked
+        // before ensureRange so it takes file.mu via readServedClaimed without
+        // a redundant xfer fetchAdd/fetchSub and samples a fresh monotonic
+        // second AFTER hydration completes.
         const got = if (ready)
             st.store.readServedHeld(file, buf, span.off, now_sec, &cache_hit)
         else
-            st.store.readServed(file, buf, span.off, now_sec, &cache_hit);
+            st.store.readServedClaimed(file, buf, span.off, sys.monoSec(st.io), &cache_hit);
         if (ready and cache_hit) _ = st.store.stats.reads_warm.fetchAdd(1, .monotonic);
         return got;
     }
@@ -1298,34 +1323,59 @@ fn serveHydrated(
 /// is visible on the next open, matching NFS close-to-open. A cold path (no
 /// live entry) still stats origin so the first read of an unopened file, and
 /// every read after reapIdle dropped the entry, keep their previous errno.
-fn fileForRead(st: *State, rel: []const u8) union(enum) { err: c_int, file: *store_mod.Store.Cached } {
-    if (st.store.lookupRef(rel)) |file| return .{ .file = file };
-    // Report the real origin failure (EIO on NFS, ENOENT, ...): collapsing it
-    // into EISDIR would send readers hunting for a directory that is not there.
-    var ost: sys.c.struct_stat = undefined;
-    const rc_stat = st.store.statOrigin(rel, &ost);
-    // Edge-triggered origin_down lives in statOrigin: path-level answers
-    // (ENOENT, ELOOP, ...) stay counted here but do not raise the flag
-    // (see Store.originIoOutage).
-    if (rc_stat != 0) {
-        // An origin outage fails every uncached read here before any tier
-        // runs; without this count reads_err stays flat while clients see
-        // an EIO storm.
-        _ = st.store.stats.reads_err.fetchAdd(1, .monotonic);
-        return .{ .err = rc_stat };
+fn fileForRead(st: *State, rel: []const u8) union(enum) { err: c_int, bypass, file: *store_mod.Store.Cached } {
+    var attempt: u32 = 0;
+    while (true) : (attempt += 1) {
+        if (st.store.lookupRef(rel)) |file| return .{ .file = file };
+        // Snapshot the path's purge epoch before statOrigin so a concurrent
+        // unlink/rename cannot be resurrected as a zombie entry in Store.files.
+        const base = st.store.snapshotWriteBase(rel);
+        defer if (base.file) |bf| st.store.releaseFile(bf);
+        if (base.file) |bf| {
+            if (!bf.dead.load(.acquire)) {
+                _ = bf.refs.fetchAdd(1, .monotonic);
+                return .{ .file = bf };
+            }
+            if (attempt + 1 < 4) continue;
+            return .bypass;
+        }
+        // Report the real origin failure (EIO on NFS, ENOENT, ...): collapsing it
+        // into EISDIR would send readers hunting for a directory that is not there.
+        var ost: sys.c.struct_stat = undefined;
+        const rc_stat = st.store.statOrigin(rel, &ost);
+        // Edge-triggered origin_down lives in statOrigin: path-level answers
+        // (ENOENT, ELOOP, ...) stay counted here but do not raise the flag
+        // (see Store.originIoOutage).
+        if (rc_stat != 0) {
+            // An origin outage fails every uncached read here before any tier
+            // runs; without this count reads_err stays flat while clients see
+            // an EIO storm.
+            _ = st.store.stats.reads_err.fetchAdd(1, .monotonic);
+            return .{ .err = rc_stat };
+        }
+        if ((ost.st_mode & sys.c.S_IFMT) != sys.c.S_IFREG) return .{ .err = -sys.c.EISDIR };
+        const origin_size = sys.sizeFromStat(ost.st_size) orelse {
+            _ = st.store.stats.reads_err.fetchAdd(1, .monotonic);
+            std.log.warn("origin size unusable for {s}; failing read", .{rel});
+            return .{ .err = -sys.c.EIO };
+        };
+        const opened = st.store.getIdentifiedGuarded(base, rel, origin_size, store_mod.OriginId.fromStat(ost), sys.monoSec(st.io)) catch |err| {
+            _ = st.store.stats.reads_err.fetchAdd(1, .monotonic);
+            std.log.warn("cache entry open failed for {s} ({t}); failing read", .{ rel, err });
+            return .{ .err = -sys.c.ENOMEM };
+        };
+        switch (opened) {
+            .entry => |file| return .{ .file = file },
+            .raced => {
+                if (st.store.lookupRef(rel)) |live| return .{ .file = live };
+                if (attempt + 1 < 4) continue;
+                // Sustained concurrent mutation on this path: bypass cache
+                // insertion and let mf_read serve directly from originPread
+                // rather than returning non-POSIX -EAGAIN on a regular file.
+                return .bypass;
+            },
+        }
     }
-    if ((ost.st_mode & sys.c.S_IFMT) != sys.c.S_IFREG) return .{ .err = -sys.c.EISDIR };
-    const origin_size = sys.sizeFromStat(ost.st_size) orelse {
-        _ = st.store.stats.reads_err.fetchAdd(1, .monotonic);
-        std.log.warn("origin size unusable for {s}; failing read", .{rel});
-        return .{ .err = -sys.c.EIO };
-    };
-    const file = st.store.getIdentified(rel, origin_size, store_mod.OriginId.fromStat(ost), sys.monoSec(st.io)) catch |err| {
-        _ = st.store.stats.reads_err.fetchAdd(1, .monotonic);
-        std.log.warn("cache entry open failed for {s} ({t}); failing read", .{ rel, err });
-        return .{ .err = -sys.c.ENOMEM };
-    };
-    return .{ .file = file };
 }
 
 fn mf_read(path: [*c]const u8, buf: [*c]u8, size: usize, off: fuse.off_t, fi: ?*fuse.fuse_file_info) callconv(.c) c_int {
@@ -1348,6 +1398,19 @@ fn mf_read(path: [*c]const u8, buf: [*c]u8, size: usize, off: fuse.off_t, fi: ?*
     const opened = fileForRead(st, rel);
     const file = switch (opened) {
         .err => |e| return e,
+        .bypass => {
+            const want = @min(size, @as(usize, std.math.maxInt(c_int)));
+            if (off < 0) return -sys.c.EINVAL;
+            const uoff: u64 = @intCast(off);
+            const got = st.store.originPread(rel, buf[0..want], uoff);
+            if (got < 0) {
+                _ = st.store.stats.reads_err.fetchAdd(1, .monotonic);
+                return @intCast(got);
+            }
+            _ = st.store.stats.reads_ok.fetchAdd(1, .monotonic);
+            _ = st.store.stats.bytes_read.fetchAdd(@intCast(got), .monotonic);
+            return @intCast(got);
+        },
         .file => |f| f,
     };
     defer st.store.releaseFile(file);
@@ -1359,8 +1422,8 @@ fn mf_read(path: [*c]const u8, buf: [*c]u8, size: usize, off: fuse.off_t, fi: ?*
     // hydrates past recency_secs, or a FUSE worker descheduled between
     // rangeFilled and readCache. punchPiece and copyIntoCache both refuse
     // the cache fd while this is nonzero.
-    st.store.beginXfer(file);
-    defer st.store.endXfer(file);
+    const xfer_ep = st.store.beginXferEpoch(file);
+    defer st.store.endXferEpoch(file, xfer_ep);
     // One size sample under file.mu: truncate/reconcile shrink it
     // concurrently, and reading it twice unlocked can pass the bounds check
     // on the old value then underflow the subtraction on the new one.
@@ -1371,7 +1434,8 @@ fn mf_read(path: [*c]const u8, buf: [*c]u8, size: usize, off: fuse.off_t, fi: ?*
     // re-checks what we already know). last_access still feeds LRU; the
     // seconds come from rd_t0's sample (truncated, as monoSec does), not
     // a second clock read per FUSE read.
-    file.last_access.store(@intCast(@divTrunc(rd_t0, std.time.ns_per_s)), .monotonic);
+    const rd_sec: i64 = @intCast(@divTrunc(rd_t0, std.time.ns_per_s));
+    file.touch(rd_sec);
     if (uoff >= fsize) {
         file.mu.unlock(st.io);
         _ = st.store.stats.reads_ok.fetchAdd(1, .monotonic);
@@ -1381,13 +1445,10 @@ fn mf_read(path: [*c]const u8, buf: [*c]u8, size: usize, off: fuse.off_t, fi: ?*
     const ready = store_mod.Store.rangeFilled(file, .{ .off = uoff, .len = @as(u64, n) }, fsize, st.store.piece_size);
     // ready keeps the held lock: serveHydrated's cache pread reuses it
     // (readServedHeld). A miss drops it before ensureRange, which takes
-    // the lock itself per fill.
+    // the lock itself per fill, and serveHydrated samples a post-hydration
+    // instant before readServed.
     if (!ready) file.mu.unlock(st.io);
-    // Warm path reuses rd_t0's seconds (already written to last_access above).
-    // A miss that hydrated for seconds must not stamp that stale instant: the
-    // piece just filled would look idle and a cull could hole it.
-    const served_sec: i64 = if (ready) @intCast(@divTrunc(rd_t0, std.time.ns_per_s)) else sys.monoSec(st.io);
-    const got = serveHydrated(st, file, rel, buf[0..n], .{ .off = uoff, .len = n }, fsize, ready, served_sec);
+    const got = serveHydrated(st, file, rel, buf[0..n], .{ .off = uoff, .len = n }, fsize, ready, rd_sec);
     if (got < 0) {
         // The failing tier kept its own fill_err_* count; the op-level
         // counter must still see the read fail, or error-rate alerts keying
@@ -1419,6 +1480,11 @@ fn mf_write(path: [*c]const u8, buf: [*c]const u8, size: usize, off: fuse.off_t,
     const want = @min(size, @as(usize, std.math.maxInt(c_int)));
     if (off < 0) return -sys.c.EINVAL;
     const uoff: u64 = @intCast(off);
+    // Snapshot the pre-write entry/generation/purge_epoch before originPwrite
+    // so a concurrent unlink/rename/truncate/O_TRUNC cannot be resurrected or
+    // diverged from origin by our post-write cache update.
+    const write_base = st.store.snapshotWriteBase(rel);
+    defer if (write_base.file) |bf| st.store.releaseFile(bf);
     const n = st.store.originPwrite(rel, buf[0..want], uoff);
     if (n < 0) {
         _ = st.store.stats.writes_err.fetchAdd(1, .monotonic);
@@ -1428,62 +1494,15 @@ fn mf_write(path: [*c]const u8, buf: [*c]const u8, size: usize, off: fuse.off_t,
     _ = st.store.stats.bytes_written.fetchAdd(@intCast(n), .monotonic);
     const end = uoff + @as(u64, @intCast(n));
 
-    // Cache fill. Statting through get() after every write would trip
-    // reconcile's wipe-on-size-change reset: an append is our own work,
-    // but it changes the origin size exactly like an external rewrite, so a
-    // sequential ingest would discard every earlier chunk's cached pieces.
-    // When the observed size matches what we just wrote, fill through
-    // cacheFillIdentified (marks preserved); any divergence keeps the conservative
-    // reset below.
     var ost: sys.c.struct_stat = undefined;
-    const rc = st.store.statOrigin(rel, &ost);
+    var rc = st.store.statOrigin(rel, &ost);
+    // One retry on transient GETATTR failure so a single flaky stat cannot
+    // wipe marks, matching the prior cachedFor fallback.
+    if (rc != 0) rc = st.store.statOrigin(rel, &ost);
     const regular = rc == 0 and (ost.st_mode & sys.c.S_IFMT) == sys.c.S_IFREG;
     const osize: ?u64 = if (regular) sys.sizeFromStat(ost.st_size) else null;
-    if (osize) |sz| {
-        if (sz == end) {
-            st.store.cacheFillIdentified(rel, end, uoff, buf[0..@intCast(n)], store_mod.OriginId.fromStat(ost), sys.monoSec(st.io));
-            return @intCast(n);
-        }
-    }
-    // One referenced entry for every remaining shape, resolved from the stat
-    // sample this handler already paid for. The old shape stat'ed the origin
-    // a second time through cachedFor on this path; each write's open-pwrite-
-    // close cycle invalidates the NFS client's attribute cache, so both stats
-    // were real GETATTR round trips -- two per written chunk whenever the
-    // observed size lagged the write (the common ingest shape).
-    const live = blk: {
-        if (osize) |sz|
-            break :blk st.store.getIdentified(rel, sz, store_mod.OriginId.fromStat(ost), sys.monoSec(st.io)) catch null;
-        // Failed observation: one retry through cachedFor's own stat before
-        // trust is dropped below, so a single flaky GETATTR cannot wipe marks.
-        break :blk cachedFor(st, rel);
-    };
-    if (live) |file| {
-        defer st.store.releaseFile(file);
-        {
-            // NFS attribute lag can report the pre-write size, so the size
-            // mutation runs under the content_mu-then-file.mu order every
-            // other size mutation uses, and growToLocked widens the bitfield
-            // alongside so appended pieces stay markable.
-            st.store.lockContentAndState(file);
-            st.store.growToLocked(file, end);
-            file.last_access.store(sys.monoSec(st.io), .monotonic);
-            st.store.unlockContentAndState(file);
-        }
-        // The origin write already succeeded, so a failed cache copy only
-        // costs re-hydration; the helper logs it and skips piece marking.
-        _ = st.store.copyIntoCache(file, uoff, buf[0..@intCast(n)]);
-        if (regular) st.store.noteOriginId(file, store_mod.OriginId.fromStat(ost));
-        return @intCast(n);
-    }
-    // Neither a matching size observation nor a live cache entry landed:
-    // the entry's bits can no longer be proven to describe this inode's
-    // post-write contents, so drop them instead of silently serving
-    // pre-write bytes as current. The write itself already succeeded, so
-    // the syscall still reports n. This path is also get() OOM after a
-    // successful stat (size mismatch), not only a failed GETATTR.
-    std.log.warn("post-write cache could not be updated for {s}; cache marks dropped, pieces refill", .{rel});
-    st.store.distrust(rel);
+    const oid = if (regular) store_mod.OriginId.fromStat(ost) else store_mod.OriginId{};
+    st.store.applyWriteThrough(write_base, rel, osize, end, uoff, buf[0..@intCast(n)], oid, sys.monoSec(st.io));
     return @intCast(n);
 }
 
@@ -1546,6 +1565,11 @@ fn truncateWithClose(path: [*c]const u8, size: fuse.off_t, fi: ?*fuse.fuse_file_
     const new_size: u64 = @intCast(size);
     var buf: [sys.c.PATH_MAX]u8 = undefined;
     const op = st.store.originPath(&buf, rel) catch return -sys.c.ENAMETOOLONG;
+    // Snapshot the pre-truncate entry/generation/sequence before ftruncate so
+    // a concurrent write, truncate, or unlink+create+write cannot have its
+    // live Cached.size clobbered by a stale new_size.
+    const base = st.store.snapshotWriteBase(rel);
+    defer if (base.file) |bf| st.store.releaseFile(bf);
     // O_NOFOLLOW: the ftruncate below must land on the named origin file,
     // never on a planted symlink's target (arbitrary daemon-writable file).
     // O_NONBLOCK: a FIFO at the name must not hang this handler.
@@ -1564,87 +1588,14 @@ fn truncateWithClose(path: [*c]const u8, size: fuse.off_t, fi: ?*fuse.fuse_file_
         st.store.noteOriginIo(rel, origin_tr, "truncate");
         return origin_tr;
     }
-    // Map lookup must take store.mu; lookupRef also pins the entry against
-    // eviction for the duration of the truncate.
-    const live = st.store.lookupRef(rel);
-    if (live) |file| {
-        defer st.store.releaseFile(file);
-        // content_mu first, then file.mu: the same order copyIntoCache,
-        // completeFill, and punchPiece use. Taking only file.mu let a
-        // concurrent write-through pwrite land, then this ftruncate cut
-        // those bytes, then the mark published the hole as cached data.
-        st.store.lockContentAndState(file);
-        defer st.store.unlockContentAndState(file);
-        if (file.size == new_size) {
-            // Already applied: a FUSE retry after a lost reply, or a no-op
-            // truncate to the current size. Re-wiping bits would discard
-            // pieces re-hydrated after the first truncate to this size.
-            store_mod.Store.truncateCacheFd(file, new_size);
-            return cr;
-        }
-        // Origin is already the new length. Leaving filled bits at the old
-        // size would let a concurrent read serve pre-truncate cache bytes
-        // past the new EOF, so the marks go either way. A read holding xfer
-        // is walking this bitfield right now: the swap below and the realloc
-        // behind Bitfield.init both free the buffer it is indexing, so that
-        // case clears the same buffer in place and defers the realloc to the
-        // next truncate no reader is holding. truncateCacheFd, not a raw
-        // ftruncate: a peer /data sendfile holds xfer and is reading this fd
-        // without file.mu.
-        var ob: ?piece.Bitfield = null;
-        if (file.xferBusy()) {
-            @memset(file.bits.bytes, 0);
-            // Same buffer: a reader is indexing it. Bitfield.resize only
-            // reallocs on a size change, and leaves the field untouched when
-            // the allocation fails, so a resize that cannot happen keeps the
-            // current (safe, just undersized) geometry instead of freeing
-            // bytes under the reader. The size moves either way: leaving a
-            // grown file at the pre-truncate length makes warm reads
-            // (fileForRead's lookupRef hit takes no origin stat) answer EOF
-            // early for bytes the client just ftruncate'd into existence. An
-            // undersized field costs a re-hydrate; a short read costs the
-            // client the data. saveBits below then persists an undersized
-            // sidecar, which Bitfield.decode already treats as empty on the
-            // next open rather than as a valid field.
-            file.bits.resize(st.gpa, piece.count(new_size, st.store.piece_size)) catch {};
-            file.size = new_size;
-        } else if (piece.Bitfield.init(st.gpa, piece.count(new_size, st.store.piece_size))) |nb| {
-            ob = file.bits;
-            file.size = new_size;
-            file.bits = nb;
-        } else |err| {
-            @memset(file.bits.bytes, 0);
-            file.writes += 1;
-            st.store.clearHashes(file);
-            // Same reasoning as the in-place arm above: the recorded size
-            // follows the origin in both directions, so the ENOMEM a caller
-            // sees is a cold cache, never a short read of a file it grew.
-            file.size = new_size;
-            _ = st.store.saveBits(file, false);
-            store_mod.Store.truncateCacheFd(file, file.size);
-            std.log.warn("bitfield alloc failed for {s} after truncate ({t}); cache marks dropped, pieces refill", .{ rel, err });
-            return -sys.c.ENOMEM;
-        }
-        file.writes += 1;
-        // Digests described the pre-truncate bytes; the refills that follow
-        // record fresh ones against the new size.
-        st.store.clearHashes(file);
-        // Save while the new bits are still under the lock: saveBits encodes
-        // size/bits and must never race the swap below (or another thread's
-        // encode) on freed storage. The fd truncate shares this window so
-        // cache_fd cannot be closed between check and use. Best-effort save:
-        // a lost sidecar here only costs refill, never stale bytes.
-        _ = st.store.saveBits(file, false);
-        store_mod.Store.truncateCacheFd(file, file.size);
-        if (ob) |*old| old.deinit(st.gpa);
-    } else {
-        // No live entry: origin is already the new length, but a leftover
-        // sidecar at the previous size would decode cleanly if the file is
-        // later restored to that length. Same identity drop unlink/rename
-        // use via forget, and create uses via distrust: drop persisted
-        // marks, keep data/pins.
-        st.store.distrust(rel);
-    }
+    var ost: sys.c.struct_stat = undefined;
+    var stat_rc = st.store.statOrigin(rel, &ost);
+    if (stat_rc != 0) stat_rc = st.store.statOrigin(rel, &ost);
+    const regular = stat_rc == 0 and (ost.st_mode & sys.c.S_IFMT) == sys.c.S_IFREG;
+    const osize: ?u64 = if (regular) sys.sizeFromStat(ost.st_size) else null;
+    const oid = if (regular) store_mod.OriginId.fromStat(ost) else store_mod.OriginId{};
+    const tr_rc = st.store.applyTruncate(base, rel, new_size, osize, oid);
+    if (tr_rc != 0) return tr_rc;
     return cr;
 }
 
@@ -1904,10 +1855,7 @@ fn cullLoop(st: *State) void {
         }
         culling = ph != .run;
         if (culling) {
-            var n: u32 = 0;
-            while (n < 16) : (n += 1) {
-                if (!st.store.cullOne(now)) break;
-            }
+            _ = st.store.cullBatch(now, 16);
             napMs(st, if (ph == .stop) 500 else 1000);
             continue;
         }
@@ -2004,8 +1952,8 @@ fn logStatsTick(st: *State, prev: *store_mod.Stats.Snap) void {
     const cur = st.store.stats.snap();
     defer prev.* = cur;
     var d = store_mod.Stats.Snap{};
-    inline for (@typeInfo(store_mod.Stats.Snap).@"struct".fields) |f| {
-        @field(d, f.name) = @field(cur, f.name) -| @field(prev.*, f.name);
+    inline for (@typeInfo(store_mod.Stats.Snap).@"struct".field_names) |name| {
+        @field(d, name) = @field(cur, name) -| @field(prev.*, name);
     }
     if (std.meta.eql(d, store_mod.Stats.Snap{})) return;
     // -1 is the same "cache filesystem could not be stat'ed" reading
@@ -2167,15 +2115,17 @@ fn widestMember(name: []const u8, comptime T: type) usize {
 /// turns a healthy wide document into "not running" on a live mount.
 pub const status_doc_max_bytes: usize = blk: {
     var n: usize = 2; // the document's braces
-    for (@typeInfo(StatusFields).@"struct".fields) |f| {
-        if (std.mem.eql(u8, f.name, "id")) {
+    const status_info = @typeInfo(StatusFields).@"struct";
+    for (status_info.field_names, status_info.field_types) |name, T| {
+        if (std.mem.eql(u8, name, "id")) {
             n += 1 + 4 + 2 + discover.max_id_bytes + 2; // `,"id":"",`
-        } else if (!std.mem.eql(u8, f.name, "stats")) {
-            n += widestMember(f.name, f.type);
+        } else if (!std.mem.eql(u8, name, "stats")) {
+            n += widestMember(name, T);
         }
     }
     n += 9; // `"stats":{`
-    for (@typeInfo(store_mod.Stats.Snap).@"struct".fields) |f| n += widestMember(f.name, f.type);
+    const snap_info = @typeInfo(store_mod.Stats.Snap).@"struct";
+    for (snap_info.field_names, snap_info.field_types) |name, T| n += widestMember(name, T);
     n += 2; // the stats object's closing brace
     n += 1; // the trailing newline
     break :blk n;
@@ -2199,9 +2149,9 @@ fn writeStatusDoc(w: *std.Io.Writer, f: StatusFields) !void {
         f.mono_s,
         f.boot_s,
     });
-    inline for (@typeInfo(store_mod.Stats.Snap).@"struct".fields, 0..) |sf, i| {
+    inline for (@typeInfo(store_mod.Stats.Snap).@"struct".field_names, 0..) |name, i| {
         if (i != 0) try w.writeByte(',');
-        try w.print("\"{s}\":{d}", .{ sf.name, @field(f.stats, sf.name) });
+        try w.print("\"{s}\":{d}", .{ name, @field(f.stats, name) });
     }
     try w.writeAll("}}\n");
 }
@@ -2330,36 +2280,41 @@ const cache_timeout_s: f64 = 1.0;
 /// The mount root. Fixed by the FUSE protocol, never in `State.nodes`.
 const root_ino: u64 = 1;
 
-/// The path an inode names, copied into `buf`: a borrowed slice would be
-/// freed under the caller by a concurrent FORGET the moment the table lock
-/// is dropped.
-fn pathForIno(st: *State, ino: u64, buf: *[sys.c.PATH_MAX]u8) ?[]const u8 {
+/// The path an inode names, copied and NUL-terminated into `buf` so low-level
+/// handlers can hand `.ptr` directly to `mf_*` without a second 4 KiB stack
+/// buffer and `sys.toZ` copy. A borrowed slice would be freed under the caller
+/// by a concurrent FORGET the moment the table lock is dropped.
+fn pathForIno(st: *State, ino: u64, buf: *[sys.c.PATH_MAX]u8) ?[:0]const u8 {
     if (ino == root_ino) {
         buf[0] = '/';
-        return buf[0..1];
+        buf[1] = 0;
+        return buf[0..1 :0];
     }
     st.nodes_mu.lockUncancelable(st.io);
     defer st.nodes_mu.unlock(st.io);
     const node = st.nodes.get(ino) orelse return null;
-    if (node.path.len > buf.len) return null;
+    if (node.path.len >= buf.len) return null;
     @memcpy(buf[0..node.path.len], node.path);
-    return buf[0..node.path.len];
+    buf[node.path.len] = 0;
+    return buf[0..node.path.len :0];
 }
 
-/// The path an open file handle names. Preferred over the inode's own path
-/// wherever both are available: a rename between open and I/O moves the
-/// handle with the name, and both tables are kept in step by `renameNodes`.
-fn pathForFh(st: *State, fh: u64, buf: *[sys.c.PATH_MAX]u8) ?[]const u8 {
+/// The path an open file handle names, NUL-terminated in `buf`. Preferred over
+/// the inode's own path wherever both are available: a rename between open and
+/// I/O moves the handle with the name, and both tables are kept in step by
+/// `renameNodes`.
+fn pathForFh(st: *State, fh: u64, buf: *[sys.c.PATH_MAX]u8) ?[:0]const u8 {
     if (fh == 0) return null;
     st.nodes_mu.lockUncancelable(st.io);
     defer st.nodes_mu.unlock(st.io);
     const p = st.opens.get(fh) orelse return null;
-    if (p.len > buf.len) return null;
+    if (p.len >= buf.len) return null;
     @memcpy(buf[0..p.len], p);
-    return buf[0..p.len];
+    buf[p.len] = 0;
+    return buf[0..p.len :0];
 }
 
-fn pathForOp(st: *State, ino: u64, fi: ?*fuse.fuse_file_info, buf: *[sys.c.PATH_MAX]u8) ?[]const u8 {
+fn pathForOp(st: *State, ino: u64, fi: ?*fuse.fuse_file_info, buf: *[sys.c.PATH_MAX]u8) ?[:0]const u8 {
     if (pathForFh(st, fiFh(fi), buf)) |p| return p;
     return pathForIno(st, ino, buf);
 }
@@ -2391,10 +2346,8 @@ fn internPath(st: *State, path: []const u8) !u64 {
 /// FORGET: the kernel dropped `n` of its references to `ino`. At zero the
 /// node goes; its number is never reused, so a stale request naming it can
 /// only ever answer ENOENT, never a different file.
-fn dropLookup(st: *State, ino: u64, n: u64) void {
+fn dropLookupLocked(st: *State, ino: u64, n: u64) void {
     if (ino == root_ino) return;
-    st.nodes_mu.lockUncancelable(st.io);
-    defer st.nodes_mu.unlock(st.io);
     const node = st.nodes.getPtr(ino) orelse return;
     if (node.nlookup > n) {
         node.nlookup -= n;
@@ -2409,6 +2362,13 @@ fn dropLookup(st: *State, ino: u64, n: u64) void {
     }
     _ = st.nodes.remove(ino);
     st.gpa.free(path);
+}
+
+fn dropLookup(st: *State, ino: u64, n: u64) void {
+    if (ino == root_ino) return;
+    st.nodes_mu.lockUncancelable(st.io);
+    defer st.nodes_mu.unlock(st.io);
+    dropLookupLocked(st, ino, n);
 }
 
 /// `path` rewritten for a rename of `old` to `new`, or null when the rename
@@ -2468,12 +2428,22 @@ fn renameNodes(st: *State, old: []const u8, new: []const u8) void {
 }
 
 /// Records an open file so later reads, writes, and the release can find
-/// the name even after a rename. A zero handle means "no record kept"; the
-/// inode's own path answers those requests.
-fn rememberOpen(st: *State, path: []const u8) u64 {
+/// the name even after a rename. Looks up `ino`'s current path atomically
+/// under `nodes_mu` (falling back to `fallback` for bare `rememberOpen` or a
+/// forgotten inode) so a concurrent `ll_rename` between `pathForIno` and
+/// `ll_open`/`ll_create`'s handle registration cannot leave `st.opens[fh]`
+/// pinned to the stale pre-rename path. A zero handle means "no record kept";
+/// the inode's own path answers those requests.
+fn rememberOpenForIno(st: *State, ino: fuse.fuse_ino_t, fallback: []const u8) u64 {
     st.nodes_mu.lockUncancelable(st.io);
     defer st.nodes_mu.unlock(st.io);
-    const owned = st.gpa.dupe(u8, path) catch return 0;
+    const cur_path: []const u8 = if (ino == root_ino)
+        "/"
+    else if (ino != 0)
+        if (st.nodes.get(ino)) |n| n.path else fallback
+    else
+        fallback;
+    const owned = st.gpa.dupe(u8, cur_path) catch return 0;
     const fh = st.next_fh;
     st.opens.put(st.gpa, fh, owned) catch {
         st.gpa.free(owned);
@@ -2483,6 +2453,10 @@ fn rememberOpen(st: *State, path: []const u8) u64 {
     return fh;
 }
 
+fn rememberOpen(st: *State, path: []const u8) u64 {
+    return rememberOpenForIno(st, 0, path);
+}
+
 fn forgetOpen(st: *State, fh: u64) void {
     if (fh == 0) return;
     st.nodes_mu.lockUncancelable(st.io);
@@ -2490,24 +2464,25 @@ fn forgetOpen(st: *State, fh: u64) void {
     if (st.opens.fetchRemove(fh)) |kv| st.gpa.free(kv.value);
 }
 
-/// `parent` joined with one component. The root is spelled "/", so its
-/// children are built from an empty stem rather than doubling the slash.
-fn childPath(buf: *[sys.c.PATH_MAX]u8, parent: []const u8, name: []const u8) ?[]const u8 {
+/// `parent` joined with one component, NUL-terminated in `buf`. The root is
+/// spelled "/", so its children are built from an empty stem rather than
+/// doubling the slash.
+fn childPath(buf: *[sys.c.PATH_MAX]u8, parent: []const u8, name: []const u8) ?[:0]const u8 {
     const stem: []const u8 = if (std.mem.eql(u8, parent, "/")) "" else parent;
-    if (stem.len + 1 + name.len >= buf.len) return null;
+    const total = stem.len + 1 + name.len;
+    if (total >= buf.len) return null;
     @memcpy(buf[0..stem.len], stem);
     buf[stem.len] = '/';
     @memcpy(buf[stem.len + 1 ..][0..name.len], name);
-    return buf[0 .. stem.len + 1 + name.len];
+    buf[total] = 0;
+    return buf[0..total :0];
 }
 
 /// Attributes plus an inode number for `path`, the reply shape LOOKUP,
 /// MKDIR, and CREATE share.
-fn fillEntry(st: *State, path: []const u8, e: *fuse.fuse_entry_param) c_int {
-    var zbuf: [sys.c.PATH_MAX]u8 = undefined;
-    const z = sys.toZ(&zbuf, path) catch return -sys.c.ENAMETOOLONG;
+fn fillEntry(st: *State, path: [:0]const u8, e: *fuse.fuse_entry_param) c_int {
     e.* = std.mem.zeroes(fuse.fuse_entry_param);
-    const rc = mf_getattr(z, &e.attr, null);
+    const rc = mf_getattr(path.ptr, &e.attr, null);
     if (rc != 0) return rc;
     const ino = internPath(st, path) catch return -sys.c.ENOMEM;
     e.ino = ino;
@@ -2548,8 +2523,16 @@ export fn ll_forget(req: fuse.fuse_req_t, ino: fuse.fuse_ino_t, nlookup: u64) ca
 
 export fn ll_forget_multi(req: fuse.fuse_req_t, count: usize, forgets: [*c]fuse.fuse_forget_data) callconv(.c) void {
     const st = llEnter(req);
+    // Amortize `nodes_mu` over bounded chunks of 64 entries so large kernel
+    // FUSE_BATCH_FORGET bursts avoid per-inode lock churn without starving
+    // concurrent read/write/getattr lookups.
     var i: usize = 0;
-    while (i < count) : (i += 1) dropLookup(st, forgets[i].ino, forgets[i].nlookup);
+    while (i < count) {
+        const end = @min(i + 64, count);
+        st.nodes_mu.lockUncancelable(st.io);
+        while (i < end) : (i += 1) dropLookupLocked(st, forgets[i].ino, forgets[i].nlookup);
+        st.nodes_mu.unlock(st.io);
+    }
     fuse.fuse_reply_none(req);
 }
 
@@ -2557,10 +2540,8 @@ export fn ll_getattr(req: fuse.fuse_req_t, ino: fuse.fuse_ino_t, fi: ?*fuse.fuse
     const st = llEnter(req);
     var pbuf: [sys.c.PATH_MAX]u8 = undefined;
     const p = pathForOp(st, ino, fi, &pbuf) orelse return replyErr(req, sys.c.ENOENT);
-    var zbuf: [sys.c.PATH_MAX]u8 = undefined;
-    const z = sys.toZ(&zbuf, p) catch return replyErr(req, sys.c.ENAMETOOLONG);
     var attr: sys.c.struct_stat = undefined;
-    const rc = mf_getattr(z, &attr, fi);
+    const rc = mf_getattr(p.ptr, &attr, fi);
     if (rc != 0) return replyErr(req, rc);
     attr.st_ino = ino;
     _ = fuse.fuse_reply_attr(req, &attr, cache_timeout_s);
@@ -2581,18 +2562,16 @@ export fn ll_setattr(req: fuse.fuse_req_t, ino: fuse.fuse_ino_t, attr: [*c]fuse.
     // truncate+utimes) report an error whose mode/size change stuck, and
     // retry loops would repeat it forever.
     if ((to_set & ~settable_attrs) != 0) return replyErr(req, sys.c.ENOSYS);
-    var zbuf: [sys.c.PATH_MAX]u8 = undefined;
-    const z = sys.toZ(&zbuf, p) catch return replyErr(req, sys.c.ENAMETOOLONG);
     if ((to_set & fuse.FUSE_SET_ATTR_MODE) != 0) {
-        const rc = mf_chmod(z, attr.*.st_mode, fi);
+        const rc = mf_chmod(p.ptr, attr.*.st_mode, fi);
         if (rc != 0) return replyErr(req, rc);
     }
     if ((to_set & fuse.FUSE_SET_ATTR_SIZE) != 0) {
-        const rc = mf_truncate(z, attr.*.st_size, fi);
+        const rc = mf_truncate(p.ptr, attr.*.st_size, fi);
         if (rc != 0) return replyErr(req, rc);
     }
     var out: sys.c.struct_stat = undefined;
-    const rc = mf_getattr(z, &out, fi);
+    const rc = mf_getattr(p.ptr, &out, fi);
     if (rc != 0) return replyErr(req, rc);
     out.st_ino = ino;
     _ = fuse.fuse_reply_attr(req, &out, cache_timeout_s);
@@ -2602,11 +2581,9 @@ export fn ll_open(req: fuse.fuse_req_t, ino: fuse.fuse_ino_t, fi: ?*fuse.fuse_fi
     const st = llEnter(req);
     var pbuf: [sys.c.PATH_MAX]u8 = undefined;
     const p = pathForIno(st, ino, &pbuf) orelse return replyErr(req, sys.c.ENOENT);
-    var zbuf: [sys.c.PATH_MAX]u8 = undefined;
-    const z = sys.toZ(&zbuf, p) catch return replyErr(req, sys.c.ENAMETOOLONG);
-    const rc = mf_open(z, fi);
+    const rc = mf_open(p.ptr, fi);
     if (rc != 0) return replyErr(req, rc);
-    setFiFh(fi, rememberOpen(st, p));
+    setFiFh(fi, rememberOpenForIno(st, ino, p));
     setFiCaching(st, fi);
     // -ENOENT means the request was interrupted and the reply discarded: no
     // release will come for this handle (fuse_lowlevel.h), so the record
@@ -2620,14 +2597,12 @@ export fn ll_create(req: fuse.fuse_req_t, parent: fuse.fuse_ino_t, name: [*c]con
     const parent_path = pathForIno(st, parent, &pbuf) orelse return replyErr(req, sys.c.ENOENT);
     var cbuf: [sys.c.PATH_MAX]u8 = undefined;
     const child = childPath(&cbuf, parent_path, cPath(name)) orelse return replyErr(req, sys.c.ENAMETOOLONG);
-    var zbuf: [sys.c.PATH_MAX]u8 = undefined;
-    const z = sys.toZ(&zbuf, child) catch return replyErr(req, sys.c.ENAMETOOLONG);
-    const rc = mf_create(z, mode, fi);
+    const rc = mf_create(child.ptr, mode, fi);
     if (rc != 0) return replyErr(req, rc);
     var e: fuse.fuse_entry_param = undefined;
     const erc = fillEntry(st, child, &e);
     if (erc != 0) return replyErr(req, erc);
-    setFiFh(fi, rememberOpen(st, child));
+    setFiFh(fi, rememberOpenForIno(st, e.ino, child));
     setFiCaching(st, fi);
     // -ENOENT means the request was interrupted and the reply discarded: the
     // kernel will neither send FORGET for this entry nor release the handle
@@ -2657,7 +2632,7 @@ comptime {
     // `State.read_taken` is the claim bitmask, so the pool cannot outgrow
     // its bits. Compile time, because the shift would otherwise be a safe
     // -build panic on the read path and a silent wrap in ReleaseFast.
-    const Mask = @typeInfo(@FieldType(State, "read_taken")).@"struct".fields[0].type;
+    const Mask = @typeInfo(@FieldType(State, "read_taken")).@"struct".field_types[0];
     std.debug.assert(read_slots <= @bitSizeOf(Mask));
 }
 
@@ -2711,8 +2686,6 @@ export fn ll_read(req: fuse.fuse_req_t, ino: fuse.fuse_ino_t, size: usize, off: 
     const st = llEnter(req);
     var pbuf: [sys.c.PATH_MAX]u8 = undefined;
     const p = pathForOp(st, ino, fi, &pbuf) orelse return replyErr(req, sys.c.ENOENT);
-    var zbuf: [sys.c.PATH_MAX]u8 = undefined;
-    const z = sys.toZ(&zbuf, p) catch return replyErr(req, sys.c.ENAMETOOLONG);
     const want = @min(size, @as(usize, std.math.maxInt(c_int)));
     const buf = claimReadBuf(st, want) orelse {
         // Counted like any other service-side read failure, so a mount
@@ -2722,7 +2695,7 @@ export fn ll_read(req: fuse.fuse_req_t, ino: fuse.fuse_ino_t, size: usize, off: 
         return replyErr(req, sys.c.ENOMEM);
     };
     defer buf.release();
-    const n = mf_read(z, buf.bytes.ptr, want, off, fi);
+    const n = mf_read(p.ptr, buf.bytes.ptr, want, off, fi);
     if (n < 0) return replyErr(req, n);
     _ = fuse.fuse_reply_buf(req, buf.bytes.ptr, @intCast(n));
 }
@@ -2731,9 +2704,7 @@ export fn ll_write(req: fuse.fuse_req_t, ino: fuse.fuse_ino_t, buf: [*c]const u8
     const st = llEnter(req);
     var pbuf: [sys.c.PATH_MAX]u8 = undefined;
     const p = pathForOp(st, ino, fi, &pbuf) orelse return replyErr(req, sys.c.ENOENT);
-    var zbuf: [sys.c.PATH_MAX]u8 = undefined;
-    const z = sys.toZ(&zbuf, p) catch return replyErr(req, sys.c.ENAMETOOLONG);
-    const n = mf_write(z, buf, size, off, fi);
+    const n = mf_write(p.ptr, buf, size, off, fi);
     if (n < 0) return replyErr(req, n);
     _ = fuse.fuse_reply_write(req, @intCast(n));
 }
@@ -2743,15 +2714,7 @@ export fn ll_release(req: fuse.fuse_req_t, ino: fuse.fuse_ino_t, fi: ?*fuse.fuse
     var pbuf: [sys.c.PATH_MAX]u8 = undefined;
     const p = pathForOp(st, ino, fi, &pbuf);
     forgetOpen(st, fiFh(fi));
-    if (p) |path| {
-        var zbuf: [sys.c.PATH_MAX]u8 = undefined;
-        // A path too long to NUL-terminate cannot name an artifact the
-        // release would tear down, and RELEASE has no error to answer with:
-        // the open state is already forgotten above either way.
-        if (sys.toZ(&zbuf, path)) |z| {
-            _ = mf_release(z, fi);
-        } else |_| {}
-    }
+    if (p) |path| _ = mf_release(path.ptr, fi);
     _ = fuse.fuse_reply_err(req, 0);
 }
 
@@ -2759,9 +2722,7 @@ export fn ll_fsync(req: fuse.fuse_req_t, ino: fuse.fuse_ino_t, datasync: c_int, 
     const st = llEnter(req);
     var pbuf: [sys.c.PATH_MAX]u8 = undefined;
     const p = pathForOp(st, ino, fi, &pbuf) orelse return replyErr(req, sys.c.ENOENT);
-    var zbuf: [sys.c.PATH_MAX]u8 = undefined;
-    const z = sys.toZ(&zbuf, p) catch return replyErr(req, sys.c.ENAMETOOLONG);
-    replyErr(req, mf_fsync(z, datasync, fi));
+    replyErr(req, mf_fsync(p.ptr, datasync, fi));
 }
 
 export fn ll_unlink(req: fuse.fuse_req_t, parent: fuse.fuse_ino_t, name: [*c]const u8) callconv(.c) void {
@@ -2770,9 +2731,7 @@ export fn ll_unlink(req: fuse.fuse_req_t, parent: fuse.fuse_ino_t, name: [*c]con
     const parent_path = pathForIno(st, parent, &pbuf) orelse return replyErr(req, sys.c.ENOENT);
     var cbuf: [sys.c.PATH_MAX]u8 = undefined;
     const child = childPath(&cbuf, parent_path, cPath(name)) orelse return replyErr(req, sys.c.ENAMETOOLONG);
-    var zbuf: [sys.c.PATH_MAX]u8 = undefined;
-    const z = sys.toZ(&zbuf, child) catch return replyErr(req, sys.c.ENAMETOOLONG);
-    replyErr(req, mf_unlink(z));
+    replyErr(req, mf_unlink(child.ptr));
 }
 
 export fn ll_mkdir(req: fuse.fuse_req_t, parent: fuse.fuse_ino_t, name: [*c]const u8, mode: fuse.mode_t) callconv(.c) void {
@@ -2781,9 +2740,7 @@ export fn ll_mkdir(req: fuse.fuse_req_t, parent: fuse.fuse_ino_t, name: [*c]cons
     const parent_path = pathForIno(st, parent, &pbuf) orelse return replyErr(req, sys.c.ENOENT);
     var cbuf: [sys.c.PATH_MAX]u8 = undefined;
     const child = childPath(&cbuf, parent_path, cPath(name)) orelse return replyErr(req, sys.c.ENAMETOOLONG);
-    var zbuf: [sys.c.PATH_MAX]u8 = undefined;
-    const z = sys.toZ(&zbuf, child) catch return replyErr(req, sys.c.ENAMETOOLONG);
-    const rc = mf_mkdir(z, mode);
+    const rc = mf_mkdir(child.ptr, mode);
     if (rc != 0) return replyErr(req, rc);
     var e: fuse.fuse_entry_param = undefined;
     const erc = fillEntry(st, child, &e);
@@ -2797,9 +2754,7 @@ export fn ll_rmdir(req: fuse.fuse_req_t, parent: fuse.fuse_ino_t, name: [*c]cons
     const parent_path = pathForIno(st, parent, &pbuf) orelse return replyErr(req, sys.c.ENOENT);
     var cbuf: [sys.c.PATH_MAX]u8 = undefined;
     const child = childPath(&cbuf, parent_path, cPath(name)) orelse return replyErr(req, sys.c.ENAMETOOLONG);
-    var zbuf: [sys.c.PATH_MAX]u8 = undefined;
-    const z = sys.toZ(&zbuf, child) catch return replyErr(req, sys.c.ENAMETOOLONG);
-    replyErr(req, mf_rmdir(z));
+    replyErr(req, mf_rmdir(child.ptr));
 }
 
 export fn ll_rename(req: fuse.fuse_req_t, parent: fuse.fuse_ino_t, name: [*c]const u8, newparent: fuse.fuse_ino_t, newname: [*c]const u8, flags: c_uint) callconv(.c) void {
@@ -2812,11 +2767,7 @@ export fn ll_rename(req: fuse.fuse_req_t, parent: fuse.fuse_ino_t, name: [*c]con
     const new_parent = pathForIno(st, newparent, &npbuf) orelse return replyErr(req, sys.c.ENOENT);
     var ncbuf: [sys.c.PATH_MAX]u8 = undefined;
     const new = childPath(&ncbuf, new_parent, cPath(newname)) orelse return replyErr(req, sys.c.ENAMETOOLONG);
-    var ozbuf: [sys.c.PATH_MAX]u8 = undefined;
-    const oz = sys.toZ(&ozbuf, old) catch return replyErr(req, sys.c.ENAMETOOLONG);
-    var nzbuf: [sys.c.PATH_MAX]u8 = undefined;
-    const nz = sys.toZ(&nzbuf, new) catch return replyErr(req, sys.c.ENAMETOOLONG);
-    const rc = mf_rename(oz, nz, flags);
+    const rc = mf_rename(old.ptr, new.ptr, flags);
     if (rc != 0) return replyErr(req, rc);
     // RENAME_EXCHANGE leaves both names in place and swaps what they hold.
     // Inode identity here is the path, and every handler resolves through
@@ -2830,10 +2781,8 @@ export fn ll_statfs(req: fuse.fuse_req_t, ino: fuse.fuse_ino_t) callconv(.c) voi
     const st = llEnter(req);
     var pbuf: [sys.c.PATH_MAX]u8 = undefined;
     const p = pathForIno(st, ino, &pbuf) orelse return replyErr(req, sys.c.ENOENT);
-    var zbuf: [sys.c.PATH_MAX]u8 = undefined;
-    const z = sys.toZ(&zbuf, p) catch return replyErr(req, sys.c.ENAMETOOLONG);
     var vs: fuse.struct_statvfs = undefined;
-    const rc = mf_statfs(z, &vs);
+    const rc = mf_statfs(p.ptr, &vs);
     if (rc != 0) return replyErr(req, rc);
     _ = fuse.fuse_reply_statfs(req, &vs);
 }
@@ -2854,6 +2803,12 @@ const unknown_dir_ino: u64 = 0xffff_ffff;
 /// skipped instead: Linux NAME_MAX caps directory components at 255 bytes
 /// and namez holds 256, so that branch is defense against a hostile origin
 /// filesystem, not a state the walk can reach on a real one.
+const dir_entry_attr: sys.c.struct_stat = blk: {
+    var attr = std.mem.zeroes(sys.c.struct_stat);
+    attr.st_ino = unknown_dir_ino;
+    break :blk attr;
+};
+
 const LlDirFiller = struct {
     req: fuse.fuse_req_t,
     buf: []u8,
@@ -2862,14 +2817,14 @@ const LlDirFiller = struct {
     fn run(self: LlDirFiller, name: []const u8, ordinal: fuse.off_t) bool {
         var namez: [256]u8 = undefined;
         if (name.len >= namez.len) return true;
+        const left = self.buf.len - self.used.*;
+        if (left == 0) return false;
         @memcpy(namez[0..name.len], name);
         namez[name.len] = 0;
-        var attr = std.mem.zeroes(sys.c.struct_stat);
-        attr.st_ino = unknown_dir_ino;
-        const left = self.buf.len - self.used.*;
-        const need = fuse.fuse_add_direntry(self.req, null, 0, &namez, &attr, ordinal);
+        // Single-call libfuse3 contract: fuse_add_direntry takes `const struct stat *`,
+        // writes into buf only when entlen_padded <= bufsize, and always returns entlen_padded.
+        const need = fuse.fuse_add_direntry(self.req, self.buf.ptr + self.used.*, left, &namez, &dir_entry_attr, ordinal);
         if (need > left) return false;
-        _ = fuse.fuse_add_direntry(self.req, self.buf.ptr + self.used.*, left, &namez, &attr, ordinal);
         self.used.* += need;
         return true;
     }
@@ -2938,9 +2893,9 @@ const mount_opts_max: usize = 192;
 /// across exec, so the mount comes down when the replacement image exits,
 /// even though that image never called `fuse_session_mount`.
 fn mountOpts(buf: *[mount_opts_max]u8, allow_other: bool) ![:0]u8 {
-    return std.fmt.bufPrintZ(buf, "default_permissions,auto_unmount,fsname=modelfs,subtype=modelfs{s}", .{
+    return std.mem.printSentinel(buf, "default_permissions,auto_unmount,fsname=modelfs,subtype=modelfs{s}", .{
         if (allow_other) ",allow_other" else "",
-    });
+    }, 0);
 }
 
 fn newSession(args: *fuse.fuse_args, o: *const fuse.fuse_lowlevel_ops, st: *State) ?*fuse.fuse_session {
@@ -3019,6 +2974,9 @@ fn serve(st: *State, inherit_fd: ?c_int) c_int {
         st.wakeup_r = p[0];
         st.wakeup_w = p[1];
     }
+    if (iorc == 0) {
+        st.fuse_nonblock = sys.setNonblocking(st.fuse_fd, true) == 0;
+    }
     if (inherit_fd == null) {
         if (fuse.fuse_daemonize(@intFromBool(!st.detach)) != 0) {
             std.log.err("fuse_daemonize failed; refusing to serve", .{});
@@ -3063,7 +3021,43 @@ fn serve(st: *State, inherit_fd: ?c_int) c_int {
 fn ioRead(fd: c_int, buf: ?*anyopaque, size: usize, userdata: ?*anyopaque) callconv(.c) isize {
     const st: *State = @ptrCast(@alignCast(userdata.?));
     while (true) {
-        if (st.handover_asked.load(.acquire)) return -sys.c.EINTR;
+        if (st.handover_asked.load(.acquire)) {
+            // `fuse_custom_io.read` follows `read(2)` C-ABI semantics: return
+            // -1 with `errno = EINTR`, not `-EINTR`, so libfuse takes its
+            // error branch even if `fuse_session_exit`'s non-atomic write is
+            // not yet visible on this worker.
+            std.c._errno().* = sys.c.EINTR;
+            return -1;
+        }
+        if (st.fuse_nonblock) {
+            // Nonblocking `/dev/fuse`: read directly in 1 syscall when a
+            // request is already queued, and only park in `poll` on `EAGAIN`.
+            // Also prevents a multi-worker thundering-herd wakeup from
+            // parking losing workers in a blocking `read` where `wakeup_w`
+            // cannot wake them during `SIGUSR2` handover.
+            const n = sys.c.read(fd, buf, size);
+            if (n > 0) {
+                const bytes: [*]const u8 = @ptrCast(buf.?);
+                captureInit(st, bytes[0..@intCast(n)]);
+                return n;
+            }
+            if (n == 0) return 0;
+            const err = sys.errno();
+            if (err == sys.c.EINTR) continue;
+            if ((err == sys.c.EAGAIN or err == sys.c.EWOULDBLOCK) and st.wakeup_r >= 0) {
+                var pfds = [2]sys.c.pollfd{
+                    .{ .fd = fd, .events = sys.c.POLLIN, .revents = 0 },
+                    .{ .fd = st.wakeup_r, .events = sys.c.POLLIN, .revents = 0 },
+                };
+                const pr = sys.c.poll(&pfds, 2, -1);
+                if (pr < 0) {
+                    if (sys.errno() == sys.c.EINTR) continue;
+                    return pr;
+                }
+                continue;
+            }
+            return n;
+        }
         if (st.wakeup_r >= 0) {
             var pfds = [2]sys.c.pollfd{
                 .{ .fd = fd, .events = sys.c.POLLIN, .revents = 0 },
@@ -3074,7 +3068,10 @@ fn ioRead(fd: c_int, buf: ?*anyopaque, size: usize, userdata: ?*anyopaque) callc
                 if (sys.errno() == sys.c.EINTR) continue;
                 return pr;
             }
-            if (st.handover_asked.load(.acquire)) return -sys.c.EINTR;
+            if (st.handover_asked.load(.acquire)) {
+                std.c._errno().* = sys.c.EINTR;
+                return -1;
+            }
             if (pfds[0].revents & sys.c.POLLIN == 0) continue;
         }
         const n = sys.c.read(fd, buf, size);
@@ -3159,8 +3156,12 @@ fn replayInit(st: *State, se: *fuse.fuse_session) bool {
     return true;
 }
 
-var live_session: ?*fuse.fuse_session = null;
-var live_state: ?*State = null;
+var live_session: std.atomic.Value(?*fuse.fuse_session) = .init(null);
+var live_state: std.atomic.Value(?*State) = .init(null);
+/// Number of active `onUsr2` signal-handler invocations. `removeHandoverSignal`
+/// restores SIGUSR2 to SIG_DFL first, clears `live_*`, and then waits for this
+/// count to drain to zero before `serve` destroys the libfuse session.
+var usr2_inflight: std.atomic.Value(u32) = .init(0);
 
 /// SIGUSR2 asks for a handover. Refused, silently and without leaving the
 /// loop, when this session has no FUSE_INIT request to pass on: exiting
@@ -3169,7 +3170,12 @@ var live_state: ?*State = null;
 /// which is the honest outcome. Signal context, so nothing here allocates,
 /// locks, or logs.
 fn onUsr2(_: c_int) callconv(.c) void {
-    const st = live_state orelse return;
+    // seq_cst Dekker pair with removeHandoverSignal: either this increment is
+    // visible before removeHandoverSignal checks usr2_inflight, or this load
+    // observes the null live_state store before teardown destroys State/session.
+    _ = usr2_inflight.fetchAdd(1, .seq_cst);
+    defer _ = usr2_inflight.fetchSub(1, .release);
+    const st = live_state.load(.seq_cst) orelse return;
     if (st.init_len.load(.acquire) == 0) {
         const msg = "modelfs: SIGUSR2 ignored (no FUSE_INIT captured); update cannot proceed\n";
         _ = sys.c.write(2, msg.ptr, msg.len);
@@ -3184,30 +3190,33 @@ fn onUsr2(_: c_int) callconv(.c) void {
     if (fd < 0) return;
     _ = sys.close(fd);
     st.handover_asked.store(true, .release);
-    // fuse_session_exit only sets a flag. Workers sit in a blocking read on
-    // the FUSE fd; O_NONBLOCK makes that read return so the loop can notice
-    // the exit. Restored before exec so the replacement image blocks again.
+    // Mark the session exited BEFORE waking blocked ioRead workers so a woken
+    // worker already sees fuse_session_exited(se) == true.
+    if (live_session.load(.seq_cst)) |se| fuse.fuse_session_exit(se);
     if (st.wakeup_w >= 0) {
         var b: [1]u8 = .{1};
         _ = sys.c.write(st.wakeup_w, &b, 1);
     }
-    if (live_session) |se| fuse.fuse_session_exit(se);
 }
 
 fn installHandoverSignal(st: *State, se: *fuse.fuse_session) void {
-    live_state = st;
-    live_session = se;
+    live_state.store(st, .release);
+    live_session.store(se, .release);
     _ = sys.setSignalHandler(sys.c.SIGUSR2, onUsr2, sys.c.SA_RESTART);
 }
 
-/// Inverse of installHandoverSignal: drop live_* and restore SIGUSR2 to
-/// SIG_DFL. Idempotent — a second call is a no-op on an already-cleared slot.
-/// musl's SIG_DFL macro is `((void (*)(int)) 0)` which zig translate-c cannot
-/// emit, so use null (same bits) instead of `sys.c.SIG_DFL`.
+/// Inverse of installHandoverSignal: restore SIGUSR2 to SIG_DFL first so no
+/// new handler invocation can enter, then drop live_* with seq_cst and wait for
+/// any already-running handler on another thread to finish before the caller
+/// destroys the session. Idempotent — a second call is a no-op on an
+/// already-cleared slot. musl's SIG_DFL macro is `((void (*)(int)) 0)` which
+/// zig translate-c cannot emit, so use null (same bits) instead of
+/// `sys.c.SIG_DFL`.
 fn removeHandoverSignal() void {
-    live_state = null;
-    live_session = null;
     _ = sys.setSignalHandler(sys.c.SIGUSR2, null, 0);
+    live_state.store(null, .seq_cst);
+    live_session.store(null, .seq_cst);
+    while (usr2_inflight.load(.seq_cst) != 0) std.atomic.spinLoopHint();
 }
 
 test "removeHandoverSignal clears live_* and restores SIGUSR2 to SIG_DFL" {
@@ -3218,8 +3227,8 @@ test "removeHandoverSignal clears live_* and restores SIGUSR2 to SIG_DFL" {
     var se_slot: usize = 0;
     const se: *fuse.fuse_session = @ptrCast(@alignCast(&se_slot));
     installHandoverSignal(&st, se);
-    try std.testing.expect(live_state == &st);
-    try std.testing.expect(live_session == se);
+    try std.testing.expect(live_state.load(.acquire) == &st);
+    try std.testing.expect(live_session.load(.acquire) == se);
     var installed = std.mem.zeroes(sys.c.struct_sigaction);
     try std.testing.expectEqual(@as(c_int, 0), sys.c.sigaction(sys.c.SIGUSR2, null, &installed));
     const installed_handler = if (comptime @import("builtin").target.abi == .musl)
@@ -3230,13 +3239,13 @@ test "removeHandoverSignal clears live_* and restores SIGUSR2 to SIG_DFL" {
     try std.testing.expect(installed.sa_flags & sys.c.SA_RESTART != 0);
 
     removeHandoverSignal();
-    try std.testing.expect(live_state == null);
-    try std.testing.expect(live_session == null);
+    try std.testing.expect(live_state.load(.acquire) == null);
+    try std.testing.expect(live_session.load(.acquire) == null);
 
     // Idempotent inverse.
     removeHandoverSignal();
-    try std.testing.expect(live_state == null);
-    try std.testing.expect(live_session == null);
+    try std.testing.expect(live_state.load(.acquire) == null);
+    try std.testing.expect(live_session.load(.acquire) == null);
 
     var cur = std.mem.zeroes(sys.c.struct_sigaction);
     _ = sys.c.sigaction(sys.c.SIGUSR2, null, &cur);
@@ -3513,8 +3522,8 @@ test "childPath joins under the root without doubling the slash" {
     // A name that would not fit is refused rather than truncated: a
     // truncated path names a different file.
     var tiny: [sys.c.PATH_MAX]u8 = undefined;
-    const long = "x" ** (sys.c.PATH_MAX - 1);
-    try std.testing.expectEqual(@as(?[]const u8, null), childPath(&tiny, "/a", long));
+    const long = &@as([sys.c.PATH_MAX - 1]u8, @splat('x'));
+    try std.testing.expectEqual(@as(?[:0]const u8, null), childPath(&tiny, "/a", long));
 }
 
 test "internPath mints once, counts lookups, and forgets at zero" {
@@ -3542,7 +3551,7 @@ test "internPath mints once, counts lookups, and forgets at zero" {
     dropLookup(&st, a, 1);
     try std.testing.expectEqualStrings("/gguf/a.bin", pathForIno(&st, a, &buf).?);
     dropLookup(&st, a, 1);
-    try std.testing.expectEqual(@as(?[]const u8, null), pathForIno(&st, a, &buf));
+    try std.testing.expectEqual(@as(?[:0]const u8, null), pathForIno(&st, a, &buf));
     try std.testing.expect(!st.paths.contains("/gguf/a.bin"));
 
     // Inode numbers are never reused, so a request naming a forgotten one
@@ -3551,7 +3560,7 @@ test "internPath mints once, counts lookups, and forgets at zero" {
     // A batched forget larger than the count still drops exactly once, and
     // the root is not forgettable.
     dropLookup(&st, b, 99);
-    try std.testing.expectEqual(@as(?[]const u8, null), pathForIno(&st, b, &buf));
+    try std.testing.expectEqual(@as(?[:0]const u8, null), pathForIno(&st, b, &buf));
     dropLookup(&st, root_ino, 1);
     try std.testing.expectEqualStrings("/", pathForIno(&st, root_ino, &buf).?);
 }
@@ -3566,13 +3575,13 @@ test "open handles resolve to their path and are released by fh" {
     try std.testing.expect(fh != 0);
     try std.testing.expectEqualStrings("/gguf/a.bin", pathForFh(&st, fh, &buf).?);
     // Handle 0 means "no record kept", so it must never resolve.
-    try std.testing.expectEqual(@as(?[]const u8, null), pathForFh(&st, 0, &buf));
-    try std.testing.expectEqual(@as(?[]const u8, null), pathForFh(&st, fh + 1, &buf));
+    try std.testing.expectEqual(@as(?[:0]const u8, null), pathForFh(&st, 0, &buf));
+    try std.testing.expectEqual(@as(?[:0]const u8, null), pathForFh(&st, fh + 1, &buf));
 
     const second = rememberOpen(&st, "/gguf/a.bin");
     try std.testing.expect(second != fh);
     forgetOpen(&st, fh);
-    try std.testing.expectEqual(@as(?[]const u8, null), pathForFh(&st, fh, &buf));
+    try std.testing.expectEqual(@as(?[:0]const u8, null), pathForFh(&st, fh, &buf));
     // The other handle on the same file is untouched.
     try std.testing.expectEqualStrings("/gguf/a.bin", pathForFh(&st, second, &buf).?);
     forgetOpen(&st, second);
@@ -3685,7 +3694,7 @@ test "restoreMaps rebuilds the tables a handover snapshot carried" {
     dropLookup(&st, 5, 2);
     try std.testing.expectEqualStrings("/gguf/a.bin", pathForIno(&st, 5, &buf).?);
     dropLookup(&st, 5, 1);
-    try std.testing.expectEqual(@as(?[]const u8, null), pathForIno(&st, 5, &buf));
+    try std.testing.expectEqual(@as(?[:0]const u8, null), pathForIno(&st, 5, &buf));
     forgetOpen(&st, 9);
     forgetOpen(&st, 10);
 }
@@ -3726,7 +3735,7 @@ test "handover snapshot bytes do not carry hash-map iteration order" {
     var churn: u64 = 0;
     while (churn < 24) : (churn += 1) {
         var nbuf: [32]u8 = undefined;
-        const name = try std.fmt.bufPrint(&nbuf, "/churn/{d}", .{churn});
+        const name = try std.mem.print(&nbuf, "/churn/{d}", .{churn});
         const ino = try internPath(&st2, name);
         dropLookup(&st2, ino, 1);
         const fh = rememberOpen(&st2, name);
@@ -3842,8 +3851,9 @@ test "status doc fits its buffer at the widest id and every counter" {
     try std.testing.expect(discover.validId(&id));
 
     var stats: store_mod.Stats.Snap = .{};
-    inline for (@typeInfo(store_mod.Stats.Snap).@"struct".fields) |f| {
-        @field(stats, f.name) = std.math.maxInt(f.type);
+    const snap_info = @typeInfo(store_mod.Stats.Snap).@"struct";
+    inline for (snap_info.field_names, snap_info.field_types) |name, T| {
+        @field(stats, name) = std.math.maxInt(T);
     }
 
     var buf: [status_doc_max_bytes]u8 = undefined;
@@ -3865,7 +3875,7 @@ test "status doc fits its buffer at the widest id and every counter" {
     const doc = w.buffered();
     // One line plus the newline: consumers tail/grep it line-oriented.
     try std.testing.expect(doc[doc.len - 1] == '\n');
-    try std.testing.expect(std.mem.indexOfScalar(u8, doc[0 .. doc.len - 1], '\n') == null);
+    try std.testing.expect(std.mem.findScalar(u8, doc[0 .. doc.len - 1], '\n') == null);
     // Still the document every monitor parses, widest or not.
     const StatusDoc = struct {
         id: []const u8,
@@ -4150,8 +4160,9 @@ test "tick line fits its buffer at every counter's widest value" {
     // then drops the whole heartbeat. A counter added past this bound fails
     // here instead of silently ending the tick line in production.
     var stats: store_mod.Stats.Snap = .{};
-    inline for (@typeInfo(store_mod.Stats.Snap).@"struct".fields) |f| {
-        @field(stats, f.name) = std.math.maxInt(f.type);
+    const snap_info = @typeInfo(store_mod.Stats.Snap).@"struct";
+    inline for (snap_info.field_names, snap_info.field_types) |name, T| {
+        @field(stats, name) = std.math.maxInt(T);
     }
     var buf: [1536]u8 = undefined;
     const line = try formatStatsTick(stats, std.math.minInt(i32), std.math.maxInt(u64), &buf);
@@ -4290,10 +4301,10 @@ test "tickCluster counts lease_err on publish failure and meta_err on origin out
     defer sys.deleteTree(std.testing.io, cache_d);
 
     var cbuf: [160]u8 = undefined;
-    const cluster_d = try std.fmt.bufPrint(&cbuf, "{s}/.cluster", .{origin_d});
+    const cluster_d = try std.mem.print(&cbuf, "{s}/.cluster", .{origin_d});
     try std.testing.expectEqual(@as(i32, 0), sys.mkdirAll(cluster_d, 0o755));
     var lbuf: [192]u8 = undefined;
-    const lease_fp = try std.fmt.bufPrint(&lbuf, "{s}/me.json", .{cluster_d});
+    const lease_fp = try std.mem.print(&lbuf, "{s}/me.json", .{cluster_d});
     try std.testing.expectEqual(@as(i32, 0), sys.mkdirAll(lease_fp, 0o755));
 
     const addrs = [_]proto.LeaseAddr{.{ .ip = "10.0.0.1", .port = 18080, .mbps = 0 }};
@@ -4342,7 +4353,7 @@ test "tickCluster counts lease_err when refresh encounters an unreadable cluster
     // (publish) succeeds, but directory readdir (refresh walk) fails EACCES (.io_err).
     // tickCluster must increment lease_err.
     var cbuf: [160]u8 = undefined;
-    const cluster_d = try std.fmt.bufPrint(&cbuf, "{s}/.cluster", .{origin_d});
+    const cluster_d = try std.mem.print(&cbuf, "{s}/.cluster", .{origin_d});
     var zbuf: [sys.c.PATH_MAX]u8 = undefined;
     const cz = try sys.toZ(&zbuf, cluster_d);
     try std.testing.expectEqual(@as(i32, 0), sys.c.chmod(cz, 0o300));
@@ -4379,7 +4390,7 @@ test "hydratePiece fails closed when write generation keeps discarding fills" {
 
     var tb: [192]u8 = undefined;
     var zb: [192]u8 = undefined;
-    const origin_z = try sys.toZ(&zb, try std.fmt.bufPrint(&tb, "{s}/race.bin", .{origin_d}));
+    const origin_z = try sys.toZ(&zb, try std.mem.print(&tb, "{s}/race.bin", .{origin_d}));
     try std.testing.expectEqual(@as(i32, 0), sys.writeFile(origin_z, "0123456789abcdef"));
 
     const file = try st.store.get("race.bin", 16, sys.monoSec(st.io));
@@ -4491,7 +4502,7 @@ test "serveHydrated falls back to origin when the cache cannot land a fill" {
     const pattern = "0123456789abcdef";
     var tb: [192]u8 = undefined;
     var zb: [192]u8 = undefined;
-    const origin_z = try sys.toZ(&zb, try std.fmt.bufPrint(&tb, "{s}/fb.bin", .{origin_d}));
+    const origin_z = try sys.toZ(&zb, try std.mem.print(&tb, "{s}/fb.bin", .{origin_d}));
     try std.testing.expectEqual(@as(i32, 0), sys.writeFile(origin_z, pattern));
 
     const file = try st.store.get("fb.bin", pattern.len, sys.monoSec(st.io));
@@ -4594,7 +4605,7 @@ test "fileForRead uses a live entry without restatting origin" {
     const pattern = "0123456789abcdef";
     var tb: [192]u8 = undefined;
     var zb: [192]u8 = undefined;
-    const origin_z = try sys.toZ(&zb, try std.fmt.bufPrint(&tb, "{s}/warm.bin", .{origin_d}));
+    const origin_z = try sys.toZ(&zb, try std.mem.print(&tb, "{s}/warm.bin", .{origin_d}));
     try std.testing.expectEqual(@as(i32, 0), sys.writeFile(origin_z, pattern));
 
     const file = try st.store.get("warm.bin", pattern.len, sys.monoSec(st.io));
@@ -4613,4 +4624,132 @@ test "fileForRead uses a live entry without restatting origin" {
     const cold = fileForRead(&st, "gone.bin");
     try std.testing.expect(std.meta.activeTag(cold) == .err);
     try std.testing.expectEqual(@as(c_int, -sys.c.ENOENT), cold.err);
+}
+
+test "ioRead nonblocking mode reads queued bytes directly and wakes on wakeup_w" {
+    const gpa = std.testing.allocator;
+    var ob: [128]u8 = undefined;
+    var cb: [128]u8 = undefined;
+    const origin_d = try sys.scratchDir(&ob, "modelfs-o-ioread");
+    defer sys.deleteTree(std.testing.io, origin_d);
+    const cache_d = try sys.scratchDir(&cb, "modelfs-c-ioread");
+    defer sys.deleteTree(std.testing.io, cache_d);
+
+    var st: State = undefined;
+    st.init(gpa, std.testing.io, origin_d, cache_d, 16, .{}, "me", &.{}, &.{}, &.{}, "", true);
+    defer st.store.deinit();
+    defer st.catalog.deinit();
+
+    var data_pipe: [2]c_int = .{ -1, -1 };
+    var wake_pipe: [2]c_int = .{ -1, -1 };
+    try std.testing.expectEqual(@as(c_int, 0), sys.c.pipe(&data_pipe));
+    defer sys.close(data_pipe[0]);
+    defer sys.close(data_pipe[1]);
+    try std.testing.expectEqual(@as(c_int, 0), sys.c.pipe(&wake_pipe));
+    defer sys.close(wake_pipe[0]);
+    defer sys.close(wake_pipe[1]);
+
+    try std.testing.expectEqual(@as(i32, 0), sys.setNonblocking(data_pipe[0], true));
+    try std.testing.expectEqual(@as(i32, 0), sys.setNonblocking(wake_pipe[0], true));
+    st.wakeup_r = wake_pipe[0];
+    st.wakeup_w = wake_pipe[1];
+    st.fuse_nonblock = true;
+
+    // Queued data returns immediately without blocking.
+    try std.testing.expectEqual(@as(isize, 5), sys.writeAll(data_pipe[1], "hello"));
+    var rbuf: [16]u8 = undefined;
+    const got = ioRead(data_pipe[0], &rbuf, rbuf.len, &st);
+    try std.testing.expectEqual(@as(isize, 5), got);
+    try std.testing.expectEqualStrings("hello", rbuf[0..5]);
+
+    // Empty nonblocking fd parks in poll and wakes immediately on handover_asked + wakeup_w,
+    // returning -1 with errno == EINTR per fuse_custom_io.read / read(2) C-ABI semantics.
+    var rc_out: isize = 0;
+    var errno_out: i32 = 0;
+    const worker = try std.Thread.spawn(.{}, struct {
+        fn run(fd: c_int, s: *State, out: *isize, err_out: *i32) void {
+            var b: [16]u8 = undefined;
+            std.c._errno().* = 0;
+            out.* = ioRead(fd, &b, b.len, s);
+            err_out.* = sys.errno();
+        }
+    }.run, .{ data_pipe[0], &st, &rc_out, &errno_out });
+    sys.sleepMs(std.testing.io, 10);
+    st.handover_asked.store(true, .release);
+    _ = sys.writeAll(wake_pipe[1], "x");
+    worker.join();
+    try std.testing.expectEqual(@as(isize, -1), rc_out);
+    try std.testing.expectEqual(@as(i32, sys.c.EINTR), errno_out);
+}
+
+test "rememberOpenForIno records post-rename inode path under concurrent rename" {
+    const gpa = std.testing.allocator;
+    var st = tableFixture(gpa);
+    defer freeTables(&st);
+
+    const ino = try internPath(&st, "/a.bin");
+    // Simulate a concurrent ll_rename moving "/a.bin" -> "/b.bin" after
+    // ll_open sampled "/a.bin" via pathForIno and before it registers the fh.
+    renameNodes(&st, "/a.bin", "/b.bin");
+    const fh = rememberOpenForIno(&st, ino, "/a.bin");
+    try std.testing.expect(fh != 0);
+    defer forgetOpen(&st, fh);
+
+    var pbuf: [sys.c.PATH_MAX]u8 = undefined;
+    const resolved = pathForFh(&st, fh, &pbuf) orelse return error.MissingFh;
+    try std.testing.expectEqualStrings("/b.bin", resolved);
+}
+
+test "hydratePiece returns 0 immediately without sleeping when invalPending is active" {
+    const gpa = std.testing.allocator;
+    var ob: [128]u8 = undefined;
+    var cb: [128]u8 = undefined;
+    const origin_d = try sys.scratchDir(&ob, "modelfs-o-hp-inval");
+    defer sys.deleteTree(std.testing.io, origin_d);
+    const cache_d = try sys.scratchDir(&cb, "modelfs-c-hp-inval");
+    defer sys.deleteTree(std.testing.io, cache_d);
+
+    var zb: [256]u8 = undefined;
+    var pb: [256]u8 = undefined;
+    const ofp = try std.mem.print(&pb, "{s}/m.bin", .{origin_d});
+    try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zb, ofp), "0123456789abcdef"));
+
+    var st: State = undefined;
+    st.init(gpa, std.testing.io, origin_d, cache_d, 16, .{}, "me", &.{}, &.{}, &.{}, "", true);
+    defer st.store.deinit();
+    defer st.catalog.deinit();
+    try std.testing.expectEqual(@as(i32, 0), st.store.ensureLayout());
+
+    const f = try st.store.get("m.bin", 16, sys.monoSec(std.testing.io));
+    defer st.store.releaseFile(f);
+    st.store.beginXfer(f);
+    defer st.store.endXfer(f);
+    f.markInvalidatedUnderXfer();
+
+    var scratch: [16]u8 = undefined;
+    try std.testing.expectEqual(@as(i32, 0), hydratePiece(&st, f, 0, &scratch));
+}
+
+test "ensureRange skips hydration for spans straddling piece.trackedEnd" {
+    const gpa = std.testing.allocator;
+    var ob: [128]u8 = undefined;
+    var cb: [128]u8 = undefined;
+    const origin_d = try sys.scratchDir(&ob, "modelfs-o-er-track");
+    defer sys.deleteTree(std.testing.io, origin_d);
+    const cache_d = try sys.scratchDir(&cb, "modelfs-c-er-track");
+    defer sys.deleteTree(std.testing.io, cache_d);
+
+    var st: State = undefined;
+    st.init(gpa, std.testing.io, origin_d, cache_d, 1, .{}, "me", &.{}, &.{}, &.{}, "", true);
+    defer st.store.deinit();
+    defer st.catalog.deinit();
+    try std.testing.expectEqual(@as(i32, 0), st.store.ensureLayout());
+
+    const f = try st.store.get("huge.bin", 16, sys.monoSec(std.testing.io));
+    defer st.store.releaseFile(f);
+    const tail_off: u64 = @as(u64, std.math.maxInt(u32));
+    const huge_size: u64 = tail_off + 8;
+    // Span straddling trackedEnd: must return 0 without attempting origin
+    // reads (no origin file exists, so any hydration attempt would fail).
+    try std.testing.expectEqual(@as(i32, 0), ensureRange(&st, f, .{ .off = tail_off - 4, .len = 8 }, huge_size));
 }

@@ -5,8 +5,12 @@ comptime {
         @compileError("use the Zig version pinned by minimum_zig_version in build.zig.zon");
 }
 
-fn allocPrint(b: *std.Build, comptime fmt: []const u8, args: anytype) []const u8 {
-    return std.fmt.allocPrint(b.allocator, fmt, args) catch @panic("out of memory");
+fn readRootFileAlloc(b: *std.Build, sub_path: []const u8, max_bytes: usize) ![]u8 {
+    const f = try b.root.openFile(b.graph.io, sub_path, .{});
+    defer f.close(b.graph.io);
+    var read_buf: [4096]u8 = undefined;
+    var reader = f.reader(b.graph.io, &read_buf);
+    return reader.interface.allocRemaining(b.allocator, .limited(max_bytes));
 }
 
 fn isLowerHex(s: []const u8) bool {
@@ -24,19 +28,21 @@ fn isLowerHex(s: []const u8) bool {
 /// vendored directory (`./name` for flat lists, `lib/fuse.c` for nested
 /// ones); `..`, absolute paths, and empty names are rejected.
 fn vendoredMismatch(b: *std.Build, dir_rel: []const u8, required: bool) ?[]const u8 {
-    const sums_rel = allocPrint(b, "{s}/SHA256SUMS", .{dir_rel});
-    const sums = std.Io.Dir.cwd().readFileAlloc(
-        b.graph.io,
-        b.pathFromRoot(sums_rel),
-        b.allocator,
-        .limited(256 << 10),
-    ) catch |err| switch (err) {
-        error.FileNotFound => return if (required)
-            allocPrint(b, "cannot read {s}: {t}", .{ sums_rel, err })
-        else
-            null,
-        else => return allocPrint(b, "cannot read {s}: {t}", .{ sums_rel, err }),
+    const sums_rel = b.fmt("{s}/SHA256SUMS", .{dir_rel});
+    const sums = readRootFileAlloc(b, sums_rel, 256 << 10) catch |err| switch (err) {
+        error.FileNotFound => {
+            b.graph.poisonCache();
+            return if (required)
+                b.fmt("cannot read {s}: {t}", .{ sums_rel, err })
+            else
+                null;
+        },
+        else => {
+            b.graph.poisonCache();
+            return b.fmt("cannot read {s}: {t}", .{ sums_rel, err });
+        },
     };
+    b.dependOnFileContents(b.path(sums_rel));
 
     var saw_entry = false;
     var rest: []const u8 = sums;
@@ -48,11 +54,11 @@ fn vendoredMismatch(b: *std.Build, dir_rel: []const u8, required: bool) ?[]const
         if (line.len == 0 or line[0] == '#') continue;
 
         if (line.len < 66) {
-            return allocPrint(b, "{s}: malformed line (need sha256 and filename)", .{sums_rel});
+            return b.fmt("{s}: malformed line (need sha256 and filename)", .{sums_rel});
         }
         const hex = line[0..64];
         if (!isLowerHex(hex)) {
-            return allocPrint(b, "{s}: malformed digest (need 64 lowercase hex chars)", .{sums_rel});
+            return b.fmt("{s}: malformed digest (need 64 lowercase hex chars)", .{sums_rel});
         }
         var name = std.mem.trim(u8, line[64..], " \t");
         if (name.len > 0 and name[0] == '*') name = std.mem.trim(u8, name[1..], " \t");
@@ -62,34 +68,31 @@ fn vendoredMismatch(b: *std.Build, dir_rel: []const u8, required: bool) ?[]const
             std.mem.find(u8, name, "..") != null or
             name[name.len - 1] == '/')
         {
-            return allocPrint(b, "{s}: illegal path {s} (must be relative to the vendored dir)", .{ sums_rel, name });
+            return b.fmt("{s}: illegal path {s} (must be relative to the vendored dir)", .{ sums_rel, name });
         }
 
         saw_entry = true;
-        const rel = allocPrint(b, "{s}/{s}", .{ dir_rel, name });
-        const bytes = std.Io.Dir.cwd().readFileAlloc(
-            b.graph.io,
-            b.pathFromRoot(rel),
-            b.allocator,
-            .limited(8 << 20),
-        ) catch |err| return allocPrint(
-            b,
-            "cannot read vendored input {s}: {t}",
-            .{ rel, err },
-        );
+        const rel = b.fmt("{s}/{s}", .{ dir_rel, name });
+        const bytes = readRootFileAlloc(b, rel, 8 << 20) catch |err| {
+            b.graph.poisonCache();
+            return b.fmt(
+                "cannot read vendored input {s}: {t}",
+                .{ rel, err },
+            );
+        };
+        b.dependOnFileContents(b.path(rel));
         var digest: [32]u8 = undefined;
         std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
         const got = std.fmt.bytesToHex(digest, .lower);
         if (!std.mem.eql(u8, &got, hex)) {
-            return allocPrint(
-                b,
+            return b.fmt(
                 "vendored integrity check failed for {s}: expected sha256 {s}, got {s}; refresh per the README in {s}",
                 .{ rel, hex, &got, dir_rel },
             );
         }
     }
     if (!saw_entry) {
-        return allocPrint(b, "{s} lists no files", .{sums_rel});
+        return b.fmt("{s} lists no files", .{sums_rel});
     }
     return null;
 }
@@ -97,16 +100,21 @@ fn vendoredMismatch(b: *std.Build, dir_rel: []const u8, required: bool) ?[]const
 /// Preflight for the most common first-build failure: without the libfuse3
 /// headers, translate-c fails with a clang "file not found" buried in compile
 /// noise. Name the missing package and the escape hatch instead.
-fn fuseHeadersMissing(b: *std.Build, fuse_inc: []const u8) ?[]const u8 {
-    std.Io.Dir.cwd().access(b.graph.io, fuse_inc, .{}) catch |err| {
+fn fuseHeadersMissing(b: *std.Build, fuse_static: bool, fuse_inc_path: []const u8, fuse_inc: std.Build.LazyPath) ?[]const u8 {
+    const access_res = if (fuse_static)
+        b.root.access(b.graph.io, fuse_static_root ++ "/include", .{})
+    else
+        std.Io.Dir.cwd().access(b.graph.io, fuse_inc_path, .{});
+    access_res catch |err| {
+        b.graph.poisonCache();
         // Unreadable for any other reason: let translate-c report what it sees.
         if (err != error.FileNotFound) return null;
-        return std.fmt.allocPrint(
-            b.allocator,
+        return b.fmt(
             "libfuse3 headers not found at {s}: install them from your package manager (libfuse3-dev on Debian/Ubuntu, fuse3-devel on Fedora/RHEL), or pass -Dfuse-include=<dir> if they live elsewhere",
-            .{fuse_inc},
-        ) catch @panic("out of memory");
+            .{fuse_inc_path},
+        );
     };
+    b.dependOnDirectoryMetadata(fuse_inc);
     return null;
 }
 
@@ -114,9 +122,9 @@ fn fuseHeadersMissing(b: *std.Build, fuse_inc: []const u8) ?[]const u8 {
 /// an explicit -Dfuse-lib dir (cross builds, pkg-config disabled) or the
 /// system default. `-Dfuse-static` callers must not route here: the vendored
 /// source is compiled in instead, and there is no library left to link.
-fn linkFuse(m: *std.Build.Module, fuse_lib: ?[]const u8) void {
+fn linkFuse(b: *std.Build, m: *std.Build.Module, fuse_lib: ?[]const u8) void {
     if (fuse_lib) |dir| {
-        m.addLibraryPath(.{ .cwd_relative = dir });
+        m.addLibraryPath(b.graph.cwdRelativePath(dir));
         m.linkSystemLibrary("fuse3", .{ .use_pkg_config = .no, .preferred_link_mode = .dynamic });
         m.linkSystemLibrary("pthread", .{ .use_pkg_config = .no });
     } else {
@@ -165,36 +173,24 @@ fn addVendoredFuse(m: *std.Build.Module) void {
 /// full RELRO, BIND_NOW, a non-executable stack, and no DT_RPATH/DT_RUNPATH.
 /// Linking the executable as part of the test step also compiles
 /// `pub fn main`, which the test binary does not reference.
-fn checkHardenedElf(exe: *std.Build.Step.Compile) *std.Build.Step {
-    const check = exe.checkObject();
-    // Debug images can exceed CheckObject's 20 MiB default; headers+phdrs
-    // still fit, but the step reads the whole file.
-    check.max_bytes = 64 * 1024 * 1024;
-    check.checkInHeaders();
-    check.checkExact("type DYN");
-    check.checkInHeaders();
-    check.checkExact("type GNU_RELRO");
-    check.checkInHeaders();
-    check.checkExact("type GNU_STACK");
-    check.checkExact("flags RW");
-    check.checkInDynamicSection();
-    check.checkContains("NOW");
-    check.checkInDynamicSection();
-    check.checkContains("PIE");
-    // Separate dumps: CheckObject walks one action's leftover lines, so a
-    // not-present check after NOW/PIE would miss a RPATH that appeared
-    // earlier in the same section. "RPATH" is not a substring of "RUNPATH".
-    check.checkInDynamicSection();
-    check.checkNotPresent("RPATH");
-    check.checkInDynamicSection();
-    check.checkNotPresent("RUNPATH");
-    return &check.step;
+fn checkHardenedElf(b: *std.Build, exe: *std.Build.Step.Compile) *std.Build.Step {
+    const checker = b.addExecutable(.{
+        .name = "elf_check",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/elf_check.zig"),
+            .target = b.graph.host,
+            .optimize = .debug,
+        }),
+    });
+    const run = b.addRunArtifact(checker);
+    run.addArtifactArg2(exe, .{});
+    return &run.step;
 }
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
-    // Zig 0.16 implements stack probing only for the x86 family; requesting
+    // Zig 0.17 implements stack probing only for the x86 family; requesting
     // it on aarch64 (the Sparks' deploy ABI) fails the compile, so gate on
     // the arch rather than forcing every target through an unsupported flag.
     const stack_check_supported = target.result.cpu.arch == .x86 or target.result.cpu.arch == .x86_64;
@@ -203,7 +199,7 @@ pub fn build(b: *std.Build) void {
     // `zig build fmt`, and the check/ci wrappers still work on a machine
     // that cannot compile yet.
     const fmt_step = b.step("fmt", "Format Zig sources in place");
-    fmt_step.dependOn(&b.addFmt(.{ .paths = &.{ "src", "build.zig", "build.zig.zon" } }).step);
+    fmt_step.dependOn(&b.addFmt(.{ .paths = b.pathList(&.{ "src", "build.zig", "build.zig.zon" }) }).step);
 
     const check_cmd = b.addSystemCommand(&.{"./scripts/check.sh"});
     check_cmd.setCwd(b.path("."));
@@ -251,10 +247,14 @@ pub fn build(b: *std.Build) void {
         return;
     }
 
-    const fuse_inc = if (fuse_static)
-        b.pathFromRoot(fuse_static_root ++ "/include")
+    const fuse_inc_path = if (fuse_static)
+        fuse_static_root ++ "/include"
     else
         fuse_inc_opt orelse "/usr/include/fuse3";
+    const fuse_inc: std.Build.LazyPath = if (fuse_static)
+        b.path(fuse_static_root ++ "/include")
+    else
+        b.graph.cwdRelativePath(fuse_inc_path);
     const fuse_lib = if (fuse_static) null else fuse_lib_opt;
 
     for ([_][]const u8{ ".deps/fuse3-arm64", ".deps/libfuse3-3.16.2" }) |dir| {
@@ -276,7 +276,7 @@ pub fn build(b: *std.Build) void {
         return;
     }
 
-    if (fuseHeadersMissing(b, fuse_inc)) |msg| {
+    if (fuseHeadersMissing(b, fuse_static, fuse_inc_path, fuse_inc)) |msg| {
         const fail = b.addFail(msg);
         b.getInstallStep().dependOn(&fail.step);
         test_step.dependOn(&fail.step);
@@ -284,24 +284,14 @@ pub fn build(b: *std.Build) void {
     }
 
     // `modelfs version` reports the release from build.zig.zon, the single
-    // source of truth; extracted here because 0.16 exposes no graph API for it.
+    // source of truth.
     const version_mod = blk: {
-        const zon = std.Io.Dir.cwd().readFileAlloc(
-            b.graph.io,
-            b.pathFromRoot("build.zig.zon"),
-            b.allocator,
-            .limited(1 << 20),
-        ) catch @panic("cannot read build.zig.zon");
-        const marker = ".version = \"";
-        const start = std.mem.find(u8, zon, marker) orelse @panic("no .version in build.zig.zon");
-        const rest = zon[start + marker.len ..];
-        const end = std.mem.findScalar(u8, rest, '"') orelse @panic("unterminated .version in build.zig.zon");
         const opts = b.addOptions();
-        opts.addOption([]const u8, "version", zon[start + marker.len .. start + marker.len + end]);
+        opts.addOption([]const u8, "version", @import("build.zig.zon").version);
         break :blk opts.createModule();
     };
 
-    // @cImport is deprecated in 0.16: C interop moves to the build system.
+    // @cImport was removed in Zig 0.17: C interop lives in the build system.
     // src/c.h + these macros reproduce the former @cImport block verbatim.
     // musl targets translate src/c_musl.h instead: it includes src/c.h after
     // working around translate-c's demotion of musl's struct timespec (see
@@ -314,16 +304,16 @@ pub fn build(b: *std.Build) void {
     const tc = b.addTranslateC(.{
         .root_source_file = b.path(c_root),
         .target = target,
-        // Always Debug, never the mode being built: this step translates
+        // Always debug, never the mode being built: this step translates
         // headers and compiles no C, so its optimization level only decides
-        // which glibc declarations are visible. At -OReleaseSafe the driver
+        // which glibc declarations are visible. At -Osafe the driver
         // defines _FORTIFY_SOURCE, so bits/fcntl-linux-fortify.h contributes
         // __openat2_invalid_size and friends, whose diagnose_if bodies
         // translate-c reports as ten hard errors -- a host
-        // `zig build test -Doptimize=ReleaseSafe` dies in the header step
-        // before compiling a line of the project. Pinning Debug makes every
+        // `zig build test -Doptimize=safe` dies in the header step
+        // before compiling a line of the project. Pinning .debug makes every
         // mode translate the same headers.
-        .optimize = .Debug,
+        .optimize = .debug,
         .link_libc = true,
     });
     if (target.result.abi == .musl) {
@@ -341,9 +331,9 @@ pub fn build(b: *std.Build) void {
     // No _FORTIFY_SOURCE here: this step only translates headers to Zig, it
     // compiles no C, so the fortify wrappers guard nothing. Defining it makes
     // glibc expose __builtin_object_size overloads whose diagnose_if bodies
-    // translate-c reports as errors, and only at -O1 and above; the .Debug
+    // translate-c reports as errors, and only at -O1 and above; the .debug
     // optimize above is what keeps those wrappers out in every mode.
-    tc.addIncludePath(.{ .cwd_relative = fuse_inc });
+    tc.addIncludePath(fuse_inc);
     const c_mod = tc.createModule();
 
     const exe_mod = b.createModule(.{
@@ -357,17 +347,17 @@ pub fn build(b: *std.Build) void {
     if (fuse_static) {
         addVendoredFuse(exe_mod);
     } else {
-        linkFuse(exe_mod, fuse_lib);
-        exe_mod.addIncludePath(.{ .cwd_relative = fuse_inc });
+        linkFuse(b, exe_mod, fuse_lib);
+        exe_mod.addIncludePath(fuse_inc);
     }
 
     // Stack canaries and stack probes in every mode: Zig enables both by
-    // default only in safe modes, so an unhardened -Doptimize=ReleaseFast
-    // ship build would link without either. Debug info stays on for Debug
+    // default only in safe modes, so an unhardened -Doptimize=fast
+    // ship build would link without either. Debug info stays on for debug
     // development but is stripped from anything shippable: DWARF records
     // absolute build paths (DW_AT_comp_dir), which is what makes two builds
     // of the same tree from different directories produce different bytes.
-    // Stack probing exists only for the x86 family in 0.16: aarch64 and
+    // Stack probing exists only for the x86 family in 0.17: aarch64 and
     // other targets reject -fstack-check, and the Sparks deploy as aarch64,
     // so the cross-build must not request it. Canaries are supported
     // wherever libc is present, so they stay on for every target. PIC is
@@ -379,7 +369,7 @@ pub fn build(b: *std.Build) void {
     if (stack_check_supported) {
         exe_mod.stack_check = true;
     }
-    if (optimize != .Debug) {
+    if (optimize != .debug) {
         exe_mod.strip = true;
     }
 
@@ -413,7 +403,7 @@ pub fn build(b: *std.Build) void {
     b.installArtifact(exe);
 
     if (target.result.ofmt == .elf) {
-        const hardening = checkHardenedElf(exe);
+        const hardening = checkHardenedElf(b, exe);
         b.getInstallStep().dependOn(hardening);
         test_step.dependOn(hardening);
     }
@@ -431,9 +421,9 @@ pub fn build(b: *std.Build) void {
     if (fuse_static) {
         addVendoredFuse(test_mod);
     } else {
-        linkFuse(test_mod, fuse_lib);
+        linkFuse(b, test_mod, fuse_lib);
     }
-    test_mod.addIncludePath(.{ .cwd_relative = fuse_inc });
+    test_mod.addIncludePath(fuse_inc);
     test_mod.addImport("c", c_mod);
     test_mod.addImport("build_options", version_mod);
     const unit = b.addTest(.{

@@ -266,14 +266,14 @@ pub fn decode(gpa: std.mem.Allocator, blob: []const u8) !Owned {
 /// mount this process serves, and `cmdHandover` refuses a pair that
 /// disagrees. Caller releases the result with `freeExecArgvZ`.
 pub fn execArgvZ(gpa: std.mem.Allocator, bin: []const u8, state_fd: i32, mount: []const u8) ![:null]?[*:0]const u8 {
-    const fd_tmp = try std.fmt.allocPrint(gpa, "{d}", .{state_fd});
+    const fd_tmp = try gpa.print("{d}", .{state_fd});
     defer gpa.free(fd_tmp);
     const argv = try gpa.allocSentinel(?[*:0]const u8, 5, null);
     errdefer gpa.free(argv);
     var filled: usize = 0;
     errdefer for (argv[0..filled]) |a| gpa.free(std.mem.span(a.?));
     for ([_][]const u8{ bin, internal_cmd, state_fd_flag, fd_tmp, mount }) |word| {
-        argv[filled] = try gpa.dupeZ(u8, word);
+        argv[filled] = try gpa.dupeSentinel(u8, word, 0);
         filled += 1;
     }
     return argv;
@@ -314,7 +314,7 @@ pub fn encodeReq(gpa: std.mem.Allocator, bin: []const u8, token: []const u8) ![]
     try utf8Knob(token);
     const json = try std.json.Stringify.valueAlloc(gpa, Req{ .bin = bin, .token = token }, .{});
     defer gpa.free(json);
-    return std.fmt.allocPrint(gpa, "{s}\n", .{json});
+    return gpa.print("{s}\n", .{json});
 }
 
 /// Caller calls `.deinit()` on the parsed value; its strings are owned by it.
@@ -334,7 +334,7 @@ pub fn encodeAck(gpa: std.mem.Allocator, token: []const u8) ![]u8 {
     try utf8Knob(token);
     const json = try std.json.Stringify.valueAlloc(gpa, Ack{ .token = token }, .{});
     defer gpa.free(json);
-    return std.fmt.allocPrint(gpa, "{s}\n", .{json});
+    return gpa.print("{s}\n", .{json});
 }
 
 /// Caller calls `.deinit()` on the parsed value.
@@ -357,10 +357,9 @@ pub const Handoff = struct { state_fd: i32, mount: []const u8 };
 /// `_handover --state-fd N <mountpoint>`, the only argv `execArgvZ` writes.
 pub fn parseHandoffArgs(args: []const []const u8) !Handoff {
     if (args.len != 4 or !std.mem.eql(u8, args[1], state_fd_flag)) return error.BadStateFd;
-    const n = std.fmt.parseInt(i32, args[2], 10) catch return error.BadStateFd;
-    if (n < 0) return error.BadStateFd;
+    const n = proto.parseStrictUint(u31, args[2]) catch return error.BadStateFd;
     if (args[3].len == 0) return error.BadStateFd;
-    return .{ .state_fd = n, .mount = args[3] };
+    return .{ .state_fd = @intCast(n), .mount = args[3] };
 }
 
 test "handover encode/decode round-trips knobs and keeps the PSK off argv" {
@@ -471,7 +470,7 @@ test "handover log level defaults for older images and rejects invalid values" {
     try std.testing.expectEqual(std.log.Level.info, legacy.log_level);
     const end = std.mem.findScalar(u8, legacy_blob, '}').?;
     for ([_][]const u8{ "\"verbose\"", "null", "true", "{}" }) |value| {
-        const blob = try std.fmt.allocPrint(gpa, "{s},\"log_level\":{s}{s}", .{
+        const blob = try gpa.print("{s},\"log_level\":{s}{s}", .{
             legacy_blob[0..end], value, legacy_blob[end..],
         });
         defer gpa.free(blob);
@@ -481,9 +480,9 @@ test "handover log level defaults for older images and rejects invalid values" {
 
 test "handover decode owns arena blocks allocated for snapshot paths" {
     const gpa = std.testing.allocator;
-    const path = [_]u8{'x'} ** 1024;
-    const nodes = [_]NodeSnap{.{ .ino = 5, .path = &path, .nlookup = 3 }} ** 32;
-    const opens = [_]OpenSnap{.{ .fh = 9, .path = &path }} ** 32;
+    const path: [1024]u8 = @splat('x');
+    const nodes: [32]NodeSnap = @splat(.{ .ino = 5, .path = &path, .nlookup = 3 });
+    const opens: [32]OpenSnap = @splat(.{ .fh = 9, .path = &path });
     const knobs = Knobs{
         .origin = "/o",
         .cache = "/c",
@@ -621,6 +620,9 @@ test "parseHandoffArgs takes only the form execArgvZ writes" {
     try std.testing.expectError(error.BadStateFd, parseHandoffArgs(&.{ internal_cmd, state_fd_flag, "nope", "/models" }));
     try std.testing.expectError(error.BadStateFd, parseHandoffArgs(&.{ internal_cmd, state_fd_flag, "11", "" }));
     try std.testing.expectError(error.BadStateFd, parseHandoffArgs(&.{ internal_cmd, "--other", "3", "/models" }));
+    try std.testing.expectError(error.BadStateFd, parseHandoffArgs(&.{ internal_cmd, state_fd_flag, "+3", "/models" }));
+    try std.testing.expectError(error.BadStateFd, parseHandoffArgs(&.{ internal_cmd, state_fd_flag, "1_0", "/models" }));
+    try std.testing.expectError(error.BadStateFd, parseHandoffArgs(&.{ internal_cmd, state_fd_flag, "2147483648", "/models" }));
 }
 
 test "reqOwnerOk admits the operator's own request and root's, not a co-tenant's" {
@@ -727,7 +729,7 @@ test "update token entropy failures leave output unchanged" {
     };
     var vtable = std.Io.failing.vtable.*;
     vtable.randomSecure = Entropy.fill;
-    const original = [_]u8{'!'} ** (token_bytes * 2);
+    const original: [token_bytes * 2]u8 = @splat('!');
     var token = original;
     try std.testing.expectError(error.NoRandom, randomToken(std.Io.failing, &token));
     try std.testing.expectEqualSlices(u8, &original, &token);

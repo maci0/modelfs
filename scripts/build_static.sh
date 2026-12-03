@@ -17,7 +17,7 @@ usage() {
     cat <<'EOF'
 Usage: ./scripts/build_static.sh <x86_64-linux-musl|aarch64-linux-musl> [--prefix DIR]
 
-Build a ReleaseFast single-file static binary for one musl target
+Build a fast (-Doptimize=fast) single-file static binary for one musl target
 (-Dfuse-static compiles the vendored libfuse3 in; see
 .deps/libfuse3-3.16.2/README.md). The ELF is then asserted static
 (no PT_INTERP, no DT_NEEDED), static-PIE, RELRO-protected, with a
@@ -75,7 +75,7 @@ fail() {
 
 require_zig
 
-flags=(-Dtarget="${target}" -Doptimize=ReleaseFast -Dfuse-static)
+flags=(-Dtarget="${target}" -Doptimize=fast -Dfuse-static)
 if [[ -n "${prefix}" ]]; then
     flags+=(--prefix "${prefix}")
     bin="${prefix}/bin/modelfs"

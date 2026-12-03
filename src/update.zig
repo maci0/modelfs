@@ -112,7 +112,7 @@ pub fn releaseAssetName(arch: std.Target.Cpu.Arch, abi: std.Target.Abi) ?[]const
 }
 
 pub fn thisAssetName() ?[]const u8 {
-    return releaseAssetName(builtin.cpu.arch, builtin.abi);
+    return releaseAssetName(builtin.target.cpu.arch, builtin.target.abi);
 }
 
 fn repoPartOk(part: []const u8) bool {
@@ -126,7 +126,7 @@ fn repoPartOk(part: []const u8) bool {
 
 /// `owner/name` only. A URL, a second slash, or an empty side is not a repo.
 pub fn validRepo(text: []const u8) bool {
-    if (std.mem.indexOf(u8, text, "://") != null) return false;
+    if (std.mem.find(u8, text, "://") != null) return false;
     const slash = std.mem.findScalar(u8, text, '/') orelse return false;
     const owner = text[0..slash];
     const name = text[slash + 1 ..];
@@ -137,7 +137,7 @@ pub fn validRepo(text: []const u8) bool {
 /// The release API URL. A repo that is not `owner/name` fails here.
 pub fn releaseApiUrl(buf: []u8, repo: []const u8) error{ BadRepo, NameTooLong }![]const u8 {
     if (!validRepo(repo)) return error.BadRepo;
-    return std.fmt.bufPrint(buf, "https://api.github.com/repos/{s}/releases/latest", .{repo}) catch
+    return std.mem.print(buf, "https://api.github.com/repos/{s}/releases/latest", .{repo}) catch
         return error.NameTooLong;
 }
 
@@ -161,7 +161,7 @@ pub fn trustedGithubUrl(url: []const u8) bool {
         if (std.ascii.toLower(url[i]) != c) return false;
     }
     const rest = url[prefix.len..];
-    if (std.mem.indexOfAny(u8, rest, "@\\ \t\r\n") != null) return false;
+    if (std.mem.findAny(u8, rest, "@\\ \t\r\n") != null) return false;
     const slash = std.mem.findScalar(u8, rest, '/') orelse rest.len;
     var host = rest[0..slash];
     if (std.mem.findScalar(u8, host, ':')) |colon| {
@@ -230,7 +230,7 @@ pub fn decide(in: Inputs) Verdict {
 }
 
 pub fn formatCurrent(buf: []u8, tool: []const u8, running: []const u8, tag: []const u8) ![]const u8 {
-    return std.fmt.bufPrint(buf, "{s} {s} is current (latest release: {s})", .{ tool, running, tag });
+    return std.mem.print(buf, "{s} {s} is current (latest release: {s})", .{ tool, running, tag });
 }
 
 /// The running build is ahead of the published release, so there is nothing
@@ -238,15 +238,15 @@ pub fn formatCurrent(buf: []u8, tool: []const u8, running: []const u8, tag: []co
 /// two mean opposite things: `current` is "nothing to do because you are up
 /// to date", this is "nothing to do because the release is behind you".
 pub fn formatAhead(buf: []u8, tool: []const u8, running: []const u8, tag: []const u8) ![]const u8 {
-    return std.fmt.bufPrint(buf, "{s} {s} is newer than the latest release ({s}); not downgrading", .{ tool, running, tag });
+    return std.mem.print(buf, "{s} {s} is newer than the latest release ({s}); not downgrading", .{ tool, running, tag });
 }
 
 pub fn formatNewRelease(buf: []u8, tag: []const u8, running: []const u8) ![]const u8 {
-    return std.fmt.bufPrint(buf, "New release: {s} (running {s})", .{ tag, running });
+    return std.mem.print(buf, "New release: {s} (running {s})", .{ tag, running });
 }
 
 pub fn formatInstalled(buf: []u8, tag: []const u8, path: []const u8) ![]const u8 {
-    return std.fmt.bufPrint(buf, "Installed {s} to {s}", .{ tag, path });
+    return std.mem.print(buf, "Installed {s} to {s}", .{ tag, path });
 }
 
 const RawAsset = struct {
@@ -319,7 +319,7 @@ pub fn githubBearer(buf: []u8, environ: ?*const std.process.Environ.Map) error{ 
         if (ch == '\r' or ch == '\n') return error.TokenNotHeaderSafe;
     }
     if (tok.len > max_token_bytes) return error.TokenTooLarge;
-    return std.fmt.bufPrint(buf, "Bearer {s}", .{tok}) catch error.NameTooLong;
+    return std.mem.print(buf, "Bearer {s}", .{tok}) catch error.NameTooLong;
 }
 
 /// The failure one non-200 GitHub answer becomes. 401 and 403 are a
@@ -389,7 +389,7 @@ pub fn replaceVerifiedPath(dest_path: []const u8, asset_bytes: []const u8) !void
     const dest_z_slice = try sys.toZ(&dest_z, dest_path);
 
     var ext_buf: [32]u8 = undefined;
-    const ext = std.fmt.bufPrint(&ext_buf, ".tmp.{d}", .{sys.pidSelf()}) catch return error.NameTooLong;
+    const ext = std.mem.print(&ext_buf, ".tmp.{d}", .{sys.pidSelf()}) catch return error.NameTooLong;
     var stage_buf: [sys.c.PATH_MAX]u8 = undefined;
     const staged = sys.appendExt(&stage_buf, dest_z_slice, ext) catch return error.NameTooLong;
 
@@ -664,14 +664,16 @@ test "githubBearer names a token the request cannot carry" {
 
     // The two shapes that used to read as no token at all: the operator
     // set a value and the request could not carry it.
-    try environ.put(token_env, "x" ** (max_token_bytes + 1));
+    const over_max: [max_token_bytes + 1]u8 = @splat('x');
+    try environ.put(token_env, &over_max);
     try std.testing.expectError(error.TokenTooLarge, githubBearer(&buf, &environ));
     try environ.put(token_env, "ghp_line\nbreak");
     try std.testing.expectError(error.TokenNotHeaderSafe, githubBearer(&buf, &environ));
 
     // The maximum the cap admits still forms its header whole.
-    try environ.put(token_env, "x" ** max_token_bytes);
-    try std.testing.expectEqualStrings("Bearer " ++ "x" ** max_token_bytes, (try githubBearer(&buf, &environ)).?);
+    const exact_max: *const [max_token_bytes]u8 = &@as([max_token_bytes]u8, @splat('x'));
+    try environ.put(token_env, exact_max);
+    try std.testing.expectEqualStrings("Bearer " ++ exact_max, (try githubBearer(&buf, &environ)).?);
 }
 
 test "statusError names the refusals an operator can act on" {
@@ -691,7 +693,7 @@ test "replaceVerifiedPath atomically installs binary with 0755 permissions" {
     const scratch = try sys.scratchDir(&db, "modelfs-replace-bin");
     defer sys.deleteTree(std.testing.io, scratch);
     var pb: [192]u8 = undefined;
-    const bin_path = try std.fmt.bufPrintZ(&pb, "{s}/target_bin", .{scratch});
+    const bin_path = try std.mem.printSentinel(&pb, "{s}/target_bin", .{scratch}, 0);
 
     try std.testing.expectEqual(@as(i32, 0), sys.writeFile(bin_path, "old_version"));
 

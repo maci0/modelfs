@@ -90,6 +90,7 @@ New code goes in the module that already owns that concern.
 | `update.zig` | Self-update from GitHub Releases: release check, asset selection, SHA256SUMS verification, and binary replacement |
 | `main.zig` | CLI and mount wiring into `State.init` / `State.deinit`; mount-time `disableCoreDumps` / `scrubPskEnv` |
 | `determinism.zig` | Test-only source guards: the wall clock and sleep are read only through `sys.zig`, and entropy only through `io.randomSecure` |
+| `elf_check.zig` | Build-time ELF hardening verifier invoked by `checkHardenedElf` in `build.zig` (PIE, full RELRO, BIND_NOW, RW stack, no RPATH/RUNPATH) |
 | `root.zig` | Test aggregator for `zig build test` |
 
 `main` → `fuse_fs` → `peer` → `store` → (`piece`, `proto`, `cull`, `sys`) → `c`, with `discover`
@@ -110,14 +111,14 @@ security-sensitive random value and is read through `io.randomSecure`, so a test
 and production keeps the kernel CSPRNG. `determinism.zig` fails the build if either door
 gains a second, uninjected entrance.
 
-`@cImport` is deprecated in Zig 0.16, so C declarations are translated once from `src/c.h` by
+`@cImport` was removed in Zig 0.17, so C declarations are translated once from `src/c.h` by
 `build.zig` (musl targets translate `src/c_musl.h`, which includes `c.h` after working around
 translate-c's musl timespec demotion, with `src/c-musl-shim/` first on the include path);
 `c.zig` re-exports that module and every other module goes through it. The vendored libfuse3
 for `-Dfuse-static` builds carries `-D_FORTIFY_SOURCE=2` in `fuse_static_cflags`, giving the
-static single-file binaries fortify buffer-overflow checks in ReleaseFast. `assert_static_elf`
+static single-file binaries fortify buffer-overflow checks in `-Doptimize=fast`. `assert_static_elf`
 (`scripts/lib.sh`) refuses one whose `PT_GNU_STACK` is missing or executable, the same
-non-executable-stack check `checkHardenedElf` runs on the install step.
+non-executable-stack check `checkHardenedElf` (`src/elf_check.zig`) runs on the install step.
 
 One libfuse struct is still reached by hand: `fuse_file_info` carries bitfields, so
 translate-c renders it opaque and `fuse_fs.zig` reads its head by offset (`flags` at 0, the
@@ -275,7 +276,7 @@ score = ewma_goodput_bps / (1 + hops) / (1 + inflight)
   cannot move a score. The prior until the first measured transfer (a successful piece fetch,
   not a `/have` probe) is 100 MB/s; a lease `mbps` (Mbit/s) is converted to B/s instead when
   nonzero. `rangeBps` returns 0 for a non-positive or non-finite rate, or above 1 TB/s (a 1 ns
-  clock tick on an 8 MiB piece is ~1.7e16 B/s), and `Catalog.updateGoodput` drops any
+  clock tick on an 8 MiB piece is ~8.4e15 B/s), and `Catalog.updateGoodput` drops any
   non-positive or non-finite sample, so neither can pull the EWMA toward 0 B/s or toward an
   infinitely fast path.
 - **hops**: 0 if the same IPv4 /24 as a local address, else 1.
@@ -326,17 +327,14 @@ cached, so a down peer is retried on the next piece.
 Concurrent fills of the same file (a large FUSE read covering many pieces, or a TTL expiry
 under several workers) share one probe walk (`Catalog.probeTryClaim` in src/discover.zig, taken
 in `fillFromPeers`): without it each worker would `/have` every peer at once and saturate the
-16 inflight slots. Waiters yield like `beginFill`'s in-flight claim spin and retry the have
-cache; cap overflow probes without joining, so a many-file cold start cannot stall behind a
-slot that will never name that rel.
+16 inflight slots. Waiters park on `Catalog.probe_cond` (`Catalog.probeWait`) until
+`Catalog.probeRelease` wakes them and retry the have cache; cap overflow probes without
+joining, so a many-file cold start cannot stall behind a slot that will never name that rel.
 
-Two bounds keep the wait from becoming a stall. The retry poll backs off
-(`probe_wait_poll_ms` to `probe_wait_poll_max_ms`), because a fixed short poll re-takes
-`Catalog.mu` and `have_mu` on every iteration, against the same locks the owner's `havePut`
-writes and the discovery tick's `refresh` takes. And the total wait is bounded
-(`probe_wait_max_ms`): one walk costs up to `dial_timeout_ms` per address, so a peer that is
-down or wedged can hold the claim for seconds. Past the bound the waiter takes the unclaimed
-probe cap overflow already takes. The work is then done twice, which beats never being done.
+The wait is bounded by `probe_wait_max_ms`: one walk costs up to `dial_timeout_ms` per
+address, so a peer that is down or wedged can hold the claim for seconds. Past the bound the
+waiter takes the unclaimed probe cap overflow already takes. The work is then done twice,
+which beats never being done.
 
 ---
 
@@ -496,7 +494,9 @@ flowchart TD
 
 `cull.phase` in src/cull.zig starts culling at or below `--bcull` and stops at or above
 `--brun`; between them it keeps the previous phase. `cullLoop` in src/fuse_fs.zig calls
-`cullOne` up to 16 times per round, stopping early when nothing can be culled. At or
+`Store.cullBatch` punches up to 16 pieces per round in batched durable sidecar `fsync`s
+(`Store.punchPieces`/`Store.punchDiskBatch`, coalescing contiguous runs into single
+`fallocate(PUNCH_HOLE)` calls), stopping early when nothing can be culled. At or
 below `--bstop`, the wait between rounds drops from 1 s to 500 ms.
 
 `pin` is a marker under `pin/`. Culling itself never unlinks: after every piece is punched,
@@ -666,20 +666,23 @@ overlapping range is unmarked so readers refill from the origin.
   mark a torn piece filled.
 * `mf_read` holds `xfer` from the size sample through the cache pread, so a cull cannot hole a
   piece between the bit check and the pread, including while a straddling read hydrates the next
-  piece past the 10 s recency window. On a warm hit that same `file.mu` window resolves the cache
-  fd (`Store.readServedHeld`); the lock is dropped before the pread, and the pread does not take
-  a second `xfer` claim or a second `file.mu` trip. A miss unlocks before `ensureRange`, which
-  takes the lock itself per fill.
+  piece past the 10 s recency window. `Store.beginXfer` claims `xfer` lock-free on uncontended
+  reads via a `seq_cst` Dekker handshake against `Cached.content_active`, falling back to
+  `content_mu` only when a content mutator is active. On a warm hit that same `file.mu` window
+  resolves the cache fd (`Store.readServedHeld`); the lock is dropped before the pread, and the
+  pread does not take a second `xfer` claim or a second `file.mu` trip. A miss unlocks before
+  `ensureRange`, which takes the lock itself per fill.
 * `Store.punchPiece` takes the same content lock as the copy, so a cull cannot hole a piece
   between the write-through pwrite and its mark.
 * `Store.truncateCacheFd` refuses to cut a live cache descriptor while a peer `/data` send
   (`Cached.xfer`) is streaming from it.
-* `Cached.xfer` also pins the bitfield's storage. `mf_read` and the `ensureRange` and
-  `hydratePiece` bit walks hold `xfer` while indexing `Cached.bits.bytes` without `file.mu`, so
-  a path that would replace the field (`reconcile`, `mf_write`'s grow, `mf_truncate`,
-  `cacheFillIdentified`) takes the in-place route while a transfer is claimed
+* `Cached.xfer` also pins the bitfield's storage and cache descriptor across active transfers.
+  Cold-miss bit probes in `ensureRange`, `hydratePiece`, and `hydrateRange` lock `file.mu`
+  (`Store.bitSet`) so concurrent `finishPiece`/`copyIntoCache` updates on adjacent bits in the
+  same byte never race, while any path that would replace the field (`reconcile`, `mf_write`'s
+  grow, `mf_truncate`, `cacheFillIdentified`) takes the in-place route while a transfer is claimed
   (`Cached.xferBusy`): clear the bits of the current buffer rather than `resize` or swap it, since
-  both free the allocation the reader is walking. A grow defers the reallocation (appended pieces
+  both free the allocation. A grow defers the reallocation (appended pieces
   refill); a shrink or rewrite still clears the marks, so nothing past the new end is served. The
   recorded size follows the origin in both directions regardless: `mf_read` bounds a request by
   the entry's size, and a warm read reaches the entry through `fileForRead`'s `lookupRef` hit

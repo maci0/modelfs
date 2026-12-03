@@ -29,14 +29,14 @@ Security reports: [SECURITY.md](SECURITY.md).
 
 * Linux (x86_64 or aarch64), kernel 3.17 or newer, with `/dev/fuse` and **fusermount3**. 3.17 is the newest syscall the daemon issues with no fallback: `memfd_create` plus `F_ADD_SEALS` seal the PSK blob `modelfs update` hands the next image (`memfdSealed` in `src/sys.zig`), and `renameat2` with `RENAME_NOREPLACE`/`RENAME_EXCHANGE` carries origin renames (`renameAt2` in `src/sys.zig`, kernel 3.15). Neither is probed at startup, so an older kernel fails where the call is first made: the first origin rename, or the next `modelfs update`. The helper is required even for static binaries and root mounts: `mountOpts` in `src/fuse_fs.zig` always enables `auto_unmount`, which invokes it for teardown, including after hot updates. Install the helper at `/usr/bin/fusermount3` or on the daemon's `PATH`.
 * Dynamic builds also require **libfuse3** (headers to build: `libfuse3-dev` / `fuse3-devel`). Sparks deploy `aarch64-linux-gnu.2.39` (Ubuntu 24.04 glibc); CI runs the full gate natively on x86_64 and aarch64 runners and cross-compiles that ABI. GitHub releases attach static single-file binaries for both (`x86_64-linux-musl`, `aarch64-linux-musl`: libfuse3 compiled in, no shared-library dependencies) plus the glibc spark build (`aarch64-linux-gnu`), all with SHA256SUMS and a CycloneDX SBOM (`sbom.cdx.json`); building from source uses the distro libfuse3.
-* **Zig 0.16.0**, exactly as pinned by `minimum_zig_version` in `build.zig.zon`; the build rejects other versions
+* **Zig 0.17.1**, exactly as pinned by `minimum_zig_version` in `build.zig.zon`; the build rejects other versions
 * A shared POSIX directory every node can see (NFS or anything else) to act as the origin
 
 ## Build
 
 ```bash
-zig build -Doptimize=ReleaseFast          # ./zig-out/bin/modelfs
-./scripts/cross_aarch64.sh                # aarch64 ReleaseFast, the recipe CI runs
+zig build -Doptimize=fast                 # ./zig-out/bin/modelfs
+./scripts/cross_aarch64.sh                # aarch64 fast, the recipe CI runs
 ```
 
 The aarch64 build needs an arm64 libfuse3, which ships here as `.deb` files only.
@@ -152,12 +152,13 @@ Measured with nine `modelfs` instances on **one host over TCP loopback**, not ac
 
 | Benchmark | Result |
 | :--- | :--- |
-| Peak `sendfile` throughput (8 MiB default) | 2.2 GB/s |
+| Verified HTTP `/data` throughput at 8 MiB (`verifyRange` BLAKE3 + `sendfile`, 1-piece file, 2026-09-11) | 2.1 GiB/s (2176 MiB/s) |
+| Peer-style 64 MiB `Range` fetch (256 MiB file, 8 MiB default; peak 5178 MiB/s at 256 KiB) | 3.8 GiB/s (3882 MiB/s) |
 | `/ping` sweep across 9 instances | 1.4 ms total |
 
-<img src="docs/figures/throughput-vs-piece.png" alt="sendfile throughput vs piece size, 256 KiB to 256 MiB. Peak 2176 MB/s at the 8 MiB default." width="900">
+<img src="docs/figures/fig2_throughput_vs_piece_size.svg" alt="Verified HTTP /data throughput (verifyRange BLAKE3 + sendfile) across 1-piece files from 256 KiB to 256 MiB (2026-09-11 capture; 2176 MiB/s at 8 MiB)." width="900">
 
-The piece-size sweep is why the default piece is 8 MiB: it was the peak on this host, and every miss costs the reader a whole piece before the read returns.
+8 MiB is the default piece size: it balances per-piece metadata and BLAKE3 hashing overhead against cold-miss stall latency (every miss hydrates a whole piece before the read returns). The 2026-09-11 chart above scaled file size with piece size; see [docs/benchmarks.md](docs/benchmarks.md) for the fixed-256-MiB engine I/O and 64 MiB range sweeps.
 
 ## Tests
 

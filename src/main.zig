@@ -25,7 +25,7 @@ fn logFilter(
     comptime format: []const u8,
     args: anytype,
 ) void {
-    if (@intFromEnum(level) > @intFromEnum(active_log_level)) return;
+    if (@backingInt(level) > @backingInt(active_log_level)) return;
     std.log.defaultLog(level, scope, format, args);
 }
 
@@ -410,7 +410,7 @@ fn printErr(comptime fmt: []const u8, args: anytype) void {
 /// `captured_stderr` and stay off the runner's log.
 fn diagKind(kind: []const u8, hint: []const u8, comptime fmt: []const u8, args: anytype) void {
     var buf: [512]u8 = undefined;
-    const line = std.fmt.bufPrint(&buf, fmt, args) catch {
+    const line = std.mem.print(&buf, fmt, args) catch {
         if (clispec.errors_as_json) {
             writeErrorJson(kind, "modelfs: error", hint);
         } else if (builtin.is_test) {
@@ -479,12 +479,12 @@ fn writeJson(io: std.Io, gpa: std.mem.Allocator, value: anytype) bool {
 
 fn printOut(io: std.Io, gpa: std.mem.Allocator, comptime fmt: []const u8, args: anytype) bool {
     var buf: [4096]u8 = undefined;
-    const line = std.fmt.bufPrint(&buf, fmt, args) catch {
+    const line = std.mem.print(&buf, fmt, args) catch {
         // A rendered line can outgrow the stack buffer: a lease id comes off
         // other nodes' JSON bounded by the read cap, not by validId, and a
         // pin relpath is whatever argv carried. Dropping the line would hide
         // a real result behind exit 0, so fall back to the heap instead.
-        const heap = std.fmt.allocPrint(gpa, fmt, args) catch return false;
+        const heap = gpa.print(fmt, args) catch return false;
         defer gpa.free(heap);
         return writeOut(io, heap);
     };
@@ -586,9 +586,9 @@ fn undialablePeerIp(ip: []const u8) bool {
 /// could never dial this node: refused here instead of at first fetch.
 fn listenPort(spec: []const u8) !u16 {
     const port = if (std.mem.findScalarLast(u8, spec, ':')) |i|
-        try std.fmt.parseInt(u16, spec[i + 1 ..], 10)
+        try proto.parseStrictUint(u16, spec[i + 1 ..])
     else
-        try std.fmt.parseInt(u16, spec, 10);
+        try proto.parseStrictUint(u16, spec);
     if (port == 0) return error.ZeroPort;
     return port;
 }
@@ -741,7 +741,7 @@ fn takeLogLevel(source: []const u8, raw: []const u8) !std.log.Level {
 /// as the generic line; the refusal itself is the point and stays
 /// unconditional either way.
 fn unknownEnvLine(buf: []u8, name: []const u8) []const u8 {
-    return std.fmt.bufPrint(buf, "unknown environment variable {s} (see 'modelfs help')\n", .{proto.displayName(name)}) catch "unknown environment variable (see 'modelfs help')\n";
+    return std.mem.print(buf, "unknown environment variable {s} (see 'modelfs help')\n", .{proto.displayName(name)}) catch "unknown environment variable (see 'modelfs help')\n";
 }
 
 /// Which `Opts` field an environment knob feeds.
@@ -884,13 +884,13 @@ fn mountScope(cmd: []const u8) bool {
 /// the staging buffer render as the generic line; the refusal itself is the
 /// point and stays unconditional either way.
 fn badIdLine(buf: []u8, id: []const u8) []const u8 {
-    return std.fmt.bufPrint(buf, "--id \"{s}\": must be 1..{d} bytes of printable ASCII without / \\ \" or a leading dot\n", .{ proto.displayName(id), discover.max_id_bytes }) catch "--id unusable as cluster id (see 'modelfs help')\n";
+    return std.mem.print(buf, "--id \"{s}\": must be 1..{d} bytes of printable ASCII without / \\ \" or a leading dot\n", .{ proto.displayName(id), discover.max_id_bytes }) catch "--id unusable as cluster id (see 'modelfs help')\n";
 }
 
 /// Watermark percentages: parse failures name the flag instead of surfacing
 /// as a bare InvalidCharacter.
 fn parsePercent(flag: []const u8, raw: []const u8) !u32 {
-    const pct = std.fmt.parseInt(u32, raw, 10) catch {
+    const pct = proto.parseStrictUint(u32, raw) catch {
         diagUsage("{s} {s}: not a percentage\n", .{ flag, raw });
         return error.BadWatermark;
     };
@@ -1019,7 +1019,7 @@ fn parseArgs(gpa: std.mem.Allocator, environ: *const std.process.Environ.Map, ar
     // the intended cache, wrong origin) and surface only as a later
     // incident. Refused here like every unknown flag.
     try checkKnownEnv(environ);
-    // 0.16: environment variables are only reachable via the main function's
+    // Environment variables are only reachable via the main function's
     // process.Init; the map is threaded in instead of reading global environ.
     // Every knob comes from env_knobs, the same list checkKnownEnv accepts
     // above, so a name inside the namespace can neither be refused as a typo
@@ -1781,24 +1781,37 @@ fn cmdMount(init: std.process.Init, opts: Opts, mount: []const u8) !u8 {
     });
 
     const rc = fuse_fs.run(st);
-    teardownMount(st);
     // Lifecycle closure next to the startup "mount" line: when this node
     // later shows up with an expired lease in `modelfs peers`, the journal
     // distinguishes a cleanly stopped daemon from one that crashed or was
     // killed by the absence of this line. A nonzero rc means the mount never
     // served; libfuse already narrated the failure on stderr.
-    if (rc == 0) std.log.info("unmounted {s}", .{mount_abs});
-    return @intCast(@min(if (rc < 0) 1 else rc, 255));
+    return teardownMountAfterRun(st, rc, mount_abs);
 }
 
 /// Heap-State counterpart of `State.deinit`: the mount path allocates
-/// State with gpa.create, so teardown has to destroy it too, unless a
-/// stuck peer handler still holds the object (deinit already leaked the
-/// tree in that case).
+/// State with gpa.create, so teardown has to destroy it too. Used on
+/// pre-serve setup failure paths where no peer workers have started.
 fn teardownMount(st: *fuse_fs.State) void {
     st.deinit();
-    if (st.server.http_inflight.load(.monotonic) != 0) return;
+    if (st.leaked) return;
     st.gpa.destroy(st);
+}
+
+/// Post-serve teardown for `cmdMount` and `cmdHandover`. If a stuck peer
+/// worker outlived `State.deinit`'s drain (`st.leaked == true`), terminates
+/// the process directly via `_exit` so caller `defer` blocks do not zero/free
+/// slices borrowed by `State` (`origin`, `cache`, `psk`, `local_ips`, etc.)
+/// or tear down the allocator while that worker is still alive.
+fn teardownMountAfterRun(st: *fuse_fs.State, rc: c_int, log_unmount: ?[]const u8) u8 {
+    st.deinit();
+    if (rc == 0) {
+        if (log_unmount) |mp| std.log.info("unmounted {s}", .{mp});
+    }
+    const code: u8 = @intCast(@min(if (rc < 0) 1 else rc, 255));
+    if (st.leaked) std.c._exit(code);
+    st.gpa.destroy(st);
+    return code;
 }
 
 /// Refuse core dumps for this process. The cluster PSK lives in daemon
@@ -1985,7 +1998,7 @@ fn writeStatusTable(io: std.Io, gpa: std.mem.Allocator, blob: []const u8) bool {
             var sit = entry.value_ptr.object.iterator();
             while (sit.next()) |stat| {
                 var name: [96]u8 = undefined;
-                const label = std.fmt.bufPrint(&name, "stats.{s}", .{stat.key_ptr.*}) catch "stats";
+                const label = std.mem.print(&name, "stats.{s}", .{stat.key_ptr.*}) catch "stats";
                 if (!printStatusCell(io, gpa, label, stat.value_ptr.*)) return false;
             }
             continue;
@@ -2000,8 +2013,8 @@ fn printStatusCell(io: std.Io, gpa: std.mem.Allocator, key: []const u8, value: s
     const shown = switch (value) {
         .null => "null",
         .bool => |b| if (b) "true" else "false",
-        .integer => |n| std.fmt.bufPrint(&buf, "{d}", .{n}) catch return false,
-        .float => |n| std.fmt.bufPrint(&buf, "{d}", .{n}) catch return false,
+        .integer => |n| std.mem.print(&buf, "{d}", .{n}) catch return false,
+        .float => |n| std.mem.print(&buf, "{d}", .{n}) catch return false,
         .number_string => |s| s,
         .string => |s| s,
         .array, .object => std.json.Stringify.valueAlloc(gpa, value, .{}) catch return false,
@@ -2026,7 +2039,7 @@ fn publishReqStaged(cache: []const u8, req: []const u8) !void {
     var pbuf: [sys.c.PATH_MAX]u8 = undefined;
     const req_path = sys.joinZ(&pbuf, cache, handover.req_file) catch return error.StageNameTooLong;
     var sbuf: [32]u8 = undefined;
-    const ext = std.fmt.bufPrint(&sbuf, ".tmp.{d}", .{sys.pidSelf()}) catch return error.StageNameTooLong;
+    const ext = std.mem.print(&sbuf, ".tmp.{d}", .{sys.pidSelf()}) catch return error.StageNameTooLong;
     var tbuf: [sys.c.PATH_MAX]u8 = undefined;
     const staged = sys.appendExt(&tbuf, req_path, ext) catch return error.StageNameTooLong;
     if (sys.writeFileOwnerOnlyDurable(staged, req) != 0) {
@@ -2590,8 +2603,7 @@ fn cmdHandover(init: std.process.Init, args: []const []const u8) !u8 {
         owned.opens.len,
     });
     const rc = fuse_fs.attach(st, owned.fuse_fd);
-    teardownMount(st);
-    return @intCast(@min(if (rc < 0) 1 else rc, 255));
+    return teardownMountAfterRun(st, rc, null);
 }
 
 fn cmdPeers(io: std.Io, gpa: std.mem.Allocator, opts: Opts) !u8 {
@@ -2752,7 +2764,7 @@ fn writePeersTable(io: std.Io, gpa: std.mem.Allocator, rows: anytype, now: i64) 
     for (rows) |r| {
         const id_shown = proto.shownOr(r.id, "<id withheld: control bytes>");
         var until_buf: [24]u8 = undefined;
-        const until = std.fmt.bufPrint(&until_buf, "{d}", .{r.until}) catch return 1;
+        const until = std.mem.print(&until_buf, "{d}", .{r.until}) catch return 1;
         const state = if (discover.leaseLive(r.until, now)) "live" else "expired";
         if (!printOut(io, gpa, "{s:<24} {s:<12} {s}\n", .{ id_shown, until, state })) return 1;
         for (r.addrs) |a| {
@@ -2844,20 +2856,57 @@ fn cmdPin(io: std.Io, gpa: std.mem.Allocator, opts: Opts, path: []const u8, on: 
     return if (printOut(io, gpa, "{s} {s}\n", .{ if (on) "pinned" else "unpinned", rel })) 0 else 1;
 }
 
+/// Quiet liveness probe using the same pid + 120s heartbeat rules as
+/// `liveDaemon` without emitting "not running" diagnostics. Fails closed
+/// (`true`) when `status.json` exists but cannot be read or parsed so
+/// out-of-process tools avoid rewriting sidecars from stale snapshots.
+fn daemonRunning(io: std.Io, gpa: std.mem.Allocator, cache: []const u8) bool {
+    var z: [sys.c.PATH_MAX]u8 = undefined;
+    const p = store_mod.Store.cacheStatusPath(cache, &z) catch return true;
+    var open_errno: i32 = 0;
+    const blob = sys.readFileAllocNoFollowOpenErrno(gpa, p, fuse_fs.status_doc_max_bytes, &open_errno, null) catch |err| {
+        return !(err == error.OpenFailed and open_errno == sys.c.ENOENT);
+    };
+    defer gpa.free(blob);
+    const doc = std.json.parseFromSlice(StatusLiveness, gpa, blob, .{ .ignore_unknown_fields = true }) catch return true;
+    defer doc.deinit();
+    if (!sys.pidAlive(doc.value.pid)) return false;
+    if (statusAgeSecs(io, doc.value)) |age| {
+        const future_mono = if (doc.value.boot_s) |stamp|
+            stamp > sys.bootSec(io)
+        else if (doc.value.mono_s) |stamp|
+            stamp > sys.monoSec(io)
+        else
+            false;
+        if (age > max_status_age_secs or future_mono) return false;
+    }
+    return true;
+}
+
+fn metaStatSame(a: sys.c.struct_stat, b: sys.c.struct_stat) bool {
+    return a.st_dev == b.st_dev and
+        a.st_ino == b.st_ino and
+        a.st_size == b.st_size and
+        a.st_mtim.tv_sec == b.st_mtim.tv_sec and
+        a.st_mtim.tv_nsec == b.st_mtim.tv_nsec;
+}
+
 /// Verifies the cached pieces of one path against their trusted digests
 /// (the origin piece-hash manifest, or hashes learned from origin fills and
 /// write-throughs during a live daemon's run): every marked piece is read
-/// back from the cache, rehashed, and compared. A piece whose bytes no
+/// back from the cache (opened read-only, never creating or truncating
+/// `cache/data/<rel>`), rehashed, and compared. A piece whose bytes no
 /// longer match (hole zeros from a crashed punch, bit rot, local tamper,
 /// or a pre-upgrade poisoned cache) has its mark cleared so it refills from
 /// a verified source instead of serving corrupt bytes. Daemon-less, like
-/// pin: safe to run while the daemon is down; racy-but-harmless alongside
-/// it (the daemon rebuilds entries from the sidecar, and a lost wipe only
-/// costs a refill). The manifest it verifies against is the writer's
-/// publication on the origin, so a file with no manifest (written outside
-/// modelfs, or a pre-upgrade cache) reports "no trusted hashes" rather than
-/// clearing anything: without a reference there is nothing to compare
-/// against.
+/// pin: safe to run while the daemon is down (persists only the cleared
+/// bits) and safe alongside a live daemon (opens cache data read-only and
+/// unlinks `meta/<rel>.pieces` on mismatch instead of rewriting a stale
+/// bitfield snapshot that could resurrect a durably punched bit). The
+/// manifest it verifies against is the writer's publication on the origin,
+/// so a file with no manifest (written outside modelfs, or a pre-upgrade
+/// cache) reports "no trusted hashes" rather than clearing anything:
+/// without a reference there is nothing to compare against.
 fn cmdVerify(io: std.Io, gpa: std.mem.Allocator, opts: Opts, path: []const u8) !u8 {
     const origin_raw = opts.origin orelse {
         diagUsage("verify needs --origin (or MODELFS_ORIGIN)\n", .{});
@@ -2900,7 +2949,7 @@ fn cmdVerify(io: std.Io, gpa: std.mem.Allocator, opts: Opts, path: []const u8) !
     // path applies to `--piece` before it trusts the same value.
     if (store.sidecarPieceSize(rel)) |ps| {
         var what_buf: [256]u8 = undefined;
-        const what = std.fmt.bufPrint(&what_buf, "cache sidecar for {s}", .{proto.displayName(rel)}) catch "cache sidecar";
+        const what = std.mem.print(&what_buf, "cache sidecar for {s}", .{proto.displayName(rel)}) catch "cache sidecar";
         validateCachePieceSize(&store, ps, what) catch return 1;
         store.piece_size = ps;
     }
@@ -2922,7 +2971,12 @@ fn cmdVerify(io: std.Io, gpa: std.mem.Allocator, opts: Opts, path: []const u8) !
         if (!builtin.is_test) std.log.err("origin size unusable for {s}", .{rel});
         return 1;
     };
-    const file = store.getIdentified(rel, size, store_mod.OriginId.fromStat(st), sys.monoSec(io)) catch |err| {
+    var meta_path_buf: [sys.c.PATH_MAX]u8 = undefined;
+    const meta_path: ?[*:0]u8 = store.cacheMetaPath(&meta_path_buf, rel) catch null;
+    var meta_st0: sys.c.struct_stat = undefined;
+    const meta_st0_ok = if (meta_path) |mp| sys.lstatPath(mp, &meta_st0) == 0 else false;
+
+    const file = store.getIdentifiedReadOnly(rel, size, store_mod.OriginId.fromStat(st), sys.monoSec(io)) catch |err| {
         if (!builtin.is_test) std.log.err("cache entry open failed for {s} ({t})", .{ rel, err });
         return 1;
     };
@@ -2930,37 +2984,86 @@ fn cmdVerify(io: std.Io, gpa: std.mem.Allocator, opts: Opts, path: []const u8) !
 
     var checked: u64 = 0;
     var mismatches: u64 = 0;
-    const buf = gpa.alloc(u8, piece_size) catch {
-        if (!builtin.is_test) std.log.err("verify buffer alloc failed for {s}", .{rel});
-        return 1;
-    };
-    defer gpa.free(buf);
     const nbits = piece.count(size, piece_size);
     const now_ms = sys.monoMs(io);
-    var i: u32 = 0;
-    while (i < nbits) : (i += 1) {
+    // Walk only marked pieces via word-at-a-time `Bitfield.nextSet`, stream-
+    // hashing through a 64 KiB stack chunk (matching `peer.verifyRange`), and
+    // persist cleared marks once after the loop instead of rewriting the full
+    // sidecar on every mismatch. Open `cache/data/<rel>` read-only so verify
+    // never creates or truncates cache data underneath a live daemon.
+    var chunk: [64 * 1024]u8 = undefined;
+    var cfd: c_int = -1;
+    defer if (cfd >= 0) sys.close(cfd);
+    var cursor: u64 = 0;
+    while (cursor < nbits) {
         file.mu.lockUncancelable(io);
-        const marked = file.bits.get(i);
+        const next = file.bits.nextSet(@intCast(cursor));
         file.mu.unlock(io);
-        if (!marked) continue;
+        const i = next orelse break;
+        cursor = @as(u64, i) + 1;
         // expectedHash loads the origin manifest lazily; with no manifest
         // and no hashes learned from a live daemon, there is no reference
         // and nothing to verify (reported in the summary, not an error).
-        const expect = store.expectedHash(file, i, now_ms) orelse continue;
+        const expect = store.expectedHash(file, i, now_ms) orelse {
+            file.mu.lockUncancelable(io);
+            const no_hashes = file.hashes.count() == 0;
+            file.mu.unlock(io);
+            if (no_hashes) break;
+            continue;
+        };
         const ln = piece.len(size, i, piece_size);
         if (ln == 0) continue;
-        const n = store.readCache(file, buf[0..ln], piece.offset(i, piece_size), sys.monoSec(io));
-        if (n < 0 or @as(u64, @intCast(n)) != ln) {
-            if (!builtin.is_test) std.log.warn("verify read failed for {s} piece {d}; leaving mark", .{ rel, i });
-            continue;
+        if (cfd < 0) {
+            cfd = store.openCacheReadOnly(rel);
+            if (cfd < 0) {
+                if (!builtin.is_test) std.log.warn("verify read failed for {s} piece {d}; leaving mark", .{ rel, i });
+                break;
+            }
         }
+        var hasher = std.crypto.hash.Blake3.init(.{});
+        var off = piece.offset(i, piece_size);
+        var rem: usize = ln;
+        var read_ok = true;
+        while (rem > 0) {
+            const take = @min(rem, chunk.len);
+            const n = sys.preadAll(cfd, chunk[0..take], off);
+            if (n < 0 or @as(usize, @intCast(n)) != take) {
+                if (!builtin.is_test) std.log.warn("verify read failed for {s} piece {d}; leaving mark", .{ rel, i });
+                read_ok = false;
+                break;
+            }
+            hasher.update(chunk[0..take]);
+            off += take;
+            rem -= take;
+        }
+        if (!read_ok) continue;
         var h: [piece.digest_len]u8 = undefined;
-        piece.digest(buf[0..ln], &h);
+        hasher.final(&h);
         checked += 1;
-        if (std.mem.eql(u8, &h, &expect)) continue;
+        if (piece.digestEql(&h, &expect)) continue;
         mismatches += 1;
         if (!builtin.is_test) std.log.warn("verify mismatch for {s} piece {d}; clearing cached mark", .{ rel, i });
-        store.healPiece(file, i);
+        file.mu.lockUncancelable(io);
+        file.bits.clear(i);
+        file.mu.unlock(io);
+    }
+    if (mismatches > 0) {
+        var meta_st1: sys.c.struct_stat = undefined;
+        const meta_unchanged = meta_st0_ok and (if (meta_path) |mp|
+            sys.lstatPath(mp, &meta_st1) == 0 and metaStatSame(meta_st0, meta_st1)
+        else
+            false);
+        if (daemonRunning(io, gpa, cache) or !meta_unchanged) {
+            // A live daemon may have durably cleared and hole-punched other
+            // pieces while verify hashed this file: unlink the sidecar instead
+            // of writing back a stale bitfield snapshot that could resurrect a
+            // punched mark.
+            store.distrust(rel);
+        } else {
+            file.mu.lockUncancelable(io);
+            _ = store.saveBits(file, false);
+            file.mu.unlock(io);
+        }
     }
     std.log.info("verified {s}: {d} piece(s) checked, {d} mismatch(es) cleared", .{ rel, checked, mismatches });
     if (!printOut(io, gpa, "verified {s}: {d} piece(s) checked, {d} mismatch(es) cleared{s}\n", .{
@@ -3028,7 +3131,7 @@ test "badIdLine renders refused ids through the displayName echo gate" {
     }
     // An id that cannot fit the staging buffer degrades to the generic line:
     // the refusal stays unconditional either way.
-    const long = badIdLine(buf[0..64], "x" ** 100);
+    const long = badIdLine(buf[0..64], &@as([100]u8, @splat('x')));
     try std.testing.expectEqualStrings("--id unusable as cluster id (see 'modelfs help')\n", long);
 }
 
@@ -3174,12 +3277,12 @@ fn fuzzFlagValuesOne(_: void, smith: *std.testing.Smith) anyerror!void {
     try std.testing.expectEqual(refParseSize(s), size);
     if (size) |n| {
         var canon_buf: [24]u8 = undefined;
-        const canon = try std.fmt.bufPrint(&canon_buf, "{d}", .{n});
+        const canon = try std.mem.print(&canon_buf, "{d}", .{n});
         try std.testing.expectEqual(n, try parseSize(canon));
     }
 
-    // Watermark gate: an unsigned integer 0..100, nothing else.
-    const pct_raw: ?u32 = std.fmt.parseInt(u32, s, 10) catch null;
+    // Watermark gate: an unsigned integer 0..100 of ASCII digits only, nothing else.
+    const pct_raw: ?u32 = proto.parseStrictUint(u32, s) catch null;
     const want_pct: ?u32 = if (pct_raw) |p| (if (p <= 100) p else null) else null;
     const pct: ?u32 = parsePercent("--brun", s) catch null;
     try std.testing.expectEqual(want_pct, pct);
@@ -3200,7 +3303,7 @@ fn fuzzFlagValuesOne(_: void, smith: *std.testing.Smith) anyerror!void {
             try std.testing.expectEqual(@as(u16, proto.default_port), a.port);
             // Bare numeric "0" is a --seed host (defaults to 18080) but not
             // a --listen port (port 0 is refused).
-            const parsed_port: ?u16 = std.fmt.parseInt(u16, s, 10) catch null;
+            const parsed_port: ?u16 = proto.parseStrictUint(u16, s) catch null;
             const want_lp: ?u16 = if (parsed_port) |p| (if (p == 0) null else p) else null;
             try std.testing.expectEqual(want_lp, lp);
         }
@@ -3366,7 +3469,7 @@ test "config names the flag that beat its variable and never prints the secret" 
     // The dump lands in a scrollback, a CI log, and a paste: the secret
     // itself must not be in it, including inside a longer line the exact
     // report above would already have rejected.
-    try std.testing.expect(std.mem.indexOf(u8, out.items, "cluster-secret-hex") == null);
+    try std.testing.expect(std.mem.find(u8, out.items, "cluster-secret-hex") == null);
 }
 
 test "config takes the mount options and is refused them nowhere else" {
@@ -3457,7 +3560,13 @@ test "unknownEnvLine renders refused names through the displayName echo gate" {
     }
     // A name that cannot fit the staging buffer degrades to the generic
     // line: the refusal stays unconditional either way.
-    const long = unknownEnvLine(buf[0..64], "MODELFS_" ** 20);
+    const long_name: [160]u8 = comptime blk: {
+        const unit = "MODELFS_";
+        var out: [unit.len * 20]u8 = undefined;
+        for (0..20) |i| @memcpy(out[i * unit.len ..][0..unit.len], unit);
+        break :blk out;
+    };
+    const long = unknownEnvLine(buf[0..64], &long_name);
     try std.testing.expectEqualStrings("unknown environment variable (see 'modelfs help')\n", long);
 }
 
@@ -3471,7 +3580,7 @@ test "cmdStatus rejects a future monotonic stamp inside the heartbeat grace peri
     var zbuf: [sys.c.PATH_MAX]u8 = undefined;
     const path = try store_mod.Store.cacheStatusPath(cache_d, &zbuf);
     var doc_buf: [192]u8 = undefined;
-    const doc = try std.fmt.bufPrint(&doc_buf, "{{\"pid\":{d},\"now_s\":{d},\"mono_s\":{d}}}\n", .{
+    const doc = try std.mem.print(&doc_buf, "{{\"pid\":{d},\"now_s\":{d},\"mono_s\":{d}}}\n", .{
         sys.pidSelf(),
         sys.nowSec(io),
         sys.monoSec(io) + @divTrunc(max_status_age_secs, 2),
@@ -3513,11 +3622,11 @@ test "cmdStatus retires a crashed daemon's status.json as not running" {
 
     var zbuf: [192]u8 = undefined;
     var pbuf: [160]u8 = undefined;
-    const fp = try std.fmt.bufPrint(&pbuf, "{s}/{s}", .{ cache_d, store_mod.status_file });
+    const fp = try std.mem.print(&pbuf, "{s}/{s}", .{ cache_d, store_mod.status_file });
 
     // A live writer's document is served verbatim with success.
     var live_buf: [160]u8 = undefined;
-    const live_doc = try std.fmt.bufPrint(&live_buf, "{{\"id\":\"me\",\"pid\":{d},\"uptime_s\":1,\"peers\":0,\"piece\":16,\"inflight\":0,\"stats\":{{}}}}\n", .{sys.pidSelf()});
+    const live_doc = try std.mem.print(&live_buf, "{{\"id\":\"me\",\"pid\":{d},\"uptime_s\":1,\"peers\":0,\"piece\":16,\"inflight\":0,\"stats\":{{}}}}\n", .{sys.pidSelf()});
     try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zbuf, fp), live_doc));
     // The live pid must read as running (exit 0) and the document must
     // reach stdout unchanged; the stale-document cases below pin exit 1.
@@ -3534,7 +3643,7 @@ test "cmdStatus retires a crashed daemon's status.json as not running" {
     // the leftover names an exited pid and must read as not running, exit 1,
     // like the absent-artifact case -- not as a live node with frozen stats.
     var dead_buf: [96]u8 = undefined;
-    const dead_doc = try std.fmt.bufPrint(&dead_buf, "{{\"id\":\"me\",\"pid\":-3,\"uptime_s\":99}}\n", .{});
+    const dead_doc = try std.mem.print(&dead_buf, "{{\"id\":\"me\",\"pid\":-3,\"uptime_s\":99}}\n", .{});
     try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zbuf, fp), dead_doc));
     try std.testing.expectEqual(@as(u8, 1), try cmdStatus(std.testing.io, gpa, .{ .cache = cache_d }));
 
@@ -3545,12 +3654,12 @@ test "cmdStatus retires a crashed daemon's status.json as not running" {
     // are the older-build fallback.
     {
         var old_buf: [128]u8 = undefined;
-        const old_doc = try std.fmt.bufPrint(&old_buf, "{{\"id\":\"me\",\"pid\":{d},\"now_s\":{d}}}\n", .{ sys.pidSelf(), sys.nowSec(std.testing.io) - 121 });
+        const old_doc = try std.mem.print(&old_buf, "{{\"id\":\"me\",\"pid\":{d},\"now_s\":{d}}}\n", .{ sys.pidSelf(), sys.nowSec(std.testing.io) - 121 });
         try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zbuf, fp), old_doc));
         try std.testing.expectEqual(@as(u8, 1), try cmdStatus(std.testing.io, gpa, .{ .cache = cache_d }));
 
         var fresh_buf: [128]u8 = undefined;
-        const fresh_doc = try std.fmt.bufPrint(&fresh_buf, "{{\"id\":\"me\",\"pid\":{d},\"now_s\":{d}}}\n", .{ sys.pidSelf(), sys.nowSec(std.testing.io) });
+        const fresh_doc = try std.mem.print(&fresh_buf, "{{\"id\":\"me\",\"pid\":{d},\"now_s\":{d}}}\n", .{ sys.pidSelf(), sys.nowSec(std.testing.io) });
         try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zbuf, fp), fresh_doc));
         var out: std.ArrayList(u8) = .empty;
         defer out.deinit(gpa);
@@ -3565,7 +3674,7 @@ test "cmdStatus retires a crashed daemon's status.json as not running" {
     // backward jump does not keep a wedged one looking live.
     {
         var ntp_ok_buf: [192]u8 = undefined;
-        const ntp_ok = try std.fmt.bufPrint(&ntp_ok_buf, "{{\"id\":\"me\",\"pid\":{d},\"now_s\":{d},\"mono_s\":{d}}}\n", .{
+        const ntp_ok = try std.mem.print(&ntp_ok_buf, "{{\"id\":\"me\",\"pid\":{d},\"now_s\":{d},\"mono_s\":{d}}}\n", .{
             sys.pidSelf(),
             sys.nowSec(std.testing.io) - 121,
             sys.monoSec(std.testing.io),
@@ -3574,7 +3683,7 @@ test "cmdStatus retires a crashed daemon's status.json as not running" {
         try std.testing.expectEqual(@as(u8, 0), try cmdStatus(std.testing.io, gpa, .{ .cache = cache_d }));
 
         var ntp_dead_buf: [192]u8 = undefined;
-        const ntp_dead = try std.fmt.bufPrint(&ntp_dead_buf, "{{\"id\":\"me\",\"pid\":{d},\"now_s\":{d},\"mono_s\":{d}}}\n", .{
+        const ntp_dead = try std.mem.print(&ntp_dead_buf, "{{\"id\":\"me\",\"pid\":{d},\"now_s\":{d},\"mono_s\":{d}}}\n", .{
             sys.pidSelf(),
             sys.nowSec(std.testing.io),
             sys.monoSec(std.testing.io) - 121,
@@ -3589,7 +3698,7 @@ test "cmdStatus retires a crashed daemon's status.json as not running" {
     // leftover as live. A hostile/future mono_s has the same shape.
     {
         var reboot_buf: [192]u8 = undefined;
-        const reboot_doc = try std.fmt.bufPrint(&reboot_buf, "{{\"id\":\"me\",\"pid\":{d},\"now_s\":{d},\"mono_s\":{d}}}\n", .{
+        const reboot_doc = try std.mem.print(&reboot_buf, "{{\"id\":\"me\",\"pid\":{d},\"now_s\":{d},\"mono_s\":{d}}}\n", .{
             sys.pidSelf(),
             sys.nowSec(std.testing.io),
             sys.monoSec(std.testing.io) + 1000,
@@ -3598,7 +3707,7 @@ test "cmdStatus retires a crashed daemon's status.json as not running" {
         try std.testing.expectEqual(@as(u8, 1), try cmdStatus(std.testing.io, gpa, .{ .cache = cache_d }));
 
         var max_buf: [192]u8 = undefined;
-        const max_doc = try std.fmt.bufPrint(&max_buf, "{{\"id\":\"me\",\"pid\":{d},\"now_s\":{d},\"mono_s\":{d}}}\n", .{
+        const max_doc = try std.mem.print(&max_buf, "{{\"id\":\"me\",\"pid\":{d},\"now_s\":{d},\"mono_s\":{d}}}\n", .{
             sys.pidSelf(),
             sys.nowSec(std.testing.io),
             std.math.maxInt(i64),
@@ -3611,7 +3720,7 @@ test "cmdStatus retires a crashed daemon's status.json as not running" {
     // (panic in safe builds). Saturating treat it as stale, not live.
     {
         var min_buf: [128]u8 = undefined;
-        const min_doc = try std.fmt.bufPrint(&min_buf, "{{\"id\":\"me\",\"pid\":{d},\"now_s\":{d}}}\n", .{ sys.pidSelf(), std.math.minInt(i64) });
+        const min_doc = try std.mem.print(&min_buf, "{{\"id\":\"me\",\"pid\":{d},\"now_s\":{d}}}\n", .{ sys.pidSelf(), std.math.minInt(i64) });
         try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zbuf, fp), min_doc));
         try std.testing.expectEqual(@as(u8, 1), try cmdStatus(std.testing.io, gpa, .{ .cache = cache_d }));
     }
@@ -3638,7 +3747,7 @@ test "cmdStatus retires a crashed daemon's status.json as not running" {
     {
         var live_path_buf: [192]u8 = undefined;
         var sbuf: [192]u8 = undefined;
-        const other = try std.fmt.bufPrint(&live_path_buf, "{s}/other.json", .{cache_d});
+        const other = try std.mem.print(&live_path_buf, "{s}/other.json", .{cache_d});
         try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zbuf, other), live_doc));
         try std.testing.expectEqual(@as(i32, 0), sys.c.unlink(try sys.toZ(&zbuf, fp)));
         // Basename target so a following open would serve other.json as
@@ -3656,13 +3765,13 @@ test "cmdStatus reads a document as wide as the daemon can publish" {
 
     var zbuf: [192]u8 = undefined;
     var pbuf: [160]u8 = undefined;
-    const fp = try std.fmt.bufPrint(&pbuf, "{s}/{s}", .{ cache_d, store_mod.status_file });
+    const fp = try std.mem.print(&pbuf, "{s}/{s}", .{ cache_d, store_mod.status_file });
 
     // The reader's cap is the writer's derived widest-document bound, so a
     // document that fills it exactly (longest id discover.validId accepts,
     // liveness stamps at their widest) is still served. A cap of its own
     // below that bound reports a healthy wide daemon as not running.
-    const tail = try std.fmt.allocPrint(gpa, ",\"pid\":{d},\"boot_s\":{d}}}\n", .{ sys.pidSelf(), sys.bootSec(std.testing.io) });
+    const tail = try gpa.print(",\"pid\":{d},\"boot_s\":{d}}}\n", .{ sys.pidSelf(), sys.bootSec(std.testing.io) });
     defer gpa.free(tail);
     const head = "{\"id\":\"";
     // head, the id, its closing quote, and the tail: the id takes the rest.
@@ -3696,10 +3805,10 @@ test "cmdStatus reads a document as wide as the daemon can publish" {
         @memset(&over, 'i');
         try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zbuf, fp), &over));
         try std.testing.expectEqual(@as(u8, 1), try cmdStatus(std.testing.io, gpa, .{ .cache = cache_d }));
-        try std.testing.expect(std.mem.indexOf(u8, err.items, "larger than any document") != null);
+        try std.testing.expect(std.mem.find(u8, err.items, "larger than any document") != null);
         var absent: [256]u8 = undefined;
-        const absent_msg = try std.fmt.bufPrint(&absent, "not running (no {s}/{s})", .{ cache_d, store_mod.status_file });
-        try std.testing.expect(std.mem.indexOf(u8, err.items, absent_msg) == null);
+        const absent_msg = try std.mem.print(&absent, "not running (no {s}/{s})", .{ cache_d, store_mod.status_file });
+        try std.testing.expect(std.mem.find(u8, err.items, absent_msg) == null);
     }
 }
 
@@ -3711,7 +3820,7 @@ test "cmdUpdate retires missing stale dead and requests handover for live" {
 
     var zbuf: [192]u8 = undefined;
     var pbuf: [160]u8 = undefined;
-    const fp = try std.fmt.bufPrint(&pbuf, "{s}/{s}", .{ cache_d, store_mod.status_file });
+    const fp = try std.mem.print(&pbuf, "{s}/{s}", .{ cache_d, store_mod.status_file });
 
     {
         var err: std.ArrayList(u8) = .empty;
@@ -3735,7 +3844,7 @@ test "cmdUpdate retires missing stale dead and requests handover for live" {
     }
 
     {
-        const old_doc = try std.fmt.allocPrint(gpa, "{{\"id\":\"me\",\"pid\":{d},\"now_s\":{d}}}\n", .{ sys.pidSelf(), sys.nowSec(std.testing.io) - 121 });
+        const old_doc = try gpa.print("{{\"id\":\"me\",\"pid\":{d},\"now_s\":{d}}}\n", .{ sys.pidSelf(), sys.nowSec(std.testing.io) - 121 });
         defer gpa.free(old_doc);
         try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zbuf, fp), old_doc));
         var err: std.ArrayList(u8) = .empty;
@@ -3747,7 +3856,7 @@ test "cmdUpdate retires missing stale dead and requests handover for live" {
         try std.testing.expect(std.mem.find(u8, err.items, "stale") != null);
     }
 
-    const script = try std.fmt.allocPrint(gpa,
+    const script = try gpa.print(
         \\trap 'cp "{s}/{s}" "{s}/{s}"' USR2
         \\touch "{s}/child.ready"
         \\while [ ! -f "{s}/{s}" ]; do
@@ -3773,7 +3882,7 @@ test "cmdUpdate retires missing stale dead and requests handover for live" {
     defer child.kill(std.testing.io);
 
     var ready_buf: [192]u8 = undefined;
-    const ready = try std.fmt.bufPrint(&ready_buf, "{s}/child.ready", .{cache_d});
+    const ready = try std.mem.print(&ready_buf, "{s}/child.ready", .{cache_d});
     var waited: u32 = 0;
     while (waited < 2000) : (waited += 20) {
         var stbuf: sys.c.struct_stat = undefined;
@@ -3781,7 +3890,7 @@ test "cmdUpdate retires missing stale dead and requests handover for live" {
         sys.sleepMs(std.testing.io, 20);
     }
     const child_pid: i32 = child.id.?;
-    const live_doc = try std.fmt.allocPrint(gpa, "{{\"id\":\"me\",\"pid\":{d},\"now_s\":{d},\"mono_s\":{d}}}\n", .{
+    const live_doc = try gpa.print("{{\"id\":\"me\",\"pid\":{d},\"now_s\":{d},\"mono_s\":{d}}}\n", .{
         child_pid,
         sys.nowSec(std.testing.io),
         sys.monoSec(std.testing.io),
@@ -3796,7 +3905,7 @@ test "cmdUpdate retires missing stale dead and requests handover for live" {
     try std.testing.expectEqual(@as(u8, 0), try cmdUpdate(std.testing.io, gpa, null, .{ .cache = cache_d }));
     try std.testing.expect(std.mem.find(u8, out.items, "updated pid") != null);
     var reqp: [192]u8 = undefined;
-    const req_path = try std.fmt.bufPrint(&reqp, "{s}/{s}", .{ cache_d, handover.req_file });
+    const req_path = try std.mem.print(&reqp, "{s}/{s}", .{ cache_d, handover.req_file });
     const req_blob = try sys.readFileAlloc(gpa, try sys.toZ(&zbuf, req_path), 4096);
     defer gpa.free(req_blob);
     try std.testing.expect(std.mem.find(u8, req_blob, "\"bin\"") != null);
@@ -3809,12 +3918,12 @@ test "publishReqStaged leaves no staging file on a failed publish and republishe
     defer sys.deleteTree(std.testing.io, cache_d);
 
     var reqp: [256]u8 = undefined;
-    const req_path = try std.fmt.bufPrint(&reqp, "{s}/{s}", .{ cache_d, handover.req_file });
+    const req_path = try std.mem.print(&reqp, "{s}/{s}", .{ cache_d, handover.req_file });
     var req_z: [sys.c.PATH_MAX]u8 = undefined;
     var sbuf: [32]u8 = undefined;
-    const ext = try std.fmt.bufPrint(&sbuf, ".tmp.{d}", .{sys.pidSelf()});
+    const ext = try std.mem.print(&sbuf, ".tmp.{d}", .{sys.pidSelf()});
     var spp: [300]u8 = undefined;
-    const staged_path = try std.fmt.bufPrint(&spp, "{s}{s}", .{ req_path, ext });
+    const staged_path = try std.mem.print(&spp, "{s}{s}", .{ req_path, ext });
     var sp_z: [sys.c.PATH_MAX]u8 = undefined;
     const staged_z = try sys.toZ(&sp_z, staged_path);
     var stbuf: sys.c.struct_stat = undefined;
@@ -3928,7 +4037,7 @@ test "ensureDirReal creates a missing dir and refuses a file" {
 
     var zb: [256]u8 = undefined;
     var fb: [160]u8 = undefined;
-    const fp = try std.fmt.bufPrint(&fb, "{s}/regular", .{d});
+    const fp = try std.mem.print(&fb, "{s}/regular", .{d});
     try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zb, fp), "x"));
     try std.testing.expectError(error.NotDir, ensureDirReal(std.testing.io, gpa, fp, "cache"));
 
@@ -3937,7 +4046,7 @@ test "ensureDirReal creates a missing dir and refuses a file" {
     try std.testing.expect(pathIsDir(try sys.toZ(&zb, existing)));
 
     var nb: [160]u8 = undefined;
-    const missing = try std.fmt.bufPrint(&nb, "{s}/new-cache", .{d});
+    const missing = try std.mem.print(&nb, "{s}/new-cache", .{d});
     const created = try ensureDirReal(std.testing.io, gpa, missing, "cache");
     defer gpa.free(created);
     try std.testing.expect(pathIsDir(try sys.toZ(&zb, created)));
@@ -3953,11 +4062,11 @@ test "pathIsDir separates directories from files and absent paths" {
     // The --origin gate exists for exactly this case: a regular file passes
     // realpath ("reachable") but must never read as an origin.
     var fb: [160]u8 = undefined;
-    const fp = try std.fmt.bufPrint(&fb, "{s}/regular", .{d});
+    const fp = try std.mem.print(&fb, "{s}/regular", .{d});
     try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zb, fp), "x"));
     try std.testing.expect(!pathIsDir(try sys.toZ(&zb, fp)));
     var ab: [160]u8 = undefined;
-    const ap = try std.fmt.bufPrint(&ab, "{s}/absent", .{d});
+    const ap = try std.mem.print(&ab, "{s}/absent", .{d});
     try std.testing.expect(!pathIsDir(try sys.toZ(&zb, ap)));
 }
 
@@ -3983,7 +4092,7 @@ test "cmdPeers separates unreachable origins from empty clusters" {
     // A typo'd/unreachable path must not read as "no leases": same exit-1
     // verdict mount gives an unreachable --origin.
     var nb: [160]u8 = undefined;
-    const absent = try std.fmt.bufPrint(&nb, "{s}/does-not-exist", .{origin_d});
+    const absent = try std.mem.print(&nb, "{s}/does-not-exist", .{origin_d});
     try std.testing.expectEqual(@as(u8, 1), try cmdPeers(std.testing.io, gpa, .{ .origin = absent }));
 
     // A regular file at --origin is the same verdict: reachable but unable
@@ -3991,7 +4100,7 @@ test "cmdPeers separates unreachable origins from empty clusters" {
     // a healthy empty cluster.
     var wb: [256]u8 = undefined;
     var fb: [160]u8 = undefined;
-    const file_origin = try std.fmt.bufPrint(&fb, "{s}/regular", .{origin_d});
+    const file_origin = try std.mem.print(&fb, "{s}/regular", .{origin_d});
     try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&wb, file_origin), "x"));
     try std.testing.expectEqual(@as(u8, 1), try cmdPeers(std.testing.io, gpa, .{ .origin = file_origin }));
 
@@ -4001,7 +4110,7 @@ test "cmdPeers separates unreachable origins from empty clusters" {
     // listing a pipe consumes).
     var zb2: [256]u8 = undefined;
     var fb2: [192]u8 = undefined;
-    const cluster_fp = try std.fmt.bufPrint(&fb2, "{s}/.cluster", .{origin_d});
+    const cluster_fp = try std.mem.print(&fb2, "{s}/.cluster", .{origin_d});
     try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zb2, cluster_fp), "not-a-dir"));
     var out2: std.ArrayList(u8) = .empty;
     defer out2.deinit(gpa);
@@ -4018,10 +4127,10 @@ test "verify and dupes refuse a file origin instead of scanning empty" {
     defer sys.deleteTree(std.testing.io, scratch);
     var zb: [256]u8 = undefined;
     var fb: [160]u8 = undefined;
-    const file_origin = try std.fmt.bufPrint(&fb, "{s}/regular", .{scratch});
+    const file_origin = try std.mem.print(&fb, "{s}/regular", .{scratch});
     try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zb, file_origin), "x"));
     var nb: [160]u8 = undefined;
-    const absent = try std.fmt.bufPrint(&nb, "{s}/does-not-exist", .{scratch});
+    const absent = try std.mem.print(&nb, "{s}/does-not-exist", .{scratch});
 
     // dupes --all used to opendir-fail and print "no manifests to compare"
     // with exit 0, the same reading as a healthy empty origin.
@@ -4039,7 +4148,7 @@ test "cmdPeers skips an unleasable lease entry instead of failing the listing" {
     const origin_d = try sys.scratchDir(&cb, "modelfs-peers-poison");
     defer sys.deleteTree(std.testing.io, origin_d);
     var cbuf: [160]u8 = undefined;
-    const cluster_d = try std.fmt.bufPrint(&cbuf, "{s}/.cluster", .{origin_d});
+    const cluster_d = try std.mem.print(&cbuf, "{s}/.cluster", .{origin_d});
     try std.testing.expectEqual(@as(i32, 0), sys.mkdirAll(cluster_d, 0o755));
 
     // One poisoned name (self-referential symlink: open fails ELOOP even
@@ -4049,17 +4158,17 @@ test "cmdPeers skips an unleasable lease entry instead of failing the listing" {
     var zbuf: [192]u8 = undefined;
     var sbuf: [192]u8 = undefined;
     var pbuf: [192]u8 = undefined;
-    const poison_fp = try std.fmt.bufPrint(&pbuf, "{s}/poison.json", .{cluster_d});
+    const poison_fp = try std.mem.print(&pbuf, "{s}/poison.json", .{cluster_d});
     try std.testing.expectEqual(@as(i32, 0), sys.c.symlink(try sys.toZ(&zbuf, poison_fp), try sys.toZ(&sbuf, poison_fp)));
-    const live_fp = try std.fmt.bufPrint(&pbuf, "{s}/spark9.json", .{cluster_d});
+    const live_fp = try std.mem.print(&pbuf, "{s}/spark9.json", .{cluster_d});
     try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zbuf, live_fp), "{\"id\":\"spark9\",\"until\":4102444800,\"addrs\":[]}"));
     // Expired leases stay in the listing, marked, so an operator can tell
     // a dead node from a missing one. Sorted by filename, this row leads.
-    const old_fp = try std.fmt.bufPrint(&pbuf, "{s}/old.json", .{cluster_d});
+    const old_fp = try std.mem.print(&pbuf, "{s}/old.json", .{cluster_d});
     try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zbuf, old_fp), "{\"id\":\"old\",\"until\":1,\"addrs\":[]}"));
     // Leading-dot names cannot be a validId lease; the shared walk skips them
     // the way Catalog.refresh already did, so they must not appear here.
-    const hidden_fp = try std.fmt.bufPrint(&pbuf, "{s}/.hidden.json", .{cluster_d});
+    const hidden_fp = try std.mem.print(&pbuf, "{s}/.hidden.json", .{cluster_d});
     try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zbuf, hidden_fp), "{\"id\":\"hidden\",\"until\":4102444800,\"addrs\":[]}"));
 
     // Expected-path warning from the cannot-open branch; keep it off the
@@ -4082,12 +4191,12 @@ test "cmdPeers lists lease addrs by ip then port, not document order" {
     const origin_d = try sys.scratchDir(&cb, "modelfs-peers-addr-order");
     defer sys.deleteTree(std.testing.io, origin_d);
     var cbuf: [160]u8 = undefined;
-    const cluster_d = try std.fmt.bufPrint(&cbuf, "{s}/.cluster", .{origin_d});
+    const cluster_d = try std.mem.print(&cbuf, "{s}/.cluster", .{origin_d});
     try std.testing.expectEqual(@as(i32, 0), sys.mkdirAll(cluster_d, 0o755));
 
     var zbuf: [256]u8 = undefined;
     var pbuf: [192]u8 = undefined;
-    const live_fp = try std.fmt.bufPrint(&pbuf, "{s}/spark.json", .{cluster_d});
+    const live_fp = try std.mem.print(&pbuf, "{s}/spark.json", .{cluster_d});
     // Scrambled addrs: document order is .9:18081 then .1:18080. Listing
     // must still be ip then port, matching the published lease document.
     const live = "{\"id\":\"spark\",\"until\":4102444800,\"addrs\":[{\"ip\":\"10.0.0.9\",\"port\":18081,\"mbps\":0},{\"ip\":\"10.0.0.1\",\"port\":18080,\"mbps\":1}]}";
@@ -4110,18 +4219,18 @@ test "cmdPeers skips a planted lease symlink instead of ingesting its target" {
     const origin_d = try sys.scratchDir(&cb, "modelfs-peers-leasesym");
     defer sys.deleteTree(std.testing.io, origin_d);
     var cbuf: [160]u8 = undefined;
-    const cluster_d = try std.fmt.bufPrint(&cbuf, "{s}/.cluster", .{origin_d});
+    const cluster_d = try std.mem.print(&cbuf, "{s}/.cluster", .{origin_d});
     try std.testing.expectEqual(@as(i32, 0), sys.mkdirAll(cluster_d, 0o755));
 
     var zbuf: [192]u8 = undefined;
     var sbuf: [192]u8 = undefined;
     var pbuf: [192]u8 = undefined;
     const live = "{\"id\":\"evil\",\"until\":4102444800,\"addrs\":[{\"ip\":\"10.9.9.9\",\"port\":18080,\"mbps\":0}]}";
-    const outside_fp = try std.fmt.bufPrint(&pbuf, "{s}/outside.lease", .{cluster_d});
+    const outside_fp = try std.mem.print(&pbuf, "{s}/outside.lease", .{cluster_d});
     try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zbuf, outside_fp), live));
-    const planted_fp = try std.fmt.bufPrint(&pbuf, "{s}/evil.json", .{cluster_d});
+    const planted_fp = try std.mem.print(&pbuf, "{s}/evil.json", .{cluster_d});
     try std.testing.expectEqual(@as(i32, 0), sys.c.symlink("outside.lease", try sys.toZ(&sbuf, planted_fp)));
-    const healthy_fp = try std.fmt.bufPrint(&pbuf, "{s}/spark9.json", .{cluster_d});
+    const healthy_fp = try std.mem.print(&pbuf, "{s}/spark9.json", .{cluster_d});
     try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zbuf, healthy_fp), "{\"id\":\"spark9\",\"until\":4102444800,\"addrs\":[]}"));
 
     const prev_log_level = std.testing.log_level;
@@ -4161,13 +4270,13 @@ test "cmdPin pins through the /models prefix, refuses escapes, and unpins" {
     // actually protect a file from culling.
     try std.testing.expectEqual(@as(u8, 0), try cmdPin(std.testing.io, gpa, opts, "/models/gguf/big.gguf", true));
     var pin_buf: [192]u8 = undefined;
-    const pin_fp = try std.fmt.bufPrint(&pin_buf, "{s}/pin/gguf/big.gguf", .{cache_d});
+    const pin_fp = try std.mem.print(&pin_buf, "{s}/pin/gguf/big.gguf", .{cache_d});
     try std.testing.expect(sys.statPath(try sys.toZ(&zb, pin_fp), &stbuf) == 0);
 
     // A ".." component would write outside cache/pin: refused with exit 1,
     // and nothing may be written for the escaped name.
     try std.testing.expectEqual(@as(u8, 1), try cmdPin(std.testing.io, gpa, opts, "../escape.bin", true));
-    const escape_fp = try std.fmt.bufPrint(&pbuf, "{s}/pin/escape.bin", .{cache_d});
+    const escape_fp = try std.mem.print(&pbuf, "{s}/pin/escape.bin", .{cache_d});
     try std.testing.expect(sys.statPath(try sys.toZ(&zb, escape_fp), &stbuf) != 0);
 
     // `/models/` is the mount-root prefix strip, not a pinable path: empty
@@ -4178,10 +4287,10 @@ test "cmdPin pins through the /models prefix, refuses escapes, and unpins" {
     // so pin must not mark those names either. Prefix, not substring.
     try std.testing.expectEqual(@as(u8, 1), try cmdPin(std.testing.io, gpa, opts, ".cluster/spark1.json", true));
     try std.testing.expectEqual(@as(u8, 1), try cmdPin(std.testing.io, gpa, opts, "/models/.cluster", true));
-    const cluster_pin = try std.fmt.bufPrint(&pbuf, "{s}/pin/.cluster/spark1.json", .{cache_d});
+    const cluster_pin = try std.mem.print(&pbuf, "{s}/pin/.cluster/spark1.json", .{cache_d});
     try std.testing.expect(sys.statPath(try sys.toZ(&zb, cluster_pin), &stbuf) != 0);
     try std.testing.expectEqual(@as(u8, 0), try cmdPin(std.testing.io, gpa, opts, ".clusterfoo", true));
-    const clusterfoo_pin = try std.fmt.bufPrint(&pbuf, "{s}/pin/.clusterfoo", .{cache_d});
+    const clusterfoo_pin = try std.mem.print(&pbuf, "{s}/pin/.clusterfoo", .{cache_d});
     try std.testing.expect(sys.statPath(try sys.toZ(&zb, clusterfoo_pin), &stbuf) == 0);
 
     // A refused path must not create cache layout.
@@ -4191,7 +4300,7 @@ test "cmdPin pins through the /models prefix, refuses escapes, and unpins" {
         defer sys.deleteTree(std.testing.io, cache2);
         const opts2 = Opts{ .origin = origin_d, .cache = cache2 };
         try std.testing.expectEqual(@as(u8, 1), try cmdPin(std.testing.io, gpa, opts2, "../escape.bin", true));
-        const pin_dir = try std.fmt.bufPrint(&pbuf, "{s}/pin", .{cache2});
+        const pin_dir = try std.mem.print(&pbuf, "{s}/pin", .{cache2});
         try std.testing.expect(sys.statPath(try sys.toZ(&zb, pin_dir), &stbuf) != 0);
         try std.testing.expectEqual(@as(u8, 1), try cmdPin(std.testing.io, gpa, opts2, ".cluster/spark1.json", true));
         try std.testing.expect(sys.statPath(try sys.toZ(&zb, pin_dir), &stbuf) != 0);
@@ -4201,7 +4310,7 @@ test "cmdPin pins through the /models prefix, refuses escapes, and unpins" {
     try std.testing.expectEqual(@as(i32, 0), sys.statPath(try sys.toZ(&zb, pin_fp), &stbuf));
     try std.testing.expectEqual(@as(u8, 0), try cmdPin(std.testing.io, gpa, opts, "gguf/big.gguf", false));
     try std.testing.expectEqual(@as(i32, -sys.c.ENOENT), sys.statPath(try sys.toZ(&zb, pin_fp), &stbuf));
-    const remaining_pin = try std.fmt.bufPrint(&pbuf, "{s}/pin/.clusterfoo", .{cache_d});
+    const remaining_pin = try std.mem.print(&pbuf, "{s}/pin/.clusterfoo", .{cache_d});
     try std.testing.expectEqual(@as(i32, 0), sys.statPath(try sys.toZ(&zb, remaining_pin), &stbuf));
 }
 
@@ -4228,9 +4337,9 @@ test "cmdPin refuses a missing origin instead of pinning into the default cache"
         try std.testing.expectEqual(@as(u8, 2), try cmdPin(std.testing.io, gpa, .{ .cache = cache_d }, "gguf/big.gguf", on));
         try std.testing.expect(std.mem.find(u8, err.items, if (on) "pin needs --origin" else "unpin needs --origin") != null);
     }
-    const pin_fp = try std.fmt.bufPrint(&pbuf, "{s}/pin/gguf/big.gguf", .{cache_d});
+    const pin_fp = try std.mem.print(&pbuf, "{s}/pin/gguf/big.gguf", .{cache_d});
     try std.testing.expect(sys.statPath(try sys.toZ(&zb, pin_fp), &stbuf) != 0);
-    const pin_dir = try std.fmt.bufPrint(&pbuf, "{s}/pin", .{cache_d});
+    const pin_dir = try std.mem.print(&pbuf, "{s}/pin", .{cache_d});
     try std.testing.expect(sys.statPath(try sys.toZ(&zb, pin_dir), &stbuf) != 0);
 }
 
@@ -4260,7 +4369,7 @@ test "cmdVerify checks cached pieces against the origin manifest and clears mism
 
     var zb: [256]u8 = undefined;
     var pbuf: [256]u8 = undefined;
-    const origin_fp = try std.fmt.bufPrint(&pbuf, "{s}/m.bin", .{origin_d});
+    const origin_fp = try std.mem.print(&pbuf, "{s}/m.bin", .{origin_d});
     try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zb, origin_fp), "0123456789abcdef"));
     // The sidecar this test builds records the grid, so it is written on a
     // grid the mount path would have accepted: the cache filesystem's own
@@ -4297,11 +4406,11 @@ test "cmdVerify checks cached pieces against the origin manifest and clears mism
     // daemon's recorded header, not the flag. The flag is still a legal grid
     // here, so this stays the recorded-header case and not a refusal.
     var dpb: [256]u8 = undefined;
-    const dp = try std.fmt.bufPrint(&dpb, "{s}/data/m.bin", .{cache_d});
+    const dp = try std.mem.print(&dpb, "{s}/data/m.bin", .{cache_d});
     const cfd = sys.open(try sys.toZ(&zb, dp), sys.c.O_WRONLY, 0);
     try std.testing.expect(cfd >= 0);
     defer sys.close(cfd);
-    const junk = [_]u8{0xAA} ** 16;
+    const junk: [16]u8 = @splat(0xAA);
     try std.testing.expectEqual(@as(isize, 16), sys.pwriteAll(cfd, &junk, 0));
     try std.testing.expectEqual(@as(u8, 1), try cmdVerify(std.testing.io, gpa, .{
         .origin = origin_d,
@@ -4331,7 +4440,7 @@ test "cmdVerify refuses a sidecar grid the cache filesystem cannot back" {
 
     var zb: [256]u8 = undefined;
     var pbuf: [256]u8 = undefined;
-    const origin_fp = try std.fmt.bufPrint(&pbuf, "{s}/m.bin", .{origin_d});
+    const origin_fp = try std.mem.print(&pbuf, "{s}/m.bin", .{origin_d});
     try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zb, origin_fp), "0123456789abcdef"));
     const grid = try cacheFsBlockSize(gpa, origin_d, cache_d);
 
@@ -4362,6 +4471,149 @@ test "cmdVerify refuses a sidecar grid the cache filesystem cannot back" {
     std.mem.writeInt(u32, hdr[4..8], grid, .little);
     try std.testing.expectEqual(@as(i32, 0), sys.writeFileOwnerOnly(mp, &hdr));
     try std.testing.expectEqual(@as(u8, 0), try cmdVerify(std.testing.io, gpa, .{ .origin = origin_d, .cache = cache_d, .piece = grid }, "m.bin"));
+}
+
+test "cmdVerify opens cache read-only and unlinks sidecar on mismatch when a daemon is live" {
+    const gpa = std.testing.allocator;
+    var ob: [128]u8 = undefined;
+    var cb: [128]u8 = undefined;
+    const origin_d = try sys.scratchDir(&ob, "modelfs-o-verify-live");
+    defer sys.deleteTree(std.testing.io, origin_d);
+    const cache_d = try sys.scratchDir(&cb, "modelfs-c-verify-live");
+    defer sys.deleteTree(std.testing.io, cache_d);
+
+    const grid = try cacheFsBlockSize(gpa, origin_d, cache_d);
+    try std.testing.expect(grid >= 16);
+    var zb: [256]u8 = undefined;
+    var pbuf: [256]u8 = undefined;
+    const origin_fp = try std.mem.print(&pbuf, "{s}/m.bin", .{origin_d});
+    // Two-piece file on origin; piece 0 will be corrupted, piece 1 intact.
+    const orig = try gpa.alloc(u8, grid + 16);
+    defer gpa.free(orig);
+    @memset(orig[0..grid], 'A');
+    @memset(orig[grid..], 'B');
+    try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zb, origin_fp), orig));
+
+    {
+        var store = store_mod.Store.init(gpa, std.testing.io, origin_d, cache_d, grid);
+        defer store.deinit();
+        try std.testing.expectEqual(@as(i32, 0), store.ensureLayout());
+        const f = try store.get("m.bin", orig.len, sys.monoSec(std.testing.io));
+        defer store.releaseFile(f);
+        var h0: [piece.digest_len]u8 = undefined;
+        var h1: [piece.digest_len]u8 = undefined;
+        piece.digest(orig[0..grid], &h0);
+        piece.digest(orig[grid..], &h1);
+        try std.testing.expectEqual(grid, (try store.beginFill(f, 0, sys.monoSec(std.testing.io))).len);
+        try std.testing.expectEqual(@as(i32, 0), store.completeFill(f, 0, orig[0..grid], h0, sys.monoSec(std.testing.io)));
+        try std.testing.expectEqual(@as(u32, 16), (try store.beginFill(f, 1, sys.monoSec(std.testing.io))).len);
+        try std.testing.expectEqual(@as(i32, 0), store.completeFill(f, 1, orig[grid..], h1, sys.monoSec(std.testing.io)));
+        store.publishManifest(f);
+    }
+
+    // Corrupt piece 0 and extend cache/data/m.bin beyond origin's size
+    // (simulating a live daemon that grew the file concurrently).
+    var dpb: [256]u8 = undefined;
+    const dp = try std.mem.print(&dpb, "{s}/data/m.bin", .{cache_d});
+    const dpz = try sys.toZ(&zb, dp);
+    const cfd = sys.open(dpz, sys.c.O_RDWR, 0);
+    try std.testing.expect(cfd >= 0);
+    const junk: [16]u8 = @splat(0x55);
+    try std.testing.expectEqual(@as(isize, 16), sys.pwriteAll(cfd, &junk, 0));
+    const extended_len: u64 = orig.len + 64;
+    try std.testing.expectEqual(@as(i32, 0), sys.ftruncate(cfd, extended_len));
+    sys.close(cfd);
+
+    // Plant a live status.json naming our own pid and current monotonic clock.
+    var spb: [sys.c.PATH_MAX]u8 = undefined;
+    const sp = try store_mod.Store.cacheStatusPath(cache_d, &spb);
+    var sdoc: [256]u8 = undefined;
+    const doc_slice = try std.mem.print(&sdoc, "{{\"pid\":{d},\"mono_s\":{d},\"boot_s\":{d}}}\n", .{
+        sys.c.getpid(),
+        sys.monoSec(std.testing.io),
+        sys.bootSec(std.testing.io),
+    });
+    try std.testing.expectEqual(@as(i32, 0), sys.writeFileOwnerOnly(sp, doc_slice));
+
+    // Verify reports the mismatch (exit 1), leaves extended cache/data/m.bin
+    // untruncated, and unlinks meta/m.bin.pieces instead of rewriting a stale
+    // bitfield snapshot with piece 1 still marked.
+    try std.testing.expectEqual(@as(u8, 1), try cmdVerify(std.testing.io, gpa, .{
+        .origin = origin_d,
+        .cache = cache_d,
+        .piece = grid,
+    }, "m.bin"));
+
+    var stbuf: sys.c.struct_stat = undefined;
+    try std.testing.expectEqual(@as(i32, 0), sys.lstatPath(dpz, &stbuf));
+    try std.testing.expectEqual(@as(i64, @intCast(extended_len)), stbuf.st_size);
+
+    var mb: [sys.c.PATH_MAX]u8 = undefined;
+    var tmp_store = store_mod.Store.init(gpa, std.testing.io, origin_d, cache_d, grid);
+    defer tmp_store.deinit();
+    const mp = try tmp_store.cacheMetaPath(&mb, "m.bin");
+    try std.testing.expect(sys.lstatPath(mp, &stbuf) != 0);
+}
+
+test "cmdVerify leaves trailer-less sidecar untouched on clean verify alongside a live daemon" {
+    const gpa = std.testing.allocator;
+    var ob: [128]u8 = undefined;
+    var cb: [128]u8 = undefined;
+    const origin_d = try sys.scratchDir(&ob, "modelfs-o-verify-ro");
+    defer sys.deleteTree(std.testing.io, origin_d);
+    const cache_d = try sys.scratchDir(&cb, "modelfs-c-verify-ro");
+    defer sys.deleteTree(std.testing.io, cache_d);
+
+    const grid = try cacheFsBlockSize(gpa, origin_d, cache_d);
+    var zb: [256]u8 = undefined;
+    var pbuf: [256]u8 = undefined;
+    const origin_fp = try std.mem.print(&pbuf, "{s}/m.bin", .{origin_d});
+    try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zb, origin_fp), "0123456789abcdef"));
+
+    var mp_buf: [sys.c.PATH_MAX]u8 = undefined;
+    var mp: [*:0]u8 = undefined;
+    {
+        var store = store_mod.Store.init(gpa, std.testing.io, origin_d, cache_d, grid);
+        defer store.deinit();
+        try std.testing.expectEqual(@as(i32, 0), store.ensureLayout());
+        const f = try store.get("m.bin", 16, sys.monoSec(std.testing.io));
+        defer store.releaseFile(f);
+        var h: [piece.digest_len]u8 = undefined;
+        piece.digest("0123456789abcdef", &h);
+        try std.testing.expectEqual(@as(u32, 16), (try store.beginFill(f, 0, sys.monoSec(std.testing.io))).len);
+        try std.testing.expectEqual(@as(i32, 0), store.completeFill(f, 0, "0123456789abcdef", h, sys.monoSec(std.testing.io)));
+        store.publishManifest(f);
+
+        // Overwrite meta/m.bin.pieces with a legacy trailer-less sidecar (no OriginId).
+        mp = try store.cacheMetaPath(&mp_buf, "m.bin");
+        var bf = try piece.Bitfield.init(gpa, 1);
+        defer bf.deinit(gpa);
+        bf.set(0);
+        var bbuf: [64]u8 = undefined;
+        const blob = try bf.encodeTo(grid, 16, &bbuf);
+        try std.testing.expectEqual(@as(i32, 0), sys.writeFileOwnerOnly(mp, blob));
+    }
+
+    var spb: [sys.c.PATH_MAX]u8 = undefined;
+    const sp = try store_mod.Store.cacheStatusPath(cache_d, &spb);
+    var sdoc: [256]u8 = undefined;
+    const doc_slice = try std.mem.print(&sdoc, "{{\"pid\":{d},\"mono_s\":{d},\"boot_s\":{d}}}\n", .{
+        sys.c.getpid(),
+        sys.monoSec(std.testing.io),
+        sys.bootSec(std.testing.io),
+    });
+    try std.testing.expectEqual(@as(i32, 0), sys.writeFileOwnerOnly(sp, doc_slice));
+
+    var st0: sys.c.struct_stat = undefined;
+    try std.testing.expectEqual(@as(i32, 0), sys.lstatPath(mp, &st0));
+    try std.testing.expectEqual(@as(u8, 0), try cmdVerify(std.testing.io, gpa, .{
+        .origin = origin_d,
+        .cache = cache_d,
+        .piece = grid,
+    }, "m.bin"));
+    var st1: sys.c.struct_stat = undefined;
+    try std.testing.expectEqual(@as(i32, 0), sys.lstatPath(mp, &st1));
+    try std.testing.expect(metaStatSame(st0, st1));
 }
 
 /// Whole-store duplicate telemetry: scans every piece-hash manifest under
@@ -4412,12 +4664,9 @@ fn cmdDupesAll(io: std.Io, gpa: std.mem.Allocator, opts: Opts) !u8 {
     defer sys.closedir(dir);
 
     var manifests: std.ArrayList(piece.Manifest) = .empty;
-    var sorted: std.ArrayList([]piece.ManifestEntry) = .empty;
     defer {
         for (manifests.items) |m| gpa.free(m.entries);
         manifests.deinit(gpa);
-        for (sorted.items) |s| gpa.free(s);
-        sorted.deinit(gpa);
     }
     var total_pieces: u64 = 0;
     var skipped: usize = 0;
@@ -4462,14 +4711,6 @@ fn cmdDupesAll(io: std.Io, gpa: std.mem.Allocator, opts: Opts) !u8 {
             gpa.free(m.entries);
             return 1;
         };
-        // Same ownership hazard as cmdDupes: the copy is unreachable from
-        // `sorted` until the append lands, and m is already owned by
-        // `manifests` either way.
-        const s = piece.digestSorted(gpa, m.entries) catch return 1;
-        sorted.append(gpa, s) catch {
-            gpa.free(s);
-            return 1;
-        };
     }
 
     if (skipped > 0) return 1;
@@ -4480,22 +4721,228 @@ fn cmdDupesAll(io: std.Io, gpa: std.mem.Allocator, opts: Opts) !u8 {
         if (!printOut(io, gpa, "no manifests to compare\n", .{})) return 1;
         return 0;
     }
-    var identical_pairs: u64 = 0;
-    var shared_pairs: u64 = 0;
-    for (manifests.items, 0..) |a, ai| {
-        for (manifests.items[ai + 1 ..], 0..) |b, bj| {
-            const ov = piece.manifestOverlapPrepared(a, b, sorted.items[ai], sorted.items[ai + 1 + bj]);
-            if (ov.identical) identical_pairs += 1;
-            if (ov.shared > 0) shared_pairs += 1;
-        }
-    }
+    const counts = countManifestPairs(gpa, manifests.items, total_pieces) catch return 1;
     if (clispec.asJson(opts.output, false)) {
-        return if (writeDupesAllJson(io, gpa, manifests.items.len, total_pieces, identical_pairs, shared_pairs)) 0 else 1;
+        return if (writeDupesAllJson(io, gpa, manifests.items.len, total_pieces, counts.identical_pairs, counts.shared_pairs)) 0 else 1;
     }
     if (!printOut(io, gpa, "scanned {d} manifest(s), {d} piece(s) total\n", .{ manifests.items.len, total_pieces })) return 1;
-    if (!printOut(io, gpa, "byte-identical pairs: {d}\n", .{identical_pairs})) return 1;
-    if (!printOut(io, gpa, "pairs sharing any digest: {d}\n", .{shared_pairs})) return 1;
+    if (!printOut(io, gpa, "byte-identical pairs: {d}\n", .{counts.identical_pairs})) return 1;
+    if (!printOut(io, gpa, "pairs sharing any digest: {d}\n", .{counts.shared_pairs})) return 1;
     return 0;
+}
+
+/// Counts byte-identical manifest pairs and pairs sharing at least one piece
+/// digest across `manifests` via an O(N log N) digest inverted index and
+/// whole-manifest content fingerprinting instead of O(K^2 * M) pairwise merges.
+fn countManifestPairs(
+    gpa: std.mem.Allocator,
+    manifests: []const piece.Manifest,
+    total_pieces: u64,
+) !struct { identical_pairs: u64, shared_pairs: u64 } {
+    if (manifests.len < 2) return .{ .identical_pairs = 0, .shared_pairs = 0 };
+
+    // 1. Identical pairs: only complete, fully tracked manifests can be
+    // identical (matching piece.manifestOverlapPrepared). Fingerprint each
+    // complete manifest and verify exact equality inside matching buckets.
+    const CompleteKey = struct {
+        piece_size: u32,
+        file_size: u64,
+        fp: [piece.digest_len]u8,
+        idx: usize,
+
+        fn less(_: void, a: @This(), b: @This()) bool {
+            if (a.piece_size != b.piece_size) return a.piece_size < b.piece_size;
+            if (a.file_size != b.file_size) return a.file_size < b.file_size;
+            return switch (piece.digestOrder(&a.fp, &b.fp)) {
+                .lt => true,
+                .gt => false,
+                .eq => a.idx < b.idx,
+            };
+        }
+
+        fn sameBucket(a: @This(), b: @This()) bool {
+            return a.piece_size == b.piece_size and
+                a.file_size == b.file_size and
+                piece.digestEql(&a.fp, &b.fp);
+        }
+    };
+    const manifestExactEql = struct {
+        fn go(a: piece.Manifest, b: piece.Manifest) bool {
+            if (a.piece_size != b.piece_size or a.file_size != b.file_size or a.entries.len != b.entries.len) return false;
+            for (a.entries, b.entries) |ea, eb| {
+                if (ea.idx != eb.idx or !piece.digestEql(&ea.hash, &eb.hash)) return false;
+            }
+            return true;
+        }
+    }.go;
+
+    var complete: std.ArrayList(CompleteKey) = .empty;
+    defer complete.deinit(gpa);
+    try complete.ensureTotalCapacity(gpa, manifests.len);
+    for (manifests, 0..) |m, mi| {
+        if (piece.trackedEnd(m.file_size, m.piece_size) != m.file_size) continue;
+        if (m.entries.len != piece.count(m.file_size, m.piece_size)) continue;
+        var hasher = std.crypto.hash.Blake3.init(.{});
+        var hdr: [16]u8 = undefined;
+        std.mem.writeInt(u32, hdr[0..4], m.piece_size, .little);
+        std.mem.writeInt(u64, hdr[4..12], m.file_size, .little);
+        std.mem.writeInt(u32, hdr[12..16], @intCast(m.entries.len), .little);
+        hasher.update(&hdr);
+        for (m.entries) |e| {
+            var ib: [4]u8 = undefined;
+            std.mem.writeInt(u32, &ib, e.idx, .little);
+            hasher.update(&ib);
+            hasher.update(&e.hash);
+        }
+        var fp: [piece.digest_len]u8 = undefined;
+        hasher.final(&fp);
+        complete.appendAssumeCapacity(.{
+            .piece_size = m.piece_size,
+            .file_size = m.file_size,
+            .fp = fp,
+            .idx = mi,
+        });
+    }
+    std.mem.sort(CompleteKey, complete.items, {}, CompleteKey.less);
+    var identical_pairs: u64 = 0;
+    {
+        var g0: usize = 0;
+        while (g0 < complete.items.len) {
+            var g1 = g0 + 1;
+            while (g1 < complete.items.len and CompleteKey.sameBucket(complete.items[g0], complete.items[g1])) : (g1 += 1) {}
+            const run = complete.items[g0..g1];
+            if (run.len >= 2) {
+                // Fast check: in the absence of a 256-bit collision every entry
+                // matches run[0]; fall back to pairwise exact check inside the
+                // bucket only if a collision ever appeared.
+                const first = manifests[run[0].idx];
+                var all_same = true;
+                for (run[1..]) |k| {
+                    if (!manifestExactEql(first, manifests[k.idx])) {
+                        all_same = false;
+                        break;
+                    }
+                }
+                if (all_same) {
+                    const c: u64 = @intCast(run.len);
+                    identical_pairs += c * (c - 1) / 2;
+                } else {
+                    for (run, 0..) |ka, i| {
+                        for (run[i + 1 ..]) |kb| {
+                            if (manifestExactEql(manifests[ka.idx], manifests[kb.idx])) identical_pairs += 1;
+                        }
+                    }
+                }
+            }
+            g0 = g1;
+        }
+    }
+
+    // 2. Shared pairs: inverted index over (hash, manifest_idx). Unique piece
+    // digests (the overwhelming majority) finish in O(1) without touching pairs.
+    const DigestRef = struct {
+        hash: [piece.digest_len]u8,
+        manifest: u32,
+
+        fn less(_: void, a: @This(), b: @This()) bool {
+            return switch (piece.digestOrder(&a.hash, &b.hash)) {
+                .lt => true,
+                .gt => false,
+                .eq => a.manifest < b.manifest,
+            };
+        }
+    };
+    const total_n = std.math.cast(usize, total_pieces) orelse return error.OutOfMemory;
+    var refs = try gpa.alloc(DigestRef, total_n);
+    defer gpa.free(refs);
+    var out_i: usize = 0;
+    for (manifests, 0..) |m, mi| {
+        const m_idx: u32 = @intCast(mi);
+        for (m.entries) |e| {
+            refs[out_i] = .{ .hash = e.hash, .manifest = m_idx };
+            out_i += 1;
+        }
+    }
+    std.mem.sort(DigestRef, refs, {}, DigestRef.less);
+
+    const k_u64: u64 = @intCast(manifests.len);
+    const max_pairs: u64 = k_u64 * (k_u64 - 1) / 2;
+    var seen_pairs: std.AutoHashMapUnmanaged(u64, void) = .empty;
+    defer seen_pairs.deinit(gpa);
+
+    // Deduplicate repeated identical sorted manifest-ID runs of length >= 3:
+    // checkpoints or copies sharing S base pieces alongside an unrelated
+    // manifest otherwise re-emit the same O(m^2) pairs S times in a row.
+    const RunSlice = struct { off: usize, len: usize };
+    const RunCtx = struct {
+        pool: *const std.ArrayList(u32),
+        pub fn hash(ctx: @This(), k: RunSlice) u64 {
+            return std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(ctx.pool.items[k.off .. k.off + k.len]));
+        }
+        pub fn eql(ctx: @This(), a: RunSlice, b: RunSlice) bool {
+            if (a.len != b.len) return false;
+            return std.mem.eql(u32, ctx.pool.items[a.off .. a.off + a.len], ctx.pool.items[b.off .. b.off + b.len]);
+        }
+    };
+    const RunAdapter = struct {
+        pool: *const std.ArrayList(u32),
+        pub fn hash(_: @This(), key: []const u32) u64 {
+            return std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(key));
+        }
+        pub fn eql(ctx: @This(), key: []const u32, stored: RunSlice) bool {
+            if (key.len != stored.len) return false;
+            return std.mem.eql(u32, key, ctx.pool.items[stored.off .. stored.off + stored.len]);
+        }
+    };
+    var run_pool: std.ArrayList(u32) = .empty;
+    defer run_pool.deinit(gpa);
+    var tmp_run: std.ArrayList(u32) = .empty;
+    defer tmp_run.deinit(gpa);
+    var seen_runs: std.HashMapUnmanaged(RunSlice, void, RunCtx, std.hash_map.default_max_load_percentage) = .empty;
+    defer seen_runs.deinit(gpa);
+
+    var r0: usize = 0;
+    while (r0 < refs.len and seen_pairs.count() < max_pairs) {
+        var r1 = r0 + 1;
+        while (r1 < refs.len and piece.digestEql(&refs[r0].hash, &refs[r1].hash)) : (r1 += 1) {}
+        // Deduplicate repeated digests within the same manifest in place.
+        var uniq_end = r0 + 1;
+        var scan = r0 + 1;
+        while (scan < r1) : (scan += 1) {
+            if (refs[scan].manifest != refs[uniq_end - 1].manifest) {
+                refs[uniq_end].manifest = refs[scan].manifest;
+                uniq_end += 1;
+            }
+        }
+        const m_len = uniq_end - r0;
+        if (m_len == 2) {
+            const key = (@as(u64, refs[r0].manifest) << 32) | @as(u64, refs[r0 + 1].manifest);
+            try seen_pairs.put(gpa, key, {});
+        } else if (m_len >= 3) {
+            tmp_run.clearRetainingCapacity();
+            try tmp_run.ensureTotalCapacity(gpa, m_len);
+            for (refs[r0..uniq_end]) |ref| tmp_run.appendAssumeCapacity(ref.manifest);
+            if (!seen_runs.containsAdapted(tmp_run.items, RunAdapter{ .pool = &run_pool })) {
+                const off = run_pool.items.len;
+                try run_pool.appendSlice(gpa, tmp_run.items);
+                try seen_runs.putContext(gpa, .{ .off = off, .len = m_len }, {}, .{ .pool = &run_pool });
+                for (tmp_run.items, 0..) |ma_u32, ai| {
+                    if (seen_pairs.count() >= max_pairs) break;
+                    const ma: u64 = ma_u32;
+                    for (tmp_run.items[ai + 1 ..]) |mb_u32| {
+                        const key = (ma << 32) | @as(u64, mb_u32);
+                        try seen_pairs.put(gpa, key, {});
+                    }
+                }
+            }
+        }
+        r0 = r1;
+    }
+
+    return .{
+        .identical_pairs = identical_pairs,
+        .shared_pairs = @intCast(seen_pairs.count()),
+    };
 }
 
 fn writeDupesAllJson(io: std.Io, gpa: std.mem.Allocator, manifests: usize, pieces_n: u64, identical_pairs: u64, shared_pairs: u64) bool {
@@ -4671,9 +5118,9 @@ test "cmdDupes counts shifted digests independently of repeated aligned pieces" 
     const origin_d = try sys.scratchDir(&ob, "modelfs-o-dupes-repeated");
     defer sys.deleteTree(std.testing.io, origin_d);
 
-    const h0 = [_]u8{0x11} ** piece.digest_len;
-    const h1 = [_]u8{0x22} ** piece.digest_len;
-    const h2 = [_]u8{0x33} ** piece.digest_len;
+    const h0: [piece.digest_len]u8 = @splat(0x11);
+    const h1: [piece.digest_len]u8 = @splat(0x22);
+    const h2: [piece.digest_len]u8 = @splat(0x33);
     const a_entries = [_]piece.ManifestEntry{
         .{ .idx = 0, .hash = h0 },
         .{ .idx = 1, .hash = h0 },
@@ -4707,8 +5154,8 @@ test "cmdDupes reports manifest overlap and gates its paths" {
     const origin_d = try sys.scratchDir(&ob, "modelfs-o-dupes");
     defer sys.deleteTree(std.testing.io, origin_d);
 
-    const h0 = [_]u8{0x11} ** piece.digest_len;
-    const h1 = [_]u8{0x22} ** piece.digest_len;
+    const h0: [piece.digest_len]u8 = @splat(0x11);
+    const h1: [piece.digest_len]u8 = @splat(0x22);
     var a_entries = [_]piece.ManifestEntry{
         .{ .idx = 0, .hash = h0 },
         .{ .idx = 1, .hash = h1 },
@@ -4744,7 +5191,7 @@ test "cmdDupes reports manifest overlap and gates its paths" {
     var zb: [256]u8 = undefined;
     const mname = piece.manifestName("c.bin", &mb);
     var pbuf: [256]u8 = undefined;
-    const mp = try std.fmt.bufPrint(&pbuf, "{s}/.cluster/manifests/{s}", .{ origin_d, mname });
+    const mp = try std.mem.print(&pbuf, "{s}/.cluster/manifests/{s}", .{ origin_d, mname });
     try std.testing.expectEqual(@as(i32, 0), sys.writeFileNoFollow(try sys.toZ(&zb, mp), "MFSM junk"));
     try std.testing.expectEqual(@as(u8, 1), try cmdDupes(std.testing.io, gpa, opts, &.{ "a.bin", "c.bin" }));
 }
@@ -4757,9 +5204,9 @@ fn writeManifestForTest(gpa: std.mem.Allocator, origin: []const u8, rel: []const
     var mb: [256]u8 = undefined;
     var tb: [256]u8 = undefined;
     var zb: [256]u8 = undefined;
-    const dir = try std.fmt.bufPrint(&mb, "{s}/.cluster/manifests", .{origin});
+    const dir = try std.mem.print(&mb, "{s}/.cluster/manifests", .{origin});
     _ = sys.mkdirAll(dir, 0o755);
-    const fp = try std.fmt.bufPrint(&tb, "{s}/{s}", .{ dir, name });
+    const fp = try std.mem.print(&tb, "{s}/{s}", .{ dir, name });
     const need = piece.manifestLen(entries.len);
     const blob = try gpa.alloc(u8, need);
     defer gpa.free(blob);
@@ -4773,9 +5220,9 @@ test "cmdDupesAll scans the manifest store and --all is dupes-only" {
     const origin_d = try sys.scratchDir(&ob, "modelfs-o-dupes-all");
     defer sys.deleteTree(std.testing.io, origin_d);
 
-    const h0 = [_]u8{0x11} ** piece.digest_len;
-    const h1 = [_]u8{0x22} ** piece.digest_len;
-    const h2 = [_]u8{0x33} ** piece.digest_len;
+    const h0: [piece.digest_len]u8 = @splat(0x11);
+    const h1: [piece.digest_len]u8 = @splat(0x22);
+    const h2: [piece.digest_len]u8 = @splat(0x33);
     var a_entries = [_]piece.ManifestEntry{
         .{ .idx = 0, .hash = h0 },
         .{ .idx = 1, .hash = h1 },
@@ -4813,10 +5260,10 @@ test "cmdDupesAll scans the manifest store and --all is dupes-only" {
     // on stdout (the report a pipe consumes).
     var zb: [256]u8 = undefined;
     var cb: [192]u8 = undefined;
-    const cluster_d = try std.fmt.bufPrint(&cb, "{s}/.cluster", .{empty_origin});
+    const cluster_d = try std.mem.print(&cb, "{s}/.cluster", .{empty_origin});
     try std.testing.expectEqual(@as(i32, 0), sys.mkdirAll(cluster_d, 0o755));
     var mb: [192]u8 = undefined;
-    const manifests_fp = try std.fmt.bufPrint(&mb, "{s}/manifests", .{cluster_d});
+    const manifests_fp = try std.mem.print(&mb, "{s}/manifests", .{cluster_d});
     try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zb, manifests_fp), "not-a-dir"));
     out.clearRetainingCapacity();
     try std.testing.expectEqual(@as(u8, 1), try cmdDupesAll(std.testing.io, gpa, .{ .origin = empty_origin }));
@@ -4839,7 +5286,7 @@ test "cmdDupesAll rejects unusable published manifests without a partial report"
     const origin = try sys.scratchDir(&ob, "modelfs-dupes-unusable");
     defer sys.deleteTree(io, origin);
 
-    const entries = [_]piece.ManifestEntry{.{ .idx = 0, .hash = [_]u8{0x11} ** piece.digest_len }};
+    const entries = [_]piece.ManifestEntry{.{ .idx = 0, .hash = @splat(0x11) }};
     try writeManifestForTest(gpa, origin, "good.bin", 16, 16, &entries);
     try writeManifestForTest(gpa, origin, "bad.bin", 16, 16, &entries);
     var store = store_mod.Store.init(gpa, io, origin, "", 16);
@@ -4866,7 +5313,7 @@ test "cmdDupesAll ignores unpublished manifest temporaries" {
     const origin_d = try sys.scratchDir(&ob, "modelfs-o-dupes-tmp");
     defer sys.deleteTree(std.testing.io, origin_d);
 
-    const entries = [_]piece.ManifestEntry{.{ .idx = 0, .hash = [_]u8{0x11} ** piece.digest_len }};
+    const entries = [_]piece.ManifestEntry{.{ .idx = 0, .hash = @splat(0x11) }};
     try writeManifestForTest(gpa, origin_d, "a.bin", 16, 16, &entries);
     var blob: [piece.manifestLen(entries.len)]u8 = undefined;
     const enc = try piece.manifestEncode(16, 16, &entries, &blob);
@@ -4874,7 +5321,7 @@ test "cmdDupesAll ignores unpublished manifest temporaries" {
     const name = piece.manifestName("a.bin", &nb);
     var pb: [256]u8 = undefined;
     var zb: [256]u8 = undefined;
-    const tmp = try std.fmt.bufPrint(&pb, "{s}/.cluster/manifests/{s}.tmp.1", .{ origin_d, name });
+    const tmp = try std.mem.print(&pb, "{s}/.cluster/manifests/{s}.tmp.1", .{ origin_d, name });
     try std.testing.expectEqual(@as(i32, 0), sys.writeFileNoFollow(try sys.toZ(&zb, tmp), enc));
 
     var out: std.ArrayList(u8) = .empty;
@@ -4902,13 +5349,13 @@ test "cmdDupesAll skips a control-byte manifest name and still scans the rest" {
     const origin_d = try sys.scratchDir(&ob, "modelfs-o-dupes-ctrl");
     defer sys.deleteTree(std.testing.io, origin_d);
 
-    const h0 = [_]u8{0x11} ** piece.digest_len;
+    const h0: [piece.digest_len]u8 = @splat(0x11);
     var entries = [_]piece.ManifestEntry{.{ .idx = 0, .hash = h0 }};
     try writeManifestForTest(gpa, origin_d, "a.bin", 16, 16, &entries);
 
     var mb: [256]u8 = undefined;
     var zb: [256]u8 = undefined;
-    const evil = try std.fmt.bufPrint(&mb, "{s}/.cluster/manifests/evil\n2026-09-02 forged", .{origin_d});
+    const evil = try std.mem.print(&mb, "{s}/.cluster/manifests/evil\n2026-09-02 forged", .{origin_d});
     try std.testing.expectEqual(@as(i32, 0), sys.writeFileNoFollow(try sys.toZ(&zb, evil), "not a manifest"));
 
     const opts = Opts{ .origin = origin_d };
@@ -5076,15 +5523,15 @@ test "cluster ids must fit the staged lease filename" {
     var environ = std.process.Environ.Map.init(gpa);
     defer environ.deinit();
     {
-        const parsed = try parseArgs(gpa, &environ, &.{ "mount", "--id", "x" ** 246 });
+        const parsed = try parseArgs(gpa, &environ, &.{ "mount", "--id", &@as([246]u8, @splat('x')) });
         defer freeParsed(parsed, gpa);
-        try std.testing.expectEqualStrings("x" ** 246, parsed.opts.id.?);
+        try std.testing.expectEqualStrings(&@as([246]u8, @splat('x')), parsed.opts.id.?);
     }
-    try std.testing.expectError(error.BadId, parseArgs(gpa, &environ, &.{ "mount", "--id", "x" ** 247 }));
-    try environ.put("MODELFS_ID", "x" ** 247);
+    try std.testing.expectError(error.BadId, parseArgs(gpa, &environ, &.{ "mount", "--id", &@as([247]u8, @splat('x')) }));
+    try environ.put("MODELFS_ID", &@as([247]u8, @splat('x')));
     try std.testing.expectError(error.BadId, parseArgs(gpa, &environ, &.{"mount"}));
     var buf: [512]u8 = undefined;
-    try std.testing.expect(std.mem.find(u8, badIdLine(&buf, "x" ** 247), "1..246 bytes") != null);
+    try std.testing.expect(std.mem.find(u8, badIdLine(&buf, &@as([247]u8, @splat('x'))), "1..246 bytes") != null);
 }
 
 test "empty environment variables read as unset" {
@@ -5328,7 +5775,7 @@ test "editDistance counts the three single-character operations" {
     try std.testing.expectEqual(@as(usize, 2), editDistance("flaw", "lawn"));
     // A word longer than the row buffer is not scored, so it never wins a
     // suggestion; a command word cannot be, which is the point.
-    try std.testing.expectEqual(std.math.maxInt(usize), editDistance("a" ** 80, "a" ** 80));
+    try std.testing.expectEqual(std.math.maxInt(usize), editDistance(&@as([80]u8, @splat('a')), &@as([80]u8, @splat('a'))));
 }
 
 test "reportUnknownCommand separates a mistyped flag, a bare --, and a word" {
@@ -5438,8 +5885,8 @@ test "updateFetchHint tells the actionable refusals apart" {
     // The unnamed failures keep the reachability wording, and the two that
     // can be fixed by a token name it.
     try std.testing.expectEqualStrings("could not reach GitHub", updateFetchHint(error.NetworkError));
-    try std.testing.expect(std.mem.indexOf(u8, updateFetchHint(error.HttpDenied), "GITHUB_TOKEN") != null);
-    try std.testing.expect(std.mem.indexOf(u8, updateFetchHint(error.HttpNotFound), "private") != null);
+    try std.testing.expect(std.mem.find(u8, updateFetchHint(error.HttpDenied), "GITHUB_TOKEN") != null);
+    try std.testing.expect(std.mem.find(u8, updateFetchHint(error.HttpNotFound), "private") != null);
 }
 
 test "pullFetchHint names the same actionable refusals updateFetchHint does" {
@@ -5457,8 +5904,8 @@ test "pullFetchHint names the same actionable refusals updateFetchHint does" {
     // Distinct refusals stay distinct sentences, and each names its fix.
     try std.testing.expect(!std.mem.eql(u8, pullFetchHint(error.RepoNotFound).?, pullFetchHint(error.ListingDenied).?));
     try std.testing.expect(!std.mem.eql(u8, pullFetchHint(error.ListingDenied).?, pullFetchHint(error.ListingRateLimited).?));
-    try std.testing.expect(std.mem.indexOf(u8, pullFetchHint(error.ListingDenied).?, "HF_TOKEN") != null);
-    try std.testing.expect(std.mem.indexOf(u8, pullFetchHint(error.RepoNotFound).?, "private") != null);
+    try std.testing.expect(std.mem.find(u8, pullFetchHint(error.ListingDenied).?, "HF_TOKEN") != null);
+    try std.testing.expect(std.mem.find(u8, pullFetchHint(error.RepoNotFound).?, "private") != null);
     // A failure with nothing actionable to add adds nothing.
     try std.testing.expect(pullFetchHint(error.DownloadFailed) == null);
     try std.testing.expect(pullFetchHint(error.ListingFailed) == null);
@@ -5569,7 +6016,7 @@ test "classifyMeta answers help/version and refuses real extras" {
 
 test "usage lists exclusive dupes forms and interpolates the default port" {
     var buf: [usage.len + 16]u8 = undefined;
-    const text = try std.fmt.bufPrint(&buf, usage, .{proto.default_port});
+    const text = try std.mem.print(&buf, usage, .{proto.default_port});
     try std.testing.expect(std.mem.find(u8, text, "modelfs update [--check] [--repo owner/name] [--reload] [--cache PATH]") != null);
     try std.testing.expect(std.mem.find(u8, text, "modelfs pull <owner/repo> --origin PATH") != null);
     // The token has no flag on purpose; help has to say where it comes from
@@ -5587,7 +6034,7 @@ test "usage lists exclusive dupes forms and interpolates the default port" {
     try std.testing.expect(std.mem.find(u8, text, "[--all]") == null);
     try std.testing.expect(std.mem.find(u8, text, "Usage errors exit 2") != null);
     var port_buf: [8]u8 = undefined;
-    const port = try std.fmt.bufPrint(&port_buf, "{d}", .{proto.default_port});
+    const port = try std.mem.print(&port_buf, "{d}", .{proto.default_port});
     try std.testing.expect(std.mem.find(u8, text, port) != null);
 }
 
@@ -5825,16 +6272,16 @@ test "loadPsk refuses empty secrets and trims file contents" {
     // The file form is capped at proto.max_psk_bytes; the inline form must
     // match or a huge env value would start the daemon and then fail the
     // peer request head.
-    try std.testing.expectError(error.PskTooLarge, loadPsk(gpa, .{ .psk_value = "k" ** (proto.max_psk_bytes + 1) }));
+    try std.testing.expectError(error.PskTooLarge, loadPsk(gpa, .{ .psk_value = &@as([proto.max_psk_bytes + 1]u8, @splat('k')) }));
     {
-        const psk = try loadPsk(gpa, .{ .psk_value = "k" ** proto.max_psk_bytes });
+        const psk = try loadPsk(gpa, .{ .psk_value = &@as([proto.max_psk_bytes]u8, @splat('k')) });
         defer gpa.free(psk);
         try std.testing.expectEqual(@as(usize, proto.max_psk_bytes), psk.len);
     }
     // Cap is the trimmed token: a max-size secret plus a trailing newline
     // (EnvironmentFile, a copied psk file) is still one legal token.
     {
-        const psk = try loadPsk(gpa, .{ .psk_value = ("k" ** proto.max_psk_bytes) ++ "\n" });
+        const psk = try loadPsk(gpa, .{ .psk_value = &@as([proto.max_psk_bytes]u8, @splat('k')) ++ "\n" });
         defer gpa.free(psk);
         try std.testing.expectEqual(@as(usize, proto.max_psk_bytes), psk.len);
     }
@@ -5843,7 +6290,7 @@ test "loadPsk refuses empty secrets and trims file contents" {
     // Missing file: the named error the CLI turns into remediation output.
     {
         var pb: [160]u8 = undefined;
-        const absent = try std.fmt.bufPrint(&pb, "{s}/absent.psk", .{scratch});
+        const absent = try std.mem.print(&pb, "{s}/absent.psk", .{scratch});
         try std.testing.expectError(error.MissingPsk, loadPsk(gpa, .{ .psk_file = absent }));
     }
     // A path that exists but cannot be opened must be reported unreadable,
@@ -5852,22 +6299,22 @@ test "loadPsk refuses empty secrets and trims file contents" {
     // open fail ENOTDIR deterministically, even under root.
     {
         var pb: [160]u8 = undefined;
-        const blocker = try std.fmt.bufPrint(&pb, "{s}/blocker", .{scratch});
+        const blocker = try std.mem.print(&pb, "{s}/blocker", .{scratch});
         try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zb, blocker), "x"));
         var qb: [176]u8 = undefined;
-        const behind_blocker = try std.fmt.bufPrint(&qb, "{s}/x.psk", .{blocker});
+        const behind_blocker = try std.mem.print(&qb, "{s}/x.psk", .{blocker});
         try std.testing.expectError(error.PskUnreadable, loadPsk(gpa, .{ .psk_file = behind_blocker }));
     }
     {
         var pb: [160]u8 = undefined;
-        const big_psk = try std.fmt.bufPrint(&pb, "{s}/big.psk", .{scratch});
-        try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zb, big_psk), "x" ** 5000));
+        const big_psk = try std.mem.print(&pb, "{s}/big.psk", .{scratch});
+        try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zb, big_psk), &@as([5000]u8, @splat('x'))));
         try std.testing.expectError(error.PskUnreadable, loadPsk(gpa, .{ .psk_file = big_psk }));
     }
     // File contents are trimmed of surrounding whitespace and newline.
     {
         var pb: [160]u8 = undefined;
-        const fp = try std.fmt.bufPrint(&pb, "{s}/trimmed.psk", .{scratch});
+        const fp = try std.mem.print(&pb, "{s}/trimmed.psk", .{scratch});
         try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zb, fp), "  topsecret \r\n"));
         try std.testing.expectEqual(@as(i32, 0), sys.c.chmod(try sys.toZ(&zb, fp), 0o600));
         const psk = try loadPsk(gpa, .{ .psk_file = fp });
@@ -5877,7 +6324,7 @@ test "loadPsk refuses empty secrets and trims file contents" {
     // A whitespace-only file is an empty secret: refuse it too.
     {
         var pb: [160]u8 = undefined;
-        const fp = try std.fmt.bufPrint(&pb, "{s}/blank.psk", .{scratch});
+        const fp = try std.mem.print(&pb, "{s}/blank.psk", .{scratch});
         try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zb, fp), "\n\t  \n"));
         try std.testing.expectEqual(@as(i32, 0), sys.c.chmod(try sys.toZ(&zb, fp), 0o600));
         try std.testing.expectError(error.EmptyPsk, loadPsk(gpa, .{ .psk_file = fp }));
@@ -5887,11 +6334,11 @@ test "loadPsk refuses empty secrets and trims file contents" {
     // is a valid deployment) and is the warning the log ceiling hides.
     {
         var pb: [160]u8 = undefined;
-        const world = try std.fmt.bufPrint(&pb, "{s}/world.psk", .{scratch});
+        const world = try std.mem.print(&pb, "{s}/world.psk", .{scratch});
         try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zb, world), "secret"));
         try std.testing.expectEqual(@as(i32, 0), sys.c.chmod(try sys.toZ(&zb, world), 0o644));
         try std.testing.expectError(error.PskWorldReadable, loadPsk(gpa, .{ .psk_file = world }));
-        const group = try std.fmt.bufPrint(&pb, "{s}/group.psk", .{scratch});
+        const group = try std.mem.print(&pb, "{s}/group.psk", .{scratch});
         try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zb, group), "secret"));
         try std.testing.expectEqual(@as(i32, 0), sys.c.chmod(try sys.toZ(&zb, group), 0o640));
         const psk = try loadPsk(gpa, .{ .psk_file = group });
@@ -5910,17 +6357,17 @@ test "loadPsk file and inline limits agree with newline terminated secrets" {
 
     inline for (.{ proto.max_psk_bytes - 1, proto.max_psk_bytes }) |size| {
         inline for (.{ "", "\n", "\r\n" }) |suffix| {
-            const raw = ("k" ** size) ++ suffix;
+            const raw = &@as([size]u8, @splat('k')) ++ suffix;
             try std.testing.expectEqual(@as(i32, 0), sys.writeFileOwnerOnly(path, raw));
             const from_file = try loadPsk(gpa, .{ .psk_file = std.mem.span(path) });
             defer gpa.free(from_file);
             const from_env = try loadPsk(gpa, .{ .psk_value = raw });
             defer gpa.free(from_env);
-            try std.testing.expectEqualStrings("k" ** size, from_file);
+            try std.testing.expectEqualStrings(&@as([size]u8, @splat('k')), from_file);
             try std.testing.expectEqualStrings(from_env, from_file);
         }
     }
-    const oversized = "k" ** (proto.max_psk_bytes + 1);
+    const oversized = &@as([proto.max_psk_bytes + 1]u8, @splat('k'));
     try std.testing.expectEqual(@as(i32, 0), sys.writeFileOwnerOnly(path, oversized));
     try std.testing.expectError(error.PskTooLarge, loadPsk(gpa, .{ .psk_file = std.mem.span(path) }));
     try std.testing.expectError(error.PskTooLarge, loadPsk(gpa, .{ .psk_value = oversized }));
@@ -5946,7 +6393,7 @@ test "loadPsk refuses line breaks but rides every other byte header-safe" {
     var zb: [192]u8 = undefined;
     {
         var pb: [160]u8 = undefined;
-        const fp = try std.fmt.bufPrint(&pb, "{s}/wrapped.psk", .{scratch});
+        const fp = try std.mem.print(&pb, "{s}/wrapped.psk", .{scratch});
         try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zb, fp), "first\r\nsecond\n"));
         try std.testing.expectEqual(@as(i32, 0), sys.c.chmod(try sys.toZ(&zb, fp), 0o600));
         try std.testing.expectError(error.PskNotHeaderSafe, loadPsk(gpa, .{ .psk_file = fp }));
@@ -6018,7 +6465,7 @@ test "buildSeeds passes numeric ips through and resolves names" {
 test "buildSeeds releases resolved ips on allocation failure" {
     const Runner = struct {
         fn run(gpa: std.mem.Allocator) !void {
-            const specs = [_][]const u8{"127.0.0.1:19099"} ++ [_][]const u8{"localhost:19098"} ** 12;
+            const specs = [_][]const u8{"127.0.0.1:19099"} ++ @as([12][]const u8, @splat("localhost:19098"));
             var seeds = try buildSeeds(gpa, &specs);
             defer seeds.deinit(gpa);
             try std.testing.expectEqual(specs.len, seeds.addrs.items.len);
@@ -6124,7 +6571,7 @@ test "leaseAddrs follows --listen and falls back to loopback" {
 
 fn lastStdErrLine(bytes: []const u8) []const u8 {
     const trimmed = std.mem.trimEnd(u8, bytes, "\n");
-    const nl = std.mem.lastIndexOfScalar(u8, trimmed, '\n');
+    const nl = std.mem.findScalarLast(u8, trimmed, '\n');
     return if (nl) |i| trimmed[i + 1 ..] else trimmed;
 }
 
@@ -6147,10 +6594,10 @@ test "cli schema is the clispec document and ignores the token" {
     clispec.tty_override = null;
 
     try std.testing.expectEqual(@as(u8, 0), try cli(io, gpa, &env, &.{"schema"}, null));
-    try std.testing.expect(std.mem.indexOf(u8, out.items, sentinel) == null);
-    try std.testing.expect(std.mem.indexOf(u8, err.items, sentinel) == null);
-    try std.testing.expect(std.mem.indexOf(u8, out.items, "HF_TOKEN") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out.items, "--token") == null);
+    try std.testing.expect(std.mem.find(u8, out.items, sentinel) == null);
+    try std.testing.expect(std.mem.find(u8, err.items, sentinel) == null);
+    try std.testing.expect(std.mem.find(u8, out.items, "HF_TOKEN") != null);
+    try std.testing.expect(std.mem.find(u8, out.items, "--token") == null);
     {
         const parsed = try std.json.parseFromSlice(std.json.Value, gpa, out.items, .{});
         defer parsed.deinit();
@@ -6223,15 +6670,15 @@ test "cli status and peers follow -o and the terminal" {
 
     var zbuf: [256]u8 = undefined;
     var pbuf: [192]u8 = undefined;
-    const fp = try std.fmt.bufPrint(&pbuf, "{s}/{s}", .{ cache_d, store_mod.status_file });
+    const fp = try std.mem.print(&pbuf, "{s}/{s}", .{ cache_d, store_mod.status_file });
     var live_buf: [160]u8 = undefined;
-    const live_doc = try std.fmt.bufPrint(&live_buf, "{{\"id\":\"me\",\"pid\":{d},\"uptime_s\":1,\"peers\":0,\"stats\":{{}}}}\n", .{sys.pidSelf()});
+    const live_doc = try std.mem.print(&live_buf, "{{\"id\":\"me\",\"pid\":{d},\"uptime_s\":1,\"peers\":0,\"stats\":{{}}}}\n", .{sys.pidSelf()});
     try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zbuf, fp), live_doc));
 
     var cbuf: [160]u8 = undefined;
-    const cluster_d = try std.fmt.bufPrint(&cbuf, "{s}/.cluster", .{origin_d});
+    const cluster_d = try std.mem.print(&cbuf, "{s}/.cluster", .{origin_d});
     try std.testing.expectEqual(@as(i32, 0), sys.mkdirAll(cluster_d, 0o755));
-    const lease_fp = try std.fmt.bufPrint(&pbuf, "{s}/spark.json", .{cluster_d});
+    const lease_fp = try std.mem.print(&pbuf, "{s}/spark.json", .{cluster_d});
     const lease = "{\"id\":\"spark\",\"until\":4102444800,\"addrs\":[{\"ip\":\"10.0.0.9\",\"port\":18081,\"mbps\":0},{\"ip\":\"10.0.0.1\",\"port\":18080,\"mbps\":1}]}";
     try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zbuf, lease_fp), lease));
 
@@ -6253,8 +6700,8 @@ test "cli status and peers follow -o and the terminal" {
     out.clearRetainingCapacity();
     try std.testing.expectEqual(@as(u8, 0), try cli(io, gpa, &env, &.{ "-o", "text", "status", "--cache", cache_d }, null));
     try std.testing.expect(std.mem.startsWith(u8, out.items, "field"));
-    try std.testing.expect(std.mem.indexOf(u8, out.items, "me") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out.items, "\"id\"") == null);
+    try std.testing.expect(std.mem.find(u8, out.items, "me") != null);
+    try std.testing.expect(std.mem.find(u8, out.items, "\"id\"") == null);
     if (std.json.parseFromSlice(std.json.Value, gpa, out.items, .{})) |parsed| {
         defer parsed.deinit();
         return error.TextModeWasJson;
@@ -6292,9 +6739,9 @@ test "cli status and peers follow -o and the terminal" {
     out.clearRetainingCapacity();
     try std.testing.expectEqual(@as(u8, 0), try cli(io, gpa, &env, &.{ "-o", "text", "peers", "--origin", origin_d }, null));
     try std.testing.expect(std.mem.startsWith(u8, out.items, "id"));
-    try std.testing.expect(std.mem.indexOf(u8, out.items, "live") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out.items, "10.0.0.1:18080") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out.items, "{\"id\"") == null);
+    try std.testing.expect(std.mem.find(u8, out.items, "live") != null);
+    try std.testing.expect(std.mem.find(u8, out.items, "10.0.0.1:18080") != null);
+    try std.testing.expect(std.mem.find(u8, out.items, "{\"id\"") == null);
 
     var empty_b: [128]u8 = undefined;
     const empty_origin = try sys.scratchDir(&empty_b, "modelfs-cli-peers-empty");
@@ -6358,9 +6805,9 @@ test "cli pin reports changed and dupes --all is one json aggregate" {
         try std.testing.expect(!parsed.value.object.get("changed").?.bool);
     }
 
-    const h0 = [_]u8{0x11} ** piece.digest_len;
-    const h1 = [_]u8{0x22} ** piece.digest_len;
-    const h2 = [_]u8{0x33} ** piece.digest_len;
+    const h0: [piece.digest_len]u8 = @splat(0x11);
+    const h1: [piece.digest_len]u8 = @splat(0x22);
+    const h2: [piece.digest_len]u8 = @splat(0x33);
     var a_entries = [_]piece.ManifestEntry{
         .{ .idx = 0, .hash = h0 },
         .{ .idx = 1, .hash = h1 },
@@ -6438,7 +6885,112 @@ test "cli json mode reports usage as the last stderr line" {
         defer parsed.deinit();
         const body = parsed.value.object.get("error").?.object;
         try std.testing.expectEqualStrings("usage", body.get("kind").?.string);
-        try std.testing.expect(std.mem.indexOf(u8, body.get("message").?.string, "--piece") != null);
+        try std.testing.expect(std.mem.find(u8, body.get("message").?.string, "--piece") != null);
         try std.testing.expect(body.get("hint") != null);
     }
+}
+
+test "countManifestPairs matches pairwise manifestOverlapPrepared across edge cases" {
+    const gpa = std.testing.allocator;
+    const h0: [piece.digest_len]u8 = @splat(0x11);
+    const h1: [piece.digest_len]u8 = @splat(0x22);
+    const h2: [piece.digest_len]u8 = @splat(0x33);
+    const h3: [piece.digest_len]u8 = @splat(0x44);
+
+    var e_full_a = [_]piece.ManifestEntry{ .{ .idx = 0, .hash = h0 }, .{ .idx = 1, .hash = h1 } };
+    var e_full_b = [_]piece.ManifestEntry{ .{ .idx = 0, .hash = h0 }, .{ .idx = 1, .hash = h1 } };
+    var e_shifted = [_]piece.ManifestEntry{ .{ .idx = 0, .hash = h1 }, .{ .idx = 1, .hash = h0 } };
+    var e_partial_a = [_]piece.ManifestEntry{.{ .idx = 0, .hash = h2 }};
+    var e_partial_b = [_]piece.ManifestEntry{.{ .idx = 0, .hash = h2 }};
+    var e_dup_self = [_]piece.ManifestEntry{ .{ .idx = 0, .hash = h3 }, .{ .idx = 1, .hash = h3 } };
+    var e_other_grid = [_]piece.ManifestEntry{.{ .idx = 0, .hash = h0 }};
+
+    const manifests = [_]piece.Manifest{
+        .{ .piece_size = 16, .file_size = 32, .entries = &e_full_a },
+        .{ .piece_size = 16, .file_size = 32, .entries = &e_full_b },
+        .{ .piece_size = 16, .file_size = 32, .entries = &e_shifted },
+        // Partial manifests (1 of 2 pieces): share h2, NOT identical.
+        .{ .piece_size = 16, .file_size = 32, .entries = &e_partial_a },
+        .{ .piece_size = 16, .file_size = 32, .entries = &e_partial_b },
+        // Repeated digest inside one manifest: shares with nobody else.
+        .{ .piece_size = 16, .file_size = 32, .entries = &e_dup_self },
+        // Different piece grid sharing h0 with full_a/full_b/shifted.
+        .{ .piece_size = 32, .file_size = 32, .entries = &e_other_grid },
+    };
+
+    var total: u64 = 0;
+    var sorted_list: [manifests.len][]piece.ManifestEntry = undefined;
+    for (manifests, 0..) |m, i| {
+        total += m.entries.len;
+        sorted_list[i] = try piece.digestSorted(gpa, m.entries);
+    }
+    defer for (sorted_list) |s| gpa.free(s);
+
+    var ref_identical: u64 = 0;
+    var ref_shared: u64 = 0;
+    for (manifests, 0..) |a, ai| {
+        for (manifests[ai + 1 ..], 0..) |b, bj| {
+            const ov = piece.manifestOverlapPrepared(a, b, sorted_list[ai], sorted_list[ai + 1 + bj]);
+            if (ov.identical) ref_identical += 1;
+            if (ov.shared > 0) ref_shared += 1;
+        }
+    }
+
+    const got = try countManifestPairs(gpa, &manifests, total);
+    try std.testing.expectEqual(ref_identical, got.identical_pairs);
+    try std.testing.expectEqual(ref_shared, got.shared_pairs);
+}
+
+test "countManifestPairs deduplicates repeated manifest runs alongside unrelated manifests" {
+    const gpa = std.testing.allocator;
+    // 4 manifests sharing 8 base digests (run length 4 >= 3 repeated 8 times),
+    // plus a subset of 3 sharing an extra digest, plus 1 unrelated manifest
+    // keeping seen_pairs.count() strictly below max_pairs throughout the scan.
+    var shared_digests: [9][piece.digest_len]u8 = undefined;
+    for (&shared_digests, 0..) |*d, i| d.* = @splat(@as(u8, @intCast(0x20 + i)));
+    const uniq_a: [piece.digest_len]u8 = @splat(0xA1);
+    const uniq_b: [piece.digest_len]u8 = @splat(0xB2);
+
+    var e0: [8]piece.ManifestEntry = undefined;
+    var e1: [8]piece.ManifestEntry = undefined;
+    var e2: [9]piece.ManifestEntry = undefined;
+    var e3: [9]piece.ManifestEntry = undefined;
+    for (0..8) |i| {
+        const idx: u32 = @intCast(i);
+        e0[i] = .{ .idx = idx, .hash = shared_digests[i] };
+        e1[i] = .{ .idx = idx, .hash = shared_digests[i] };
+        e2[i] = .{ .idx = idx, .hash = shared_digests[i] };
+        e3[i] = .{ .idx = idx, .hash = shared_digests[i] };
+    }
+    e2[8] = .{ .idx = 8, .hash = shared_digests[8] };
+    e3[8] = .{ .idx = 8, .hash = shared_digests[8] };
+    var e4 = [_]piece.ManifestEntry{ .{ .idx = 0, .hash = shared_digests[8] }, .{ .idx = 1, .hash = uniq_a } };
+    var e5 = [_]piece.ManifestEntry{ .{ .idx = 0, .hash = uniq_b }, .{ .idx = 1, .hash = uniq_b } };
+
+    const manifests = [_]piece.Manifest{
+        .{ .piece_size = 16, .file_size = 128, .entries = &e0 },
+        .{ .piece_size = 16, .file_size = 128, .entries = &e1 },
+        .{ .piece_size = 16, .file_size = 144, .entries = &e2 },
+        .{ .piece_size = 16, .file_size = 144, .entries = &e3 },
+        .{ .piece_size = 16, .file_size = 32, .entries = &e4 },
+        .{ .piece_size = 16, .file_size = 32, .entries = &e5 },
+    };
+    var total: u64 = 0;
+    for (manifests) |m| total += m.entries.len;
+
+    // Identical: (0,1) and (2,3) -> 2 pairs.
+    // Shared: all 6 pairs among {0,1,2,3}, plus (2,4) and (3,4) via digest[8] -> 8 pairs;
+    // manifest 5 is unrelated so total shared_pairs (8) < max_pairs (15).
+    const got = try countManifestPairs(gpa, &manifests, total);
+    try std.testing.expectEqual(@as(u64, 2), got.identical_pairs);
+    try std.testing.expectEqual(@as(u64, 8), got.shared_pairs);
+}
+
+test "listenPort and parsePercent reject leading plus and underscores" {
+    try std.testing.expectError(error.InvalidCharacter, listenPort("+18080"));
+    try std.testing.expectError(error.InvalidCharacter, listenPort("18_080"));
+    try std.testing.expectError(error.InvalidCharacter, listenPort("127.0.0.1:+18080"));
+    try std.testing.expectError(error.InvalidCharacter, listenPort("127.0.0.1:18_080"));
+    try std.testing.expectError(error.BadWatermark, parsePercent("--brun", "+50"));
+    try std.testing.expectError(error.BadWatermark, parsePercent("--brun", "5_0"));
 }

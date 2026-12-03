@@ -142,7 +142,7 @@ pub fn euidSelf() u32 {
 /// Nonpositive or out-of-range ids name no process.
 pub fn pidAlive(pid: i64) bool {
     if (pid <= 0 or pid > std.math.maxInt(i32)) return false;
-    std.posix.kill(@intCast(pid), @enumFromInt(0)) catch |err| return err == error.PermissionDenied;
+    std.posix.kill(@intCast(pid), @fromBackingInt(0)) catch |err| return err == error.PermissionDenied;
     return true;
 }
 
@@ -664,7 +664,7 @@ pub fn chmod(path: [*:0]const u8, mode: c.mode_t) i32 {
 
 fn chmodViaProc(fd: c_int, mode: c.mode_t) i32 {
     var pbuf: [32]u8 = undefined;
-    const p = std.fmt.bufPrintZ(&pbuf, "/proc/self/fd/{d}", .{fd}) catch unreachable;
+    const p = std.mem.printSentinel(&pbuf, "/proc/self/fd/{d}", .{fd}, 0) catch unreachable;
     if (c.chmod(p, mode) != 0) return negErrno();
     return 0;
 }
@@ -675,7 +675,7 @@ test "chmod proc fallback restores permissions without read access" {
     defer deleteTree(std.testing.io, scratch);
 
     var pbuf: [192]u8 = undefined;
-    const path = try std.fmt.bufPrintZ(&pbuf, "{s}/file", .{scratch});
+    const path = try std.mem.printSentinel(&pbuf, "{s}/file", .{scratch}, 0);
     try std.testing.expectEqual(@as(i32, 0), writeFile(path, "contents"));
     const fd = open(path, c.O_PATH | c.O_NOFOLLOW, 0);
     try std.testing.expect(fd >= 0);
@@ -876,7 +876,7 @@ pub fn readFileAlloc(gpa: std.mem.Allocator, path: [*:0]const u8, max: usize) ![
 /// `mode_out`, when set, is the fstat mode of the fd that was read, so a
 /// permission check cannot race a path-stat of a different inode.
 pub fn readFileAllocOpenErrno(gpa: std.mem.Allocator, path: [*:0]const u8, max: usize, open_errno_out: ?*i32, mode_out: ?*c.mode_t) ![]u8 {
-    return readFileAllocFlags(gpa, path, max, 0, open_errno_out, mode_out, null);
+    return readFileAllocFlags(gpa, path, max, 0, open_errno_out, mode_out, null, null);
 }
 
 /// readFileAllocOpenErrno for daemon-owned artifacts (cache sidecars,
@@ -888,10 +888,17 @@ pub fn readFileAllocOpenErrno(gpa: std.mem.Allocator, path: [*:0]const u8, max: 
 /// `owner_out`, when set, is the fstat uid of the fd that was read, so an
 /// ownership check cannot race a path-stat of a different inode.
 pub fn readFileAllocNoFollowOpenErrno(gpa: std.mem.Allocator, path: [*:0]const u8, max: usize, open_errno_out: ?*i32, owner_out: ?*u32) ![]u8 {
-    return readFileAllocFlags(gpa, path, max, c.O_NOFOLLOW | c.O_NONBLOCK, open_errno_out, null, owner_out);
+    return readFileAllocFlags(gpa, path, max, c.O_NOFOLLOW | c.O_NONBLOCK, open_errno_out, null, owner_out, null);
 }
 
-fn readFileAllocFlags(gpa: std.mem.Allocator, path: [*:0]const u8, max: usize, extra_flags: c_int, open_errno_out: ?*i32, mode_out: ?*c.mode_t, owner_out: ?*u32) ![]u8 {
+/// Like `readFileAllocNoFollowOpenErrno`, also copying the `fstat` metadata
+/// of the opened fd into `stat_out` so callers that inspect `st_mtim` avoid a
+/// second path-stat syscall (and its TOCTOU window).
+pub fn readFileAllocNoFollowStat(gpa: std.mem.Allocator, path: [*:0]const u8, max: usize, open_errno_out: ?*i32, stat_out: ?*c.struct_stat) ![]u8 {
+    return readFileAllocFlags(gpa, path, max, c.O_NOFOLLOW | c.O_NONBLOCK, open_errno_out, null, null, stat_out);
+}
+
+fn readFileAllocFlags(gpa: std.mem.Allocator, path: [*:0]const u8, max: usize, extra_flags: c_int, open_errno_out: ?*i32, mode_out: ?*c.mode_t, owner_out: ?*u32, stat_out: ?*c.struct_stat) ![]u8 {
     const fd = open(path, c.O_RDONLY | extra_flags, 0);
     if (fd < 0) {
         if (open_errno_out) |out| out.* = errno();
@@ -902,6 +909,7 @@ fn readFileAllocFlags(gpa: std.mem.Allocator, path: [*:0]const u8, max: usize, e
     if (fstat(fd, &st) != 0) return error.StatFailed;
     if (mode_out) |out| out.* = st.st_mode;
     if (owner_out) |out| out.* = @intCast(st.st_uid);
+    if (stat_out) |out| out.* = st;
     const n64 = sizeFromStat(st.st_size) orelse return error.StatFailed;
     const size = std.math.cast(usize, n64) orelse return error.FileTooBig;
     if (size > max) return error.FileTooBig;
@@ -955,11 +963,25 @@ fn setsockoptMem(fd: c_int, level: c_int, optname: c_int, val: anytype) void {
     );
 }
 
-pub fn setSockTimeout(fd: c_int, ms: u32) void {
-    var tv = c.timeval{
+fn timeoutTimeval(ms: u32) c.timeval {
+    return .{
         .tv_sec = @intCast(@divFloor(ms, 1000)),
         .tv_usec = @intCast((ms % 1000) * 1000),
     };
+}
+
+pub fn setSockRcvTimeout(fd: c_int, ms: u32) void {
+    var tv = timeoutTimeval(ms);
+    setsockoptMem(fd, c.SOL_SOCKET, c.SO_RCVTIMEO, &tv);
+}
+
+pub fn setSockSndTimeout(fd: c_int, ms: u32) void {
+    var tv = timeoutTimeval(ms);
+    setsockoptMem(fd, c.SOL_SOCKET, c.SO_SNDTIMEO, &tv);
+}
+
+pub fn setSockTimeout(fd: c_int, ms: u32) void {
+    var tv = timeoutTimeval(ms);
     setsockoptMem(fd, c.SOL_SOCKET, c.SO_RCVTIMEO, &tv);
     setsockoptMem(fd, c.SOL_SOCKET, c.SO_SNDTIMEO, &tv);
 }
@@ -1017,7 +1039,7 @@ pub fn setSockBuffers(fd: c_int, size_bytes: c_int) void {
 
 pub fn dottedQuad(out_ip: []u8, s_addr_be: u32) ?[]const u8 {
     const raw = std.mem.bigToNative(u32, s_addr_be);
-    return std.fmt.bufPrint(out_ip, "{d}.{d}.{d}.{d}", .{
+    return std.mem.print(out_ip, "{d}.{d}.{d}.{d}", .{
         @as(u8, @truncate(raw >> 24)),
         @as(u8, @truncate(raw >> 16)),
         @as(u8, @truncate(raw >> 8)),
@@ -1093,7 +1115,7 @@ pub fn deleteTree(io: std.Io, path: []const u8) void {
 var scratch_seq: std.atomic.Value(u64) = .init(0);
 pub fn scratchDir(buf: []u8, name: []const u8) ![]const u8 {
     const seq = scratch_seq.fetchAdd(1, .monotonic);
-    const p = try std.fmt.bufPrint(buf, ".zig-cache/tmp/{s}-{d}-{d}-{d}", .{ name, nowSecRaw(), pidSelf(), seq });
+    const p = try std.mem.print(buf, ".zig-cache/tmp/{s}-{d}-{d}-{d}", .{ name, nowSecRaw(), pidSelf(), seq });
     if (mkdirAll(p, 0o755) != 0) return error.MkdirFailed;
     return p;
 }
@@ -1145,19 +1167,19 @@ test "mkdirAll twice converges and refuses a file or symlink at the name" {
     defer deleteTree(std.testing.io, scratch);
 
     var zb: [192]u8 = undefined;
-    const dir = try std.fmt.bufPrint(&zb, "{s}/a/b", .{scratch});
+    const dir = try std.mem.print(&zb, "{s}/a/b", .{scratch});
     try std.testing.expectEqual(@as(i32, 0), mkdirAll(dir, 0o755));
     try std.testing.expectEqual(@as(i32, 0), mkdirAll(dir, 0o755));
 
     var fb: [192]u8 = undefined;
     var fz: [192]u8 = undefined;
-    const file = try std.fmt.bufPrint(&fb, "{s}/a/b/file", .{scratch});
+    const file = try std.mem.print(&fb, "{s}/a/b/file", .{scratch});
     try std.testing.expectEqual(@as(i32, 0), writeFile(try toZ(&fz, file), "x"));
     try std.testing.expectEqual(@as(i32, -c.ENOTDIR), mkdirAll(file, 0o755));
 
     var lb: [192]u8 = undefined;
     var lz: [192]u8 = undefined;
-    const link = try std.fmt.bufPrint(&lb, "{s}/planted", .{scratch});
+    const link = try std.mem.print(&lb, "{s}/planted", .{scratch});
     try std.testing.expectEqual(@as(i32, 0), c.symlink("a", try toZ(&lz, link)));
     try std.testing.expectEqual(@as(i32, -c.ELOOP), mkdirAll(link, 0o755));
 }
@@ -1183,7 +1205,7 @@ test "fsync and fdatasync report a bad fd and succeed after a write" {
 
     var path_buf: [128]u8 = undefined;
     var z_buf: [128]u8 = undefined;
-    const p = try std.fmt.bufPrint(&path_buf, ".zig-cache/tmp/fs-{d}-{d}.tmp", .{ nowSecRaw(), pidSelf() });
+    const p = try std.mem.print(&path_buf, ".zig-cache/tmp/fs-{d}-{d}.tmp", .{ nowSecRaw(), pidSelf() });
     const z = try toZ(&z_buf, p);
     const fd = open(z, c.O_WRONLY | c.O_CREAT | c.O_TRUNC, 0o644);
     try std.testing.expect(fd >= 0);
@@ -1199,7 +1221,7 @@ test "closeWrite reports a bad fd and succeeds after a write" {
 
     var path_buf: [128]u8 = undefined;
     var z_buf: [128]u8 = undefined;
-    const p = try std.fmt.bufPrint(&path_buf, ".zig-cache/tmp/cw-{d}-{d}.tmp", .{ nowSecRaw(), pidSelf() });
+    const p = try std.mem.print(&path_buf, ".zig-cache/tmp/cw-{d}-{d}.tmp", .{ nowSecRaw(), pidSelf() });
     const z = try toZ(&z_buf, p);
     const fd = open(z, c.O_WRONLY | c.O_CREAT | c.O_TRUNC, 0o644);
     try std.testing.expect(fd >= 0);
@@ -1226,7 +1248,7 @@ test "sizeFromStat rejects a signed overflow" {
 test "I/O wrappers refuse offsets that do not fit off_t" {
     var path_buf: [128]u8 = undefined;
     var z_buf: [128]u8 = undefined;
-    const p = try std.fmt.bufPrint(&path_buf, ".zig-cache/tmp/off-{d}-{d}.tmp", .{ nowSecRaw(), pidSelf() });
+    const p = try std.mem.print(&path_buf, ".zig-cache/tmp/off-{d}-{d}.tmp", .{ nowSecRaw(), pidSelf() });
     const z = try toZ(&z_buf, p);
     try std.testing.expectEqual(@as(i32, 0), writeFile(z, "x"));
     defer _ = c.unlink(z);
@@ -1306,7 +1328,7 @@ test "parentOf" {
 test "open, socket, and accept are close-on-exec" {
     var path_buf: [128]u8 = undefined;
     var z_buf: [128]u8 = undefined;
-    const p = try std.fmt.bufPrint(&path_buf, ".zig-cache/tmp/cloexec-{d}-{d}.tmp", .{ nowSecRaw(), pidSelf() });
+    const p = try std.mem.print(&path_buf, ".zig-cache/tmp/cloexec-{d}-{d}.tmp", .{ nowSecRaw(), pidSelf() });
     const z = try toZ(&z_buf, p);
     const file_fd = open(z, c.O_WRONLY | c.O_CREAT | c.O_TRUNC, 0o644);
     try std.testing.expect(file_fd >= 0);
@@ -1349,7 +1371,7 @@ test "open, socket, and accept are close-on-exec" {
 test "setNonblocking clears the flag an origin file was opened with" {
     var path_buf: [128]u8 = undefined;
     var z_buf: [128]u8 = undefined;
-    const p = try std.fmt.bufPrint(&path_buf, ".zig-cache/tmp/nonblock-{d}-{d}.tmp", .{ nowSecRaw(), pidSelf() });
+    const p = try std.mem.print(&path_buf, ".zig-cache/tmp/nonblock-{d}-{d}.tmp", .{ nowSecRaw(), pidSelf() });
     const z = try toZ(&z_buf, p);
     // The open flags stagePartial (src/hf.zig) uses: non-blocking so a FIFO
     // planted at the name cannot hang the open, then cleared before the fd
@@ -1486,7 +1508,7 @@ test "sendfileAll zero copy" {
     var z_buf: [128]u8 = undefined;
     // pid suffix: two test processes starting in the same second must not
     // share the scratch file (second-resolution stamps collide otherwise)
-    const p = try std.fmt.bufPrint(&path_buf, ".zig-cache/tmp/sf-{d}-{d}.tmp", .{ nowSecRaw(), pidSelf() });
+    const p = try std.mem.print(&path_buf, ".zig-cache/tmp/sf-{d}-{d}.tmp", .{ nowSecRaw(), pidSelf() });
     const z = try toZ(&z_buf, p);
     const data = "hello zero-copy sendfile world!";
     try std.testing.expectEqual(@as(i32, 0), writeFile(z, data));
@@ -1515,7 +1537,7 @@ test "sendfileAll preserves partial progress before a send error" {
     const scratch = try scratchDir(&db, "modelfs-sendfile-partial");
     defer deleteTree(std.testing.io, scratch);
     var pb: [192]u8 = undefined;
-    const path = try std.fmt.bufPrintZ(&pb, "{s}/data", .{scratch});
+    const path = try std.mem.printSentinel(&pb, "{s}/data", .{scratch}, 0);
 
     var fds: [2]c_int = undefined;
     if (c.pipe(&fds) != 0) return error.Pipe;
@@ -1550,8 +1572,8 @@ test "readFile NoFollow refuses a planted symlink that the following form would 
     var zb: [192]u8 = undefined;
     var tb: [192]u8 = undefined;
     var lb: [192]u8 = undefined;
-    const target = try std.fmt.bufPrint(&tb, "{s}/secret.txt", .{scratch});
-    const link = try std.fmt.bufPrint(&lb, "{s}/planted.txt", .{scratch});
+    const target = try std.mem.print(&tb, "{s}/secret.txt", .{scratch});
+    const link = try std.mem.print(&lb, "{s}/planted.txt", .{scratch});
     const target_z = try toZ(&zb, target);
     try std.testing.expectEqual(@as(i32, 0), writeFile(target_z, "s3cret"));
     var lz: [192]u8 = undefined;
@@ -1602,8 +1624,8 @@ test "chmod statfs and opendir NoFollow refuse a planted symlink" {
     var tz: [192]u8 = undefined;
     var tb: [192]u8 = undefined;
     var lb: [192]u8 = undefined;
-    const target = try std.fmt.bufPrint(&tb, "{s}/secret.txt", .{scratch});
-    const link = try std.fmt.bufPrint(&lb, "{s}/planted.txt", .{scratch});
+    const target = try std.mem.print(&tb, "{s}/secret.txt", .{scratch});
+    const link = try std.mem.print(&lb, "{s}/planted.txt", .{scratch});
     const target_z = try toZ(&tz, target);
     try std.testing.expectEqual(@as(i32, 0), writeFile(target_z, "s3cret"));
     var lz: [192]u8 = undefined;
@@ -1628,9 +1650,9 @@ test "chmod statfs and opendir NoFollow refuse a planted symlink" {
     var db2: [192]u8 = undefined;
     var dlbuf: [192]u8 = undefined;
     var dz: [192]u8 = undefined;
-    const other_dir = try std.fmt.bufPrint(&db2, "{s}/otherdir", .{scratch});
+    const other_dir = try std.mem.print(&db2, "{s}/otherdir", .{scratch});
     try std.testing.expectEqual(@as(i32, 0), mkdirAll(other_dir, 0o755));
-    const dirlink = try std.fmt.bufPrint(&dlbuf, "{s}/dirlink", .{scratch});
+    const dirlink = try std.mem.print(&dlbuf, "{s}/dirlink", .{scratch});
     try std.testing.expectEqual(@as(i32, 0), c.symlink("otherdir", try toZ(&dz, dirlink)));
     try std.testing.expect(opendirNoFollow(try toZ(&dz, dirlink)) == null);
     try std.testing.expectEqual(@as(i32, c.ELOOP), errno());
@@ -1663,7 +1685,7 @@ test "readFileAllocNoFollowOpenErrno reports the owner of the fd it read" {
     const scratch = try scratchDir(&db, "modelfs-test-owner");
     defer deleteTree(std.testing.io, scratch);
     var pb: [192]u8 = undefined;
-    const path = try std.fmt.bufPrintZ(&pb, "{s}/update.req", .{scratch});
+    const path = try std.mem.printSentinel(&pb, "{s}/update.req", .{scratch}, 0);
     try std.testing.expectEqual(@as(i32, 0), writeFileOwnerOnly(path, "{}\n"));
 
     var open_errno: i32 = 0;
@@ -1681,7 +1703,7 @@ test "writeFileExec sets 0755 permissions and selfExe resolves" {
     const scratch = try scratchDir(&db, "modelfs-test-exec");
     defer deleteTree(std.testing.io, scratch);
     var pb: [192]u8 = undefined;
-    const path = try std.fmt.bufPrintZ(&pb, "{s}/test_bin", .{scratch});
+    const path = try std.mem.printSentinel(&pb, "{s}/test_bin", .{scratch}, 0);
 
     try std.testing.expectEqual(@as(i32, 0), writeFileExec(path, "#!/bin/sh\nexit 0\n"));
     var st: c.struct_stat = undefined;

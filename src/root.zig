@@ -6,6 +6,7 @@ test {
     _ = @import("sys.zig");
     _ = @import("cull.zig");
     _ = @import("determinism.zig");
+    _ = @import("elf_check.zig");
     _ = @import("fuzzcorpus.zig");
     _ = @import("store.zig");
     _ = @import("discover.zig");
