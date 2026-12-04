@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+## [0.26.0] - 2026-12-04
+
+### Release - 2026-12-04
+- This release carries forward the Zig 0.17.1 upgrade and cache concurrency fixes from main, along with the merged Ruff 0.17.6 update.
+
 ## [0.25.0] - 2026-12-03
 
 ### CI - 2026-12-03
@@ -1567,7 +1572,8 @@ Changes made for the tag itself:
   3. 2 MB socket buffers (`SO_RCVBUF`/`SO_SNDBUF`) provide optimal throughput on local TCP loopback.
 - **Verification Integrity**: All 31 unit tests and 3 E2E integration test suites pass 100% cleanly with 0 memory leaks.
 
-[Unreleased]: https://github.com/maci0/modelfs/compare/v0.25.0...HEAD
+[Unreleased]: https://github.com/maci0/modelfs/compare/v0.26.0...HEAD
+[0.26.0]: https://github.com/maci0/modelfs/releases/tag/v0.26.0
 [0.25.0]: https://github.com/maci0/modelfs/releases/tag/v0.25.0
 [0.24.0]: https://github.com/maci0/modelfs/releases/tag/v0.24.0
 [0.23.0]: https://github.com/maci0/modelfs/releases/tag/v0.23.0
