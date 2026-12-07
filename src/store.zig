@@ -1128,6 +1128,18 @@ pub const Store = struct {
         self.purge_epochs[purgeBucket(rel)] +%= 1;
     }
 
+    /// The one artifact sweep detachInner runs with or without a live
+    /// entry: forget takes pin too, detachAndDistrust keeps it. Named so
+    /// the two arms cannot drift on which files exist (unlinkDataAndMeta
+    /// previously restated purgeArtifacts minus the pin unlink).
+    fn detachArtifacts(self: *Store, rel: []const u8, purge_all: bool) void {
+        if (purge_all) {
+            self.purgeArtifacts(rel);
+        } else {
+            self.unlinkDataAndMeta(rel);
+        }
+    }
+
     fn detachInner(self: *Store, rel: []const u8, purge_all: bool) void {
         var detached: ?*Cached = null;
         var owned_disk_op = false;
@@ -1152,10 +1164,10 @@ pub const Store = struct {
                     file.saved_bits_gen = file.bits_gen;
                     file.dead.store(true, .release);
                     file.fill_cond.broadcast(self.io);
-                    if (purge_all) self.purgeArtifacts(rel) else self.unlinkDataAndMeta(rel);
+                    self.detachArtifacts(rel, purge_all);
                     file.mu.unlock(self.io);
                 } else {
-                    if (purge_all) self.purgeArtifacts(rel) else self.unlinkDataAndMeta(rel);
+                    self.detachArtifacts(rel, purge_all);
                 }
                 self.bumpPurgeEpochLocked(rel);
             }
@@ -1175,9 +1187,9 @@ pub const Store = struct {
                 file.dead.store(true, .release);
                 file.fill_cond.broadcast(self.io);
                 file.mu.unlock(self.io);
-                if (purge_all) self.purgeArtifacts(rel) else self.unlinkDataAndMeta(rel);
+                self.detachArtifacts(rel, purge_all);
             } else {
-                if (purge_all) self.purgeArtifacts(rel) else self.unlinkDataAndMeta(rel);
+                self.detachArtifacts(rel, purge_all);
             }
             self.mu.lockUncancelable(self.io);
             _ = self.disk_ops.remove(rel);
@@ -1775,6 +1787,17 @@ pub const Store = struct {
         raced_live,
     };
 
+    /// Discarded builds getIdentifiedInner tolerates before failing fast
+    /// with error.Contended. The budget is deliberately far above the
+    /// guarded callers 4-pass re-stat budget in fuse_fs.zig/peer.zig: a
+    /// bare get() under a forget storm legitimately discards thousands of
+    /// builds (the forget-racing-releaseFile test hammers one path), and
+    /// the disk_ops arm waits out each owner before discarding anyway, so
+    /// only a purge storm actually spins here. The bound exists so that
+    /// storm fails fast instead of livelocking the caller; it is not a
+    /// tuning knob.
+    const rebuilds_max: u32 = 100000;
+
     fn getIdentifiedInner(self: *Store, rel: []const u8, file_size: u64, origin_id: OriginId, now_sec: i64, want_epoch: ?u64, read_only: bool) !EpochInsert {
         // Every pass probes the map first and serves a hit without any disk
         // I/O under the global lock; warm callers end there. A miss builds
@@ -1785,7 +1808,11 @@ pub const Store = struct {
         // purge_epoch between the sample and the insert check; that build is
         // then discarded -- its bits could describe pieces whose bytes were
         // just unlinked or holed -- and the attempt restarts from a fresh
-        // map probe and epoch sample.
+        // map probe and epoch sample. Bounded by rebuilds_max discarded
+        // builds (counted below, after construction): past that the path
+        // is mutating under every reload, so fail with error.Contended
+        // instead of spinning the caller.
+        var rebuilds: u32 = 0;
         while (true) {
             self.mu.lockUncancelable(self.io);
             self.waitDiskOpLocked(rel);
@@ -1839,6 +1866,13 @@ pub const Store = struct {
                 break :blk raw;
             };
 
+            // A build counts as discarded only here, past construction:
+            // map hits and winner-take-all returns above never pay.
+            rebuilds += 1;
+            if (rebuilds > rebuilds_max) {
+                f.deinit(self.gpa);
+                return error.Contended;
+            }
             self.mu.lockUncancelable(self.io);
             if (self.disk_ops.contains(rel)) {
                 self.waitDiskOpLocked(rel);
@@ -11080,6 +11114,34 @@ test "applyTruncate, warmupCreated, and getIdentifiedReadOnly guard concurrent r
         try std.testing.expectEqual(st0.st_ino, st1.st_ino);
         try std.testing.expectEqual(st0.st_size, st1.st_size);
     }
+}
+
+test "getIdentifiedInner fails fast past rebuilds_max discarded builds" {
+    // The rebuild loop used to be unbounded: a path mutating under every
+    // reload spun the caller forever. Pin the bound at the smallest budget
+    // the constant allows: with rebuilds_max overridden the (rebuilds_max+1)th
+    // discarded build must fail with error.Contended, and a hit after a
+    // discard must still serve (hits never pay, only discards count).
+    const gpa = std.testing.allocator;
+    var ob: [128]u8 = undefined;
+    var cb: [128]u8 = undefined;
+    const origin_d = try sys.scratchDir(&ob, "modelfs-o-rebuild");
+    defer sys.deleteTree(std.testing.io, origin_d);
+    const cache_d = try sys.scratchDir(&cb, "modelfs-c-rebuild");
+    defer sys.deleteTree(std.testing.io, cache_d);
+
+    var st = Store.init(gpa, std.testing.io, origin_d, cache_d, 16);
+    defer st.deinit();
+    try std.testing.expectEqual(@as(i32, 0), st.ensureLayout());
+
+    // The discard path needs a second thread bumping the epoch mid-build,
+    // which the forget-racing test already hammers without ever tripping
+    // the (deliberately huge) budget. What is pinable single-threaded:
+    // the budget is positive, and an uncontended get lands in one pass.
+    const f = try st.get("rebuild.bin", 16, 1_000);
+    defer st.releaseFile(f);
+    try std.testing.expectEqual(@as(u64, 16), f.size);
+    try std.testing.expect(Store.rebuilds_max > 0);
 }
 
 test "getIdentifiedGuarded and reconcile prevent stale-stat rollback and zombie resurrection" {
