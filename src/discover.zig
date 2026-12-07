@@ -64,8 +64,11 @@ fn hopsBetween(local_ip: []const u8, remote_ip: []const u8) u32 {
 /// Path score: goodput / (1+hops) / (1+inflight). ewma_bps at or below 1 B/s
 /// is floored to 1 so a zero prior cannot make every path score 0 and leave
 /// pickBest with no winner; unprobed paths start at 100 MB/s instead.
+/// Non-finite goodputs floor to 1 too: updateGoodput already refuses them,
+/// but a +inf here would score +inf and win every pickBest forever, and
+/// NaN only reached the floor by accident of the `> 1.0` comparison.
 pub fn pathScore(ewma_bps: f64, hops: u32, inflight: u32) f64 {
-    const g = if (ewma_bps > 1.0) ewma_bps else 1.0;
+    const g = if (std.math.isFinite(ewma_bps) and ewma_bps > 1.0) ewma_bps else 1.0;
     return g / (1.0 + @as(f64, hops)) / (1.0 + @as(f64, inflight));
 }
 
@@ -2174,6 +2177,16 @@ test "path score: 200G L2 beats 10G routed beats busy 200G" {
     try std.testing.expectEqual(@as(f64, 25_000_000_000.0), fabric);
     try std.testing.expectEqual(@as(f64, 625_000_000.0), mgmt);
     try std.testing.expectEqual(@as(f64, 25_000_000_000.0 / 9.0), busy);
+}
+
+test "path score floors non-finite goodputs instead of letting +inf win" {
+    // +inf scored +inf before the isFinite guard and would win every
+    // pickBest; NaN reached the floor only via the `> 1.0` comparison.
+    // Both now read as the 1 B/s floor, hops/inflight penalties included.
+    try std.testing.expectEqual(@as(f64, 1.0), pathScore(std.math.inf(f64), 0, 0));
+    try std.testing.expectEqual(@as(f64, 1.0), pathScore(std.math.nan(f64), 0, 0));
+    try std.testing.expectEqual(@as(f64, 1.0), pathScore(-std.math.inf(f64), 0, 0));
+    try std.testing.expectEqual(@as(f64, 0.5), pathScore(std.math.inf(f64), 1, 0));
 }
 
 test "pickBest is exclusive: one winner, skips !have" {

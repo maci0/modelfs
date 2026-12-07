@@ -302,6 +302,15 @@ pub const Report = struct {
     pulled: u32 = 0,
     skipped: u32 = 0,
     bytes: u64 = 0,
+
+    /// Saturating pulled-bytes tally: `size` is endpoint-declared, so a
+    /// plain `+=` panics in safe builds and wraps in ReleaseFast once the
+    /// running total passes u64. Saturating at maxInt(u64) keeps the
+    /// diagnostic total pinned instead of flipping a huge pull to a small
+    /// one (or crashing the CLI after the bytes already landed).
+    pub fn addBytes(self: *Report, size: u64) void {
+        self.bytes +|= size;
+    }
 };
 
 /// Streaming buffers. One request head and one body chunk at a time: a
@@ -394,7 +403,7 @@ pub fn pull(
         }
         try fetchOne(gpa, io, client, origin, rel, path, repo, revision, entry, auth, body_buf);
         report.pulled += 1;
-        report.bytes += entry.size;
+        report.addBytes(entry.size);
         std.log.info("pulled {s} ({d} bytes)", .{ rel, entry.size });
     }
 }
@@ -625,6 +634,19 @@ test "parseTree keeps files, drops directories, and refuses an escaping path" {
         try std.testing.expectEqual(@as(usize, 1), ok.entries.len);
     }
     try std.testing.expectError(error.BadListing, parseTree(gpa, "{not json", "d"));
+}
+
+test "Report.addBytes saturates instead of wrapping endpoint sizes" {
+    // Sizes are endpoint-declared u64s: maxInt + 1 must pin at maxInt, not
+    // wrap to 0 (ReleaseFast) or panic (safe builds) after the pull landed.
+    var report: Report = .{};
+    report.addBytes(41);
+    try std.testing.expectEqual(@as(u64, 41), report.bytes);
+    report.bytes = std.math.maxInt(u64) - 5;
+    report.addBytes(10);
+    try std.testing.expectEqual(std.math.maxInt(u64), report.bytes);
+    report.addBytes(1);
+    try std.testing.expectEqual(std.math.maxInt(u64), report.bytes);
 }
 
 test "joinRel joins under a destination and passes a bare path through" {

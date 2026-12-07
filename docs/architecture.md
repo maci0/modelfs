@@ -286,7 +286,8 @@ score = ewma_goodput_bps / (1 + hops) / (1 + inflight)
   nonzero. `rangeBps` returns 0 for a non-positive or non-finite rate, or above 1 TB/s (a 1 ns
   clock tick on an 8 MiB piece is ~8.4e15 B/s), and `Catalog.updateGoodput` drops any
   non-positive or non-finite sample, so neither can pull the EWMA toward 0 B/s or toward an
-  infinitely fast path.
+  infinitely fast path. `pathScore` itself floors a non-finite EWMA to the 1 B/s floor, so a
+  `+inf` score cannot win `pickBest` outright.
 - **hops**: 0 if the same IPv4 /24 as a local address, else 1.
 - **inflight**: pieces already assigned to that path.
 
