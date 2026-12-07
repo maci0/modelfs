@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.27.0] - 2026-12-07
+
 ### Refactor - 2026-12-07
 - **Dead helpers removed (`src/store.zig`, `src/update.zig`, `src/elf_check.zig`).** `Store.growAndCopyIntoCache` and `Store.noteOriginId` had no callers, `Store.healPiece` was superseded by `healPieceIfGen` (its only caller in `peer.verifyRange`), and `update.fetch_timeout` plus `elf_check.VerifyError` were unreferenced names; all are deleted. No daemon, CLI, or wire behavior changes.
 
@@ -1639,7 +1641,8 @@ Changes made for the tag itself:
   3. 2 MB socket buffers (`SO_RCVBUF`/`SO_SNDBUF`) provide optimal throughput on local TCP loopback.
 - **Verification Integrity**: All 31 unit tests and 3 E2E integration test suites pass 100% cleanly with 0 memory leaks.
 
-[Unreleased]: https://github.com/maci0/modelfs/compare/v0.26.0...HEAD
+[Unreleased]: https://github.com/maci0/modelfs/compare/v0.27.0...HEAD
+[0.27.0]: https://github.com/maci0/modelfs/releases/tag/v0.27.0
 [0.26.0]: https://github.com/maci0/modelfs/releases/tag/v0.26.0
 [0.25.0]: https://github.com/maci0/modelfs/releases/tag/v0.25.0
 [0.24.0]: https://github.com/maci0/modelfs/releases/tag/v0.24.0
