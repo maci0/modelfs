@@ -96,7 +96,14 @@ jobs:
     steps:
       - uses: ./.github/actions/checkout-zig
       - name: Test native static release build
-        run: zig build test -Dtarget=${{ matrix.target }} -Doptimize=fast -Dfuse-static
+        # Flags from lib.sh's static_test_flags (the same helper
+        # scripts/ci.sh and release.yml read), so the recipe cannot drift
+        # between jobs. A YAML run step is not sourced, so lib.sh is
+        # sourced here; it locates the root by walking up from its own path.
+        run: |
+          source ./scripts/lib.sh
+          static_test_flags "${{ matrix.target }}"
+          zig build test "${STATIC_TEST_FLAGS[@]}"
       - name: Build and verify the static single-file binary
         run: ./scripts/build_static.sh ${{ matrix.target }} --prefix .scratch/static
       # assert_static_elf reads the program and dynamic headers, so it

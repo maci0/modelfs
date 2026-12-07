@@ -36,7 +36,14 @@ jobs:
       - name: tag names the build.zig.zon version
         run: ./scripts/check_release_tag.sh
       - name: test native static release build
-        run: zig build test -Dtarget=${{ matrix.target }} -Doptimize=fast -Dfuse-static
+        # Flags from lib.sh's static_test_flags (the same helper the
+        # static-linux CI job and scripts/ci.sh read), so the recipe
+        # cannot drift between the gate and the release. A YAML run step
+        # is not sourced, so lib.sh is sourced here.
+        run: |
+          source ./scripts/lib.sh
+          static_test_flags "${{ matrix.target }}"
+          zig build test "${STATIC_TEST_FLAGS[@]}"
       - name: build static single-file binary
         run: ./scripts/build_static.sh ${{ matrix.target }} --prefix .scratch/release
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

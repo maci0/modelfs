@@ -45,7 +45,8 @@ if [[ -z "${static_target}" ]]; then
 else
     STATIC_PREFIX="${SCRATCH_DIR}/static"
     rm -rf "${STATIC_PREFIX}"
-    zig build test -Dtarget="${static_target}" -Doptimize=fast -Dfuse-static
+    static_test_flags "${static_target}"
+    zig build test "${STATIC_TEST_FLAGS[@]}"
     "${SCRIPTS_DIR}/build_static.sh" "${static_target}" --prefix "${STATIC_PREFIX}"
     # The ELF asserts read program and dynamic headers, so they pass on a
     # binary that links and then cannot start. `version` exits 0 without

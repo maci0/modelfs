@@ -124,7 +124,7 @@ for this host's architecture, and skips it on any other machine. To run that
 job's checks by hand on an x86_64 Linux host:
 
 ```bash
-zig build test -Dtarget=x86_64-linux-musl -Doptimize=fast -Dfuse-static
+source ./scripts/lib.sh && static_test_flags x86_64-linux-musl && zig build test "${STATIC_TEST_FLAGS[@]}"
 ./scripts/build_static.sh x86_64-linux-musl --prefix .scratch/static
 .scratch/static/modelfs-x86_64-linux-musl version
 ```

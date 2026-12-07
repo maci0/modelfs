@@ -49,7 +49,8 @@ SCRATCH_DIR="${ROOT_DIR}/.scratch"
 # (run_cluster_e2e_9nodes.sh), MF_SYNCOID_SRC, MF_SYNCOID_DEST
 # (nas/syncoid-models.service), MF_DRILL_DATASET (nas/modelfs-drill.service,
 # nas/modelfs-snap-age.service), MF_STUB_CLONE_RACE, MF_STUB_DESTROY_FAIL,
-# MF_STUB_UNMOUNT_FAIL (test_dr_restore_drill.sh's stub zfs). check.sh
+# MF_STUB_UNMOUNT_FAIL (test_dr_restore_drill.sh's stub zfs),
+# MF_APT_SNAPSHOT_DATE (install_libfuse3_dev.sh). check.sh
 # compares the members read under scripts/ against this list.
 
 # Dotted numeric compare: 0.16.1 >= 0.16.0, 3.12.4 >= 3.12, 0.15.99 < 0.16.0.
@@ -108,6 +109,25 @@ cross_aarch64_flags() {
         "-Doptimize=fast"
         "-Dfuse-include=${FUSE_INC}"
         "-Dfuse-lib=${FUSE_LIB}"
+    )
+}
+
+# The shipped musl static test recipe's -D flags, as the global array
+# STATIC_TEST_FLAGS, set by static_test_flags <target>: the same set the
+# static-linux CI job, release.yml, and scripts/ci.sh test with before
+# scripts/build_static.sh compiles the shipped binary. An array rather than
+# printed lines so callers splice it directly and a failed subshell cannot
+# be masked by a process substitution. scripts/build_static.sh wraps the
+# same flags with identity checks (target, native machine) on its own line;
+# keep the two in step here.
+# shellcheck disable=SC2034 # read by the scripts that source this file
+STATIC_TEST_FLAGS=()
+static_test_flags() {
+    # shellcheck disable=SC2034 # read by the callers of this function
+    STATIC_TEST_FLAGS=(
+        "-Dtarget=${1}"
+        "-Doptimize=fast"
+        "-Dfuse-static"
     )
 }
 

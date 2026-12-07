@@ -336,6 +336,27 @@ echo "=== vendored fuse3 hashes ==="
     sha256sum -c SHA256SUMS
 ) || fail "vendored libfuse3 sha256 mismatch; refresh per .deps/fuse3-arm64/README.md"
 
+# The host build's system libfuse3-dev pin must name the same build the
+# vendored arm64 .debs carry: install_libfuse3_dev.sh is the one place the
+# version lives (build.zig.zon carries no libfuse3 version), and the .deb
+# filenames are the vendored ones. A bump of one without the other leaves
+# the native gate compiling against headers no reviewed binary shipped,
+# which is exactly the drift the pin exists to prevent.
+echo "=== libfuse3-dev pin parity ==="
+installer_pin="$(sed -n 's/^FUSE_DEV_VERSION="\([^"]*\)".*/\1/p' "${SCRIPTS_DIR}/install_libfuse3_dev.sh")"
+[[ -n "${installer_pin}" && "${installer_pin}" != *$'\n'* ]] \
+    || fail "cannot read FUSE_DEV_VERSION from scripts/install_libfuse3_dev.sh"
+shopt -s nullglob
+vendored_debs=("${ROOT_DIR}/.deps/fuse3-arm64"/libfuse3-dev_*_arm64.deb)
+shopt -u nullglob
+[[ "${#vendored_debs[@]}" -eq 1 ]] \
+    || fail "expected exactly one libfuse3-dev .deb in .deps/fuse3-arm64, found ${#vendored_debs[@]}"
+vendored_deb="${vendored_debs[0]}"
+vendored_ver="${vendored_deb##*/libfuse3-dev_}"
+vendored_ver="${vendored_ver%%_arm64.deb}"
+[[ "${installer_pin}" == "${vendored_ver}" ]] \
+    || fail "install_libfuse3_dev.sh pins libfuse3-dev=${installer_pin} but .deps/fuse3-arm64 carries libfuse3-dev_${vendored_ver}_arm64.deb; bump both together"
+
 echo "=== vendored libfuse3 static-source hashes ==="
 (
     cd "${ROOT_DIR}/.deps/libfuse3-3.16.2"
@@ -624,6 +645,9 @@ echo "=== vendored libfuse3 extract ==="
 # The release job is re-runnable, so the packaging step has to be too.
 echo "=== release packaging rerun ==="
 "${SCRIPTS_DIR}/test_package_release.sh" || fail "release packaging rerun tests failed"
+
+echo "=== static test recipe ==="
+"${SCRIPTS_DIR}/test_static_recipe.sh" || fail "static test recipe pin tests failed"
 
 # The NAS unit policy above has no linter behind it, so it needs a suite
 # that runs the same scan against a unit and a drop-in that must be flagged.

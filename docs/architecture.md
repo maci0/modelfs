@@ -119,6 +119,13 @@ for `-Dfuse-static` builds carries `-D_FORTIFY_SOURCE=2` in `fuse_static_cflags`
 static single-file binaries fortify buffer-overflow checks in `-Doptimize=fast`. `assert_static_elf`
 (`scripts/lib.sh`) refuses one whose `PT_GNU_STACK` is missing or executable, the same
 non-executable-stack check `checkHardenedElf` (`src/elf_check.zig`) runs on the install step.
+The shipped musl test recipe (`-Dtarget`, `-Doptimize=fast`, `-Dfuse-static`) is single-sourced
+in `static_test_flags` (`scripts/lib.sh`), consumed by `scripts/ci.sh`, the static-linux CI
+job, `release.yml`, and CONTRIBUTING's manual recipe, and pinned by
+`scripts/test_static_recipe.sh`. The host build's system `libfuse3-dev` pin
+(`FUSE_DEV_VERSION` in `scripts/install_libfuse3_dev.sh`, with `Acquire::SnapshotDate` pinning
+the apt archive itself) must name the same build as the vendored arm64 `.deb`s;
+`scripts/check.sh` gates that parity.
 
 One libfuse struct is still reached by hand: `fuse_file_info` carries bitfields, so
 translate-c renders it opaque and `fuse_fs.zig` reads its head by offset (`flags` at 0, the
