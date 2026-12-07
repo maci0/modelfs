@@ -2592,7 +2592,9 @@ pub const Store = struct {
                 // write-through is the trust root for that piece. Reserve once
                 // so a 70 GiB manifest does not repeatedly realloc under file.mu.
                 const extra: u32 = @intCast(@min(mf.entries.len, std.math.maxInt(u32)));
-                file.hashes.ensureTotalCapacity(self.gpa, file.hashes.count() +| extra) catch {};
+                file.hashes.ensureTotalCapacity(self.gpa, file.hashes.count() +| extra) catch |err| {
+                    std.log.warn("cannot reserve trusted hashes for {s} ({t}); entries still load one by one", .{ file.rel, err });
+                };
                 for (mf.entries) |e| {
                     const entry = file.hashes.getOrPut(self.gpa, e.idx) catch |err| {
                         std.log.warn("cannot load trusted hash for {s} piece {d} ({t}); piece verifies by refill", .{ file.rel, e.idx, err });

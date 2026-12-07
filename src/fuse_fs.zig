@@ -959,14 +959,6 @@ fn mf_getattr(path: [*c]const u8, stbuf: ?*fuse.struct_stat, fi: ?*fuse.fuse_fil
     return 0;
 }
 
-fn cachedFor(st: *State, rel: []const u8) ?*store_mod.Store.Cached {
-    var ost: sys.c.struct_stat = undefined;
-    if (st.store.statOrigin(rel, &ost) != 0) return null;
-    if ((ost.st_mode & sys.c.S_IFMT) != sys.c.S_IFREG) return null;
-    const size = sys.sizeFromStat(ost.st_size) orelse return null;
-    return st.store.getIdentified(rel, size, store_mod.OriginId.fromStat(ost), sys.monoSec(st.io)) catch null;
-}
-
 fn mf_open(path: [*c]const u8, fi: ?*fuse.fuse_file_info) callconv(.c) c_int {
     const st = statePtr();
     const open_t0 = sys.monoNs(st.io);
@@ -1961,7 +1953,10 @@ fn logStatsTick(st: *State, prev: *store_mod.Stats.Snap) void {
     const free_pct: i32 = if (st.store.freePercentChecked()) |pct| @intCast(pct) else -1;
     const inflight = st.server.http_inflight.load(.monotonic);
     var line_buf: [1536]u8 = undefined;
-    const line = formatStatsTick(d, free_pct, inflight, &line_buf) catch return;
+    const line = formatStatsTick(d, free_pct, inflight, &line_buf) catch |err| {
+        std.log.warn("stats tick format failed ({t}); tick dropped", .{err});
+        return;
+    };
     std.log.info("{s}", .{line});
 }
 
@@ -3440,13 +3435,25 @@ fn execHandover(st: *State) !void {
 }
 
 /// Tells the waiting `modelfs update` that this image is the one serving.
+/// Failure is logged with the cache path: the waiter otherwise only sees a
+/// 30 s timeout, and the operator cannot tell a failed ack write from a
+/// replacement image that never served.
 fn writeAck(st: *State, token: []const u8) void {
     const gpa = st.gpa;
-    const blob = handover.encodeAck(gpa, token) catch return;
+    const blob = handover.encodeAck(gpa, token) catch |err| {
+        std.log.warn("handover ack encode failed for cache {s} ({t}); update waiter will time out", .{ proto.displayName(st.store.cache), err });
+        return;
+    };
     defer gpa.free(blob);
     var pbuf: [sys.c.PATH_MAX]u8 = undefined;
-    const p = sys.joinZ(&pbuf, st.store.cache, handover.ack_file) catch return;
-    _ = sys.writeFileOwnerOnly(p, blob);
+    const p = sys.joinZ(&pbuf, st.store.cache, handover.ack_file) catch |err| {
+        std.log.warn("handover ack path too long for cache {s} ({t}); update waiter will time out", .{ proto.displayName(st.store.cache), err });
+        return;
+    };
+    const rc = sys.writeFileOwnerOnly(p, blob);
+    if (rc != 0) {
+        std.log.warn("handover ack write failed for {s} (errno {d}); update waiter will time out", .{ proto.displayName(st.store.cache), -rc });
+    }
 }
 
 /// A State with only the fields the inode and handle tables touch. The

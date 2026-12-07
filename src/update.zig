@@ -19,6 +19,26 @@ pub const max_json_bytes: usize = 1 << 20; // 1 MiB
 pub const max_sums_bytes: usize = 64 << 10; // 64 KiB
 pub const max_asset_bytes: usize = 100 << 20; // 100 MiB
 
+/// Wall budget for one `fetchUrl` request (`modelfs update`). `std.http.Client`
+/// has no timeout knob of its own in 0.17.1, so an unresponsive host would
+/// otherwise hang the CLI forever. 30 s matches the peer socket timeout
+/// (`peer.sock_timeout_ms` in src/peer.zig) and dwarfs a 1 MiB code search
+/// response; the 100 MiB asset fetch sizes its own budget from its cap
+/// (`assetFetchTimeout`), since a flat cap would kill a slow-but-healthy
+/// download the operator explicitly asked for.
+pub const fetch_timeout_ms: i64 = 30_000;
+
+/// Timeout for the asset download: the 30 s base grants the connection and
+/// headers, then 1 MiB/s of the cap keeps a large download from owning the
+/// CLI indefinitely while tolerating a slow link.
+pub fn assetFetchTimeout(max_bytes: usize) std.Io.Timeout {
+    const mib = @divTrunc(max_bytes, 1024 * 1024);
+    const ms = fetch_timeout_ms +| @as(i64, @intCast(mib)) *| 1_000;
+    return .{ .duration = .{ .raw = .fromMilliseconds(ms), .clock = .awake } };
+}
+
+pub const fetch_timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(fetch_timeout_ms), .clock = .awake } };
+
 pub const Verdict = enum {
     current,
     /// The running build is newer than the published tag. Nothing to
@@ -339,6 +359,53 @@ pub fn statusError(status: std.http.Status) error{ HttpDenied, HttpNotFound, Htt
     };
 }
 
+/// One HTTP fetch under a wall-clock timeout. The fetch itself takes no
+/// timeout, so the call runs as an Io task raced against a sleep on the
+/// same injected clock; the loser is canceled, which the fetch connection
+/// I/O observes at its next cancelation point. A task whose fetch ignores
+/// cancelation still finishes here only after cancel joins it, so the
+/// timeout bounds the wait plus one cancelation drain, never less than
+/// the fetch needs to unwind. When the fetch wins the race its result
+/// (including a real error) is returned unchanged; Timeout is reported
+/// only when the sleep wins. The client must outlive the call, which
+/// every caller guarantees by owning it for the whole request.
+pub fn fetchWithTimeout(
+    io: std.Io,
+    client: *std.http.Client,
+    options: std.http.Client.FetchOptions,
+    timeout: std.Io.Timeout,
+) !std.http.Client.FetchResult {
+    if (timeout == .none) return client.fetch(options);
+    const Fetched = struct { res: anyerror!std.http.Client.FetchResult };
+    const Outcome = union(enum) { fetched: Fetched, slept: void };
+    var buffer: [2]Outcome = undefined;
+    var select = std.Io.Select(Outcome).init(io, &buffer);
+    select.async(.fetched, struct {
+        fn run(c: *std.http.Client, o: std.http.Client.FetchOptions) Fetched {
+            return .{ .res = c.fetch(o) };
+        }
+    }.run, .{ client, options });
+    select.async(.slept, struct {
+        fn nap(t: std.Io.Timeout, i: std.Io) void {
+            t.sleep(i) catch {};
+        }
+    }.nap, .{ timeout, io });
+    const first = select.await() catch |err| {
+        select.cancelDiscard();
+        return err;
+    };
+    switch (first) {
+        .fetched => |f| {
+            select.cancelDiscard();
+            return f.res;
+        },
+        .slept => {
+            select.cancelDiscard();
+            return error.Timeout;
+        },
+    }
+}
+
 pub fn fetchUrl(
     io: std.Io,
     gpa: std.mem.Allocator,
@@ -361,7 +428,7 @@ pub fn fetchUrl(
     var writer = std.Io.Writer.fixed(buf);
     var head_buf: [16 << 10]u8 = undefined;
 
-    const res = client.fetch(.{
+    const res = fetchWithTimeout(io, &client, .{
         .location = .{ .url = url },
         .headers = .{
             .user_agent = .{ .override = tool_name ++ "/" ++ build_options.version },
@@ -369,8 +436,9 @@ pub fn fetchUrl(
         .privileged_headers = auth,
         .redirect_buffer = &head_buf,
         .response_writer = &writer,
-    }) catch |err| switch (err) {
+    }, assetFetchTimeout(max_bytes)) catch |err| switch (err) {
         error.WriteFailed => if (writer.end >= max_bytes) return error.BodyTooLarge else return error.NetworkError,
+        error.Timeout => return error.FetchTimeout,
         else => return error.NetworkError,
     };
 
@@ -686,6 +754,17 @@ test "statusError names the refusals an operator can act on" {
     try std.testing.expectEqual(error.HttpStatus, statusError(.internal_server_error));
     try std.testing.expectEqual(error.HttpStatus, statusError(.not_implemented));
     try std.testing.expectEqual(error.HttpStatus, statusError(.bad_gateway));
+}
+
+test "fetch timeouts scale with the read cap" {
+    // Small answers (release JSON, checksums) ride the flat base; the
+    // 100 MiB asset grants one extra second per MiB of cap so a slow link
+    // is tolerated without letting a stalled host own the CLI forever.
+    // 1 MiB of cap earns the first extra second over the flat base.
+    const small = assetFetchTimeout(max_json_bytes);
+    try std.testing.expectEqual(@as(i64, 31_000), @divTrunc(small.duration.raw.nanoseconds, std.time.ns_per_ms));
+    const asset = assetFetchTimeout(max_asset_bytes);
+    try std.testing.expectEqual(@as(i64, 130_000), @divTrunc(asset.duration.raw.nanoseconds, std.time.ns_per_ms));
 }
 
 test "replaceVerifiedPath atomically installs binary with 0755 permissions" {

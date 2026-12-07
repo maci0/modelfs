@@ -7,9 +7,30 @@ const proto = @import("proto.zig");
 const store_mod = @import("store.zig");
 const sys = @import("sys.zig");
 const fuzzcorpus = @import("fuzzcorpus.zig");
+const update_mod = @import("update.zig");
 
 pub const host = "huggingface.co";
 pub const default_revision = "main";
+
+/// Wall budget for one listing request. The HTTP client fetch takes no
+/// timeout in 0.17.1, so the request runs through the timed fetch in
+/// src/update.zig raced against a sleep on the injected clock. 30 s
+/// matches the peer socket timeout (`peer.sock_timeout_ms` in
+/// src/peer.zig); the listing is small (capped at `max_listing_bytes`)
+/// next to a multi-GiB weight download. File downloads size their own
+/// budget from the listed size (`downloadTimeout`), since a flat cap
+/// would kill a slow-but-healthy multi-GiB pull.
+pub const listing_timeout_ms: i64 = 30_000;
+pub const listing_timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(listing_timeout_ms), .clock = .awake } };
+
+/// Timeout for one file download: the 30 s listing base grants the
+/// connection and headers, then 1 MiB/s of the listed size keeps a large
+/// download from owning the CLI indefinitely while tolerating a slow link.
+pub fn downloadTimeout(size: u64) std.Io.Timeout {
+    const mib = @divTrunc(size, 1024 * 1024);
+    const extra = @as(i64, @intCast(@min(mib, @as(u64, @intCast(std.math.maxInt(i64) - listing_timeout_ms))))) *| 1_000;
+    return .{ .duration = .{ .raw = .fromMilliseconds(listing_timeout_ms +| extra), .clock = .awake } };
+}
 
 /// Cap on a repo listing. The largest model repos list a few thousand
 /// files; 8 MiB of JSON is well past any of them and keeps a broken or
@@ -321,11 +342,11 @@ pub fn pull(
     const listing_buf = try gpa.alloc(u8, max_listing_bytes);
     defer gpa.free(listing_buf);
     var listing_writer = std.Io.Writer.fixed(listing_buf);
-    const listing_res = client.fetch(.{
+    const listing_res = update_mod.fetchWithTimeout(io, client, .{
         .location = .{ .url = listing_url },
         .privileged_headers = auth,
         .response_writer = &listing_writer,
-    }) catch |err| switch (err) {
+    }, listing_timeout) catch |err| switch (err) {
         // WriteFailed is ambiguous: the fixed writer overflowing is the
         // too-large case, but a connection dropped while the request head
         // was still being sent surfaces the same error. A writer overflow
@@ -335,6 +356,7 @@ pub fn pull(
             if (listing_writer.end >= listing_buf.len) return error.ListingTooLarge;
             return error.ListingFailed;
         },
+        error.Timeout => return error.ListingTimeout,
         else => return error.ListingFailed,
     };
     if (listing_res.status != .ok) {
@@ -418,12 +440,15 @@ fn fetchOne(
     defer gpa.free(url);
     var file_writer = (std.Io.File{ .handle = fd, .flags = .{ .nonblocking = false } }).writerStreaming(io, body_buf);
     var head_buf: [head_buffer_bytes]u8 = undefined;
-    const res = client.fetch(.{
+    const res = update_mod.fetchWithTimeout(io, client, .{
         .location = .{ .url = url },
         .privileged_headers = auth,
         .redirect_buffer = &head_buf,
         .response_writer = &file_writer.interface,
-    }) catch return error.DownloadFailed;
+    }, downloadTimeout(entry.size)) catch |err| switch (err) {
+        error.Timeout => return error.DownloadTimeout,
+        else => return error.DownloadFailed,
+    };
     if (res.status != .ok) {
         std.log.err("{s} answered {d} for {s}", .{ host, @backingInt(res.status), entry.path });
         return downloadError(res.status);
@@ -936,4 +961,11 @@ test "a per-file download classifies a status like the listing it followed" {
     try std.testing.expectEqual(error.DownloadFailed, downloadError(.not_found));
     try std.testing.expectEqual(error.DownloadFailed, downloadError(.internal_server_error));
     try std.testing.expectEqual(error.DownloadFailed, downloadError(.bad_gateway));
+}
+
+test "download timeout scales with the listed size" {
+    const small = downloadTimeout(1024);
+    try std.testing.expectEqual(@as(i64, 30_000), @divTrunc(small.duration.raw.nanoseconds, std.time.ns_per_ms));
+    const big = downloadTimeout(2 << 30);
+    try std.testing.expectEqual(@as(i64, 30_000 + 2048 * 1_000), @divTrunc(big.duration.raw.nanoseconds, std.time.ns_per_ms));
 }

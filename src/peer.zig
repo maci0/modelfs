@@ -1951,7 +1951,9 @@ fn probeSlots(
     probeWorker(&ctx);
     // Every task has run by the time await returns, canceled or not, and
     // nothing here requests cancelation: the group is drained, not abandoned.
-    group.await(cat.io) catch {};
+    group.await(cat.io) catch |err| {
+        std.log.warn("probe group await failed for {t}; probe results may be incomplete", .{err});
+    };
 }
 
 /// Total order for the probe walk inside one peer-id group: higher lease

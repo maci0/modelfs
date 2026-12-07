@@ -2206,6 +2206,7 @@ fn updateFetchHint(err: anyerror) []const u8 {
         error.HttpRateLimited => "GitHub rate-limited this host; retry later",
         error.HttpStatus => "the GitHub API answered an error status",
         error.BodyTooLarge => "the answer was past the read cap",
+        error.FetchTimeout => "GitHub did not answer in time; retry or check the network",
         else => "could not reach GitHub",
     };
 }
@@ -2215,12 +2216,14 @@ fn updateFetchHint(err: anyerror) []const u8 {
 /// not show, a 401 or 403 is a credential it would not take, and a 429 is
 /// the rate limit an anonymous fleet behind one address runs into. Null for
 /// every other failure, which the error name already names and the "rerun
-/// to resume" line already covers.
+/// to resume" line already covers. A fetch timeout names the stall so the
+/// operator can tell a hung host from a refused one.
 fn pullFetchHint(err: anyerror) ?[]const u8 {
     return switch (err) {
         error.RepoNotFound => "Hugging Face has no such repository, or it is private",
         error.ListingDenied, error.DownloadDenied => "Hugging Face refused the request; check HF_TOKEN",
         error.ListingRateLimited, error.DownloadRateLimited => "Hugging Face rate-limited this host; retry later",
+        error.ListingTimeout, error.DownloadTimeout => "Hugging Face did not answer in time; retry or check the network",
         else => null,
     };
 }
@@ -5978,6 +5981,7 @@ test "updateFetchHint tells the actionable refusals apart" {
     // The unnamed failures keep the reachability wording, and the two that
     // can be fixed by a token name it.
     try std.testing.expectEqualStrings("could not reach GitHub", updateFetchHint(error.NetworkError));
+    try std.testing.expect(std.mem.find(u8, updateFetchHint(error.FetchTimeout), "did not answer") != null);
     try std.testing.expect(std.mem.find(u8, updateFetchHint(error.HttpDenied), "GITHUB_TOKEN") != null);
     try std.testing.expect(std.mem.find(u8, updateFetchHint(error.HttpNotFound), "private") != null);
 }
@@ -6002,6 +6006,8 @@ test "pullFetchHint names the same actionable refusals updateFetchHint does" {
     // A failure with nothing actionable to add adds nothing.
     try std.testing.expect(pullFetchHint(error.DownloadFailed) == null);
     try std.testing.expect(pullFetchHint(error.ListingFailed) == null);
+    try std.testing.expect(pullFetchHint(error.ListingTimeout) != null);
+    try std.testing.expectEqualStrings(pullFetchHint(error.ListingTimeout).?, pullFetchHint(error.DownloadTimeout).?);
 }
 
 test "parseArgs scopes the pull flags to pull and defaults the revision" {
