@@ -592,7 +592,12 @@ reference for peer fills. Hashes ride in memory and in the manifest, not in the 
 `OriginId` reads that trailer into an `i64` second, an `i64` nanosecond, and a `u64` inode, and
 `eql`, `contentChanged`, and `newerThanMtime` order those three fields; a fuzz harness drives
 the decode, the write/read pair, and the three predicates over raw trailer bytes from
-independent operands, so a corrupt stamp cannot reorder a load the codecs accept.
+independent operands, so a corrupt stamp cannot reorder a load the codecs accept. A trailer
+read floor-carries an out-of-range nanosecond field into the second field on decode
+(saturating at the i64 ends): the kernel only writes normalized stamps, and the predicates
+order the `(second, nanosecond)` pair lexicographically, so a planted pair like
+second 100 plus two seconds of nanoseconds would otherwise alias an instant below the
+kernel's next second and let a stale manifest or a same-size rewrite pass as current.
 
 Manifest blobs are bounded (64 MiB, `Store.max_manifest_bytes`), parsed by a fuzzed codec
 (`piece.manifestDecode`), and published atomically (tmp + rename, lazy mkdir of

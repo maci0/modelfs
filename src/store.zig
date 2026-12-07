@@ -384,10 +384,24 @@ pub const OriginId = struct {
         std.mem.writeInt(u64, out[16..24], self.ino, .little);
     }
 
+    /// Decodes a trailer off shared storage. The kernel only ever writes a
+    /// normalized stamp (`0 <= mtime_nsec < 1_000_000_000`), and the
+    /// predicates above order `(mtime_sec, mtime_nsec)` lexicographically,
+    /// so an out-of-range nanosecond field from a planted trailer would
+    /// alias a different instant (100 s + 2 s of nanoseconds reading below
+    /// the kernel's 101 s stamp). Floor-carry whole seconds into the second
+    /// field so the decoded stamp names the same instant the bytes meant;
+    /// a carry past the i64 end saturates at the last representable stamp
+    /// instead of wrapping into the opposite century. Kernel-written
+    /// trailers are already normalized and pass through unchanged.
     fn read(blob: *const [encoded_len]u8) OriginId {
+        const sec = std.mem.readInt(i64, blob[0..8], .little);
+        const nsec = std.mem.readInt(i64, blob[8..16], .little);
+        const carry = @divFloor(nsec, 1_000_000_000);
+        const rem = nsec -| carry *| 1_000_000_000;
         return .{
-            .mtime_sec = std.mem.readInt(i64, blob[0..8], .little),
-            .mtime_nsec = std.mem.readInt(i64, blob[8..16], .little),
+            .mtime_sec = sec +| carry,
+            .mtime_nsec = rem,
             .ino = std.mem.readInt(u64, blob[16..24], .little),
             .known = true,
         };
@@ -6108,6 +6122,9 @@ const seed_oid_past = fuzzcorpus.entry(&oidSeed(std.math.minInt(i64), std.math.m
 // A negative nanosecond beside a positive second: the larger second must win
 // regardless of the sub-second field.
 const seed_oid_neg_nsec = fuzzcorpus.entry(&oidSeed(100, -1, 1));
+// Overflow past whole seconds in the nanosecond field: the stamp must read
+// as the carried instant, not alias the seconds below it.
+const seed_oid_over_nsec = fuzzcorpus.entry(&oidSeed(100, 2_000_000_005, 1));
 const seed_oid_nsec_only = fuzzcorpus.entry(&oidSeed(100, 999_999_999, 1));
 const seed_oid_ino_only = fuzzcorpus.entry(&oidSeed(100, 1, 7));
 const seed_oid_ff = fuzzcorpus.entry(&@as([OriginId.encoded_len]u8, @splat(0xff)));
@@ -6121,6 +6138,7 @@ const fuzz_oid_corpus = [_][]const u8{
     &seed_oid_future,
     &seed_oid_past,
     &seed_oid_neg_nsec,
+    &seed_oid_over_nsec,
     &seed_oid_nsec_only,
     &seed_oid_ino_only,
     &seed_oid_ff,
@@ -6156,9 +6174,22 @@ fn refStampLess(a: OriginId, b: OriginId) bool {
     };
 }
 
-/// True when `a` is the strictly newer write. contentChanged asks whether
-/// the observed stamp is newer than the recorded one; newerThanMtime asks
-/// the same question with the stat on the other side.
+/// Independent restatement of `OriginId.read`'s floor-carry normalization:
+/// whole seconds move out of the raw nanosecond field into the second
+/// field, saturating at the i64 end instead of wrapping.
+fn refNormalizedSec(raw: *const [OriginId.encoded_len]u8) i64 {
+    const sec = std.mem.readInt(i64, raw[0..8], .little);
+    const nsec = std.mem.readInt(i64, raw[8..16], .little);
+    return sec +| @divFloor(nsec, 1_000_000_000);
+}
+
+fn refNormalizedNsec(raw: *const [OriginId.encoded_len]u8) i64 {
+    const nsec = std.mem.readInt(i64, raw[8..16], .little);
+    return nsec -| @divFloor(nsec, 1_000_000_000) *| 1_000_000_000;
+}
+
+/// True when `a`'s (mtime_sec, mtime_nsec) pair orders strictly after `b`'s.
+/// refStampLess asks the same question in the other direction.
 fn refStampNewer(a: OriginId, b: OriginId) bool {
     return switch (std.math.order(a.mtime_sec, b.mtime_sec)) {
         .gt => true,
@@ -6204,12 +6235,16 @@ fn fuzzOriginIdOne(_: void, smith: *std.testing.Smith) anyerror!void {
         id.write(&out);
         try std.testing.expect(OriginId.eql(id, OriginId.read(&out)));
     }
+    // `read` floor-carries an out-of-range nanosecond field into the second
+    // field (saturating at the i64 ends), so the decoded stamp is the
+    // normalized twin of the raw bytes, not the raw pair. Kernel-written
+    // trailers are already normalized and decode unchanged.
     try std.testing.expectEqual(
-        std.mem.readInt(i64, raws[0][0..8], .little),
+        refNormalizedSec(&raws[0]),
         a.mtime_sec,
     );
     try std.testing.expectEqual(
-        std.mem.readInt(i64, raws[0][8..16], .little),
+        refNormalizedNsec(&raws[0]),
         a.mtime_nsec,
     );
     try std.testing.expectEqual(
@@ -6280,6 +6315,45 @@ fn fuzzOriginIdOne(_: void, smith: *std.testing.Smith) anyerror!void {
 
 test "fuzz origin identity trailer decodes, round-trips, and orders the way the loaders assume" {
     try std.testing.fuzz({}, fuzzOriginIdOne, .{ .corpus = &fuzz_oid_corpus });
+}
+
+test "OriginId read normalizes an out-of-range nanosecond field from shared storage" {
+    // A planted trailer can carry any i64 in the nanosecond field, but the
+    // kernel never produces one outside [0, 1e9): `contentChanged`, `eql`,
+    // and `newerThanMtime` order the (second, nanosecond) pair
+    // lexicographically, so (100, 2_000_000_005) read raw would sit below
+    // the kernel stamp (101, 0) and alias (102, 5) as a second-100 write —
+    // a same-size rewrite would pass as NFS lag, and a stale manifest
+    // naming that object would stay the trust reference for peer fills.
+    // Floor-carry whole seconds into `mtime_sec` on decode instead;
+    // kernel-written trailers are already normalized and pass through.
+    var raw: [OriginId.encoded_len]u8 = undefined;
+    const planted: OriginId = .{ .mtime_sec = 100, .mtime_nsec = 2_000_000_005, .ino = 7, .known = true };
+    planted.write(&raw);
+    const carried = OriginId.read(&raw);
+    try std.testing.expectEqual(@as(i64, 102), carried.mtime_sec);
+    try std.testing.expectEqual(@as(i64, 5), carried.mtime_nsec);
+    const kernel: OriginId = .{ .mtime_sec = 102, .mtime_nsec = 5, .ino = 7, .known = true };
+    try std.testing.expect(OriginId.eql(carried, kernel));
+    try std.testing.expect(!OriginId.contentChanged(kernel, carried));
+    try std.testing.expect(!OriginId.contentChanged(carried, kernel));
+
+    // Negative overflow borrows a second, never leaves a negative remainder.
+    const planted_neg: OriginId = .{ .mtime_sec = 100, .mtime_nsec = -1, .ino = 7, .known = true };
+    planted_neg.write(&raw);
+    const floored = OriginId.read(&raw);
+    try std.testing.expectEqual(@as(i64, 99), floored.mtime_sec);
+    try std.testing.expectEqual(@as(i64, 999_999_999), floored.mtime_nsec);
+    const kernel_neg: OriginId = .{ .mtime_sec = 99, .mtime_nsec = 999_999_999, .ino = 7, .known = true };
+    try std.testing.expect(OriginId.eql(floored, kernel_neg));
+
+    // A carry past the i64 end saturates instead of wrapping the stamp
+    // into the opposite century.
+    const planted_max: OriginId = .{ .mtime_sec = std.math.maxInt(i64), .mtime_nsec = 2_000_000_000, .ino = 7, .known = true };
+    planted_max.write(&raw);
+    const capped = OriginId.read(&raw);
+    try std.testing.expectEqual(std.math.maxInt(i64), capped.mtime_sec);
+    try std.testing.expectEqual(@as(i64, 0), capped.mtime_nsec);
 }
 
 test "store get file size update and pin" {
