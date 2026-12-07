@@ -69,7 +69,8 @@ single-file musl smoke build (`scripts/build_static.sh`), and the reproducibilit
 `./scripts/ci.sh` runs the x86_64 gate, the cross-compile, and the rebuild locally -- the
 native aarch64 gate runs only on GitHub's runner.
 
-Suites outside the gate (most need hardware CI lacks):
+Suites outside the gate (most need hardware CI lacks; `run_e2e_tests.sh`
+and `repro_check.sh` need nothing):
 
 | Script | Needs | Covers |
 |---|---|---|
@@ -87,17 +88,19 @@ Suites outside the gate (most need hardware CI lacks):
 ## Constraints
 
 - **No secret reaches argv.** The PSK comes from `--psk FILE` (default
-  `/etc/modelfs.psk`), from the file path in `MODELFS_PSK`, or from the
+  `/etc/modelfs.psk`), from the file path in `MODELFS_PSK` (a path only, like
+  `--psk FILE`, never the secret), or from the
   secret in `MODELFS_PSK_VALUE`, which the mount refuses to combine with
-  either of the first two; the Hugging Face token from `HF_TOKEN`, else
+  either file source; the Hugging Face token from `HF_TOKEN`, else
   `$HF_HOME/token`, else `~/.cache/huggingface/token`; the GitHub token
   from `GITHUB_TOKEN` (`token_env` in `src/update.zig`), environment only,
   never a flag. argv is world-readable through `/proc/<pid>/cmdline`.
   A handover passes both knobs and PSK on a sealed memfd for the same
   reason.
-- **Only `src/hf.zig` and `src/update.zig` (via `cmdPull`/`cmdUpdate` in
-  `src/main.zig`, which construct the `std.http.Client` they hand to those
-  modules) may contact hosts outside the cluster.** The daemon
+- **Only `src/hf.zig` and `src/update.zig` may contact hosts outside the
+  cluster, and only `cmdPull`/`cmdUpdate` in `src/main.zig` may call them.**
+  `cmdPull` constructs the `std.http.Client` it hands to `hf.pull`;
+  `update.fetchUrl` constructs its own. The daemon
   talks to peers and the origin; `modelfs pull` and `modelfs update` are the two paths that contact
   a host outside the cluster, from the CLI, never from the mount.
 - **Run artifacts go to the repo's `.scratch/`**, never `/tmp`: it is tmpfs here,
@@ -119,15 +122,18 @@ Suites outside the gate (most need hardware CI lacks):
   paths have fuzzed parsers. FUSE handlers go through `resolveRel`, and create,
   mkdir, and chmod pass their mode through `clientCreateMode`
   (`src/fuse_fs.zig`), which keeps the permission bits and drops setuid,
-  setgid, and sticky; peer and CLI model paths require `proto.relOk` to
-  return true and `proto.relIsCluster` to return false before origin or
-  cache access.
-  Peer `/have` and `/data` paths first pass `decodePath` in `src/peer.zig`.
-- **No hot-path allocation beyond the reusable hydration buffer.** Piece
-  hydration and peer request parsing use stack buffers or one reusable
-  piece-sized buffer; the per-request allocation in `hydrateRange`
-  (`src/peer.zig`) is that permitted buffer, not an allocation per piece.
-  Request parsing must not allocate; allocating functions take an explicit `gpa`.
+  setgid, and sticky; peer and CLI model paths require `proto.relOk`
+  (`src/proto.zig`) to return true and `proto.relIsCluster` to return false
+  before origin or cache access.
+  Peer `/have` and `/data` paths first pass `decodePath` in `src/peer.zig`,
+  then that same `relOk`/`relIsCluster` pair.
+- **No hot-path allocation beyond the reusable hydration buffer, on the
+  FUSE read/hydrate path (`src/fuse_fs.zig`) or the peer `handleConn` serve
+  path (`src/peer.zig`).** Piece hydration (`hydrateRange` in `src/peer.zig`)
+  and peer request parsing use stack buffers or one reusable piece-sized
+  buffer (`RangeScratch`/`Store.claimHydrateBuf`, claimed once per response,
+  not per piece); request parsing must not allocate. Allocating functions
+  elsewhere take an explicit `gpa`.
 - **`zig fmt` decides formatting, and `minimum_zig_version` decides the
   toolchain.** `zig fmt` itself consults no pin: `require_zig`
   (`scripts/lib.sh`, called from `check.sh` and the build suites) compares
