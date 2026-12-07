@@ -148,8 +148,12 @@ selects `auto` (text on a terminal, JSON otherwise), `text`, or `json`, before o
 the command. Usage refusals (`diagUsage` in `src/main.zig`: a missing value, a bad
 `--piece`/`--listen`/`--seed`/`--advertise`/`--log`/`--id`, watermarks, an unknown
 `MODELFS_*`, a flag on the wrong command, `mount` without `--origin`) exit 2; in JSON
-mode that line is the last stderr object (`kind` `usage`). A non-regular `verify` target
-and a missing `dupes` manifest exit 1 (`diagFailed`, kind `failed`). `verify`, `config`, `update`, `mount`, `version`, and `schema` keep their
+mode that line is the last stderr object (`kind` `usage`). Failures on the scriptable
+commands (`peers`, `pin`, `unpin`, `verify`, `dupes`, `pull`, and `mount` startup before the
+daemon serves) go through `diagFailed` too, so the JSON error object is the last stderr
+line there as well; daemon steady-state lines stay on the journal logger. A non-regular
+`verify` target and a missing `dupes` manifest exit 1 (`diagFailed`, kind `failed`).
+`verify`, `config`, `update`, `mount`, `version`, and `schema` keep their
 text (or, for `schema`, the JSON document) whichever way `-o` is set. They admit paths through `relOk`/`relIsCluster`
 and name cache and origin artifacts through Store (`cacheMetaPath`, `sidecarPieceSize`,
 `manifestPath`, `manifestsDirPath`) rather than reconstructing those joins. Status and update

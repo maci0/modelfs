@@ -180,7 +180,10 @@ fn cli(
     init: ?*const std.process.Init,
 ) !u8 {
     clispec.bindIo(io);
-    clispec.errors_as_json = false;
+    // JSON error mode from the start: a bare invocation and a malformed
+    // leading -o are already structured errors when stdout is piped, so
+    // they cannot wait for peelOutput to succeed before the mode is set.
+    clispec.setErrorMode(.auto);
     defer clispec.errors_as_json = false;
     if (args.len == 0) {
         // Same one-line usage channel as a missing operand or unknown
@@ -228,7 +231,7 @@ fn cli(
         // must not look like a usage error.
         else => {
             if (err == error.OutOfMemory) {
-                std.log.err("out of memory parsing arguments", .{});
+                diagFailed("out of memory parsing arguments\n", .{});
                 return 1;
             }
             return 2;
@@ -343,6 +346,7 @@ fn peelOutput(args: []const []const u8) !struct { output: clispec.Output, args: 
                 diagUsage("--output must be auto, text, or json (got {s})\n", .{args[i + 1]});
                 return error.BadOutput;
             };
+            clispec.errors_as_json = clispec.asJson(output, false);
             i += 2;
             continue;
         }
@@ -353,6 +357,7 @@ fn peelOutput(args: []const []const u8) !struct { output: clispec.Output, args: 
                 diagUsage("--output must be auto, text, or json (got {s})\n", .{raw});
                 return error.BadOutput;
             };
+            clispec.errors_as_json = clispec.asJson(output, false);
             i += 1;
             continue;
         }
@@ -362,6 +367,7 @@ fn peelOutput(args: []const []const u8) !struct { output: clispec.Output, args: 
                 diagUsage("--output must be auto, text, or json (got {s})\n", .{raw});
                 return error.BadOutput;
             };
+            clispec.errors_as_json = clispec.asJson(output, false);
             i += 1;
             continue;
         }
@@ -849,13 +855,16 @@ fn pathIsDir(zp: [*:0]const u8) bool {
 /// or an empty duplicate scan.
 fn resolveOriginDir(io: std.Io, gpa: std.mem.Allocator, origin: []const u8) ![]u8 {
     const real = sys.realpathAlloc(io, gpa, origin) catch {
-        if (!builtin.is_test) std.log.err("origin {s} is not reachable", .{origin});
+        // Scriptable commands must end on the structured error in JSON
+        // mode, so this goes through diagFailed like cmdPeers' lease walk,
+        // never std.log (which prefixes bare text even when piped).
+        diagFailed("origin {s} is not reachable\n", .{origin});
         return error.BadPath;
     };
     errdefer gpa.free(real);
     var zbuf: [sys.c.PATH_MAX]u8 = undefined;
     if (!if (sys.toZ(&zbuf, real)) |z| pathIsDir(z) else |_| false) {
-        if (!builtin.is_test) std.log.err("origin {s} is not a directory", .{origin});
+        diagFailed("origin {s} is not a directory\n", .{origin});
         return error.NotDir;
     }
     return real;
@@ -1432,21 +1441,19 @@ fn loadPsk(gpa: std.mem.Allocator, opts: Opts) ![]u8 {
         // verbatim, so "secret " never equals the wire form "secret").
         const trimmed = std.mem.trim(u8, v, " \t\r\n");
         if (trimmed.len == 0) {
-            if (!builtin.is_test) std.log.err("MODELFS_PSK_VALUE is empty; refusing to serve unauthenticated", .{});
+            diagFailed("MODELFS_PSK_VALUE is empty; refusing to serve unauthenticated\n", .{});
             return error.EmptyPsk;
         }
         // Cap the token that actually rides the wire, after trim: a
         // max-size secret plus a trailing newline is still one legal token.
         if (trimmed.len > proto.max_psk_bytes) {
-            if (!builtin.is_test)
-                std.log.err("MODELFS_PSK_VALUE is longer than {d} bytes; refusing", .{proto.max_psk_bytes});
+            diagFailed("MODELFS_PSK_VALUE is longer than {d} bytes; refusing\n", .{proto.max_psk_bytes});
             return error.PskTooLarge;
         }
         // Floor, like the cap above: the peer port answers guesses at
         // line rate, so a short secret is online-brute-forceable.
         if (trimmed.len < proto.min_psk_bytes) {
-            if (!builtin.is_test)
-                std.log.err("MODELFS_PSK_VALUE is shorter than {d} bytes; refusing a guessable shared secret (generate one: umask 077; openssl rand -hex 32)", .{proto.min_psk_bytes});
+            diagFailed("MODELFS_PSK_VALUE is shorter than {d} bytes; refusing a guessable shared secret (generate one: umask 077; openssl rand -hex 32)\n", .{proto.min_psk_bytes});
             return error.PskTooShort;
         }
         return dupeHeaderSafePsk(gpa, trimmed);
@@ -1464,19 +1471,14 @@ fn loadPsk(gpa: std.mem.Allocator, opts: Opts) ![]u8 {
         // actually needs its permissions fixed.
         error.OpenFailed => {
             if (open_errno != sys.c.ENOENT) {
-                if (!builtin.is_test)
-                    std.log.err("cannot read PSK at {s} (errno {d}); check the file's permissions", .{ opts.psk_file, open_errno });
+                diagFailed("cannot read PSK at {s} (errno {d}); check the file's permissions\n", .{ opts.psk_file, open_errno });
                 return error.PskUnreadable;
             }
-            if (!builtin.is_test) {
-                std.log.err("missing PSK at {s} (mode 0600). create one:", .{opts.psk_file});
-                std.log.err("  umask 077; openssl rand -hex 32 > {s}", .{opts.psk_file});
-            }
+            diagFailed("missing PSK at {s} (mode 0600). create one: umask 077; openssl rand -hex 32 > {s}\n", .{ opts.psk_file, opts.psk_file });
             return error.MissingPsk;
         },
         else => {
-            if (!builtin.is_test)
-                std.log.err("cannot read PSK at {s}: {t}", .{ opts.psk_file, err });
+            diagFailed("cannot read PSK at {s}: {t}\n", .{ opts.psk_file, err });
             return error.PskUnreadable;
         },
     };
@@ -1490,8 +1492,7 @@ fn loadPsk(gpa: std.mem.Allocator, opts: Opts) ![]u8 {
     // credential; group bits are a warning (a dedicated group is a valid
     // deployment).
     if ((file_mode & 0o007) != 0) {
-        if (!builtin.is_test)
-            std.log.err("PSK file {s} is world-readable; chmod 600 {s} and remount", .{ opts.psk_file, opts.psk_file });
+        diagFailed("PSK file {s} is world-readable; chmod 600 {s} and remount\n", .{ opts.psk_file, opts.psk_file });
         return error.PskWorldReadable;
     }
     if ((file_mode & 0o070) != 0) {
@@ -1499,19 +1500,17 @@ fn loadPsk(gpa: std.mem.Allocator, opts: Opts) ![]u8 {
     }
     const trimmed = std.mem.trim(u8, raw, " \t\r\n");
     if (trimmed.len == 0) {
-        if (!builtin.is_test) std.log.err("PSK at {s} is empty; refusing to serve unauthenticated", .{opts.psk_file});
+        diagFailed("PSK at {s} is empty; refusing to serve unauthenticated\n", .{opts.psk_file});
         return error.EmptyPsk;
     }
     if (trimmed.len > proto.max_psk_bytes) {
-        if (!builtin.is_test)
-            std.log.err("PSK at {s} is longer than {d} bytes after trimming; refusing", .{ opts.psk_file, proto.max_psk_bytes });
+        diagFailed("PSK at {s} is longer than {d} bytes after trimming; refusing\n", .{ opts.psk_file, proto.max_psk_bytes });
         return error.PskTooLarge;
     }
     // Floor, like the cap above: the peer port answers guesses at
     // line rate, so a short secret is online-brute-forceable.
     if (trimmed.len < proto.min_psk_bytes) {
-        if (!builtin.is_test)
-            std.log.err("PSK at {s} is shorter than {d} bytes; refusing a guessable shared secret (regenerate: umask 077; openssl rand -hex 32 > {s})", .{ opts.psk_file, proto.min_psk_bytes, opts.psk_file });
+        diagFailed("PSK at {s} is shorter than {d} bytes; refusing a guessable shared secret (regenerate: umask 077; openssl rand -hex 32 > {s})\n", .{ opts.psk_file, proto.min_psk_bytes, opts.psk_file });
         return error.PskTooShort;
     }
     return dupeHeaderSafePsk(gpa, trimmed);
@@ -1529,8 +1528,7 @@ fn loadPsk(gpa: std.mem.Allocator, opts: Opts) ![]u8 {
 fn dupeHeaderSafePsk(gpa: std.mem.Allocator, secret: []const u8) ![]u8 {
     for (secret) |ch| {
         if (ch == '\r' or ch == '\n') {
-            if (!builtin.is_test)
-                std.log.err("shared secret contains a line break; it would corrupt the peer request head -- regenerate it (umask 077; openssl rand -hex 32)", .{});
+            diagFailed("shared secret contains a line break; it would corrupt the peer request head -- regenerate it (umask 077; openssl rand -hex 32)\n", .{});
             return error.PskNotHeaderSafe;
         }
     }
@@ -1543,11 +1541,11 @@ fn ensureDirReal(io: std.Io, gpa: std.mem.Allocator, path: []const u8, label: []
     const abs = sys.realpathAlloc(io, gpa, path) catch blk: {
         const rc = sys.mkdirAll(path, 0o755);
         if (rc != 0) {
-            std.log.err("cannot create {s} {s} (errno {d})", .{ label, path, -rc });
+            diagFailed("cannot create {s} {s} (errno {d})\n", .{ label, path, -rc });
             return error.MkdirFailed;
         }
         break :blk sys.realpathAlloc(io, gpa, path) catch {
-            std.log.err("{s} {s} is not reachable", .{ label, path });
+            diagFailed("{s} {s} is not reachable\n", .{ label, path });
             return error.BadPath;
         };
     };
@@ -1555,7 +1553,7 @@ fn ensureDirReal(io: std.Io, gpa: std.mem.Allocator, path: []const u8, label: []
     // a bare ENOTDIR from ensureLayout. Same named refusal origin uses.
     var zbuf: [sys.c.PATH_MAX]u8 = undefined;
     if (!if (sys.toZ(&zbuf, abs)) |z| pathIsDir(z) else |_| false) {
-        if (!builtin.is_test) std.log.err("{s} {s} is not a directory", .{ label, path });
+        diagFailed("{s} {s} is not a directory\n", .{ label, path });
         gpa.free(abs);
         return error.NotDir;
     }
@@ -1621,7 +1619,7 @@ fn buildSeeds(gpa: std.mem.Allocator, specs: []const []const u8) !SeedList {
         var quad: [4]u8 = undefined;
         if (sys.parseV4(hp.ip, &quad)) {
             if (!sys.isDialableHost(&quad)) {
-                if (!builtin.is_test) std.log.err("--seed {s}: {s} is not a dialable peer address", .{ s, hp.ip });
+                diagUsage("--seed {s}: {s} is not a dialable peer address\n", .{ s, hp.ip });
                 return error.SeedUndialable;
             }
             try out.addrs.append(gpa, hp);
@@ -1629,12 +1627,12 @@ fn buildSeeds(gpa: std.mem.Allocator, specs: []const []const u8) !SeedList {
         }
         var rb: [64]u8 = undefined;
         const rip = sys.resolveIpv4(hp.ip, &rb) orelse {
-            if (!builtin.is_test) std.log.err("--seed {s}: host {s} does not resolve to an IPv4 address", .{ s, hp.ip });
+            diagUsage("--seed {s}: host {s} does not resolve to an IPv4 address\n", .{ s, hp.ip });
             return error.SeedUnresolved;
         };
         var resolved: [4]u8 = undefined;
         if (!sys.parseV4(rip, &resolved) or !sys.isDialableHost(&resolved)) {
-            if (!builtin.is_test) std.log.err("--seed {s}: host {s} resolved to {s}, which is not a dialable peer address", .{ s, hp.ip, rip });
+            diagUsage("--seed {s}: host {s} resolved to {s}, which is not a dialable peer address\n", .{ s, hp.ip, rip });
             return error.SeedUndialable;
         }
         const owned = try gpa.dupe(u8, rip);
@@ -1664,12 +1662,12 @@ fn validateCachePieceSize(store: *const store_mod.Store, piece_size: u32, what: 
     var fs: sys.c.struct_statfs = undefined;
     const rc = sys.statfsNoFollow(path, &fs);
     if (rc != 0) {
-        if (!builtin.is_test) std.log.err("cannot inspect cache filesystem {s} (errno {d})", .{ path, -rc });
+        diagFailed("cannot inspect cache filesystem {s} (errno {d})\n", .{ path, -rc });
         return error.CacheStatfs;
     }
     const block_size = sys.fsCount(fs.f_bsize);
     checkCachePieceSize(piece_size, block_size) catch |err| {
-        if (!builtin.is_test) std.log.err("{s} {d} must be a positive multiple of cache filesystem block size {d}", .{ what, piece_size, block_size });
+        diagFailed("{s} {d} must be a positive multiple of cache filesystem block size {d}\n", .{ what, piece_size, block_size });
         return err;
     };
 }
@@ -1729,15 +1727,15 @@ fn cmdMount(init: std.process.Init, opts: Opts, mount: []const u8) !u8 {
     // sides are already realpaths, so symlinks cannot smuggle the overlap
     // past this check.
     if (pathsOverlap(origin, mount_abs)) {
-        std.log.err("mountpoint {s} equals or contains origin {s}; mount outside the origin", .{ mount_abs, origin });
+        diagFailed("mountpoint {s} equals or contains origin {s}; mount outside the origin\n", .{ mount_abs, origin });
         return 1;
     }
     if (pathsOverlap(cache, mount_abs)) {
-        std.log.err("mountpoint {s} equals or contains cache {s}; keep the cache outside the mountpoint", .{ mount_abs, cache });
+        diagFailed("mountpoint {s} equals or contains cache {s}; keep the cache outside the mountpoint\n", .{ mount_abs, cache });
         return 1;
     }
     if (pathsOverlap(origin, cache)) {
-        std.log.err("origin {s} equals or overlaps cache {s}; keep the cache off the origin", .{ origin, cache });
+        diagFailed("origin {s} equals or overlaps cache {s}; keep the cache off the origin\n", .{ origin, cache });
         return 1;
     }
 
@@ -1745,8 +1743,8 @@ fn cmdMount(init: std.process.Init, opts: Opts, mount: []const u8) !u8 {
     // steps inside loadPsk; anything else still needs a one-line cause before
     // the clean exit.
     const psk = loadPsk(gpa, opts) catch |err| {
-        if (err != error.MissingPsk and err != error.EmptyPsk and err != error.PskUnreadable and err != error.PskWorldReadable)
-            std.log.err("load PSK: {t}", .{err});
+        if (err != error.MissingPsk and err != error.EmptyPsk and err != error.PskUnreadable and err != error.PskWorldReadable and err != error.PskTooLarge and err != error.PskTooShort and err != error.PskNotHeaderSafe)
+            diagFailed("load PSK: {t}\n", .{err});
         return 1;
     };
     defer {
@@ -1757,7 +1755,7 @@ fn cmdMount(init: std.process.Init, opts: Opts, mount: []const u8) !u8 {
     // spill it, and drop MODELFS_PSK_VALUE so fuse_main's auto_unmount
     // helper cannot inherit it through the environment block.
     disableCoreDumps() catch {
-        std.log.err("cannot disable core dumps; refusing to start with the PSK in a dumpable process", .{});
+        diagFailed("cannot disable core dumps; refusing to start with the PSK in a dumpable process\n", .{});
         return 1;
     };
     scrubPskEnv();
@@ -1787,7 +1785,7 @@ fn cmdMount(init: std.process.Init, opts: Opts, mount: []const u8) !u8 {
         // Already reported with the offending flag inside buildSeeds.
         error.SeedUnresolved, error.SeedUndialable => return 1,
         else => {
-            std.log.err("build seeds: {t}", .{err});
+            diagFailed("build seeds: {t}\n", .{err});
             return 1;
         },
     };
@@ -1814,7 +1812,7 @@ fn cmdMount(init: std.process.Init, opts: Opts, mount: []const u8) !u8 {
     };
     const layout_rc = st.store.ensureLayout();
     if (layout_rc != 0) {
-        std.log.err("cannot create cache dirs under {s} (errno {d})", .{ cache, -layout_rc });
+        diagFailed("cannot create cache dirs under {s} (errno {d})\n", .{ cache, -layout_rc });
         teardownMount(st);
         return 1;
     }
@@ -2302,7 +2300,14 @@ fn cmdUpdate(io: std.Io, gpa: std.mem.Allocator, environ: ?*const std.process.En
             printErr("error: could not format the version comparison\n", .{});
             return 1;
         };
-        printErr("{s}\n", .{line});
+        // Success outcome, not an error: in JSON mode this must not become
+        // a kind=failed object on stderr (exit is still 0). Text mode keeps
+        // the line on stderr beside the optional release page on stdout.
+        if (clispec.errors_as_json) {
+            if (!printOut(io, gpa, "{s}\n", .{line})) return 1;
+        } else {
+            std.debug.print("{s}\n", .{line});
+        }
         // `--check` still names the release page: the operator asked where
         // the channel is, and that answer does not depend on this build.
         if (opts.update_check) {
@@ -2315,7 +2320,11 @@ fn cmdUpdate(io: std.Io, gpa: std.mem.Allocator, environ: ?*const std.process.En
         printErr("error: could not format the version comparison\n", .{});
         return 1;
     };
-    printErr("{s}\n", .{line});
+    if (clispec.errors_as_json) {
+        if (!printOut(io, gpa, "{s}\n", .{line})) return 1;
+    } else {
+        std.debug.print("{s}\n", .{line});
+    }
 
     if (opts.update_check) {
         if (!printOut(io, gpa, "{s}\n", .{rel.page})) return 1;
@@ -2637,7 +2646,7 @@ fn cmdHandover(init: std.process.Init, args: []const []const u8) !u8 {
     };
     const layout_rc = st.store.ensureLayout();
     if (layout_rc != 0) {
-        std.log.err("cannot create cache dirs under {s} (errno {d})", .{ owned.cache, -layout_rc });
+        diagFailed("cannot create cache dirs under {s} (errno {d})\n", .{ owned.cache, -layout_rc });
         teardownMount(st);
         return 1;
     }
@@ -2784,7 +2793,7 @@ fn cmdPeers(io: std.Io, gpa: std.mem.Allocator, opts: Opts) !u8 {
     switch (discover.walkLeases(gpa, origin, &acc)) {
         .ok => {},
         .path_too_long => {
-            std.log.err("origin path too long to name {s}/{s}", .{ origin, proto.cluster_dir });
+            diagFailed("origin path too long to name {s}/{s}\n", .{ origin, proto.cluster_dir });
             return 1;
         },
         .missing_dir => {
@@ -2924,13 +2933,13 @@ fn cmdPin(io: std.Io, gpa: std.mem.Allocator, opts: Opts, path: []const u8, on: 
     // distinguishes EACCES from ENOSPC, which the remediation differs for.
     const layout_rc = store.ensureLayout();
     if (layout_rc != 0) {
-        std.log.err("cannot create cache dirs under {s} (errno {d})", .{ opts.cache, -layout_rc });
+        diagFailed("cannot create cache dirs under {s} (errno {d})\n", .{ opts.cache, -layout_rc });
         return 1;
     }
     const before = store.pinExists(rel);
     const rc = store.setPin(rel, on);
     if (rc != 0) {
-        std.log.err("{s} failed errno {d}", .{ if (on) "pin" else "unpin", -rc });
+        diagFailed("{s} failed errno {d}\n", .{ if (on) "pin" else "unpin", -rc });
         return 1;
     }
     const changed = if (on) !before else before;
@@ -3017,7 +3026,7 @@ fn cmdVerify(io: std.Io, gpa: std.mem.Allocator, opts: Opts, path: []const u8) !
     defer store.deinit();
     const layout_rc = store.ensureLayout();
     if (layout_rc != 0) {
-        if (!builtin.is_test) std.log.err("cannot create cache dirs under {s} (errno {d})", .{ cache, -layout_rc });
+        diagFailed("cannot create cache dirs under {s} (errno {d})\n", .{ cache, -layout_rc });
         return 1;
     }
     // The piece grid comes from the cache's own sidecar header, not a flag:
@@ -3050,7 +3059,7 @@ fn cmdVerify(io: std.Io, gpa: std.mem.Allocator, opts: Opts, path: []const u8) !
     var st: sys.c.struct_stat = undefined;
     const sstat = store.statOrigin(rel, &st);
     if (sstat != 0) {
-        if (!builtin.is_test) std.log.err("origin stat failed for {s} (errno {d})", .{ rel, -sstat });
+        diagFailed("origin stat failed for {s} (errno {d})\n", .{ rel, -sstat });
         return 1;
     }
     if ((st.st_mode & sys.c.S_IFMT) != sys.c.S_IFREG) {
@@ -3058,7 +3067,7 @@ fn cmdVerify(io: std.Io, gpa: std.mem.Allocator, opts: Opts, path: []const u8) !
         return 1;
     }
     const size = sys.sizeFromStat(st.st_size) orelse {
-        if (!builtin.is_test) std.log.err("origin size unusable for {s}", .{rel});
+        diagFailed("origin size unusable for {s}\n", .{rel});
         return 1;
     };
     var meta_path_buf: [sys.c.PATH_MAX]u8 = undefined;
@@ -3067,7 +3076,7 @@ fn cmdVerify(io: std.Io, gpa: std.mem.Allocator, opts: Opts, path: []const u8) !
     const meta_st0_ok = if (meta_path) |mp| sys.lstatPath(mp, &meta_st0) == 0 else false;
 
     const file = store.getIdentifiedReadOnly(rel, size, store_mod.OriginId.fromStat(st), sys.monoSec(io)) catch |err| {
-        if (!builtin.is_test) std.log.err("cache entry open failed for {s} ({t})", .{ rel, err });
+        diagFailed("cache entry open failed for {s} ({t})\n", .{ rel, err });
         return 1;
     };
     defer store.releaseFile(file);
@@ -4404,6 +4413,43 @@ test "cmdPin pins through the /models prefix, refuses escapes, and unpins" {
     try std.testing.expectEqual(@as(i32, 0), sys.statPath(try sys.toZ(&zb, remaining_pin), &stbuf));
 }
 
+test "resolveOriginDir failures are structured errors in JSON mode" {
+    const gpa = std.testing.allocator;
+    const prev = clispec.errors_as_json;
+    defer clispec.errors_as_json = prev;
+    clispec.errors_as_json = true;
+    var err: std.ArrayList(u8) = .empty;
+    defer err.deinit(gpa);
+    captured_stderr = &err;
+    defer captured_stderr = null;
+    try std.testing.expectError(error.BadPath, resolveOriginDir(std.testing.io, gpa, "/nonexistent-modelfs-origin-xyz"));
+    try std.testing.expect(std.mem.find(u8, err.items, "\"kind\":\"failed\"") != null);
+    try std.testing.expect(std.mem.find(u8, err.items, "origin /nonexistent-modelfs-origin-xyz is not reachable") != null);
+    try std.testing.expect(std.mem.find(u8, err.items, "error: origin") == null);
+    const parsed = try std.json.parseFromSlice(std.json.Value, gpa, std.mem.trimEnd(u8, err.items, "\n"), .{});
+    defer parsed.deinit();
+    const err_obj = parsed.value.object.get("error").?;
+    const kind = err_obj.object.get("kind").?;
+    try std.testing.expectEqualStrings("failed", kind.string);
+}
+
+test "peelOutput failures are structured errors when piped" {
+    const gpa = std.testing.allocator;
+    const prev = clispec.errors_as_json;
+    defer clispec.errors_as_json = prev;
+    const prev_tty = clispec.tty_override;
+    defer clispec.tty_override = prev_tty;
+    clispec.tty_override = false;
+    var err: std.ArrayList(u8) = .empty;
+    defer err.deinit(gpa);
+    captured_stderr = &err;
+    defer captured_stderr = null;
+    clispec.errors_as_json = clispec.asJson(.auto, false);
+    try std.testing.expectError(error.MissingValue, peelOutput(&.{"-o"}));
+    try std.testing.expect(std.mem.find(u8, err.items, "\"kind\":\"usage\"") != null);
+    try std.testing.expect(std.mem.find(u8, err.items, "-o needs a value") != null);
+}
+
 test "cmdPin refuses a missing origin instead of pinning into the default cache" {
     const gpa = std.testing.allocator;
     var cb: [128]u8 = undefined;
@@ -4727,7 +4773,7 @@ fn cmdDupesAll(io: std.Io, gpa: std.mem.Allocator, opts: Opts) !u8 {
     defer store.deinit();
     var dbuf: [sys.c.PATH_MAX]u8 = undefined;
     const dirz = store.manifestsDirPath(&dbuf) catch {
-        if (!builtin.is_test) std.log.err("manifest dir path too long at {s}", .{origin});
+        diagFailed("manifest dir path too long at {s}\n", .{origin});
         return 1;
     };
     // O_NOFOLLOW like lease walks: a planted .cluster/manifests symlink
@@ -5095,7 +5141,7 @@ fn cmdDupes(io: std.Io, gpa: std.mem.Allocator, opts: Opts, paths: []const []con
         const rel = mountRel(path);
         var mbuf: [sys.c.PATH_MAX]u8 = undefined;
         const mp = store.manifestPath(&mbuf, rel) catch {
-            if (!builtin.is_test) std.log.err("manifest path too long for {s}", .{rel});
+            diagFailed("manifest path too long for {s}\n", .{rel});
             return 1;
         };
         var open_errno: i32 = 0;
@@ -5105,24 +5151,24 @@ fn cmdDupes(io: std.Io, gpa: std.mem.Allocator, opts: Opts, paths: []const []con
                     diagFailed("{s}: no piece-hash manifest (not ingested through modelfs, or never fully hashed)\n", .{rel});
                     missing = true;
                 } else {
-                    if (!builtin.is_test) std.log.err("manifest open failed for {s} (errno {d})", .{ rel, open_errno });
+                    diagFailed("manifest open failed for {s} (errno {d})\n", .{ rel, open_errno });
                     failed = true;
                 }
                 continue;
             },
             else => {
-                if (!builtin.is_test) std.log.err("manifest read failed for {s}: {t}", .{ rel, err });
+                diagFailed("manifest read failed for {s}: {t}\n", .{ rel, err });
                 failed = true;
                 continue;
             },
         };
         defer gpa.free(blob);
         const m = piece.manifestDecode(gpa, blob) catch {
-            if (!builtin.is_test) std.log.err("corrupt piece-hash manifest for {s}", .{rel});
+            diagFailed("corrupt piece-hash manifest for {s}\n", .{rel});
             failed = true;
             continue;
         } orelse {
-            if (!builtin.is_test) std.log.err("unusable piece-hash manifest for {s}", .{rel});
+            diagFailed("unusable piece-hash manifest for {s}\n", .{rel});
             failed = true;
             continue;
         };
