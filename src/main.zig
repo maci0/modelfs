@@ -928,8 +928,33 @@ fn knownCommand(cmd: []const u8) bool {
 }
 
 /// The `want a, b, c ...` tail shared by every missing/unknown-command line.
+/// Derived from `all_commands` at comptime so a new command cannot be
+/// dispatched but absent from its own refusal line.
 fn commandList() []const u8 {
-    return "mount, status, peers, pin, unpin, verify, dupes, pull, update, config, schema, version, help";
+    const total = comptime blk: {
+        var n: usize = 0;
+        for (all_commands, 0..) |c, i| {
+            if (i != 0) n += 2;
+            n += c.len;
+        }
+        break :blk n;
+    };
+    const buf = comptime blk: {
+        var out: [total]u8 = undefined;
+        var n: usize = 0;
+        for (all_commands, 0..) |c, i| {
+            if (i != 0) {
+                out[n] = ',';
+                n += 1;
+                out[n] = ' ';
+                n += 1;
+            }
+            @memcpy(out[n .. n + c.len], c);
+            n += c.len;
+        }
+        break :blk out;
+    };
+    return &buf;
 }
 
 /// The one command word within a typo of `typed`, or null when nothing is
