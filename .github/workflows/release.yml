@@ -44,6 +44,11 @@ jobs:
           name: rel-${{ matrix.target }}
           path: .scratch/release/modelfs-*
           if-no-files-found: error
+          # A re-run of this workflow run re-uploads under the same names;
+          # without overwrite the v7 action errors on the existing
+          # artifacts and the publish job never runs, which is exactly
+          # the re-run the draft-reconcile branch below exists to finish.
+          overwrite: true
 
   # The sparks' documented deploy ABI: aarch64 glibc 2.39 (Ubuntu 24.04
   # libfuse3, vendored arm64 .debs) as built by scripts/cross_aarch64.sh.
@@ -63,6 +68,7 @@ jobs:
           name: rel-sparks
           path: .scratch/release/bin/modelfs
           if-no-files-found: error
+          overwrite: true
 
   release:
     needs: [build, sparks]
@@ -103,17 +109,27 @@ jobs:
           # never publish is a release that silently never happened. A
           # release that is already published is still refused; replacing
           # one is a decision, not a re-run.
+          assets=(
+            modelfs-x86_64-linux-musl modelfs-aarch64-linux-musl
+            modelfs-aarch64-linux-gnu modelfs-licenses.tar.gz sbom.cdx.json SHA256SUMS
+          )
           if draft="$(gh release view "${TAG}" --json isDraft --jq .isDraft 2>/dev/null)"; then
             if [[ "${draft}" != "true" ]]; then
               echo "release ${TAG} is already published; refusing to replace it" >&2
               exit 1
             fi
-            echo "release ${TAG} is an unpublished draft from an earlier run; publishing it"
-            gh release edit "${TAG}" --draft=false
+            # The draft holds an earlier run's assets, if the create even
+            # reached the upload. Replace them with this run's packaged
+            # assets (re-uploading every name, so a missing or stale
+            # asset cannot publish under the new run's smoke test) before
+            # publishing; editing only --draft=false would ship whatever
+            # bytes the failed run left behind, unverified by this run.
+            echo "release ${TAG} is an unpublished draft from an earlier run; reconciling it with this run's assets"
+            gh release upload "${TAG}" "${assets[@]}" --clobber
+            gh release edit "${TAG}" --draft=false --notes-file release-notes.md
             exit 0
           fi
           gh release create "${TAG}" --verify-tag --draft \
             --title "modelfs ${TAG}" --notes-file release-notes.md \
-            modelfs-x86_64-linux-musl modelfs-aarch64-linux-musl \
-            modelfs-aarch64-linux-gnu modelfs-licenses.tar.gz sbom.cdx.json SHA256SUMS
+            "${assets[@]}"
           gh release edit "${TAG}" --draft=false

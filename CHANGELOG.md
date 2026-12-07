@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Fixed - 2026-12-07
+- Release re-runs converge on this run's assets: the workflow upload steps overwrite same-name artifacts, and the publish step reconciles a leftover draft with this run's packaged assets and notes before publishing it.
+
 ## [0.26.0] - 2026-12-04
 
 ### Release - 2026-12-04
