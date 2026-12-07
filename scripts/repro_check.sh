@@ -33,6 +33,7 @@ fail() {
 
 require_zig
 require_gnu_tar
+require_gnu_tools
 for tool in git sha256sum; do
     command -v "${tool}" >/dev/null 2>&1 || fail "${tool} not found on PATH"
 done

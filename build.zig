@@ -276,6 +276,24 @@ pub fn build(b: *std.Build) void {
         return;
     }
 
+    // The claimed arches are x86_64 and aarch64 on LP64 little-endian:
+    // fuse_file_info is reached by offset and c_musl.h pins struct timespec
+    // to that layout. A 32-bit or big-endian target used to die inside
+    // translate-c with a header error instead of naming the portability
+    // boundary, so refuse it here like the OS gate above.
+    if (target.result.cpu.arch != .x86_64 and target.result.cpu.arch != .aarch64) {
+        const fail = b.addFail("modelfs ships x86_64 and aarch64 (LP64 little-endian) only; derive the fuse_file_info/c_musl layouts for this target first");
+        b.getInstallStep().dependOn(&fail.step);
+        test_step.dependOn(&fail.step);
+        return;
+    }
+    if (target.result.cpu.arch.endian() != .little or @sizeOf(usize) != 8) {
+        const fail = b.addFail("modelfs requires an LP64 little-endian target (x86_64/aarch64)");
+        b.getInstallStep().dependOn(&fail.step);
+        test_step.dependOn(&fail.step);
+        return;
+    }
+
     if (fuseHeadersMissing(b, fuse_static, fuse_inc_path, fuse_inc)) |msg| {
         const fail = b.addFail(msg);
         b.getInstallStep().dependOn(&fail.step);

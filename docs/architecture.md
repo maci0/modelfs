@@ -133,7 +133,13 @@ bitfield word at 4, `fh` at 16). That layout, and the explicit `.little` every a
 is an LP64 little-endian property; a `comptime` guard beside the offsets refuses any other
 target the way `c_musl.h` refuses one whose `struct timespec` it cannot reproduce. The
 statfs-to-statvfs copy in `mf_statfs` is the mirror-image case: both libcs spell `f_fsid` in
-four different types, and the same 8 bytes move either way on LP64.
+four different types, and the same 8 bytes move either way on LP64. Every word field in
+that copy, and the cache block size in `validateCachePieceSize`, goes through `sys.fsCount`,
+which reinterprets the bits: glibc types `f_bsize`/`f_blocks` and friends as signed
+`__fsword_t`/`__fsblkcnt_t`, so an `@intCast` of a count past 2^63 panics in safe builds
+while the bit reinterpretation stays correct on both libcs. `build.zig` refuses any target
+that is not x86_64/aarch64 LP64 little-endian, and `sys.requireKernelFloor` probes `uname`
+at mount and handover startup against the documented 3.17 floor.
 
 The commands that skip FUSE (`status`, `peers`, `pin`, `unpin`, `verify`, `dupes`, `pull`,
 `update`, `schema`) import `store` and `discover` directly. `schema` is the exception: it

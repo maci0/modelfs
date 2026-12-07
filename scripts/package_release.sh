@@ -58,6 +58,7 @@ fail() {
 }
 
 require_gnu_tar
+require_gnu_tools
 
 DIST="$2"
 [[ -d "${DIST}" ]] || fail "--dist ${DIST} is not a directory"

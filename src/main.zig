@@ -1667,7 +1667,7 @@ fn validateCachePieceSize(store: *const store_mod.Store, piece_size: u32, what: 
         if (!builtin.is_test) std.log.err("cannot inspect cache filesystem {s} (errno {d})", .{ path, -rc });
         return error.CacheStatfs;
     }
-    const block_size = std.math.cast(u64, fs.f_bsize) orelse 0;
+    const block_size = sys.fsCount(fs.f_bsize);
     checkCachePieceSize(piece_size, block_size) catch |err| {
         if (!builtin.is_test) std.log.err("{s} {d} must be a positive multiple of cache filesystem block size {d}", .{ what, piece_size, block_size });
         return err;
@@ -1808,6 +1808,10 @@ fn cmdMount(init: std.process.Init, opts: Opts, mount: []const u8) !u8 {
     // leaking the bound listen fds and skipping the shutdown path that
     // every named failure below takes.
     errdefer teardownMount(st);
+    sys.requireKernelFloor() catch {
+        teardownMount(st);
+        return 1;
+    };
     const layout_rc = st.store.ensureLayout();
     if (layout_rc != 0) {
         std.log.err("cannot create cache dirs under {s} (errno {d})", .{ cache, -layout_rc });
@@ -2622,6 +2626,10 @@ fn cmdHandover(init: std.process.Init, args: []const []const u8) !u8 {
         return 1;
     };
     errdefer teardownMount(st);
+    sys.requireKernelFloor() catch {
+        teardownMount(st);
+        return 1;
+    };
     fuse_fs.restoreMaps(st, &owned) catch {
         printErr("modelfs: cannot restore the inode and open-file tables after handover\n", .{});
         teardownMount(st);

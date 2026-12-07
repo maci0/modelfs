@@ -19,6 +19,8 @@ Usage: ./scripts/test_dr_restore_drill.sh
 Restore-drill regressions against a stub zfs(8). Also run by check.sh.
 EOF
 
+require_gnu_dd
+
 unset MF_DRILL_LOG_MAX_AGE MF_NAS_DEST MF_OFFSITE_DATASET MF_OFFSITE_MAX_AGE \
     MF_RESTORE_FROM MF_RESTORE_LOCAL_FROM MF_RESTORE_MOUNTPOINT \
     MF_RESTORE_SHARENFS MF_RESTORE_LOG CHILD_DS CHILD_SNAP CHILD_CREATION \

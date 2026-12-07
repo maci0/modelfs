@@ -1725,24 +1725,28 @@ fn mf_statfs(path: [*c]const u8, stbuf: ?*fuse.struct_statvfs) callconv(.c) c_in
         // <sys/statvfs.h>) while the origin supplies statfs; every counter
         // the reply names comes from the same kernel call. The libcs sign
         // statfs's word fields differently (glibc __fsword_t is signed,
-        // musl's is not), so the copies cast explicitly. f_fsid is the one
-        // spelling trap: glibc's statfs types it struct __fsid_t while
-        // glibc's statvfs holds one unsigned long, and musl is the mirror
-        // image (statfs word, statvfs struct). Same 8 bytes in all four
-        // spellings on LP64, so it moves as bytes.
-        out.f_bsize = @intCast(vs.f_bsize);
-        out.f_frsize = @intCast(vs.f_frsize);
-        out.f_blocks = vs.f_blocks;
-        out.f_bfree = vs.f_bfree;
-        out.f_bavail = vs.f_bavail;
-        out.f_files = vs.f_files;
-        out.f_ffree = vs.f_ffree;
+        // musl's is not), so every value goes through sys.fsCount, which
+        // reinterprets the bits: an @intCast of a signed count past 2^63
+        // panics in safe builds and is UB-adjacent in fast ones, and the
+        // f_bsize/f_frsize fields take the same path for the same reason
+        // even though a block size never legitimately reaches that far.
+        // f_fsid is the one spelling trap: glibc's statfs types it struct
+        // __fsid_t while glibc's statvfs holds one unsigned long, and musl
+        // is the mirror image (statfs word, statvfs struct). Same 8 bytes
+        // in all four spellings on LP64, so it moves as bytes.
+        out.f_bsize = @intCast(sys.fsCount(vs.f_bsize));
+        out.f_frsize = @intCast(sys.fsCount(vs.f_frsize));
+        out.f_blocks = @intCast(sys.fsCount(vs.f_blocks));
+        out.f_bfree = @intCast(sys.fsCount(vs.f_bfree));
+        out.f_bavail = @intCast(sys.fsCount(vs.f_bavail));
+        out.f_files = @intCast(sys.fsCount(vs.f_files));
+        out.f_ffree = @intCast(sys.fsCount(vs.f_ffree));
         // statfs has no f_favail: the libcs' own statvfs wrappers derive it
         // as f_ffree, and this reply keeps that derivation.
-        out.f_favail = vs.f_ffree;
-        out.f_flag = @intCast(vs.f_flags);
+        out.f_favail = @intCast(sys.fsCount(vs.f_ffree));
+        out.f_flag = @intCast(sys.fsCount(vs.f_flags));
         // statfs spells it f_namelen; statvfs callers know it as f_namemax.
-        out.f_namemax = @intCast(vs.f_namelen);
+        out.f_namemax = @intCast(sys.fsCount(vs.f_namelen));
         comptime std.debug.assert(@sizeOf(@TypeOf(out.f_fsid)) == 8);
         comptime std.debug.assert(@sizeOf(@TypeOf(vs.f_fsid)) == 8);
         @memcpy(std.mem.asBytes(&out.f_fsid), std.mem.asBytes(&vs.f_fsid));

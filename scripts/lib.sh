@@ -254,6 +254,45 @@ require_gnu_tar() {
     fi
 }
 
+# Release and repro recipes need more than GNU tar: gzip -n (no name or
+# timestamp in the stream), sha256sum, cmp, and od are coreutils-class
+# tools BusyBox/BSD variants lack or spell differently (BusyBox dd has no
+# status=none; BusyBox sha256sum exists but coreutils is what CI pins).
+# Probed by capability so a missing tool fails by name before any work,
+# like require_gnu_tar, instead of a bare "command not found" mid-recipe.
+# Callers that only need one tool keep their own command -v probe.
+require_gnu_tools() {
+    local tool
+    for tool in gzip sha256sum cmp od; do
+        if ! command -v "${tool}" >/dev/null 2>&1; then
+            echo "cannot run: ${tool} not found on PATH (need GNU coreutils/gzip; see CONTRIBUTING.md setup)" >&2
+            exit 1
+        fi
+    done
+    if ! gzip -n -c /dev/null >/dev/null 2>&1; then
+        echo "cannot run: gzip on PATH lacks -n (no name/timestamp); install GNU gzip" >&2
+        exit 1
+    fi
+    if ! printf '' | sha256sum >/dev/null 2>&1; then
+        echo "cannot run: sha256sum on PATH does not hash stdin; install GNU coreutils" >&2
+        exit 1
+    fi
+}
+
+# Harnesses generate fixtures with coreutils dd status=none, which
+# BusyBox dd rejects. Probe the capability once so a BusyBox host fails
+# by name instead of dying mid-fixture with usage text.
+require_gnu_dd() {
+    if ! command -v dd >/dev/null 2>&1; then
+        echo "cannot run: dd not found on PATH (need GNU coreutils dd; see CONTRIBUTING.md setup)" >&2
+        exit 1
+    fi
+    if ! dd if=/dev/zero of=/dev/null bs=1 count=1 status=none >/dev/null 2>&1; then
+        echo "cannot run: dd on PATH lacks status=none; install GNU coreutils" >&2
+        exit 1
+    fi
+}
+
 # True when path is a 64-bit little-endian ELF with e_machine EM_AARCH64.
 # Reads header bytes via POSIX od instead of file(1) text, which changes
 # across GNU file versions, locales, and busybox. Does not rely on set -e

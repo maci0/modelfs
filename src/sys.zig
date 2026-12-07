@@ -139,6 +139,37 @@ pub fn euidSelf() u32 {
     return @intCast(std.os.linux.geteuid());
 }
 
+/// Newest syscall the daemon issues with no fallback: `memfd_create`
+/// plus `F_ADD_SEALS` (kernel 3.17) seal the PSK handover blob, and
+/// `renameat2` (3.15) carries origin renames. README names 3.17 as the
+/// floor; `kernelReleaseOk` parses `uname` release field and
+/// `requireKernelFloor` refuses to mount below it instead of failing
+/// obscurely at the first rename or update.
+pub const kernel_floor = .{ .major = 3, .minor = 17 };
+
+pub fn kernelReleaseOk(release: []const u8) bool {
+    var it = std.mem.splitScalar(u8, release, '.');
+    const major_s = it.next() orelse return false;
+    const minor_s = it.next() orelse return false;
+    var minor_end: usize = 0;
+    while (minor_end < minor_s.len and std.ascii.isDigit(minor_s[minor_end])) : (minor_end += 1) {}
+    if (minor_end == 0) return false;
+    const major = std.fmt.parseUnsigned(usize, major_s, 10) catch return false;
+    const minor = std.fmt.parseUnsigned(usize, minor_s[0..minor_end], 10) catch return false;
+    if (major != kernel_floor.major) return major > kernel_floor.major;
+    return minor >= kernel_floor.minor;
+}
+
+pub fn requireKernelFloor() !void {
+    var uts: std.os.linux.utsname = undefined;
+    _ = std.os.linux.uname(&uts);
+    const rel = std.mem.sliceTo(&uts.release, 0);
+    if (!kernelReleaseOk(rel)) {
+        std.log.err("kernel {s} is older than the required 3.17 (memfd_create/F_ADD_SEALS floor); refusing to mount", .{rel});
+        return error.KernelTooOld;
+    }
+}
+
 /// True when the process named by pid still exists. kill(pid, 0) signals
 /// nothing; EPERM means the process exists but belongs to another user.
 /// Nonpositive or out-of-range ids name no process.
@@ -1312,6 +1343,27 @@ test "I/O wrappers refuse offsets that do not fit off_t" {
     try std.testing.expectEqual(@as(isize, -c.EFBIG), sendfileAll(fd, fd, too_big, 1));
     // void path: must not panic on the same too-big offset.
     fadviseDontneed(fd, too_big, 1);
+}
+
+test "kernelReleaseOk enforces the documented 3.17 floor" {
+    try std.testing.expect(kernelReleaseOk("3.17"));
+    try std.testing.expect(kernelReleaseOk("3.17.0"));
+    try std.testing.expect(kernelReleaseOk("4.14.0-1"));
+    try std.testing.expect(kernelReleaseOk("6.8.0-31-generic"));
+    try std.testing.expect(kernelReleaseOk("7.3.7-2-cachyos"));
+    try std.testing.expect(kernelReleaseOk("5.15.0"));
+    try std.testing.expect(!kernelReleaseOk("3.16.9"));
+    try std.testing.expect(!kernelReleaseOk("3.16"));
+    try std.testing.expect(!kernelReleaseOk("2.6.32"));
+    try std.testing.expect(!kernelReleaseOk(""));
+    try std.testing.expect(!kernelReleaseOk("linux"));
+    try std.testing.expect(!kernelReleaseOk("3"));
+    try std.testing.expect(!kernelReleaseOk("3.x"));
+    try std.testing.expect(!kernelReleaseOk(".17"));
+}
+
+test "requireKernelFloor passes on a current kernel" {
+    try requireKernelFloor();
 }
 
 test "joinZ" {

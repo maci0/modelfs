@@ -60,6 +60,7 @@ trap cleanup EXIT
 require_fuse
 require_zig
 command -v sha256sum >/dev/null 2>&1 || fail "sha256sum not found on PATH (coreutils)"
+require_gnu_dd
 
 # Own prefix, so a native harness run does not replace a cross-compiled
 # zig-out/ someone is holding on to. Distro libfuse3 returns -ENOTSUP for

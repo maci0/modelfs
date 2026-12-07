@@ -19,6 +19,7 @@ cd "${ROOT_DIR}"
 require_fuse
 require_zig
 require_python
+require_gnu_dd
 zig build
 
 MODELFS_BIN="${ROOT_DIR}/zig-out/bin/modelfs"
