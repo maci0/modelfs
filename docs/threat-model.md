@@ -335,7 +335,7 @@ src/piece.zig), and the model bytes themselves.
 Controls:
 
 * Expired, corrupt, and self leases are skipped (src/discover.zig).
-* Lease ip fields are validated by a hand parser before socket use (`parseV4` src/discover.zig),
+* Lease ip fields are validated by a hand parser before socket use (`parseV4` src/sys.zig),
   and again by `inet_pton` at dial (src/peer.zig).
 * O_NOFOLLOW on every staged write into shared or locally-writable directories: lease staging
   (src/discover.zig), cache data (src/store.zig), pin markers and status.json (src/sys.zig), and
@@ -757,7 +757,7 @@ Controls that exist in code, grouped by what they defend.
 
 | Control | Location | Covers |
 |---|---|---|
-| `relOk` applied at every external path boundary: FUSE handlers and readdir components, peer HTTP, and CLI pin/unpin/verify/dupes | src/store.zig; call sites in src/peer.zig, src/fuse_fs.zig, src/main.zig | B1/B2/E traversal out of the origin and cache roots, plus log and terminal injection and display-identity spoofing via control bytes (C0, DEL, UTF-8 C1, Default_Ignorable including U+2028/U+2029, bidi and zero-width format controls, variation selectors, BOM, soft hyphen, Mongolian FVS4, shorthand format controls, tags, VS17-256, via `containsControl` src/proto.zig). FUSE `readdir` omits the same names so a planted `a\nERROR.bin` cannot split `ls` |
+| `relOk` applied at every external path boundary: FUSE handlers and readdir components, peer HTTP, and CLI pin/unpin/verify/dupes | src/proto.zig; call sites in src/peer.zig, src/fuse_fs.zig, src/main.zig | B1/B2/E traversal out of the origin and cache roots, plus log and terminal injection and display-identity spoofing via control bytes (C0, DEL, UTF-8 C1, Default_Ignorable including U+2028/U+2029, bidi and zero-width format controls, variation selectors, BOM, soft hyphen, Mongolian FVS4, shorthand format controls, tags, VS17-256, via `containsControl` src/proto.zig). FUSE `readdir` omits the same names so a planted `a\nERROR.bin` cannot split `ls` |
 | Centralized `.cluster` hide on FUSE, peer HTTP, and CLI pin/unpin/verify/dupes | `relIsCluster` src/proto.zig; `resolveRel` src/fuse_fs.zig; `handleConn` src/peer.zig; `cmdPin`/`cmdVerify`/`cmdDupes` src/main.zig | Lease-file exposure and mutation through the mount, piece-protocol hydration of lease JSON, and pin/verify/dupes of control-plane names |
 | Untrusted-name hygiene: printable gates before echoing lease names and ids to logs or terminal output | src/discover.zig, src/main.zig | Log forgery and terminal escape injection from crafted lease names |
 

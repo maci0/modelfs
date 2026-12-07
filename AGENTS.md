@@ -119,8 +119,8 @@ Suites outside the gate (most need hardware CI lacks):
   paths have fuzzed parsers. FUSE handlers go through `resolveRel`, and create,
   mkdir, and chmod pass their mode through `clientCreateMode`
   (`src/fuse_fs.zig`), which keeps the permission bits and drops setuid,
-  setgid, and sticky; peer and CLI model paths require `store.relOk` to
-  return true and `discover.relIsCluster` to return false before origin or
+  setgid, and sticky; peer and CLI model paths require `proto.relOk` to
+  return true and `proto.relIsCluster` to return false before origin or
   cache access.
   Peer `/have` and `/data` paths first pass `decodePath` in `src/peer.zig`.
 - **No hot-path allocation beyond the reusable hydration buffer.** Piece

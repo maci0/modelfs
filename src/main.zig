@@ -589,8 +589,8 @@ fn knobSource(env_field: ?EnvField, from_flag: bool, flag_name: []const u8) []co
 /// burn a timeout on every miss. Names are left to buildSeeds.
 fn undialablePeerIp(ip: []const u8) bool {
     var quad: [4]u8 = undefined;
-    if (!discover.parseV4(ip, &quad)) return false;
-    return !discover.isDialableHost(&quad);
+    if (!sys.parseV4(ip, &quad)) return false;
+    return !sys.isDialableHost(&quad);
 }
 
 /// "--listen [IP:]PORT": only the port is consumed (binding is always
@@ -1309,11 +1309,11 @@ fn parseArgs(gpa: std.mem.Allocator, environ: *const std.process.Environ.Map, ar
                 // it names our own interface, so there is nothing to resolve:
                 // require the dotted quad where the flag is parsed.
                 var quad: [4]u8 = undefined;
-                if (!discover.parseV4(hp.ip, &quad)) {
+                if (!sys.parseV4(hp.ip, &quad)) {
                     diagUsage("--advertise {s}: {s} is not an IPv4 address (peers dial dotted quads only)\n", .{ v, hp.ip });
                     return error.BadAdvertiseIp;
                 }
-                if (!discover.isDialableHost(&quad)) {
+                if (!sys.isDialableHost(&quad)) {
                     diagUsage("--advertise {s}: {s} is not a dialable peer address\n", .{ v, hp.ip });
                     return error.UndialableIp;
                 }
@@ -1619,8 +1619,8 @@ fn buildSeeds(gpa: std.mem.Allocator, specs: []const []const u8) !SeedList {
     for (specs) |s| {
         const hp = try proto.parseHostPort(s);
         var quad: [4]u8 = undefined;
-        if (discover.parseV4(hp.ip, &quad)) {
-            if (!discover.isDialableHost(&quad)) {
+        if (sys.parseV4(hp.ip, &quad)) {
+            if (!sys.isDialableHost(&quad)) {
                 if (!builtin.is_test) std.log.err("--seed {s}: {s} is not a dialable peer address", .{ s, hp.ip });
                 return error.SeedUndialable;
             }
@@ -1633,7 +1633,7 @@ fn buildSeeds(gpa: std.mem.Allocator, specs: []const []const u8) !SeedList {
             return error.SeedUnresolved;
         };
         var resolved: [4]u8 = undefined;
-        if (!discover.parseV4(rip, &resolved) or !discover.isDialableHost(&resolved)) {
+        if (!sys.parseV4(rip, &resolved) or !sys.isDialableHost(&resolved)) {
             if (!builtin.is_test) std.log.err("--seed {s}: host {s} resolved to {s}, which is not a dialable peer address", .{ s, hp.ip, rip });
             return error.SeedUndialable;
         }
@@ -2501,7 +2501,7 @@ fn cmdPull(io: std.Io, gpa: std.mem.Allocator, environ: *const std.process.Envir
     // publishing at the root puts listed paths beside .cluster where any
     // name above the control dir is refused. Refuse it like every other
     // malformed destination instead of silently changing where files land.
-    if (dest.len == 0 or !store_mod.relOk(dest) or proto.relIsCluster(dest)) {
+    if (dest.len == 0 or !proto.relOk(dest) or proto.relIsCluster(dest)) {
         diagUsage("modelfs: --dest {s} is not a path under the origin\n", .{proto.displayName(dest)});
         return 2;
     }
@@ -2875,7 +2875,7 @@ fn mountRel(path: []const u8) []const u8 {
 /// Prints the same refusal those commands used to inline. Call before any
 /// cache or origin I/O so a refused path cannot create dirs or read.
 fn refuseCliRel(cmd: []const u8, rel: []const u8) bool {
-    if (!store_mod.relOk(rel)) {
+    if (!proto.relOk(rel)) {
         // `/models/` strips to empty (the prefix convenience for the default
         // mountpoint) and `..` would write outside the tree: name which.
         if (rel.len == 0)

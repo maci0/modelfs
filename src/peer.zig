@@ -740,7 +740,7 @@ fn handleConn(self: *Server, fd: c_int, peer: c.struct_sockaddr_in) void {
     };
     // Remote-supplied paths join the origin/cache roots downstream; a ".."
     // component here would read (and via cache hydration, write) outside them.
-    if (!store_mod.relOk(rel)) {
+    if (!proto.relOk(rel)) {
         replyStatus(self, fd, "400 Bad Request");
         return;
     }
@@ -4292,7 +4292,7 @@ test "serveData serves a legal path whose encoded form exceeds 8KiB" {
     @memcpy(rel_buf[rl..][0.."f.bin".len], "f.bin");
     rl += "f.bin".len;
     const rel = rel_buf[0..rl];
-    try std.testing.expect(store_mod.relOk(rel));
+    try std.testing.expect(proto.relOk(rel));
 
     var pbuf: [sys.c.PATH_MAX]u8 = undefined;
     const fp = try sys.joinZ(&pbuf, origin_d, rel);
@@ -5047,7 +5047,7 @@ fn refRelOk(rel: []const u8) bool {
         if (i != rel.len and rel[i] != '/') {
             const ch = rel[i];
             if (ch < 0x20 or ch == 0x7f) return false;
-            // Independent restatement of store.relOk's UTF-8 control set
+            // Independent restatement of relOk's UTF-8 control set
             // (C1 and Default_Ignorable, including VS, tags, soft hyphen).
             if (proto.utf8FormatControlAt(rel, i)) return false;
             continue;
@@ -5089,7 +5089,7 @@ fn fuzzRequestHeadOne(_: void, smith: *std.testing.Smith) anyerror!void {
     const q = proto.queryGet(target, "path") orelse return;
     const rel = proto.urlDecode(&rel_buf, q) catch return;
     try std.testing.expect(rel.len <= q.len);
-    const routed_ok = store_mod.relOk(rel);
+    const routed_ok = proto.relOk(rel);
     try std.testing.expectEqual(refRelOk(rel), routed_ok);
     if (!routed_ok) return;
     if (path[1] != 'd') return;
@@ -5191,7 +5191,7 @@ fn classifyServedHead(head: []const u8) ServeClass {
     var rel_buf: [4096]u8 = undefined;
     const q = proto.queryGet(target, "path") orelse return .bad_path;
     const rel = proto.urlDecode(&rel_buf, q) catch return .bad_path;
-    if (!store_mod.relOk(rel)) return .bad_path;
+    if (!proto.relOk(rel)) return .bad_path;
     if (proto.relIsCluster(rel)) return .miss;
     if (is_data) {
         const rh = range_h orelse return .bad_range;
@@ -5412,7 +5412,7 @@ fn classifyDataHead(head: []const u8) DataClass {
     var rel_buf: [4096]u8 = undefined;
     const q = proto.queryGet(target, "path") orelse return .bad_path;
     const rel = proto.urlDecode(&rel_buf, q) catch return .bad_path;
-    if (!store_mod.relOk(rel)) return .bad_path;
+    if (!proto.relOk(rel)) return .bad_path;
     if (proto.relIsCluster(rel)) return .not_found;
     if (is_data) {
         const rh = range_h orelse return .bad_range;

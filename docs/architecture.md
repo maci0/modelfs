@@ -75,12 +75,12 @@ New code goes in the module that already owns that concern.
 | File | Role |
 |---|---|
 | `c.h`, `c.zig` | Sole door to libfuse3 and libc |
-| `sys.zig` | Syscall wrappers: EINTR retry, CLOEXEC, nofollow/owner-only writes, process liveness (`pidAlive`); IPv4 `bind`/`accept`/`connectIn`/`listen`/`getsockname` and socket options through `std.c`; shared IPv4 text rendering (`dottedQuad` takes network-order `s_addr`, returns a slice of the caller's buffer or null when too small) |
+| `sys.zig` | Syscall wrappers: EINTR retry, CLOEXEC, nofollow/owner-only writes, process liveness (`pidAlive`); IPv4 `bind`/`accept`/`connectIn`/`listen`/`getsockname` and socket options through `std.c`; shared IPv4 text (`parseV4`, `isDialableHost`, and `dottedQuad`, which takes network-order `s_addr` and returns a slice of the caller's buffer or null when too small) |
 | `piece.zig` | Piece arithmetic (`count`/`cover`/`trackedEnd`), the persisted bitfield codec, and piece-hash manifest overlap (`manifestOverlapPrepared`) |
-| `proto.zig` | Peer HTTP and lease wire helpers (`HaveBits`, Range, bearer, lease JSON, `containsControl`), the origin's cluster path namespace (`cluster_dir`, `manifests_dir`), and the shared `HOST[:PORT]` split (`parseHostPort`) that `--seed`, `--advertise`, and `buildSeeds` all consume |
+| `proto.zig` | Peer HTTP and lease wire helpers (`HaveBits`, Range, bearer, lease JSON, `containsControl`), the origin-relative path gates (`relOk`, `relIsCluster`), the origin's cluster path namespace (`cluster_dir`, `manifests_dir`), and the shared `HOST[:PORT]` split (`parseHostPort`) that `--seed`, `--advertise`, and `buildSeeds` all consume |
 | `cull.zig` | Free-space watermark policy |
 | `fuzzcorpus.zig` | Shared framing for `std.testing.fuzz` seed corpora |
-| `store.zig` | Local piece cache, path gate (`relOk`), cache-root artifact names (`cacheMetaPath`, `sidecarPieceSize`, `manifestPath`) |
+| `store.zig` | Local piece cache, cache-root artifact names (`cacheMetaPath`, `sidecarPieceSize`, `manifestPath`) |
 | `discover.zig` | Cluster leases (`walkLeases`, Catalog), `/have` probe cache, path scoring |
 | `peer.zig` | Peer HTTP server and fetch client |
 | `fuse_fs.zig` | FUSE handlers, daemon `State` (`init`/`spawnWorkers`/`deinit`/`run`/`attach`), discovery/cull loops, process-image handover |
@@ -985,7 +985,7 @@ PSK is reported by path, which is configuration and not the secret. Two hosts ar
 * `--listen`, `--advertise`, and `--seed` all refuse port 0: an ephemeral bind would still
   advertise 0 in the lease.
 * `--advertise` and `--seed` also refuse `0.0.0.0` and `255.255.255.255` (`isDialableHost` in
-  src/discover.zig). `parseV4` admits them because `inet_pton` does, but neither is a unicast
+  src/sys.zig). `parseV4` admits them because `inet_pton` does, but neither is a unicast
   address a peer can dial.
 * `--seed HOST[:PORT]` bootstraps peers while `origin/.cluster` has no live lease.
 * A cache or mountpoint path that exists as a regular file is refused as "not a directory"

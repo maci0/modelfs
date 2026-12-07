@@ -1,6 +1,7 @@
 //! Cluster membership over origin-side lease files: walkLeases, publish,
 //! refresh, sweep, the /have probe cache, and path scoring (goodput, hops,
-//! inflight).
+//! inflight). IPv4 text helpers (`parseV4`, `isDialableHost`,
+//! `dottedQuad`) live in sys.zig, the socket layer.
 const std = @import("std");
 const proto = @import("proto.zig");
 const sys = @import("sys.zig");
@@ -16,45 +17,11 @@ pub const Path = struct {
     inflight: std.atomic.Value(u32) = .init(0),
 };
 
-/// Parses a dotted quad into `out` (one byte per octet, in order). The accept
-/// set is exactly the dialer's inet_pton: digits and dots, four parts, octets
-/// capped at 255, and no leading zeros ("0255" is refused, "0" alone is
-/// kept). Every admitted string is therefore dialable verbatim by peer.zig's
-/// inet_pton gate; the fuzz harness below pins this against libc itself.
-pub fn parseV4(s: []const u8, out: *[4]u8) bool {
-    var part: u8 = 0;
-    var acc: u32 = 0;
-    var saw = false;
-    for (s) |ch| {
-        if (ch == '.') {
-            if (!saw or part >= 3 or acc > 255) return false;
-            out[part] = @intCast(acc);
-            part += 1;
-            acc = 0;
-            saw = false;
-            continue;
-        }
-        if (ch < '0' or ch > '9') return false;
-        // Octets cap at 255: bail before acc*10 can overflow u32 on long
-        // digit runs from untrusted input (peer lease ip fields).
-        if (acc > 255) return false;
-        // A second digit after a leading zero ("01", "0255") must fail: libc
-        // inet_pton refuses those spellings, so admitting them here would put
-        // undialable addresses into the path list.
-        if (saw and acc == 0) return false;
-        acc = acc * 10 + (ch - '0');
-        saw = true;
-    }
-    if (!saw or part != 3 or acc > 255) return false;
-    out[3] = @intCast(acc);
-    return true;
-}
-
 fn hopsBetween(local_ip: []const u8, remote_ip: []const u8) u32 {
     // L2 neighbor heuristic: same IPv4 /24 => 0 hops, else routed.
     var a: [4]u8 = undefined;
     var b: [4]u8 = undefined;
-    if (parseV4(local_ip, &a) and parseV4(remote_ip, &b)) {
+    if (sys.parseV4(local_ip, &a) and sys.parseV4(remote_ip, &b)) {
         if (a[0] == b[0] and a[1] == b[1] and a[2] == b[2]) return 0;
         return 1;
     }
@@ -755,13 +722,13 @@ pub const Catalog = struct {
         addr: proto.LeaseAddr,
     ) void {
         var quad: [4]u8 = undefined;
-        if (!parseV4(addr.ip, &quad)) return;
+        if (!sys.parseV4(addr.ip, &quad)) return;
         if (addr.port == 0) return;
         // Same destination gate shouldAdvertise applies to our own NICs:
         // parseV4 admits 0.0.0.0 and 255.255.255.255, and neither is a peer
         // -- a planted lease naming one must not occupy a path slot that
         // fillFromPeers will burn a dial-timeout on.
-        if (!isDialableHost(&quad)) return;
+        if (!sys.isDialableHost(&quad)) return;
         const id = arena.dupe(u8, peer_id) catch return;
         const ip = arena.dupe(u8, addr.ip) catch return;
         var hops: u32 = 1;
@@ -1361,21 +1328,10 @@ pub fn localIpv4(gpa: std.mem.Allocator) ![][]const u8 {
     return list.toOwnedSlice(gpa);
 }
 
-/// True when `oct` is a unicast host address a peer can dial. parseV4
-/// admits 0.0.0.0 and 255.255.255.255 (they match inet_pton) but neither
-/// is a destination: the unspecified address and limited broadcast.
-/// Loopback and link-local stay dialable so `--advertise 127.0.0.1` still
-/// works; auto-detect filters those separately in shouldAdvertise.
-pub fn isDialableHost(oct: *const [4]u8) bool {
-    if (oct[0] == 0 and oct[1] == 0 and oct[2] == 0 and oct[3] == 0) return false;
-    if (oct[0] == 255 and oct[1] == 255 and oct[2] == 255 and oct[3] == 255) return false;
-    return true;
-}
-
 fn shouldAdvertise(ip: []const u8) bool {
     var oct: [4]u8 = undefined;
-    if (!parseV4(ip, &oct)) return false;
-    if (!isDialableHost(&oct)) return false;
+    if (!sys.parseV4(ip, &oct)) return false;
+    if (!sys.isDialableHost(&oct)) return false;
     if (oct[0] == 127) return false;
     if (oct[0] == 169 and oct[1] == 254) return false;
     return true;
@@ -2055,115 +2011,6 @@ test "localIpv4 releases addresses on allocation failure" {
         }
     };
     try std.testing.checkAllAllocationFailures(std.testing.allocator, Runner.run, .{});
-}
-
-test "isDialableHost refuses unspecified and limited broadcast" {
-    try std.testing.expect(isDialableHost(&.{ 10, 0, 0, 1 }));
-    try std.testing.expect(isDialableHost(&.{ 127, 0, 0, 1 }));
-    try std.testing.expect(isDialableHost(&.{ 169, 254, 1, 1 }));
-    try std.testing.expect(!isDialableHost(&.{ 0, 0, 0, 0 }));
-    try std.testing.expect(!isDialableHost(&.{ 255, 255, 255, 255 }));
-}
-
-test "parseV4 validation" {
-    var out: [4]u8 = undefined;
-    try std.testing.expect(parseV4("10.0.0.1", &out));
-    try std.testing.expectEqualSlices(u8, &[_]u8{ 10, 0, 0, 1 }, &out);
-    try std.testing.expect(!parseV4("256.0.0.1", &out));
-    try std.testing.expect(!parseV4("10.0.0", &out));
-    try std.testing.expect(!parseV4("10.0.0.1.2", &out));
-    try std.testing.expect(!parseV4("abc", &out));
-    // long digit runs must fail validation, not overflow the accumulator
-    try std.testing.expect(!parseV4("99999999999.1.1.1", &out));
-    try std.testing.expect(!parseV4("1.1.1.99999999999", &out));
-    // leading zeros are refused exactly like the dialer's inet_pton, so an
-    // admitted quad is always dialable as written; a lone 0 stays valid
-    try std.testing.expect(!parseV4("0255.0.0.1", &out));
-    try std.testing.expect(!parseV4("010.1.1.1", &out));
-    try std.testing.expect(!parseV4("1.1.1.01", &out));
-    try std.testing.expect(parseV4("0.0.0.0", &out));
-    try std.testing.expectEqualSlices(u8, &[_]u8{ 0, 0, 0, 0 }, &out);
-    try std.testing.expect(parseV4("10.0.0.100", &out));
-    try std.testing.expectEqualSlices(u8, &[_]u8{ 10, 0, 0, 100 }, &out);
-}
-
-// Lease ip fields are untrusted twice over: published by other nodes' JSON
-// off shared NFS storage, then consumed by dialers that gate through libc
-// inet_pton (peer.zig). parseV4 sits between the two, so its accept set must
-// equal inet_pton's exactly -- a spelling one side refuses and the other
-// admits either strands a live-looking path on every fetch or drops an
-// address the peer would have answered. Unit tests pin known spellings; this
-// harness diffs the pair across the whole input space so any future drift in
-// either parser surfaces as a fuzz failure instead of dead cluster routes.
-
-const seed_quad_ok = fuzzcorpus.entry("192.168.100.10");
-const seed_quad_zero = fuzzcorpus.entry("0.0.0.0");
-const seed_quad_max = fuzzcorpus.entry("255.255.255.255");
-const seed_quad_leading_zero = fuzzcorpus.entry("0255.0.0.1");
-const seed_quad_leading_zero_last = fuzzcorpus.entry("1.2.3.040");
-const seed_quad_overflow_octet = fuzzcorpus.entry("256.1.1.1");
-const seed_quad_long_run = fuzzcorpus.entry("99999999999999999999.1.1.1");
-const seed_quad_empty_part = fuzzcorpus.entry("1..2.3");
-const seed_quad_trailing_dot = fuzzcorpus.entry("1.2.3.");
-const seed_quad_five_parts = fuzzcorpus.entry("10.0.0.1.2");
-const seed_quad_hostname = fuzzcorpus.entry("spark9.example");
-const seed_quad_log_forge = fuzzcorpus.entry("10.0.0.1\r2026-08-26 ERROR forged");
-const seed_quad_trailing_space = fuzzcorpus.entry("10.0.0.1 ");
-const seed_quad_empty = fuzzcorpus.entry("");
-
-const fuzz_quad_corpus = [_][]const u8{
-    &seed_quad_ok,
-    &seed_quad_zero,
-    &seed_quad_max,
-    &seed_quad_leading_zero,
-    &seed_quad_leading_zero_last,
-    &seed_quad_overflow_octet,
-    &seed_quad_long_run,
-    &seed_quad_empty_part,
-    &seed_quad_trailing_dot,
-    &seed_quad_five_parts,
-    &seed_quad_hostname,
-    &seed_quad_log_forge,
-    &seed_quad_trailing_space,
-    &seed_quad_empty,
-};
-
-/// Asserts the cross-implementation contract: parseV4 accepts exactly what
-/// the dialer's inet_pton accepts, hands back the same four octets, and
-/// every accepted address survives a canonical inet_ntop reparse -- so the
-/// ingestion gate and the dial gate can never disagree about a lease ip.
-fn fuzzParseV4One(_: void, smith: *std.testing.Smith) anyerror!void {
-    var buf: [48]u8 = undefined;
-    const s = buf[0..smith.slice(&buf)];
-    // inet_pton reads a C string and stops at the first NUL, so inputs
-    // carrying one have no reference answer to differ against.
-    if (std.mem.findScalar(u8, s, 0) != null) return;
-
-    var quad: [4]u8 = undefined;
-    const ours = parseV4(s, &quad);
-
-    var zbuf: [buf.len + 1]u8 = undefined;
-    const z = std.mem.printSentinel(&zbuf, "{s}", .{s}, 0) catch unreachable;
-    var ref: c.struct_in_addr = undefined;
-    const rc = c.inet_pton(c.AF_INET, z.ptr, &ref);
-    try std.testing.expectEqual(ours, rc == 1);
-
-    if (!ours) return;
-    // Same bytes the dialer binds: struct in_addr stores the octets in
-    // network order.
-    try std.testing.expectEqualSlices(u8, &quad, std.mem.asBytes(&ref));
-
-    // The canonical spelling reparses to the identical address on both
-    // sides, so publishers echoing inet_ntop output stay reachable.
-    var nbuf: [c.INET_ADDRSTRLEN]u8 = undefined;
-    const canon = c.inet_ntop(c.AF_INET, &ref, &nbuf, nbuf.len) orelse return error.NtopFailed;
-    var back: [4]u8 = undefined;
-    try std.testing.expect(parseV4(std.mem.span(canon), &back));
-    try std.testing.expectEqualSlices(u8, &quad, &back);
-}
-
-test "fuzz lease ip parsing matches the dialer's inet_pton exactly" {
-    try std.testing.fuzz({}, fuzzParseV4One, .{ .corpus = &fuzz_quad_corpus });
 }
 
 test "path score: 200G L2 beats 10G routed beats busy 200G" {

@@ -264,4 +264,18 @@ test "cluster-namespace predicate lives in proto, not discover" {
     try std.testing.expect(std.mem.find(u8, proto_src, "pub fn relIsCluster(") != null);
     try std.testing.expect(std.mem.find(u8, discover_src, "pub fn relIsCluster(") == null);
     try std.testing.expect(std.mem.find(u8, discover_src, "proto.zig") != null);
+    // Same ownership rule for the other two shared gates: the path gate
+    // sits beside relIsCluster in proto (every layer gates paths without
+    // owning the cache), and IPv4 text (beside dottedQuad) sits in sys
+    // (the socket layer), not in discover (lease membership). A copy back
+    // into store or discover would split the gate from its sibling and
+    // force a lease or cache import for a text question.
+    const store_src = @embedFile("store.zig");
+    const sys_src = @embedFile("sys.zig");
+    try std.testing.expect(std.mem.find(u8, proto_src, "pub fn relOk(") != null);
+    try std.testing.expect(std.mem.find(u8, store_src, "pub fn relOk(") == null);
+    try std.testing.expect(std.mem.find(u8, sys_src, "pub fn parseV4(") != null);
+    try std.testing.expect(std.mem.find(u8, sys_src, "pub fn isDialableHost(") != null);
+    try std.testing.expect(std.mem.find(u8, discover_src, "pub fn parseV4(") == null);
+    try std.testing.expect(std.mem.find(u8, discover_src, "pub fn isDialableHost(") == null);
 }

@@ -1,4 +1,4 @@
-//! Local piece cache: the origin-relative path gate (`relOk`), per-file
+//! Local piece cache: per-file
 //! bitfields with persisted sidecars, hydration claims, pinning, hole-punch
 //! culling (in-memory and disk-only victims), and the cache/origin artifact
 //! path helpers CLI verify/dupes use (`cacheMetaPath`, `sidecarPieceSize`,
@@ -14,93 +14,6 @@ const c = sys.c;
 /// Daemon liveness artifact at the cache root; the discovery tick writes it
 /// and `modelfs status` reads it. Not a piece sidecar (`data/`, `meta/`, `pin/`).
 pub const status_file = "status.json";
-
-/// True when rel is a safe origin-relative path at a trust boundary: not
-/// empty, not absolute, no "." or ".." component, no empty component
-/// (a doubled or trailing slash), no control character. Empty components
-/// are refused because the kernel collapses `//` during path resolution
-/// while cache keys are byte-exact: `"a//b"` and `"a/b"` are distinct keys
-/// that name the same data/meta/pin artifacts, and a fill or cull through
-/// one would alias the other's marks onto shared bytes.
-/// Applied to every externally supplied path before it joins a root (FUSE
-/// handlers and FUSE readdir components, peer HTTP, CLI pin); without it a
-/// peer request can escape the origin/cache trees or forge multi-line
-/// entries in operator logs via \n in a path.
-/// `.cluster` is a sibling policy (`proto.relIsCluster`), not part of
-/// this gate: a leading-dot component is a legal model name.
-/// Control characters are proto.containsControl's set (C0, DEL, UTF-8 C1,
-/// and UTF-8 Default_Ignorable_Code_Point including line separators, bidi
-/// and zero-width format controls, variation selectors, BOM, soft hyphen,
-/// CGJ, Hangul fillers, Mongolian FVS4, shorthand format controls, and tags),
-/// the same proto.displayName applies
-/// before echoing a lease name. Non-control text above that set (NFC/NFD
-/// spellings, astral emoji without a selector, names that are not valid
-/// UTF-8 at all) passes byte-exact; identity is byte equality all the way
-/// down.
-fn segOk(seg: []const u8) bool {
-    if (seg.len == 0) return false;
-    if (seg[0] == '.' and (seg.len == 1 or (seg.len == 2 and seg[1] == '.'))) return false;
-    return true;
-}
-
-pub fn relOk(rel: []const u8) bool {
-    if (rel.len == 0 or rel[0] == '/') return false;
-    // Single-pass portable 16-byte SIMD scan (SSE2 on x86_64, NEON on aarch64):
-    // checks for C0/non-ASCII (`@bitCast` to i8 < 0x20), DEL (0x7f), and '/'
-    // simultaneously. Short paths (< 16 B) and tails skip vector setup and run
-    // the pure scalar loop directly.
-    var seg_start: usize = 0;
-    var i: usize = 0;
-    if (rel.len >= 16) {
-        const Vec16u = @Vector(16, u8);
-        const Vec16i = @Vector(16, i8);
-        const min_print: Vec16i = @splat(@as(i8, 0x20));
-        const del_vec: Vec16u = @splat(@as(u8, 0x7f));
-        const slash_vec: Vec16u = @splat(@as(u8, '/'));
-        while (rel.len - i >= 16) {
-            const v: Vec16u = rel[i..][0..16].*;
-            const signed: Vec16i = @bitCast(v);
-            const stop = (signed < min_print) | (v == del_vec) | (v == slash_vec);
-            if (!@reduce(.Or, stop)) {
-                i += 16;
-                continue;
-            }
-            // On x86_64 SSE2, `@bitCast(stop)` reuses the `pmovmskb` from
-            // `@reduce(.Or, stop)` and `@ctz` lowers to a single `bsf` instead
-            // of `std.simd.firstTrue`'s 22-insn SSE2 horizontal reduction tree.
-            // On aarch64 NEON (or big-endian), `firstTrue` uses native `uminv`.
-            const lane: usize = if (comptime @import("builtin").target.cpu.arch == .aarch64 or
-                @import("builtin").target.cpu.arch.endian() != .little)
-                std.simd.firstTrue(stop).?
-            else
-                @ctz(@as(u16, @bitCast(stop)));
-            i += lane;
-            const ch = rel[i];
-            if (ch == '/') {
-                if (!segOk(rel[seg_start..i])) return false;
-                seg_start = i + 1;
-                i += 1;
-            } else if (ch < 0x20 or ch == 0x7f) {
-                return false;
-            } else {
-                if (proto.utf8FormatControlAt(rel, i)) return false;
-                i += 1;
-            }
-        }
-    }
-    while (i < rel.len) : (i += 1) {
-        const ch = rel[i];
-        if (ch == '/') {
-            if (!segOk(rel[seg_start..i])) return false;
-            seg_start = i + 1;
-        } else if (ch < 0x20 or ch == 0x7f) {
-            return false;
-        } else if (ch >= 0x80) {
-            if (proto.utf8FormatControlAt(rel, i)) return false;
-        }
-    }
-    return segOk(rel[seg_start..]);
-}
 
 /// Process-lifetime operation counters, published in status.json every
 /// discovery tick (plus one summary log line per tick while anything moved).
@@ -943,14 +856,14 @@ pub const Store = struct {
         // boundary; refuse here too so a missed gate cannot escape the tree
         // via ".." components. NameTooLong is the only error joinZ returns,
         // and callers already map it to ENAMETOOLONG.
-        if (rel.len != 0 and !relOk(rel)) return error.NameTooLong;
+        if (rel.len != 0 and !proto.relOk(rel)) return error.NameTooLong;
         return sys.joinZ(buf, self.origin, rel);
     }
 
     /// Joins cache/<sub>/<rel> (rel empty names the subdir itself): one
     /// policy for every artifact path under the cache root.
     fn cacheSubPath(self: *const Store, buf: []u8, sub: []const u8, rel: []const u8) ![*:0]u8 {
-        if (rel.len != 0 and !relOk(rel)) return error.NameTooLong;
+        if (rel.len != 0 and !proto.relOk(rel)) return error.NameTooLong;
         var mid: [sys.c.PATH_MAX]u8 = undefined;
         const d = try sys.joinZ(&mid, self.cache, sub);
         return sys.joinZ(buf, std.mem.span(d), rel);
@@ -4388,7 +4301,7 @@ pub const Store = struct {
             // Same component gate FUSE readdir uses: a planted cache name
             // with a newline or ZWSP is not a path this daemon would create,
             // and joining it would put control bytes in a cull-victim rel.
-            if (!relOk(name)) continue;
+            if (!proto.relOk(name)) continue;
             var child: [sys.c.PATH_MAX]u8 = undefined;
             const cp = sys.joinZ(&child, dir_path, name) catch continue;
             var st: c.struct_stat = undefined;
@@ -5900,238 +5813,6 @@ test "sidecarPieceSize reads the cache meta header and ignores a missing sidecar
     try writeFilledSidecar(&st, "a.bin", 64, &.{0});
     try std.testing.expectEqual(@as(?u32, 16), st.sidecarPieceSize("a.bin"));
     try std.testing.expect(st.sidecarPieceSize("../x") == null);
-}
-
-test "relOk rejects traversal and absolute paths" {
-    try std.testing.expect(relOk("gguf/a.gguf"));
-    try std.testing.expect(relOk("a.bin"));
-    // traversal in every position
-    try std.testing.expect(!relOk("../etc/passwd"));
-    try std.testing.expect(!relOk("gguf/../../etc/passwd"));
-    try std.testing.expect(!relOk("a/../b"));
-    try std.testing.expect(!relOk("a/./b"));
-    try std.testing.expect(!relOk("a/.."));
-    try std.testing.expect(!relOk(".."));
-    try std.testing.expect(!relOk("./a.bin"));
-    // absolute and empty
-    try std.testing.expect(!relOk("/etc/passwd"));
-    try std.testing.expect(!relOk(""));
-    // doubled and trailing slashes alias a distinct byte key onto the same
-    // on-disk artifacts (`a//b` and `a/b` name the same data/meta/pin file
-    // once the kernel collapses the run), so they must refuse like "." / ".."
-    try std.testing.expect(!relOk("a//b"));
-    try std.testing.expect(!relOk("a/"));
-    try std.testing.expect(!relOk("gguf/"));
-    // NUL would truncate the path at the syscall boundary
-    try std.testing.expect(!relOk("a\x00b"));
-    // CR/LF/ESC must not reach log sinks: a peer-supplied path could forge
-    // multi-line log entries or inject terminal escapes
-    try std.testing.expect(!relOk("a\n2026-08-23 INFO forged"));
-    try std.testing.expect(!relOk("a\rb"));
-    try std.testing.expect(!relOk("\x1b[31mred\x1b[0m"));
-    try std.testing.expect(!relOk("a\tb"));
-    try std.testing.expect(!relOk("a\x7fb"));
-    // C1 controls arrive UTF-8-encoded (0xC2 0x80..0xC2 0x9F) and several
-    // terminal families honor them as 8-bit OSC/CSI even in UTF-8 mode, so
-    // the same log/terminal-injection class ESC closes needs the C1 pair
-    // closed too.
-    try std.testing.expect(!relOk("a\xc2\x9bb.bin"));
-    try std.testing.expect(!relOk("\xc2\x9d0;pwned\xc2\x9c.bin"));
-    // Unicode line/paragraph separators (U+2028/U+2029) are the remaining
-    // Unicode line terminators after C0/C1: a C0/C1-only gate still lets
-    // "gguf/a\u{2028}ERROR forged.bin" pass and split a journal line.
-    try std.testing.expect(!relOk("gguf/a\u{2028}ERROR forged.bin"));
-    try std.testing.expect(!relOk("a\u{2029}b.bin"));
-    // Bidi format controls spoof display order in the same log and pin
-    // lines: "gguf/a\u{202e}gnp.bin" renders as a .png next to a .bin.
-    try std.testing.expect(!relOk("gguf/a\u{202e}gnp.bin"));
-    try std.testing.expect(!relOk("a\u{200e}b.bin"));
-    try std.testing.expect(!relOk("a\u{2066}b.bin"));
-    try std.testing.expect(!relOk("a\u{061c}b.bin"));
-    // Zero-width format controls in the same E2 80 / E2 81 blocks as the
-    // bidi marks already refused: `gguf/model\u{200b}.bin` renders as
-    // `gguf/model.bin` in the journal and pin lines.
-    try std.testing.expect(!relOk("gguf/model\u{200b}.bin"));
-    try std.testing.expect(!relOk("a\u{200c}b.bin"));
-    try std.testing.expect(!relOk("a\u{200d}b.bin"));
-    try std.testing.expect(!relOk("a\u{2060}b.bin"));
-    try std.testing.expect(!relOk("a\u{206a}b.bin"));
-    // Variation selectors and BOM: the emoji without a selector still
-    // passes below; U+FE0F or a leading U+FEFF is an invisible extra.
-    try std.testing.expect(!relOk("\u{1f512}\u{fe0f}locked.bin"));
-    try std.testing.expect(!relOk("\u{feff}model.bin"));
-    // Remaining Default_Ignorable: `gguf/model\u{ad}.bin` and
-    // `a\u{e0100}.bin` render as the unadorned names.
-    try std.testing.expect(!relOk("gguf/model\u{ad}.bin"));
-    try std.testing.expect(!relOk("a\u{34f}b.bin"));
-    try std.testing.expect(!relOk("a\u{180b}b.bin"));
-    try std.testing.expect(!relOk("a\u{180f}b.bin"));
-    try std.testing.expect(!relOk("a\u{1bca0}b.bin"));
-    try std.testing.expect(!relOk("a\u{3164}b.bin"));
-    try std.testing.expect(!relOk("a\u{e0020}b.bin"));
-    try std.testing.expect(!relOk("a\u{e0100}b.bin"));
-}
-
-test "relOk passes non-ASCII and non-UTF-8 names through byte-exact" {
-    // Paths are bytes at every boundary here: identity is byte equality all
-    // the way down (kernel, cache keys, URL codec), nothing normalizes or
-    // folds. So NFC and NFD spellings of the same display name are two
-    // different files, and a name that is not valid UTF-8 at all is still
-    // legal on Linux filesystems. The gate refuses only control bytes; these
-    // cases pin that a future Unicode-awareness pass cannot quietly start
-    // rejecting or rewriting legal names.
-    try std.testing.expect(relOk("gguf/权重.gguf"));
-    try std.testing.expect(relOk("caf\u{e9}.bin"));
-    // Same display name in NFD (e + combining acute): distinct bytes, kept.
-    try std.testing.expect(relOk("cafe\u{301}.bin"));
-    // Astral-plane emoji (UTF-16 surrogate pair in other encodings).
-    try std.testing.expect(relOk("\u{1f512}locked.bin"));
-    // Bare high bytes, not valid UTF-8.
-    try std.testing.expect(relOk("\xff\xfe.bin"));
-    // NBSP is U+00A0: same 0xC2 lead byte as the rejected C1 controls but a
-    // continuation above their range, so the C1 gate must not swallow it.
-    try std.testing.expect(relOk("model\u{a0}v2.bin"));
-    // Incomplete U+2028/bidi/VS encodings are invalid UTF-8 display noise, not
-    // a control, matching a trailing 0xC2 with no C1 continuation.
-    try std.testing.expect(relOk("a\xe2\x80.bin"));
-    try std.testing.expect(relOk("a\xe2.bin"));
-    try std.testing.expect(relOk("a\xe2\x81.bin"));
-    try std.testing.expect(relOk("a\xd8.bin"));
-    try std.testing.expect(relOk("a\xef.bin"));
-    try std.testing.expect(relOk("a\xef\xb8.bin"));
-    try std.testing.expect(relOk("a\xef\xbb.bin"));
-    try std.testing.expect(relOk("a\xcd.bin"));
-    try std.testing.expect(relOk("a\xe1\xa0.bin"));
-    try std.testing.expect(relOk("a\xf3.bin"));
-    try std.testing.expect(relOk("a\xf3\xa0.bin"));
-    try std.testing.expect(relOk("a\xf3\xa0\x84.bin"));
-    // U+2010 hyphen sits between ZWSP and U+2028 in the same lead-byte run
-    // and is visible punctuation, not a format control.
-    try std.testing.expect(relOk("a\u{2010}b.bin"));
-    try std.testing.expect(relOk("a\u{ac}b.bin"));
-    try std.testing.expect(relOk("a\u{180a}b.bin"));
-    try std.testing.expect(relOk("a\u{1810}b.bin"));
-    try std.testing.expect(relOk("a\u{1bc9f}b.bin"));
-    try std.testing.expect(relOk("a\xf0\x9b\xb2.bin"));
-    try std.testing.expect(relOk("a\u{fffc}b.bin"));
-}
-
-const seed_rel_model = fuzzcorpus.entry("gguf/a.gguf");
-const seed_rel_dotdot = fuzzcorpus.entry("../etc/passwd");
-const seed_rel_inner_dotdot = fuzzcorpus.entry("a/../b");
-const seed_rel_dot_seg = fuzzcorpus.entry("a/./b");
-const seed_rel_dot_name = fuzzcorpus.entry("...");
-const seed_rel_absolute = fuzzcorpus.entry("/etc/passwd");
-const seed_rel_empty = fuzzcorpus.entry("");
-const seed_rel_double_slash = fuzzcorpus.entry("gguf//a.gguf");
-const seed_rel_trailing_slash = fuzzcorpus.entry("gguf/");
-const seed_rel_control = fuzzcorpus.entry("a\x1b[31mb\x7f");
-const seed_rel_nul = fuzzcorpus.entry("a\x00b");
-const seed_rel_c1 = fuzzcorpus.entry("a\xc2\x9bb.bin");
-const seed_rel_line_sep = fuzzcorpus.entry("gguf/a\u{2028}ERROR.bin");
-const seed_rel_bidi = fuzzcorpus.entry("gguf/a\u{202e}gnp.bin");
-const seed_rel_zwsp = fuzzcorpus.entry("gguf/model\u{200b}.bin");
-const seed_rel_vs = fuzzcorpus.entry("a\u{fe0f}.bin");
-const seed_rel_bom = fuzzcorpus.entry("\u{feff}model.bin");
-const seed_rel_shy = fuzzcorpus.entry("gguf/model\u{ad}.bin");
-const seed_rel_vs17 = fuzzcorpus.entry("a\u{e0100}.bin");
-const seed_rel_fvs4 = fuzzcorpus.entry("a\u{180f}.bin");
-const seed_rel_shorthand = fuzzcorpus.entry("a\u{1bca0}.bin");
-const seed_rel_tag = fuzzcorpus.entry("a\u{e007f}.bin");
-const seed_rel_nbsp = fuzzcorpus.entry("model\u{a0}v2.bin");
-const seed_rel_lone_c1byte = fuzzcorpus.entry("a\x9bb.bin");
-const seed_rel_trailing_c2 = fuzzcorpus.entry("foo\xc2");
-const seed_rel_unicode = fuzzcorpus.entry("权重/mödel.gguf");
-
-const fuzz_rel_corpus = [_][]const u8{
-    &seed_rel_model,
-    &seed_rel_dotdot,
-    &seed_rel_inner_dotdot,
-    &seed_rel_dot_seg,
-    &seed_rel_dot_name,
-    &seed_rel_absolute,
-    &seed_rel_empty,
-    &seed_rel_double_slash,
-    &seed_rel_trailing_slash,
-    &seed_rel_control,
-    &seed_rel_nul,
-    &seed_rel_c1,
-    &seed_rel_line_sep,
-    &seed_rel_bidi,
-    &seed_rel_zwsp,
-    &seed_rel_vs,
-    &seed_rel_bom,
-    &seed_rel_shy,
-    &seed_rel_vs17,
-    &seed_rel_fvs4,
-    &seed_rel_shorthand,
-    &seed_rel_tag,
-    &seed_rel_nbsp,
-    &seed_rel_lone_c1byte,
-    &seed_rel_trailing_c2,
-    &seed_rel_unicode,
-};
-
-/// Independent restatement of relOk: empty/absolute refuse, C0/DEL, and
-/// proto.utf8FormatControlAt's set (C1 and Default_Ignorable, including
-/// variation selectors, tags, soft hyphen) refuse, "." / ".." components refuse,
-/// empty components (double slash, trailing slash) refuse too -- a doubled
-/// or trailing slash aliases a distinct byte key onto the same on-disk
-/// artifacts. Walks segments by index instead of splitScalar so a corrupted
-/// splitter cannot self-confirm.
-fn refRelOk(rel: []const u8) bool {
-    if (rel.len == 0 or rel[0] == '/') return false;
-    var seg_start: usize = 0;
-    var i: usize = 0;
-    while (i <= rel.len) : (i += 1) {
-        if (i != rel.len and rel[i] != '/') {
-            const ch = rel[i];
-            if (ch < 0x20 or ch == 0x7f) return false;
-            if (proto.utf8FormatControlAt(rel, i)) return false;
-            continue;
-        }
-        const seg = rel[seg_start..i];
-        if (seg.len == 0) return false;
-        if (seg[0] == '.' and (seg.len == 1 or (seg.len == 2 and seg[1] == '.'))) return false;
-        seg_start = i + 1;
-    }
-    return true;
-}
-
-/// relOk is the only path-safety gate at every external boundary (FUSE after
-/// the leading slash is stripped, peer HTTP after URL decode, CLI pin). The
-/// FUSE and request-head harnesses call it as a downstream check; this one
-/// drives it as the parser under test, against an independent oracle, on
-/// every byte string including C1 spellings, lone high bytes, and empty
-/// components the unit tests pin by example.
-fn fuzzRelOkOne(_: void, smith: *std.testing.Smith) anyerror!void {
-    var buf: [512]u8 = undefined;
-    const rel = buf[0..smith.slice(&buf)];
-
-    const got = relOk(rel);
-    try std.testing.expectEqual(refRelOk(rel), got);
-    try std.testing.expectEqual(got, relOk(rel));
-
-    if (!got) return;
-    try std.testing.expect(rel.len > 0);
-    try std.testing.expect(rel[0] != '/');
-    var i: usize = 0;
-    while (i < rel.len) : (i += 1) {
-        try std.testing.expect(rel[i] >= 0x20 and rel[i] != 0x7f);
-        try std.testing.expect(!proto.utf8FormatControlAt(rel, i));
-    }
-    var seg_start: usize = 0;
-    var j: usize = 0;
-    while (j <= rel.len) : (j += 1) {
-        if (j != rel.len and rel[j] != '/') continue;
-        const seg = rel[seg_start..j];
-        try std.testing.expect(!(std.mem.eql(u8, seg, ".") or std.mem.eql(u8, seg, "..")));
-        seg_start = j + 1;
-    }
-}
-
-test "fuzz relOk denies traversal controls and C1 spellings for every input" {
-    try std.testing.fuzz({}, fuzzRelOkOne, .{ .corpus = &fuzz_rel_corpus });
 }
 
 /// The trailer carries the three numeric fields only (`known` is a property
@@ -8216,8 +7897,8 @@ test "walkData samples dot-prefixed cache files that relOk allows" {
     // relOk admits a leading-dot component; skipping every `.*` readdir
     // name (the `.` / `..` filter written as name[0]=='.') left those
     // cache files invisible to disk culling after a restart.
-    try std.testing.expect(relOk(".hidden.bin"));
-    try std.testing.expect(relOk("dir/.cache.bin"));
+    try std.testing.expect(proto.relOk(".hidden.bin"));
+    try std.testing.expect(proto.relOk("dir/.cache.bin"));
     const entries = [_][]const u8{ "plain.bin", ".hidden.bin", "dir/.cache.bin" };
     var zbuf: [sys.c.PATH_MAX]u8 = undefined;
     for (entries) |e| {
@@ -9780,68 +9461,6 @@ test "publishManifest republishes after in-place piece overwrite" {
     const f2 = try st2.get(rel, 16, 1_000);
     defer st2.releaseFile(f2);
     try std.testing.expectEqualSlices(u8, &h2, &st2.expectedHash(f2, 0, 0).?);
-}
-
-test "relOk single-pass SIMD matches reference split and control scan" {
-    const cases = [_][]const u8{
-        "",
-        "/",
-        "a",
-        ".",
-        "..",
-        "...",
-        ".hidden",
-        "a/",
-        "a//b",
-        "a/./b",
-        "a/../b",
-        "a/.",
-        "a/..",
-        "gguf/llama-3.1-70b-instruct-q4_k_m.gguf",
-        "very/deeply/nested/directory/structure/model-weights-00001-of-00016.safetensors",
-        "very/deeply/nested/directory/../escape.bin",
-        "very/deeply/nested/directory/./dot.bin",
-        "very/deeply/nested/directory//empty.bin",
-        "very/deeply/nested/directory/trailing/",
-        "0123456789abcdef\nmore",
-        "0123456789abcdef\x7fmore",
-        "0123456789abcde\u{200b}more",
-        "0123456789abcde\u{30e2}more/weights.gguf",
-    };
-    for (cases) |s| {
-        try std.testing.expectEqual(refRelOk(s), relOk(s));
-    }
-
-    // Exhaustive lane sweep across 0..35 offsets and 0..48 lengths to prove
-    // exact lane-order equivalence on both x86_64 SSE2 and aarch64 NEON.
-    var buf: [48]u8 = @splat('a');
-    for (0..buf.len + 1) |len| {
-        try std.testing.expectEqual(refRelOk(buf[0..len]), relOk(buf[0..len]));
-    }
-    for (0..36) |pos| {
-        for ([_]u8{ '/', 0x00, '\n', '\r', 0x1b, 0x1f, 0x20, 0x7e, 0x7f, 0x80, 0xc2 }) |bad| {
-            buf[pos] = bad;
-            try std.testing.expectEqual(refRelOk(buf[0..36]), relOk(buf[0..36]));
-        }
-        buf[pos] = 'a';
-        if (pos + 4 <= 36) {
-            @memcpy(buf[pos..][0..4], "/../");
-            try std.testing.expectEqual(refRelOk(buf[0..36]), relOk(buf[0..36]));
-            @memcpy(buf[pos..][0..4], "aaaa");
-        }
-        if (pos + 3 <= 36) {
-            @memcpy(buf[pos..][0..3], "\xe2\x80\x8b");
-            try std.testing.expectEqual(refRelOk(buf[0..36]), relOk(buf[0..36]));
-            @memcpy(buf[pos..][0..3], "aaa");
-        }
-    }
-    for ([_]usize{ 0, 1, 15, 16, 31, 35 }) |pos| {
-        for (0..256) |v| {
-            buf[pos] = @intCast(v);
-            try std.testing.expectEqual(refRelOk(buf[0..36]), relOk(buf[0..36]));
-        }
-        buf[pos] = 'a';
-    }
 }
 
 test "cullBatch punches an unclaimed disk orphan once without spinning" {

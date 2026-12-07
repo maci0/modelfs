@@ -224,11 +224,11 @@ fn cPath(p: [*c]const u8) []const u8 {
 
 /// "" and "/" name the mount root itself; everything else must be a clean
 /// relative path once the leading slash is stripped. Null when the path
-/// fails store.relOk after that strip.
+/// fails relOk after that strip.
 fn relFromFuse(path: []const u8) ?[]const u8 {
     if (path.len == 0 or std.mem.eql(u8, path, "/")) return "";
     const rel = if (path[0] == '/') path[1..] else path;
-    return if (store_mod.relOk(rel)) rel else null;
+    return if (proto.relOk(rel)) rel else null;
 }
 
 fn isCluster(path: []const u8) bool {
@@ -688,7 +688,7 @@ const fuzz_path_corpus = [_][]const u8{
 /// both handler shapes (lookup ENOENT, mutation EPERM) whatever rides
 /// behind them; results are deterministic across repeated calls; and the
 /// one invariant every downstream handler leans on holds -- an accepted rel
-/// is either the mount root itself or store.relOk-clean, so its join with
+/// is either the mount root itself or relOk-clean, so its join with
 /// the origin/cache roots cannot escape either directory.
 fn fuzzPathGateOne(_: void, smith: *std.testing.Smith) anyerror!void {
     var buf: [512]u8 = undefined;
@@ -722,7 +722,7 @@ fn fuzzPathGateOne(_: void, smith: *std.testing.Smith) anyerror!void {
         try std.testing.expect(p.len == 0 or std.mem.eql(u8, p, "/"));
         return;
     }
-    try std.testing.expect(store_mod.relOk(rel));
+    try std.testing.expect(proto.relOk(rel));
 }
 
 test "fuzz fuse path gate denies cluster and traversal paths for every input" {
@@ -877,7 +877,7 @@ test "readdir omits names relOk would refuse" {
     var seen_nfd = false;
     var seen_raw = false;
     for (got.items) |n| {
-        try std.testing.expect(store_mod.relOk(n));
+        try std.testing.expect(proto.relOk(n));
         try std.testing.expect(!std.mem.eql(u8, n, proto.cluster_dir));
         try std.testing.expect(std.mem.findScalar(u8, n, '\n') == null);
         try std.testing.expect(std.mem.find(u8, n, "\u{200b}") == null);
@@ -1689,7 +1689,7 @@ fn readdirResume(names: anytype, emit: anytype, off: fuse.off_t) void {
 
 /// The origin-side entry stream of an ll_readdir walk: everything invisible
 /// to the mount (dot entries, the control dir at the root, and names
-/// `store.relOk` would refuse) is filtered here, so the resume ordinals
+/// `relOk` would refuse) is filtered here, so the resume ordinals
 /// count only emittable names. A planted origin file `a\nERROR.bin` or
 /// `model\u{200b}.bin` cannot be opened through the mount (resolveRel
 /// returns EPERM); listing it would still inject into `ls` / readdir(3).
@@ -1702,7 +1702,7 @@ const OriginDirNames = struct {
             const name = sys.dirName(ent);
             if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
             if (self.hide_cluster and std.mem.eql(u8, name, proto.cluster_dir)) continue;
-            if (!store_mod.relOk(name)) continue;
+            if (!proto.relOk(name)) continue;
             return name;
         }
         return null;
