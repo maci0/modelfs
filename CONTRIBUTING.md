@@ -12,7 +12,7 @@ both at once:
 | Tool | Floor | Pinned in |
 |---|---|---|
 | Zig | exactly 0.17.1 | `minimum_zig_version` in [build.zig.zon](build.zig.zon) (setup-zig reads it; the build rejects other versions) |
-| Python | 3.12 | [.python-version](.python-version) (setup-uv reads it) |
+| Python | exactly 3.12.16 | [.python-version](.python-version) (setup-uv reads it; check.sh pins the venv to this patch) |
 | uv | 0.12.13 or newer | `[tool.uv] required-version` in [pyproject.toml](pyproject.toml); CI installs 0.12.13 itself through setup-uv's `version` input |
 | ruff, mypy | exact | `[dependency-groups] dev` in [pyproject.toml](pyproject.toml), hash-locked in [uv.lock](uv.lock) |
 | shellcheck | any that defines every `enable=` in [.shellcheckrc](.shellcheckrc) | [.shellcheckrc](.shellcheckrc): `check.sh` compares those names against `shellcheck --list-optional` and fails on one it does not know |
@@ -43,7 +43,9 @@ and repro recipes need and names the missing dialect up front.
 Zig itself is not packaged here: install exactly `minimum_zig_version` from
 [build.zig.zon](build.zig.zon) (0.17.1) from https://ziglang.org/download/ and
 put it on `PATH`; `require_zig` in [scripts/lib.sh](scripts/lib.sh) rejects any
-other version by name. Then:
+other version by name. Verify the x86_64 tarball against `ZIG_TARBALL_SHA256`
+in `scripts/lib.sh` (the same digest `run_vm_cluster_e2e.sh` checks) before
+extracting it — a version names a download, not the bytes behind it. Then:
 
 ```bash
 uv sync --frozen
@@ -52,7 +54,7 @@ uv sync --frozen
 `uv sync` installs into this clone's `.venv` even when another virtual
 environment is active: it warns and ignores `VIRTUAL_ENV`.
 
-If uv cannot find an interpreter, run `uv python install 3.12` first
+If uv cannot find an interpreter, run `uv python install 3.12.16` first
 (the version `.python-version` names). Use `.venv/bin/python3` — not a
 bare `python3` — for every manual `scripts/*.py` command below
 (`sbom.py`, the benchmark harness): a system python3.11 dies on the

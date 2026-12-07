@@ -113,17 +113,20 @@ for tool in python3 ruff mypy; do
     esac
 done
 
-# Same series CI's setup-uv installs from .python-version. A 3.13 venv
+# Exact patch CI's setup-uv installs from .python-version. A 3.13 venv
 # would type-check with mypy python_version=3.12 but run the scripts on a
-# different stdlib than the check job.
+# different stdlib than the check job; a different 3.12 patch would too,
+# silently, so the gate pins the patch, not only the series.
 py_want="$(tr -d '[:space:]' < "${ROOT_DIR}/.python-version")"
 [[ -n "${py_want}" ]] || fail "empty .python-version"
 py_need="$(awk -v v="${py_want}" 'BEGIN { n = split(v, a, /[^0-9]+/); if (n < 2) exit 1; print a[1] "." a[2] }')" \
     || fail "cannot parse .python-version (${py_want})"
-py_got="$(python3 -c 'import sys; print("%d.%d" % (sys.version_info[0], sys.version_info[1]))')" \
+[[ "${py_want}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] \
+    || fail ".python-version must pin an exact patch (X.Y.Z), got ${py_want}; see CONTRIBUTING.md"
+py_got="$(python3 -c 'import sys; print("%d.%d.%d" % (sys.version_info[0], sys.version_info[1], sys.version_info[2]))')" \
     || fail "venv python3 is not a working interpreter"
-if [[ "${py_got}" != "${py_need}" ]]; then
-    fail "venv python is ${py_got}, want ${py_need} from .python-version; recreate with: uv sync --frozen (see CONTRIBUTING.md)"
+if [[ "${py_got}" != "${py_want}" ]]; then
+    fail "venv python is ${py_got}, want ${py_want} from .python-version; recreate with: uv sync --frozen (see CONTRIBUTING.md)"
 fi
 
 # pyproject.toml duplicates the Python version twice more: mypy's
@@ -212,6 +215,15 @@ esac
 # zig fmt does not consult build.zig.zon; catch an old toolchain here
 # rather than as a later, less obvious compile failure.
 require_zig
+
+# The manual Zig install CONTRIBUTING.md documents must name the same
+# verified digest the VM harness checks (ZIG_TARBALL_SHA256 in lib.sh,
+# carried in the SBOM): a version-only pointer would float to whatever
+# the download page serves that day. Fail if the docs stop pointing at it.
+grep -Fq 'ZIG_TARBALL_SHA256' "${ROOT_DIR}/CONTRIBUTING.md" \
+    || fail "CONTRIBUTING.md manual Zig install no longer names ZIG_TARBALL_SHA256; verify the tarball against the lib.sh digest (see scripts/sbom.py)"
+grep -Fq 'Verify the x86_64 tarball against' "${ROOT_DIR}/CONTRIBUTING.md" \
+    || fail "CONTRIBUTING.md manual Zig install no longer instructs verifying the tarball against ZIG_TARBALL_SHA256"
 
 # Instant, and must run before any suite: a missing --help handler used to
 # start e2e / FUSE / ReleaseFast work. timeout is the safety net if a handler
@@ -390,6 +402,16 @@ vendored_ver="${vendored_deb##*/libfuse3-dev_}"
 vendored_ver="${vendored_ver%%_arm64.deb}"
 [[ "${installer_pin}" == "${vendored_ver}" ]] \
     || fail "install_libfuse3_dev.sh pins libfuse3-dev=${installer_pin} but .deps/fuse3-arm64 carries libfuse3-dev_${vendored_ver}_arm64.deb; bump both together"
+
+# The apt snapshot date is an inventoried input (scripts/sbom.py carries it
+# as a component): refuse an empty/live-archive default in the installer,
+# which would float CI headers while the SBOM still claims a pinned date.
+# shellcheck disable=SC2016 # the sed pattern names a literal ${...} in the installer line, not an expansion here
+snapshot_pin="$(sed -n 's/^APT_SNAPSHOT_DATE="\${MF_APT_SNAPSHOT_DATE:-\([^"]*\)}".*/\1/p' "${SCRIPTS_DIR}/install_libfuse3_dev.sh")"
+[[ -n "${snapshot_pin}" && "${snapshot_pin}" != *$'\n'* ]] \
+    || fail "cannot read the APT_SNAPSHOT_DATE default from scripts/install_libfuse3_dev.sh; CI must pin the apt archive snapshot"
+[[ "${snapshot_pin}" =~ ^[0-9]{8}T[0-9]{6}Z$ ]] \
+    || fail "APT_SNAPSHOT_DATE default must be a pinned snapshot stamp (YYYYMMDDTHHMMSSZ), got ${snapshot_pin}; an empty value reads the live archive"
 
 gate_step "vendored libfuse3 static-source hashes"
 (

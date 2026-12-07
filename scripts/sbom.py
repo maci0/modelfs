@@ -4,7 +4,8 @@
 Reads the dev dependency group in pyproject.toml, uv.lock,
 .deps/fuse3-arm64/SHA256SUMS, the vendored libfuse3 static source's
 SHA256SUMS, the SHA-pinned `uses:` in .github/workflows and
-.github/actions, the ZIG_TARBALL_SHA256 toolchain pin in scripts/lib.sh,
+.github/actions, the ZIG_TARBALL_SHA256 toolchain pin and the default
+apt snapshot date in scripts/lib.sh and scripts/install_libfuse3_dev.sh,
 and build.zig.zon.
 No network. Stdlib only.
 """
@@ -12,6 +13,7 @@ No network. Stdlib only.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
 import sys
@@ -63,6 +65,20 @@ _LIB_REL = "scripts/lib.sh"
 # truncated or reflowed constant fails generation instead of emitting a
 # hash no consumer can match.
 _ZIG_TARBALL = re.compile(r'^ZIG_TARBALL_SHA256="([0-9a-f]{64})"$', re.MULTILINE)
+# The CI libfuse3 headers come from apt at a pinned snapshot date, not the
+# live archive: install_libfuse3_dev.sh's default is part of the recorded
+# input (a contributor's MF_APT_SNAPSHOT_DATE override is local-only and
+# never shipped). Line-anchored like the Zig pin.
+_APT_INSTALLER_REL = "scripts/install_libfuse3_dev.sh"
+_APT_SNAPSHOT = re.compile(
+    r'^APT_SNAPSHOT_DATE="\$\{MF_APT_SNAPSHOT_DATE:-([0-9]{8}T[0-9]{6}Z)\}"$',
+    re.MULTILINE,
+)
+# Vendored-tree provenance docs are inputs too: a refresh that rewrites the
+# arm64 README's URLs or the static README's tarball digest without touching
+# SHA256SUMS would otherwise edit the story the inventory tells unchecked.
+_ARM64_DEB_DIR = ".deps/fuse3-arm64"
+_ARM64_README_FILES = ("NOTICE", "copyright", "README.md")
 # The static-build input: libfuse3 source vendored under .deps/, whose
 # SHA256SUMS covers every file (README.md in that directory says so).
 _DEPS_DIR = ".deps"
@@ -99,6 +115,7 @@ _SPDX: dict[str, str] = {
     "astral-sh/setup-uv": "MIT",
     "mlugg/setup-zig": "MIT",
     "zig": "MIT",
+    "libfuse3-dev (apt noble, snapshot)": "GPL-2.0-only AND LGPL-2.1-or-later",
 }
 
 
@@ -156,6 +173,22 @@ def zig_tarball_sha256(root: Path) -> str:
         sys.exit(f"no ZIG_TARBALL_SHA256 in {_LIB_REL}")
     # Same shape as zon_string: typeshed types a pattern's group() as
     # `str | Any`, so the capture is named before it is returned.
+    digest: str = match.group(1)
+    return digest
+
+
+def apt_snapshot_date(root: Path) -> str:
+    """The pinned apt snapshot the CI libfuse3-dev install resolves against.
+
+    FUSE_DEV_VERSION names the package version; this date names the archive
+    it resolves from, so two CI runs a month apart install the same headers.
+    The MF_APT_SNAPSHOT_DATE override may empty it locally for contributors;
+    the recorded default is what CI ships, so only the default is inventoried.
+    """
+    text = (root / _APT_INSTALLER_REL).read_text(encoding="utf-8")
+    match = _APT_SNAPSHOT.search(text)
+    if match is None:
+        sys.exit(f"no pinned APT_SNAPSHOT_DATE default in {_APT_INSTALLER_REL}")
     digest: str = match.group(1)
     return digest
 
@@ -447,6 +480,68 @@ def licenses_cdx(name: str, *, required: bool) -> list[dict[str, object]]:
     return [{"license": {"id": spdx}}]
 
 
+def _deb_components(
+    root: Path, deb_dir: Path, debs: list[tuple[str, str]]
+) -> list[dict[str, object]]:
+    """Vendored arm64 .deb components, plus the apt-snapshot component.
+
+    NOTICE/copyright/README in the arm64 tree are provenance: fold their
+    digests into the libfuse3-dev component so a rewrite of the recorded
+    URLs/grants fails --check until regenerated. README.md is hashed but
+    not in SHA256SUMS, so extend coverage here, not in the digest gate.
+    Duplicate deb names (same package, two arches) stay distinct.
+    """
+    hashes_by_file: dict[str, str] = {}
+    for fname in _ARM64_README_FILES:
+        fpath = deb_dir / fname
+        if not fpath.is_file():
+            sys.exit(f"{_ARM64_DEB_DIR}/{fname} is missing; it cannot be inventoried")
+        hashes_by_file[fname] = hashlib.sha256(fpath.read_bytes()).hexdigest()
+    provenance = [hashes_by_file[f] for f in _ARM64_README_FILES]
+    seen: dict[str, str] = {}
+    out: list[dict[str, object]] = []
+    for filename, digest in debs:
+        if not filename.endswith(".deb"):
+            sys.exit(f"SHA256SUMS entry {filename} is not a .deb")
+        if not (deb_dir / filename).is_file():
+            sys.exit(f"{filename} is listed in SHA256SUMS but missing")
+        name, ver, purl = deb_purl(filename)
+        purl = purl.split("?", 1)[0]
+        component_name = name
+        if name in seen:
+            ver = f"{ver} ({filename})"
+            purl = f"{purl}#{filename}"
+            component_name = f"{name} ({filename})"
+        seen[name] = filename
+        hashes = [digest, *provenance] if name == "libfuse3-dev" else [digest]
+        spdx_name = component_name if component_name in _SPDX else name
+        out.append(
+            {
+                "type": "library",
+                "name": component_name,
+                "version": ver,
+                "purl": purl,
+                "hashes": hashes_cdx(hashes),
+                "licenses": licenses_cdx(spdx_name, required=True),
+                "scope": "required",
+            }
+        )
+    apt_name = "libfuse3-dev (apt noble, snapshot)"
+    snapshot = apt_snapshot_date(root)
+    out.append(
+        {
+            "type": "library",
+            "name": apt_name,
+            "version": snapshot,
+            "purl": f"pkg:deb/ubuntu/libfuse3-dev@{snapshot}?arch=amd64",
+            "hashes": hashes_cdx([hashes_by_file["README.md"]]),
+            "licenses": licenses_cdx(apt_name, required=True),
+            "scope": "excluded",
+        }
+    )
+    return out
+
+
 def build_bom(root: Path) -> dict[str, object]:
     zon_text = (root / "build.zig.zon").read_text(encoding="utf-8")
     version = zon_string(zon_text, "version")
@@ -473,23 +568,7 @@ def build_bom(root: Path) -> dict[str, object]:
                 "scope": "excluded",
             }
         )
-    for filename, digest in debs:
-        if not filename.endswith(".deb"):
-            sys.exit(f"SHA256SUMS entry {filename} is not a .deb")
-        if not (deb_dir / filename).is_file():
-            sys.exit(f"{filename} is listed in SHA256SUMS but missing")
-        name, ver, purl = deb_purl(filename)
-        components.append(
-            {
-                "type": "library",
-                "name": name,
-                "version": ver,
-                "purl": purl,
-                "hashes": hashes_cdx([digest]),
-                "licenses": licenses_cdx(name, required=True),
-                "scope": "required",
-            }
-        )
+    components.extend(_deb_components(root, deb_dir, debs))
     components.extend(
         {
             "type": "library",
@@ -819,6 +898,47 @@ def _bom_by_name(bom: dict[str, object]) -> dict[str, dict[str, object]]:
     return by_name
 
 
+def _self_test_apt_snapshot(root: Path) -> None:
+    date = apt_snapshot_date(root)
+    stamp_len = _SHA256_HEX_LEN // 4
+    if len(date) != stamp_len or date[8] != "T" or not date.endswith("Z"):
+        sys.exit(f"self-test failed: apt_snapshot_date {date!r}")
+    scratch = root / ".scratch"
+    scratch.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=scratch) as tmp:
+        fake = Path(tmp)
+        scripts_dir = fake / "scripts"
+        scripts_dir.mkdir()
+        text = scripts_dir / "install_libfuse3_dev.sh"
+        text.write_text(
+            'APT_SNAPSHOT_DATE="${MF_APT_SNAPSHOT_DATE:-20260101T000000Z}"\n',
+            encoding="utf-8",
+        )
+        if apt_snapshot_date(fake) != "20260101T000000Z":
+            sys.exit("self-test failed: apt_snapshot_date parse")
+        for bad in (
+            'APT_SNAPSHOT_DATE="${MF_APT_SNAPSHOT_DATE:-}"\n',
+            'APT_SNAPSHOT_DATE="20260101T000000Z"\n',
+            'APT_SNAPSHOT_DATE="${MF_APT_SNAPSHOT_DATE:-20260101}"\n',
+            '  APT_SNAPSHOT_DATE="${MF_APT_SNAPSHOT_DATE:-20260101T000000Z}"\n',
+        ):
+            text.write_text(bad, encoding="utf-8")
+            _must_exit(lambda: apt_snapshot_date(fake), "no pinned APT_SNAPSHOT_DATE")
+
+
+def _self_test_bom_apt_pins(root: Path, by_name: dict[str, dict[str, object]]) -> None:
+    apt = by_name.get("libfuse3-dev (apt noble, snapshot)")
+    if apt is None:
+        sys.exit("self-test failed: BOM missing the apt snapshot component")
+    if apt.get("version") != apt_snapshot_date(root):
+        sys.exit("self-test failed: apt component does not carry the snapshot date")
+    debdev = by_name.get("libfuse3-dev")
+    deb_hashes = debdev.get("hashes") if debdev is not None else None
+    want_hashes = len(_ARM64_README_FILES)
+    if deb_hashes is None or len(deb_hashes) < want_hashes:  # type: ignore[arg-type]
+        sys.exit("self-test failed: libfuse3-dev deb missing README/NOTICE digests")
+
+
 def _self_test_bom_pins(root: Path, wanted: set[str]) -> None:
     by_name = _bom_by_name(build_bom(root))
     min_zig = zon_string(
@@ -833,6 +953,7 @@ def _self_test_bom_pins(root: Path, wanted: set[str]) -> None:
     tarball = zig_tarball_sha256(root)
     if zig.get("hashes") != hashes_cdx([tarball]):
         sys.exit("self-test failed: zig component does not carry ZIG_TARBALL_SHA256")
+    _self_test_bom_apt_pins(root, by_name)
     vendored = by_name.get(_VENDORED_NAME)
     versions = {src.version for src in vendored_sources(root)}
     if vendored is None or vendored.get("version") not in versions:
@@ -870,6 +991,7 @@ def self_test(root: Path) -> None:
     _self_test_bounds()
     _self_test_zon()
     _self_test_zig_tarball(root)
+    _self_test_apt_snapshot(root)
     _self_test_sums()
     _self_test_vendored(root)
     _self_test_actions()
@@ -931,7 +1053,7 @@ def main(argv: list[str]) -> int:
         return 1
     print(
         f"ok: {path} matches lock, SHA256SUMS, vendored source, workflows, "
-        "and the Zig toolchain pin"
+        "apt snapshot, and the Zig toolchain pin"
     )
     return 0
 

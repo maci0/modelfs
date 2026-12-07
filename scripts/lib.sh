@@ -162,9 +162,9 @@ require_zig() {
 }
 
 # Named preflight for harnesses that run the repo's Python CLIs. The floor
-# is .python-version (the same pin CI installs); an older interpreter used
-# to die as a SyntaxError inside 3.10+ type hints. A newer system python is
-# fine here; scripts/check.sh is the one that pins the venv to that series.
+# is .python-version (exact patch, the same pin CI installs); an older
+# interpreter used to die as a SyntaxError inside 3.10+ type hints. Harnesses
+# only require >= that floor; scripts/check.sh pins the venv to the exact patch.
 require_python() {
     if ! command -v python3 >/dev/null 2>&1; then
         echo "cannot run: python3 not found on PATH -- see CONTRIBUTING.md (setup section)" >&2

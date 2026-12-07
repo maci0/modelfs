@@ -16,7 +16,7 @@
         }
       ],
       "name": "libfuse3-3",
-      "purl": "pkg:deb/ubuntu/libfuse3-3@3.14.0-5build1?arch=arm64",
+      "purl": "pkg:deb/ubuntu/libfuse3-3@3.14.0-5build1",
       "scope": "required",
       "type": "library",
       "version": "3.14.0-5build1"
@@ -25,7 +25,37 @@
       "hashes": [
         {
           "alg": "SHA-256",
+          "content": "8fe09c1442bfa6e8c01bb73046ce3bea311190d9edd5746fb16a26cf3c18a2ac"
+        }
+      ],
+      "licenses": [
+        {
+          "expression": "GPL-2.0-only AND LGPL-2.1-or-later"
+        }
+      ],
+      "name": "libfuse3-dev (apt noble, snapshot)",
+      "purl": "pkg:deb/ubuntu/libfuse3-dev@20260101T000000Z?arch=amd64",
+      "scope": "excluded",
+      "type": "library",
+      "version": "20260101T000000Z"
+    },
+    {
+      "hashes": [
+        {
+          "alg": "SHA-256",
           "content": "9a32e4ed3fe950417074d534207d399c5a80ad06843e265ae75a06ba703feafb"
+        },
+        {
+          "alg": "SHA-256",
+          "content": "f0a5f47efa6e8e9edf45b66b1df999201fb7b0f3329d706bbe5925539350863d"
+        },
+        {
+          "alg": "SHA-256",
+          "content": "e3324ad43e309aae4f46501a20580d69fb3c69bf8f2fb0c7ae9e3d2408123a07"
+        },
+        {
+          "alg": "SHA-256",
+          "content": "8fe09c1442bfa6e8c01bb73046ce3bea311190d9edd5746fb16a26cf3c18a2ac"
         }
       ],
       "licenses": [
@@ -34,7 +64,7 @@
         }
       ],
       "name": "libfuse3-dev",
-      "purl": "pkg:deb/ubuntu/libfuse3-dev@3.14.0-5build1?arch=arm64",
+      "purl": "pkg:deb/ubuntu/libfuse3-dev@3.14.0-5build1",
       "scope": "required",
       "type": "library",
       "version": "3.14.0-5build1"
