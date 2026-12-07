@@ -417,7 +417,7 @@ pub fn schemaJson(gpa: std.mem.Allocator, version: []const u8, path: ?[]const u8
     if (path) |p| {
         if (p.len == 0) return error.UnknownCommand;
         for (all) |cmd| {
-            if (std.mem.eql(u8, cmd.name, p) or std.mem.startsWith(u8, cmd.name, p) and (cmd.name.len == p.len or cmd.name[p.len] == ' ')) {
+            if (std.mem.startsWith(u8, cmd.name, p)) {
                 matched[n] = cmd;
                 n += 1;
             }
@@ -528,6 +528,14 @@ test "schema path filter keeps the top-level document" {
     try std.testing.expectEqual(@as(usize, 1), parsed.value.object.get("commands").?.array.items.len);
     try std.testing.expectEqualStrings("status", commandNamed(parsed.value, "status").?.get("name").?.string);
     try std.testing.expectError(error.UnknownCommand, schemaJson(gpa, "0.22.0", "nope"));
+    // The schema documents the filter as "that name and names that start
+    // with it": a prefix keeps every command it names.
+    const prefixed = try schemaJson(gpa, "0.22.0", "st");
+    defer gpa.free(prefixed);
+    const parsed_prefixed = try std.json.parseFromSlice(std.json.Value, gpa, prefixed, .{});
+    defer parsed_prefixed.deinit();
+    try std.testing.expectEqual(@as(usize, 1), parsed_prefixed.value.object.get("commands").?.array.items.len);
+    try std.testing.expect(commandNamed(parsed_prefixed.value, "status") != null);
 }
 
 test "parseOutput accepts only the three documented modes" {

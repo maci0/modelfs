@@ -4,6 +4,9 @@
 
 ### Fixed - 2026-12-07
 - Release re-runs converge on this run's assets: the workflow upload steps overwrite same-name artifacts, and the publish step reconciles a leftover draft with this run's packaged assets and notes before publishing it.
+- **`dupes` on a path with no manifest now exits 1 (kind `failed`).** `cmdDupes` (`src/main.zig`) reported the missing manifest through `diagFailed` but left the exit code 0, contradicting the clispec errors table (`failed` = exit 1) and the shipped-behavior note in `docs/architecture.md`. A missing manifest now fails the command after the report over whatever loaded (corrupt/unreadable manifests still fail with no report); all-missing still prints `no manifests to compare` on stdout in text mode.
+- **`schema <prefix>` now matches by name prefix.** `schemaJson` (`src/clispec.zig`) required an exact name (or a space-terminated subcommand), so `modelfs schema st` errored `UnknownCommand` despite the schema documenting "that name and to names that start with it". The filter is now a plain prefix match (`st` keeps `status`, `s` keeps `status` and `schema`).
+- **`check_drill_log.sh` ages the newest stamp, not the last line.** The alarm picked the last matching drill record in file order, so a clock step back during an append (fresh record above an older one) paged daily despite a fresh drill. It now keeps the greatest stamp (fixed-width UTC stamps sort as strings); a future stamp anywhere in the log still alarms.
 
 ## [0.26.0] - 2026-12-04
 

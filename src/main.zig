@@ -4989,10 +4989,11 @@ fn writeDupesAllJson(io: std.Io, gpa: std.mem.Allocator, manifests: usize, piece
 /// re-export would share, shifted overlap is what only CDC could recover,
 /// and byte-identical files are outright duplicates. A path with no
 /// manifest (never ingested through modelfs, or never fully hashed) is
-/// reported as such and contributes nothing. A manifest that cannot be
-/// read or decoded fails the command (exit 1): a report omitting one of
-/// the named paths silently would understate the overlap it exists to
-/// measure.
+/// reported as such, contributes nothing, and fails the command (exit 1,
+/// kind `failed`) after the report over whatever loaded: a report omitting
+/// one of the named paths silently would understate the overlap it exists
+/// to measure. A manifest that cannot be read or decoded fails the
+/// command (exit 1) with no report at all.
 fn cmdDupes(io: std.Io, gpa: std.mem.Allocator, opts: Opts, paths: []const []const u8) !u8 {
     const origin_raw = opts.origin orelse {
         diagUsage("dupes needs --origin (or MODELFS_ORIGIN)\n", .{});
@@ -5017,6 +5018,7 @@ fn cmdDupes(io: std.Io, gpa: std.mem.Allocator, opts: Opts, paths: []const []con
     };
     var files: std.ArrayList(File) = .empty;
     var failed = false;
+    var missing = false;
     defer {
         for (files.items) |f| {
             gpa.free(f.by_digest);
@@ -5036,6 +5038,7 @@ fn cmdDupes(io: std.Io, gpa: std.mem.Allocator, opts: Opts, paths: []const []con
             error.OpenFailed => {
                 if (open_errno == sys.c.ENOENT) {
                     diagFailed("{s}: no piece-hash manifest (not ingested through modelfs, or never fully hashed)\n", .{rel});
+                    missing = true;
                 } else {
                     if (!builtin.is_test) std.log.err("manifest open failed for {s} (errno {d})", .{ rel, open_errno });
                     failed = true;
@@ -5076,6 +5079,8 @@ fn cmdDupes(io: std.Io, gpa: std.mem.Allocator, opts: Opts, paths: []const []con
         };
     }
 
+    // A corrupt/unreadable manifest fails with no report at all; a merely
+    // missing one still reports over whatever loaded, then exits 1.
     if (failed) return 1;
     if (clispec.asJson(opts.output, false)) {
         // Zero records when nothing was ingested. Text keeps the sentence.
@@ -5101,14 +5106,14 @@ fn cmdDupes(io: std.Io, gpa: std.mem.Allocator, opts: Opts, paths: []const []con
                 })) return 1;
             }
         }
-        return 0;
+        return if (missing) 1 else 0;
     }
     if (files.items.len == 0) {
         // Same empty-report result as cmdDupesAll: the "nothing to compare"
         // line is the report, so it rides stdout where a pipe sees it, not
         // stderr beside the per-path diagnostics.
         if (!printOut(io, gpa, "no manifests to compare\n", .{})) return 1;
-        return 0;
+        return if (missing) 1 else 0;
     }
     for (files.items) |f| {
         if (!printOut(io, gpa, "{s}: {d} piece(s), {d} grid, {d} bytes\n", .{
@@ -5134,7 +5139,7 @@ fn cmdDupes(io: std.Io, gpa: std.mem.Allocator, opts: Opts, paths: []const []con
             })) return 1;
         }
     }
-    return 0;
+    return if (missing) 1 else 0;
 }
 
 test "cmdDupes counts shifted digests independently of repeated aligned pieces" {
@@ -5195,15 +5200,16 @@ test "cmdDupes reports manifest overlap and gates its paths" {
     try writeManifestForTest(gpa, origin_d, "b.bin", 16, 32, &b_entries);
     const opts = Opts{ .origin = origin_d };
     try std.testing.expectEqual(@as(u8, 0), try cmdDupes(std.testing.io, gpa, opts, &.{ "a.bin", "b.bin" }));
-    // A path with no manifest is reported, not an error.
-    try std.testing.expectEqual(@as(u8, 0), try cmdDupes(std.testing.io, gpa, opts, &.{ "a.bin", "missing.bin" }));
+    // A path with no manifest is reported and fails the command (kind
+    // `failed`, exit 1) after the report over whatever loaded.
+    try std.testing.expectEqual(@as(u8, 1), try cmdDupes(std.testing.io, gpa, opts, &.{ "a.bin", "missing.bin" }));
     // All paths missing is the same empty report as --all: the line lands on
     // stdout (a pipe sees it), not stderr beside the diagnostics.
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(gpa);
     captured_stdout = &out;
     defer captured_stdout = null;
-    try std.testing.expectEqual(@as(u8, 0), try cmdDupes(std.testing.io, gpa, opts, &.{"missing.bin"}));
+    try std.testing.expectEqual(@as(u8, 1), try cmdDupes(std.testing.io, gpa, opts, &.{"missing.bin"}));
     try std.testing.expect(std.mem.find(u8, out.items, "no manifests to compare") != null);
     // Path gates match verify's; a missing origin is a usage error.
     try std.testing.expectEqual(@as(u8, 1), try cmdDupes(std.testing.io, gpa, opts, &.{"../escape.bin"}));

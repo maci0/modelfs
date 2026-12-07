@@ -73,10 +73,16 @@ fi
 # operator to append backup_config.sh's capture here, and that capture
 # ends in prose; treating that line as the record makes the daily alarm
 # fail until an operator deletes it. A line counts only when it is the
-# stamp-plus-" ok " record the drill appends.
+# stamp-plus-" ok " record the drill appends. Newest means the greatest
+# stamp, not the last line: a clock step back during an append can leave
+# a fresh record above an older one, and last-line aging then alarms on
+# a drill that ran an hour ago. Fixed-width stamps sort as strings.
 LINE="$(awk '
     NF && $1 ~ /^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]Z$/ && index($0, " ok ") {
-        line = $0
+        if ($1 > stamp) {
+            stamp = $1
+            line = $0
+        }
     }
     END { print line }
 ' "${LOG_FILE}")"

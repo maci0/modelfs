@@ -1182,6 +1182,16 @@ expect_check "prose after a fresh drill record is still ok" 0 "drill-log OK" \
 expect_check "a fresh non-record cannot hide a stale drill record" 1 "has not succeeded recently" \
     MF_DRILL_LOG="${TEMP}/note-after-stale.log"
 
+# Newest means the greatest stamp, not the last line: a clock step back
+# during an append leaves a fresh record above an older one, and
+# last-line aging alarms on a drill that ran an hour ago.
+{
+    echo "${FRESH_STAMP} tank/ai@x ok snap_age_s=1 clone_s=0.1 drift=0 sample=/gguf/m.gguf replica=unchecked"
+    echo "${STALE_STAMP} tank/ai@old ok snap_age_s=1 clone_s=0.1 drift=0 sample=/gguf/old.gguf replica=unchecked"
+} >"${TEMP}/out-of-order-drill.log"
+expect_check "a stale record after a fresh one is still ok" 0 "drill-log OK" \
+    MF_DRILL_LOG="${TEMP}/out-of-order-drill.log"
+
 expect_check "bad MF_DRILL_LOG_MAX_AGE is an alarm" 1 "whole number of seconds" \
     MF_DRILL_LOG="${TEMP}/fresh-drill.log" MF_DRILL_LOG_MAX_AGE="30d"
 
