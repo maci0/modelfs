@@ -2217,13 +2217,27 @@ fn cmdUpdate(io: std.Io, gpa: std.mem.Allocator, environ: ?*const std.process.En
     };
 
     var bearer_buf: [update_mod.max_token_bytes + "Bearer ".len]u8 = undefined;
-    const bearer = update_mod.githubBearer(&bearer_buf, environ) catch |err| {
-        switch (err) {
-            error.TokenTooLarge => printErr("error: {s} exceeds {d} bytes\n", .{ update_mod.token_env, update_mod.max_token_bytes }),
-            error.TokenNotHeaderSafe => printErr("error: {s} holds a line break\n", .{update_mod.token_env}),
-            error.NameTooLong => printErr("error: {s} does not fit the request head\n", .{update_mod.token_env}),
+    defer std.crypto.secureZero(u8, &bearer_buf);
+    const bearer = blk: {
+        const b = update_mod.githubBearer(&bearer_buf, environ) catch |err| {
+            switch (err) {
+                error.TokenTooLarge => printErr("error: {s} exceeds {d} bytes\n", .{ update_mod.token_env, update_mod.max_token_bytes }),
+                error.TokenNotHeaderSafe => printErr("error: {s} holds a line break\n", .{update_mod.token_env}),
+                error.NameTooLong => printErr("error: {s} does not fit the request head\n", .{update_mod.token_env}),
+            }
+            return 1;
+        };
+        // A token in memory must not reach a core dump, the same gate
+        // cmdPull applies to the HF token and cmdMount to the PSK. Refuse
+        // rather than fetch unauthenticated: the operator set a token and
+        // a silent drop would read as an anonymous rate limit.
+        if (b != null) {
+            disableCoreDumps() catch {
+                printErr("error: cannot disable core dumps; refusing to update with a token in a dumpable process\n", .{});
+                return 1;
+            };
         }
-        return 1;
+        break :blk b;
     };
 
     const rel_json = update_mod.fetchUrl(io, gpa, api, bearer, update_mod.max_json_bytes) catch |err| {
@@ -2457,7 +2471,12 @@ fn cmdPull(io: std.Io, gpa: std.mem.Allocator, environ: *const std.process.Envir
     // Default destination is the repo id, so two models never collide and
     // the mount path reads like the model card it came from.
     const dest = opts.dest orelse repo;
-    if (dest.len != 0 and (!store_mod.relOk(dest) or proto.relIsCluster(dest))) {
+    // An explicit `--dest ""` names the origin root: relOk refuses empty
+    // (an empty dest would pass the len!=0 guard and skip the gate), and
+    // publishing at the root puts listed paths beside .cluster where any
+    // name above the control dir is refused. Refuse it like every other
+    // malformed destination instead of silently changing where files land.
+    if (dest.len == 0 or !store_mod.relOk(dest) or proto.relIsCluster(dest)) {
         diagUsage("modelfs: --dest {s} is not a path under the origin\n", .{proto.displayName(dest)});
         return 2;
     }
@@ -6007,6 +6026,7 @@ test "cmdPull names a bad repo, revision, or destination and never opens a socke
         .{ .repo = "no-slash", .opts = .{ .origin = origin_d }, .want = "not a Hugging Face owner/repo id" },
         .{ .repo = "owner/..", .opts = .{ .origin = origin_d }, .want = "not a Hugging Face owner/repo id" },
         .{ .repo = "owner/repo", .opts = .{ .origin = origin_d, .revision = "bad ref" }, .want = "not a branch, tag, or commit" },
+        .{ .repo = "owner/repo", .opts = .{ .origin = origin_d, .dest = "" }, .want = "not a path under the origin" },
         .{ .repo = "owner/repo", .opts = .{ .origin = origin_d, .dest = "../escape" }, .want = "not a path under the origin" },
         .{ .repo = "owner/repo", .opts = .{ .origin = origin_d, .dest = proto.cluster_dir }, .want = "not a path under the origin" },
     };

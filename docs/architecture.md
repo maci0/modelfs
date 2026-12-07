@@ -786,7 +786,8 @@ file at 0600 and `fchmod`s the fd to the same mode, so the caller's umask and a 
 mount can still walk them.
 
 `--revision` takes a branch, tag, or commit (default `main`); `--dest` sets where under the
-origin the files land (default: the repo id). The token comes from `HF_TOKEN`, else
+origin the files land (default: the repo id, and an explicit empty `--dest ""` is refused rather
+than publishing at the origin root). The token comes from `HF_TOKEN`, else
 `$HF_HOME/token`, else `~/.cache/huggingface/token`, and travels as a privileged header so it is
 dropped on the redirect to the signed CDN host. There is no token flag because argv is
 world-readable, and core dumps are disabled for the run when a token is in play.
@@ -888,7 +889,9 @@ no token flag and no token file, because argv is world-readable and the value ri
 request as a privileged header (`githubBearer` src/update.zig). It is trimmed like every
 other secret, an empty one is no token, and a value over 4096 bytes or one holding an interior
 CR or LF is refused with the name and the cap rather than dropped, so an operator who set one
-is never answered as an anonymous caller. Unset, every request is
+is never answered as an anonymous caller. When a token is in play, core dumps are disabled
+for the run (`disableCoreDumps` in `src/main.zig`) and the bearer buffer is wiped on exit,
+the same gates `modelfs pull` applies to the HF token. Unset, every request is
 anonymous and GitHub's unauthenticated rate limit applies, which is the usual reason a fleet
 of hosts behind one address starts seeing refusals. The release list, the checksum sidecar,
 and the asset are fetched through one request builder, and each answer is classified before it

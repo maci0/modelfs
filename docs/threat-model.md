@@ -547,11 +547,9 @@ over HTTPS only to `huggingface.co` and is stripped on redirects to CDN hosts (`
 environment only, no flag, no file fallback, and it is never read by the mount. It travels as a
 privileged `Authorization` header to api.github.com and to the release asset URLs, which must
 pass `trustedGithubUrl`, so a redirect or a JSON entry naming another host cannot receive it. The
-buffer lives only for the request and is stack memory in the CLI process. It is not zeroed
-explicitly, unlike the PSK and the Hugging Face token, which is a real difference in residual
-exposure: a core dump or a swap-resident page of a `modelfs update` run can hold it. Core dumps
-are not disabled for this command either (`cmdUpdate` never calls `disableCoreDumps`, which
-`cmdMount` and `cmdPull` both do).
+buffer lives only for the request and is stack memory in the CLI process; `cmdUpdate` wipes it
+with `secureZero` on exit and, when a token is in play, disables core dumps (`disableCoreDumps`
+`src/main.zig`) and refuses to fetch if that fails, matching `cmdPull` and `cmdMount`.
 
 Accepted residual exposures: plaintext wire transmission of the PSK, `MODELFS_PSK_VALUE` in the process
 environment until mount scrubs it (readable by the owner and root), ptrace or
@@ -712,7 +710,7 @@ loops, and authenticated requests force per-piece origin reads plus NVMe writes
 | **S** spoofing the release publisher | Not mitigated. TLS proves the host, `trustedGithubUrl` confines it to GitHub, and SHA-256 proves the two downloads agree; nothing binds them to the project or to an offline-known digest ([R11](#r11-self-update-trusts-the-publisher-not-just-the-bytes)) |
 | **T** tampering with the installed image | Mitigated against transport and truncation: the digest must match the sidecar line for that exact asset name, a short or oversized body is `BodyTooLarge` rather than a partial install, and the staged file is renamed atomically. Not mitigated against a malicious publisher |
 | **R** repudiation of what was installed | Partial. The command prints `Installed {tag} to {path}` and the handover prints `updated pid {d}`, both on the operator's stdout. Nothing records the installed digest, so there is no way afterwards to prove which bytes a node runs |
-| **I** disclosure of `GITHUB_TOKEN` | Mitigated for transmission: privileged header, stripped on cross-host redirect, and only ever sent to a `trustedGithubUrl` host. Not mitigated for local memory: the buffer is not zeroed and core dumps are not disabled for this command, unlike `cmdMount` and `cmdPull` |
+| **I** disclosure of `GITHUB_TOKEN` | Mitigated for transmission: privileged header, stripped on cross-host redirect, and only ever sent to a `trustedGithubUrl` host. Mitigated for local memory: `cmdUpdate` (`src/main.zig`) disables core dumps when a token is in play (refusing to fetch if that fails) and wipes the bearer buffer with `secureZero` on exit, matching `cmdMount` and `cmdPull` |
 | **D** denial of service via a hostile release | Bounded: 1 MiB JSON, 64 KiB sidecar, 100 MiB asset, and a pure `decide` that returns before any write. A truncated or lying release yields an error, not a broken install. `decide` returns `.current` on equal versions and `.ahead` on a running build the tag does not exceed, and in both cases nothing is downloaded |
 | **E** elevation through the replacement | Not mitigated beyond the filesystem. The bytes land at mode 0755 over whatever `/proc/self/exe` names, and the same run then drives the B4 handover, so a replaced binary executes inside the live daemon ([R12](#r12-self-update-replaces-the-installed-binary-and-triggers-handover)) |
 
@@ -890,7 +888,7 @@ rather than ignore.
 | SHA-256 of the asset must equal the sidecar line naming that exact asset, with the `  ` or ` *` separator `sha256sum` writes; a sidecar with no such line is refused | `parseChecksum` / `checksumMatches` / `decide` src/update.zig | B7/T: transport corruption, truncation, and an asset swapped for a different file from the same release. Not publisher identity (R11) |
 | Per-request byte caps with `WriteFailed` past the cap reported as `BodyTooLarge`, and `.current`/`.ahead` short-circuit before any download | `max_json_bytes`, `max_sums_bytes`, `max_asset_bytes` in `fetchUrl`; `decide` src/update.zig | B7/D: a hostile or broken release cannot drive unbounded allocation or force a 100 MiB download to compare versions |
 | Staged write beside the destination with `O_NOFOLLOW | O_NONBLOCK` at mode 0755, renamed onto `/proc/self/exe`'s target, staging file unlinked on both failure arms | `replaceVerifiedPath` src/update.zig, `sys.writeFileExec` src/sys.zig | B7/T: a failed write leaves the installed binary intact, and a planted symlink at the staging name fails closed instead of receiving the bytes |
-| `GITHUB_TOKEN` is environment-only and trimmed; empty counts as unset, interior CR/LF and a value past `max_token_bytes` are refused, and it is sent as a privileged header to trusted hosts only | `githubBearer` src/update.zig, `fetchUrl` `privileged_headers` | B7/I: the token stays off argv and out of a redirected third-party request. Residual: the stack buffer is not zeroed and core dumps stay enabled for this command |
+| `GITHUB_TOKEN` is environment-only and trimmed; empty counts as unset, interior CR/LF and a value past `max_token_bytes` are refused, and it is sent as a privileged header to trusted hosts only | `githubBearer` src/update.zig, `fetchUrl` `privileged_headers`, `cmdUpdate` `src/main.zig` | B7/I: the token stays off argv and out of a redirected third-party request; core dumps are disabled while it is in memory and the bearer buffer is wiped on exit |
 | The handover gate is unchanged by a self-update: a live daemon still refuses a request it does not own and still requires `SIGUSR2` | `handover.reqOwnerOk` src/handover.zig, `onUsr2` / `execHandover` src/fuse_fs.zig | B4: replacing the on-disk binary does not let a different local uid drive the exec; the run that replaced it is the one that asks |
 
 ### Recovery plane (NAS units and root wrappers)

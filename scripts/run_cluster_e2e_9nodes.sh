@@ -62,6 +62,18 @@ dd if=/dev/urandom of="${ORIGIN_DIR}/${TEST_FILE}" bs=1M count="${FILE_SIZE_MB}"
 echo "Piece count: ${TOTAL_PIECES} pieces (${PIECE_SIZE_MB}MB per piece)"
 
 BASE_PORT="${MF_CLUSTER_BASE_PORT:-19080}"
+# A non-numeric base silently becomes port 1 in $((BASE_PORT + i)) (and a
+# leading zero reads as octal): refuse it by name before spawning nodes on
+# wrong ports. 10# forces decimal so padded values stay decimal.
+if [[ ! "${BASE_PORT}" =~ ^[0-9]+$ ]]; then
+    echo "MF_CLUSTER_BASE_PORT must be a whole number of ports, got '${BASE_PORT}'" >&2
+    exit 1
+fi
+BASE_PORT=$((10#${BASE_PORT}))
+if (( BASE_PORT < 1 || BASE_PORT > 65526 )); then
+    echo "MF_CLUSTER_BASE_PORT must be 1..65526 (nine nodes need BASE_PORT+1..+9 inside 1..65535), got ${BASE_PORT}" >&2
+    exit 1
+fi
 # A run killed before its trap fires leaves the nine daemons holding their
 # ports, and the rerun then fails on bind as a refused connection inside the
 # verifier, long after the real cause. The temp dir is fresh every run, so
