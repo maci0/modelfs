@@ -47,7 +47,7 @@ AUTH_OUT="$(python3 "${SCRIPTS_DIR}/peer_auth_probe.py" "${PEER_HOST}" "${PEER_P
 }
 echo "${AUTH_OUT}"
 AUTH_SKIPPED=0
-if echo "${AUTH_OUT}" | grep -q '^SKIP:'; then
+if grep -q '^SKIP:' <<<"${AUTH_OUT}"; then
     AUTH_SKIPPED=1
 fi
 
@@ -65,8 +65,9 @@ PEERS_OUT="$("${MODELFS_BIN}" peers --origin "${ORIGIN_DIR}" --psk "${PSK_FILE}"
     exit 1
 }
 echo "${PEERS_OUT}"
-echo "${PEERS_OUT}" | grep -q "dead_node" || { echo "Error: dead_node lease missing from peers output" >&2; exit 1; }
-if echo "${PEERS_OUT}" | grep "dead_node" | grep -q "expired"; then
+grep -q "dead_node" <<<"${PEERS_OUT}" || { echo "Error: dead_node lease missing from peers output" >&2; exit 1; }
+dead_node_line="$(grep "dead_node" <<<"${PEERS_OUT}")"
+if grep -q "expired" <<<"${dead_node_line}"; then
     echo "✓ Expired lease correctly marked as expired"
 else
     echo "Error: expired dead_node lease was not marked expired" >&2

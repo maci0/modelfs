@@ -14,6 +14,7 @@
 # ROOT is the tree holding etc/systemd/system and etc/sanoid (default /,
 # or a staged tree from install_nas_backup.sh --install).
 set -euo pipefail
+shopt -s inherit_errexit
 
 die() {
     echo "backup-config FAIL: $1" >&2

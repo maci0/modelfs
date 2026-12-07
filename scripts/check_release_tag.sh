@@ -6,6 +6,7 @@
 # through zon_version in lib.sh, so the tag check and the changelog gate
 # cannot be looking at different strings.
 set -euo pipefail
+shopt -s inherit_errexit
 
 # shellcheck source=scripts/lib.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"

@@ -3,6 +3,7 @@
 # arguments) instead of starting a build, a FUSE mount, or a test run.
 # ./scripts/run_e2e_tests.sh --help used to execute the whole suite.
 set -euo pipefail
+shopt -s inherit_errexit
 
 # shellcheck source=scripts/lib.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
@@ -153,6 +154,43 @@ expect_fuse_helper() {
 }
 expect_fuse_helper fusermount
 expect_fuse_helper fusermount3
+
+# check.sh's per-step timing: gate_step must stamp each finished step
+# with its wall seconds and record a failing step under its own name,
+# so a slow or failing step is attributable from .scratch/gate-timings.txt
+# rather than inferred from the last "====" line. The block is lifted
+# out of check.sh by marker range, the same way test_nas_unit_policy.sh
+# lifts its scan, so the test cannot pass against a copy of the rule.
+timing_block="$(sed -n '/^gate_step()/,/^trap gate_fail EXIT$/p' "${SCRIPTS_DIR}/check.sh")"
+[[ -n "${timing_block}" ]] || fail "check.sh has no gate_step timing block to extract"
+case_tree="$(mktemp -d "${SCRATCH_DIR}/scripts-help-timing.XXXXXX")"
+timing_file="${case_tree}/gate-timings.txt"
+printf '%s\n' "${timing_block}" >"${case_tree}/timing.sh"
+timing_rc=0
+timing_out="$(
+    GATE_TIMINGS_FILE="${timing_file}" bash -c '
+        set -euo pipefail
+        GATE_STEP_START=0
+        GATE_STEP_NAME=""
+        GATE_STEPS_OK=0
+        source "$1"
+        gate_step "first step"
+        sleep 1
+        gate_step "second step"
+        gate_fail
+    ' _ "${case_tree}/timing.sh" 2>&1
+)" || timing_rc=$?
+[[ "${timing_rc}" -eq 0 ]] || fail "the gate timing block exited ${timing_rc}: ${timing_out}"
+first_line="$(sed -n '1p' "${timing_file}")"
+[[ "${first_line}" == "first step"*"ok" ]] \
+    || fail "gate_step did not record the first step (got: ${first_line})"
+first_secs="$(awk -F'\t' 'NR==1 { print $2 }' "${timing_file}")"
+[[ "${first_secs}" =~ ^[0-9]+$ && "${first_secs}" -ge 1 ]] \
+    || fail "gate_step recorded ${first_secs:-nothing} seconds for a 1s step"
+second_line="$(sed -n '2p' "${timing_file}")"
+[[ "${second_line}" == "second step"*"failed" ]] \
+    || fail "gate_fail did not record the second step as failed (got: ${second_line})"
+rm -rf "${case_tree}"
 
 # Every top-level scripts/*.sh and scripts/*.py is a contributor command
 # and must answer --help. Discovered by glob so a new script is covered the

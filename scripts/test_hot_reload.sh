@@ -7,6 +7,7 @@
 # Needs /dev/fuse and fusermount3, so it runs locally rather than in CI
 # (same reason run_cluster_e2e_9nodes.sh does).
 set -euo pipefail
+shopt -s inherit_errexit
 export LC_ALL=C
 export TZ=UTC
 

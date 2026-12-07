@@ -10,6 +10,7 @@
 # block between the two markers is executed verbatim, against a scratch
 # copy of scripts/nas/ the cases below plant into.
 set -euo pipefail
+shopt -s inherit_errexit
 
 # shellcheck source=scripts/lib.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
@@ -135,5 +136,14 @@ printf '[Service]\nEnvironment=MF_DRILL_SCRATCH=/var/tmp/modelfs-drill\n' \
 vartmp_out="$(run_case "${case_tree}")"
 [[ -z "${vartmp_out}" ]] \
     || fail "/var/tmp was treated as a /tmp payload: ${vartmp_out}"
+
+# An empty nas/ tree (the glob matched nothing) must not read as a
+# clean scan: a moved nas/ or a wrong SCRIPTS_DIR would otherwise pass
+# the gate having checked nothing.
+empty_tree="$(mktemp -d "${SCRATCH_DIR}/nas-unit-policy.empty.XXXXXX")"
+mkdir -p "${empty_tree}/nas"
+empty_out="$(run_case "${empty_tree}")"
+[[ "${empty_out}" == *"no nas/*.service"* ]] \
+    || fail "an empty nas/ tree passed the scan clean (scan said: '${empty_out}')"
 
 echo "=== NAS unit policy ok ==="

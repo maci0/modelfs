@@ -24,14 +24,22 @@ EOF
 
 require_zig
 
+CI_JOBS_PASSED=0
+CI_JOBS_SKIPPED=""
+ci_done() {
+    CI_JOBS_PASSED=$((CI_JOBS_PASSED + 1))
+}
+
 echo "=== CI job: check ==="
 "${SCRIPTS_DIR}/check.sh"
+ci_done
 
 echo "=== CI job: cross-aarch64 ==="
 CROSS_PREFIX="${SCRATCH_DIR}/cross-aarch64"
 rm -rf "${CROSS_PREFIX}"
 mkdir -p "${SCRATCH_DIR}"
 "${SCRIPTS_DIR}/cross_aarch64.sh" --prefix "${CROSS_PREFIX}"
+ci_done
 
 echo "=== CI job: static-linux (this host) ==="
 host_arch="$(uname -m)"
@@ -41,7 +49,8 @@ case "${host_arch}" in
     *) static_target="" ;;
 esac
 if [[ -z "${static_target}" ]]; then
-    echo "skip: ${host_arch} is not a shipped static musl target (x86_64, aarch64)"
+    CI_JOBS_SKIPPED="${CI_JOBS_SKIPPED} static-linux(${host_arch})"
+    echo "SKIP: static-linux leg -- ${host_arch} is not a shipped static musl target (x86_64, aarch64); CI runs both legs, this host runs neither"
 else
     STATIC_PREFIX="${SCRATCH_DIR}/static"
     rm -rf "${STATIC_PREFIX}"
@@ -52,9 +61,14 @@ else
     # binary that links and then cannot start. `version` exits 0 without
     # touching /dev/fuse, the origin, or the network.
     "${STATIC_PREFIX}/modelfs-${static_target}" version
+    ci_done
 fi
 
 echo "=== CI job: reproducibility ==="
 "${SCRIPTS_DIR}/repro_check.sh"
+ci_done
 
-echo "=== All CI jobs passed locally ==="
+echo "=== All CI jobs passed locally: ${CI_JOBS_PASSED} passed, skipped:${CI_JOBS_SKIPPED:- none} ==="
+if [[ -n "${CI_JOBS_SKIPPED}" ]]; then
+    echo "SKIPPED (not passed): ${CI_JOBS_SKIPPED} -- a green ci.sh on this host is not a green CI run"
+fi

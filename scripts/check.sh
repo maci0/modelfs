@@ -3,6 +3,7 @@
 # restore-drill stub, review-guide gates, vendored libfuse3 digests and extract,
 # shell lint, Python lint, Python type check, CycloneDX inventory.
 set -euo pipefail
+shopt -s inherit_errexit
 export LC_ALL=C
 export TZ=UTC
 
@@ -59,6 +60,38 @@ fail() {
     echo "FAIL: $1" >&2
     exit 1
 }
+
+# Per-step wall times, printed as each step starts and kept in
+# .scratch/gate-timings.txt (one `STEP<TAB>SECONDS<TAB>ok|failed` line
+# per step): a gate that prints no times cannot show which step grew,
+# and a run that fails mid-gate leaves no trace of the step that ate
+# the minutes. SECONDS is bash's whole-second counter, coarse but
+# enough to name the minute-eaters. The last step's line is written by
+# the pass summary below rather than the next gate_step call, and the
+# EXIT trap records a failing step under its own name.
+GATE_TIMINGS_FILE="${SCRATCH_DIR}/gate-timings.txt"
+GATE_STEP_START=${SECONDS}
+GATE_STEP_NAME=""
+GATE_STEPS_OK=0
+gate_step() {
+    local elapsed=$((SECONDS - GATE_STEP_START))
+    if [[ -n "${GATE_STEP_NAME}" ]]; then
+        printf '%s\t%s\tok\n' "${GATE_STEP_NAME}" "${elapsed}" >>"${GATE_TIMINGS_FILE}"
+        GATE_STEPS_OK=$((GATE_STEPS_OK + 1))
+    fi
+    GATE_STEP_NAME="$1"
+    GATE_STEP_START=${SECONDS}
+    echo "=== $1 ==="
+}
+gate_fail() {
+    local elapsed=$((SECONDS - GATE_STEP_START))
+    [[ -n "${GATE_STEP_NAME}" ]] || return 0
+    printf '%s\t%s\tfailed\n' "${GATE_STEP_NAME}" "${elapsed}" >>"${GATE_TIMINGS_FILE}"
+    echo "=== step failed: ${GATE_STEP_NAME} (${elapsed}s); timings in ${GATE_TIMINGS_FILE} ===" >&2
+}
+trap gate_fail EXIT
+mkdir -p "${SCRATCH_DIR}"
+: >"${GATE_TIMINGS_FILE}"
 
 # CI installs the pinned Python tooling into .venv and puts it on PATH
 # before running this script. Refuse to stand in with PATH's ruff/mypy:
@@ -183,10 +216,10 @@ require_zig
 # Instant, and must run before any suite: a missing --help handler used to
 # start e2e / FUSE / ReleaseFast work. timeout is the safety net if a handler
 # regresses (the test also rejects output that is not usage).
-echo "=== script --help ==="
+gate_step "script --help"
 "${SCRIPTS_DIR}/test_scripts_help.sh" || fail "contributor script --help handlers failed"
 
-echo "=== zig fmt --check ==="
+gate_step "zig fmt --check"
 zig fmt --check src/ build.zig build.zig.zon || fail "zig fmt --check reported unformatted files; fix with: zig build fmt"
 
 # ## [Name] is a release to changelog readers and tools. Dated notes nest
@@ -196,7 +229,7 @@ zig fmt --check src/ build.zig build.zig.zon || fail "zig fmt --check reported u
 # links are the compare/tag URLs; a heading without one cannot be fetched.
 # README/SECURITY.md/threat-model.md name the current tag so a cut cannot
 # leave those sentences on the previous release.
-echo "=== changelog headings ==="
+gate_step "changelog headings"
 zon_ver="$(zon_version)"
 saw_unreleased=0
 saw_current=0
@@ -288,7 +321,8 @@ fi
 if ! grep -q '^\[Unreleased\]:' "${ROOT_DIR}/CHANGELOG.md"; then
     fail "CHANGELOG.md missing [Unreleased] link"
 fi
-if ! grep '^\[Unreleased\]:' "${ROOT_DIR}/CHANGELOG.md" | grep -Fq "v${zon_ver}"; then
+unreleased_link="$(grep '^\[Unreleased\]:' "${ROOT_DIR}/CHANGELOG.md")"
+if ! grep -Fq "v${zon_ver}" <<<"${unreleased_link}"; then
     fail "CHANGELOG.md [Unreleased] compare link must name v${zon_ver}"
 fi
 if [[ "${#versions[@]}" -gt 0 ]]; then
@@ -309,7 +343,7 @@ done
 # it (CONTRIBUTING.md). Discover by glob so a forgotten import fails this
 # gate instead of shipping with its tests never run. c.zig is the translate-c
 # re-export, wired as a build-system module, not this aggregator.
-echo "=== src modules in root.zig ==="
+gate_step "src modules in root.zig"
 shopt -s nullglob
 src_mods=(src/*.zig)
 shopt -u nullglob
@@ -330,7 +364,7 @@ if [[ -n "${missing_mods}" ]]; then
     fail "src/root.zig does not import:${missing_mods} -- zig build test will not run that file's tests (see CONTRIBUTING.md)"
 fi
 
-echo "=== vendored fuse3 hashes ==="
+gate_step "vendored fuse3 hashes"
 (
     cd "${ROOT_DIR}/.deps/fuse3-arm64"
     sha256sum -c SHA256SUMS
@@ -357,7 +391,7 @@ vendored_ver="${vendored_ver%%_arm64.deb}"
 [[ "${installer_pin}" == "${vendored_ver}" ]] \
     || fail "install_libfuse3_dev.sh pins libfuse3-dev=${installer_pin} but .deps/fuse3-arm64 carries libfuse3-dev_${vendored_ver}_arm64.deb; bump both together"
 
-echo "=== vendored libfuse3 static-source hashes ==="
+gate_step "vendored libfuse3 static-source hashes"
 (
     cd "${ROOT_DIR}/.deps/libfuse3-3.16.2"
     sha256sum -c SHA256SUMS || exit 1
@@ -372,7 +406,7 @@ echo "=== vendored libfuse3 static-source hashes ==="
     fi
 ) || fail "vendored libfuse3 static-source integrity failed; refresh per .deps/libfuse3-3.16.2/README.md"
 
-echo "=== shellcheck ==="
+gate_step "shellcheck"
 # Optional checks live in .shellcheckrc so a glob of every scripts/**/*.sh
 # matches this gate. Recurse: scripts/*.sh would skip a nested script.
 # The style-only brace/double-bracket checks stay off: this tree does
@@ -397,7 +431,7 @@ shellcheck "${sh_files[@]}" || fail "shellcheck reported violations"
 # so they are in the workflow but not in the extracted body; and the release
 # job's `test "$(modelfs version)" = ...` is an assertion that reads a
 # command's output, which is what SC2312 flags.
-echo "=== shellcheck (CI run steps) ==="
+gate_step "shellcheck (CI run steps)"
 ci_shell_files=(.github/workflows/*.yml .github/actions/*/action.yml)
 [[ "${#ci_shell_files[@]}" -gt 0 ]] || fail "no CI workflow or composite action files found"
 ci_runs="$(awk '/^[[:space:]]*run:/ { n++ } END { print n + 0 }' "${ci_shell_files[@]}")"
@@ -415,7 +449,7 @@ printf '%s\n' "${ci_shell}" | shellcheck -s bash -e SC2154,SC2312 - \
 # that shell die on an unknown environment variable, or a run artifact is
 # charged to RAM. Check them here so a new script or unit is covered by
 # default instead of by a reviewer's memory.
-echo "=== harness policy ==="
+gate_step "harness policy"
 
 # Every mktemp call lands in the scratch dir. The two exceptions write
 # outside the repo by design: install_nas_backup.sh stages the unit copy
@@ -433,7 +467,16 @@ echo "=== harness policy ==="
 # it, and it is skipped as such.
 unscoped_mktemp=""
 for sh in "${sh_files[@]}"; do
+    # grep exits 1 on no match, which is clean; 2 (unreadable file) must
+    # not read as clean, so the rc is kept rather than masked with
+    # `|| true`, which would also hide the error output.
+    mktemp_rc=0
+    mktemp_hits="$(grep -nE '^[^#]*\bmktemp\b' "${sh}")" || mktemp_rc=$?
+    if [[ "${mktemp_rc}" -gt 1 ]]; then
+        fail "the tmpfs-payload scan of ${sh} failed (rc=${mktemp_rc}); that check did not run"
+    fi
     while IFS= read -r hit; do
+        [[ -n "${hit}" ]] || continue
         line="${hit#*:}"
         if [[ "${line}" == for\ *\ in\ * ]]; then
             continue
@@ -442,7 +485,7 @@ for sh in "${sh_files[@]}"; do
             && "${line}" != */var/lib/libvirt/images/* ]]; then
             unscoped_mktemp="${unscoped_mktemp} ${hit}"
         fi
-    done < <(grep -nE '^[^#]*\bmktemp\b' "${sh}" || true)
+    done <<<"${mktemp_hits}"
 done
 [[ -z "${unscoped_mktemp}" ]] \
     || fail "mktemp without a SCRATCH_DIR template (tmpfs payload):${unscoped_mktemp//$'\n'/, }"
@@ -455,8 +498,12 @@ done
 # as well, and the check is what says so. A call split over several lines
 # is read to its closing paren, so `dir=` on a continuation line counts.
 unscoped_py_temp=""
-for py in "${SCRIPTS_DIR}"/*.py; do
-    [[ -e "${py}" ]] || continue
+shopt -s nullglob
+py_files=("${SCRIPTS_DIR}"/*.py)
+shopt -u nullglob
+[[ "${#py_files[@]}" -gt 0 ]] \
+    || fail "no Python scripts under scripts/; the tempfile scan did not run against anything"
+for py in "${py_files[@]}"; do
     # A named rc, not a masked one: an awk that failed to parse would
     # report nothing found, which is the same shape as a clean scan.
     py_rc=0
@@ -567,6 +614,11 @@ shopt -s nullglob
 nas_unit_files=("${SCRIPTS_DIR}"/nas/*.service "${SCRIPTS_DIR}"/nas/drop-ins/*/*.conf)
 shopt -u nullglob
 nas_unit_violations=""
+# An empty tree (the glob matched nothing, typically a moved nas/ or a
+# SCRIPTS_DIR pointing elsewhere) must not read as a clean scan.
+if [[ "${#nas_unit_files[@]}" -eq 0 ]]; then
+    nas_unit_violations="no nas/*.service or nas/drop-ins/*/*.conf found under ${SCRIPTS_DIR}/nas"
+fi
 for unit in "${nas_unit_files[@]}"; do
     [[ -e "${unit}" ]] || continue
     if grep -qE '^[[:space:]]*Environment=.*MODELFS_' "${unit}"; then
@@ -588,8 +640,17 @@ done
 # nobody has checked against the daemon, so fail until the list catches up.
 documented_mf="$(sed -n '/^# Environment namespaces/,/^$/p' "${SCRIPTS_DIR}/lib.sh" \
     | grep -oE 'MF_[A-Z0-9_]+' | sort -u)"
-read_mf="$({ grep -rhoE '\$\{?MF_[A-Z0-9_]+' "${sh_files[@]}" || true; grep -rhoE 'MF_[A-Z0-9_]+=' "${sh_files[@]}" || true; } \
-    | grep -oE 'MF_[A-Z0-9_]+' | sort -u)"
+[[ -n "${documented_mf}" ]] \
+    || fail "no MF_ member list read out of lib.sh's Environment namespaces block; the documented-knobs check did not run"
+# A grep that cannot read its inputs exits 2; masking it with `|| true`
+# would turn that into an empty read set and a pass that checked
+# nothing, so each grep's rc is named and failed on instead.
+mf_read_rc=0
+mf_raw="$({ grep -rhoE '\$\{?MF_[A-Z0-9_]+' "${sh_files[@]}"; grep -rhoE 'MF_[A-Z0-9_]+=' "${sh_files[@]}"; } \
+    | grep -oE 'MF_[A-Z0-9_]+' | sort -u)" || mf_read_rc=$?
+[[ "${mf_read_rc}" -eq 0 ]] \
+    || fail "the MF_ knob scan of scripts/ failed (rc=${mf_read_rc}); the documented-knobs check did not run"
+read_mf="${mf_raw}"
 undocumented_mf="$(comm -23 <(printf '%s\n' "${read_mf}") <(printf '%s\n' "${documented_mf}") | tr '\n' ' ')"
 [[ -z "${undocumented_mf}" ]] \
     || fail "MF_ knobs read under scripts/ but absent from the lib.sh member list:${undocumented_mf}"
@@ -618,7 +679,7 @@ stale_knob="$(comm -13 <(printf '%s\n' "${knob_mf}") <(printf '%s\n' "${example_
 # reporting on code it does not own. A guide without one is a prompt that runs
 # everywhere; check it here so a new guide is covered by the gate rather than
 # by a reviewer's memory.
-echo "=== review guide applicability gates ==="
+gate_step "review guide applicability gates"
 shopt -s nullglob
 guide_files=(docs/review-guides/*.md)
 shopt -u nullglob
@@ -633,17 +694,17 @@ done
 
 # The NAS drill cannot run here (no zfs pool). The stub suite is what
 # keeps a clone-onto-live or empty-snapshot false pass from shipping.
-echo "=== restore drill (stub zfs) ==="
+gate_step "restore drill (stub zfs)"
 "${SCRIPTS_DIR}/test_dr_restore_drill.sh" || fail "restore drill stub tests failed"
 
 # Digests already checked above (coreutils only). The extract suite
 # re-verifies them before unpack so a stale-tree or unpack-tool regression
 # fails this gate instead of only the aarch64 job.
-echo "=== vendored libfuse3 extract ==="
+gate_step "vendored libfuse3 extract"
 "${SCRIPTS_DIR}/test_extract_fuse3_arm64.sh" || fail "vendored libfuse3 extract tests failed"
 
 # The release job is re-runnable, so the packaging step has to be too.
-echo "=== release packaging rerun ==="
+gate_step "release packaging rerun"
 "${SCRIPTS_DIR}/test_package_release.sh" || fail "release packaging rerun tests failed"
 
 echo "=== static test recipe ==="
@@ -651,27 +712,33 @@ echo "=== static test recipe ==="
 
 # The NAS unit policy above has no linter behind it, so it needs a suite
 # that runs the same scan against a unit and a drop-in that must be flagged.
-echo "=== NAS unit policy ==="
+gate_step "NAS unit policy"
 "${SCRIPTS_DIR}/test_nas_unit_policy.sh" || fail "NAS unit policy tests failed"
 
-echo "=== ruff ==="
+gate_step "ruff"
 # No path: pyproject.toml is in ruff's default set, and a Python file
 # outside scripts/ cannot skip the gate. Matches a bare `ruff check`.
 ruff check || fail "ruff check reported violations"
 
-echo "=== ruff format --check ==="
+gate_step "ruff format --check"
 ruff format --check || fail "ruff format --check reported unformatted files; fix with: .venv/bin/ruff format"
 
-echo "=== mypy ==="
+gate_step "mypy"
 mypy || fail "mypy reported errors"
 
-echo "=== sbom ==="
+gate_step "sbom"
 python3 "${SCRIPTS_DIR}/sbom.py" --self-test || fail "sbom self-test failed"
 python3 "${SCRIPTS_DIR}/sbom.py" --check || fail "sbom.cdx.json is out of date; regenerate with: python3 scripts/sbom.py --write"
 
 # Slowest step last: the linters above are instant, so a lint failure never
 # pays for the full compile first.
-echo "=== zig build test ==="
+gate_step "zig build test"
 zig build test || fail "zig build test failed"
 
+# Close the last step's timing here: there is no next gate_step to
+# flush it, and the EXIT trap must not record a passed run as failed.
+printf '%s\t%s\tok\n' "${GATE_STEP_NAME}" "$((SECONDS - GATE_STEP_START))" >>"${GATE_TIMINGS_FILE}"
+GATE_STEPS_OK=$((GATE_STEPS_OK + 1))
+GATE_STEP_NAME=""
 echo "=== All static analysis checks passed ==="
+echo "gate: ${GATE_STEPS_OK} steps passed; timings in ${GATE_TIMINGS_FILE}"
