@@ -34,7 +34,7 @@ inside the binary.
 | [R8](#r8-crash-time-psk-spill-mitigated) | A crash dumping process memory that holds the secret | secrets to code | Mitigated: `RLIMIT_CORE` zeroed at mount |
 | [R9](#r9-rejected-request-anonymity-mitigated) | Rejected peer requests leaving no attributable trace | network to peer server | Mitigated: source-attributed 401/405 logging |
 | [R10](#r10-pulled-origin-artifacts-land-owner-only-mitigated) | `modelfs pull` now writes weights 0600 on the shared origin, matching the cache | local uid / NFS export reader to origin | Mitigated for newly pulled files: `stagePartial` fchmods 0600; pre-existing and operator-copied origin files keep their mode, directories stay 0755 |
-| [R11](#r11-self-update-trusts-the-publisher-not-just-the-bytes) | `modelfs update` checks the digest against a sidecar fetched from the same release, so publisher identity is never established | CLI to GitHub Releases | **Not mitigated**: SHA-256 only, no signature, no pinned digest |
+| [R11](#r11-self-update-trusts-the-publisher-not-just-the-bytes) | `modelfs update` checks the digest against a sidecar fetched from the same release, so publisher identity is never established | CLI to GitHub Releases | **Not mitigated in the updater**: SHA-256 only, no signature enforcement or pinned digest; operators can separately verify the signed SLSA attestation the release workflow mints |
 | [R12](#r12-self-update-replaces-the-installed-binary-and-triggers-handover) | The same command rewrites the on-disk binary and then drives the live daemon's image replacement | CLI to local filesystem / B4 handover | **No mitigation**: write access to the binary's directory is the only gate |
 | [R13](#r13-replica-pull-authenticates-with-one-key-and-verifies-nothing-in-the-stream) | The daily replica pull authenticates with one root SSH key and `zfs send` | replica host to NAS (B8) | Partially mitigated: `BatchMode`, `ConnectTimeout`, unit sandbox, monthlies held |
 | [R14](#r14-recovery-alarms-trust-local-files-nothing-checks) | The drill log and the age alarms are plain local files, so a uid that can write them silences the only evidence the backups work | local uid to NAS alarm plane (B8) | **Not prevented**; root-owned by convention only |
@@ -753,7 +753,7 @@ Controls that exist in code, grouped by what they defend.
 |---|---|---|
 | Source-attributed rejection logging: the accepted peer address is captured per connection and named on 401 and 405 lines, both capped to one line per `auth_warn_min_gap_ms` (1 s), with `http_unauthorized` and `http_405` keeping exact counts. Malformed-head noise counts under `http_malformed` instead of logging per event, including a completed read whose request line has no CRLF or no method | `handleConn` src/peer.zig | Closes [R9](#r9-rejected-request-anonymity-mitigated). Residual: a well-formed flood is one journal line per second, so a multi-source campaign names at most one source per window |
 | Failure-only per-event logs plus tick summary counters (`http_ok`, `http_unauthorized`, `http_5xx`, `http_malformed`, `http_dropped`, `http_405`, `probe_err`, `lease_err`, `meta_err`, `bytes_to_peer`, `http_us`, `md_us`) | src/peer.zig, `logStatsTick` src/fuse_fs.zig | Detecting auth failures, wrong-method probes, malformed-request storms, saturation at the handler cap, silent cluster degradation, idle origin outages, metadata EIO storms, and a serving node that would otherwise look idle |
-| Status.json retirement on two axes: an exited pid reads as not running, and a live pid whose artifact stopped ticking past 120 s reads as not serving. The `mono_s` monotonic stamp is preferred, with wall-clock `now_s` as the fallback on older artifacts, and a previous-boot `mono_s` ahead of now is stale, so pid reuse after reboot cannot serve a leftover | `statusJson` src/fuse_fs.zig; `pidAlive` src/sys.zig; `max_status_age_secs`, `statusAgeSecs`, and the age gate in `liveDaemon` src/main.zig | Monitoring deception by crash leftovers and by hung-but-alive daemons |
+| Status.json retirement on two axes: an exited pid reads as not running, and a live pid whose artifact stopped ticking past 120 s reads as not serving. `statusAgeSecs` prefers `boot_s` (CLOCK_BOOTTIME, suspend-inclusive), then `mono_s` on artifacts that predate it, then wall-clock `now_s`; a monotonic stamp ahead of now is stale, so pid reuse after reboot cannot serve a leftover | `statusJson` src/fuse_fs.zig; `pidAlive` src/sys.zig; `max_status_age_secs`, `statusAgeSecs`, and the age gate in `liveDaemon` src/main.zig | Monitoring deception by crash leftovers and by hung-but-alive daemons |
 
 ### Path containment
 
@@ -1274,8 +1274,8 @@ handover exec/restore errors and pre-init signals logged; unopenable requests ig
 The tick counters add serving volume (`http_ok`, `bytes_to_peer`), wrong-method probes
 (`http_405`), handler time (`http_us`), FUSE metadata time (`md_us`), `lease_err`/`meta_err`, and
 saturation (`http_dropped`). status.json exposes lifetime aggregates, `origin_down`, a wall-clock
-`now_s`, and a same-machine monotonic `mono_s` that the wedge gate prefers (`logStatsTick` and
-the status write, src/fuse_fs.zig). Still missing: a persistent, centralized record, and
+`now_s`, a same-machine monotonic `mono_s`, and a suspend-inclusive `boot_s` that the wedge gate
+prefers (`logStatsTick` and the status write, src/fuse_fs.zig). Still missing: a persistent, centralized record, and
 per-client attribution of successful requests.
 
 The recovery plane has the same gap in a smaller form. A successful backup, drill, or restore
