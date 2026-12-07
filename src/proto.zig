@@ -345,6 +345,21 @@ pub fn utf8FormatControlAt(s: []const u8, i: usize) bool {
     if (ch == 0xcd and i + 1 < s.len and s[i + 1] == 0x8f) return true;
     // U+061C ARABIC LETTER MARK: a bidi control that is not in the E2 block.
     if (ch == 0xd8 and i + 1 < s.len and s[i + 1] == 0x9c) return true;
+    // Remaining Arabic-block Cf (U+0600..U+0605, U+06DD, U+070F, U+0890..
+    // U+0891, U+08E2): number/footnote signs and disputed-ayah marks render
+    // with no glyph of their own, so a planted `x\u{600}y.bin` reads as the
+    // unadorned name while staying a distinct identity. U+061D (Arabic end
+    // of text mark, visible punctuation) is not in this set.
+    if (ch == 0xd8 and i + 1 < s.len and s[i + 1] >= 0x80 and s[i + 1] <= 0x85) return true;
+    if (ch == 0xdb and i + 1 < s.len and s[i + 1] == 0x9d) return true;
+    if (ch == 0xdc and i + 1 < s.len and s[i + 1] == 0x8f) return true;
+    if (ch == 0xe0 and i + 2 < s.len and s[i + 1] == 0xa2 and (s[i + 2] == 0x90 or s[i + 2] == 0x91)) return true;
+    if (ch == 0xe0 and i + 2 < s.len and s[i + 1] == 0xa3 and s[i + 2] == 0xa2) return true;
+    // U+110BD / U+110CD Kaithi number signs and U+13430..U+1343F Egyptian
+    // hieroglyph joiners/insert/overlay controls: Cf with no glyph.
+    if (ch == 0xf0 and i + 3 < s.len and s[i + 1] == 0x91 and s[i + 2] == 0x82 and s[i + 3] == 0xbd) return true;
+    if (ch == 0xf0 and i + 3 < s.len and s[i + 1] == 0x91 and s[i + 2] == 0x83 and s[i + 3] == 0x8d) return true;
+    if (ch == 0xf0 and i + 3 < s.len and s[i + 1] == 0x93 and s[i + 2] == 0x90 and s[i + 3] >= 0xb0 and s[i + 3] <= 0xbf) return true;
     if (ch == 0xe1 and i + 2 < s.len) {
         const b = s[i + 1];
         const c3 = s[i + 2];
@@ -739,6 +754,27 @@ test "containsControl covers C0 C1 line separators and format controls" {
     try std.testing.expect(containsControl("a\u{e007f}b"));
     try std.testing.expect(containsControl("a\u{e0100}b"));
     try std.testing.expect(containsControl("a\u{e01ef}b"));
+    // Remaining invisible Cf beyond Default_Ignorable: Arabic number/footnote
+    // signs, Syriac abbreviation mark, Kaithi number signs, Egyptian joiners.
+    try std.testing.expect(containsControl("a\u{600}b"));
+    try std.testing.expect(containsControl("a\u{605}b"));
+    try std.testing.expect(containsControl("a\u{6dd}b"));
+    try std.testing.expect(containsControl("a\u{70f}b"));
+    try std.testing.expect(containsControl("a\u{890}b"));
+    try std.testing.expect(containsControl("a\u{891}b"));
+    try std.testing.expect(containsControl("a\u{8e2}b"));
+    try std.testing.expect(containsControl("a\u{110bd}b"));
+    try std.testing.expect(containsControl("a\u{110cd}b"));
+    try std.testing.expect(containsControl("a\u{13430}b"));
+    try std.testing.expect(containsControl("a\u{1343f}b"));
+    // Visible neighbours in the same blocks stay legal display text.
+    try std.testing.expect(!containsControl("a\u{606}b"));
+    try std.testing.expect(!containsControl("a\u{61d}b"));
+    try std.testing.expect(!containsControl("a\u{6de}b"));
+    try std.testing.expect(!containsControl("a\u{6dc}b"));
+    try std.testing.expect(!containsControl("a\u{8e1}b"));
+    try std.testing.expect(!containsControl("a\u{110bc}b"));
+    try std.testing.expect(!containsControl("a\u{1342f}b"));
 }
 
 /// Independent restatement of the refused set as Unicode scalar ranges instead
@@ -760,6 +796,10 @@ fn isControlScalar(cp: u21) bool {
     if (cp >= 0xfff0 and cp <= 0xfffb) return true;
     if (cp >= 0x1d173 and cp <= 0x1d17a) return true;
     if (cp >= 0xe0000 and cp <= 0xe0fff) return true;
+    if (cp >= 0x600 and cp <= 0x605) return true;
+    if (cp == 0x6dd or cp == 0x70f or cp == 0x890 or cp == 0x891 or cp == 0x8e2) return true;
+    if (cp == 0x110bd or cp == 0x110cd) return true;
+    if (cp >= 0x13430 and cp <= 0x1343f) return true;
     return false;
 }
 

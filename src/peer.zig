@@ -446,6 +446,14 @@ const dial_timeout_ms: u32 = 15_000;
 /// fill thread) forever by sending a partial head slower than the timeout.
 const head_deadline_ms: i64 = 10_000;
 
+/// Longest origin-relative path the wire can carry, in bytes: a decoded rel
+/// must fit a PATH_MAX join against the origin/cache roots, so both the
+/// client's encode buffer and the server's decode buffer take this size.
+/// Stated in bytes (not characters): percent-decoding expands escapes to
+/// the raw filename bytes a multi-byte name holds, and the filesystem
+/// limit it must satisfy is a byte limit.
+pub const max_rel_bytes: usize = sys.c.PATH_MAX;
+
 /// Largest request head the protocol can produce: a PATH_MAX rel whose bytes
 /// all need percent-escaping encodes to three times its length, and the
 /// bearer token rides verbatim up to proto.max_psk_bytes, with method,
@@ -454,7 +462,7 @@ const head_deadline_ms: i64 = 10_000;
 /// so every request a client can legally emit fits one head read on both
 /// sides; sizing either side smaller would drop those requests instead of
 /// serving them.
-const max_head_bytes: usize = 4096 * 3 + proto.max_psk_bytes + 512;
+const max_head_bytes: usize = max_rel_bytes * 3 + proto.max_psk_bytes + 512;
 
 /// Elapsed-time budget for one response body, read or served, measured with
 /// monoMs: a base allowance plus 1s per expected MiB (Content-Length is known
@@ -725,7 +733,7 @@ fn handleConn(self: *Server, fd: c_int, peer: c.struct_sockaddr_in) void {
         replyStatus(self, fd, "404 Not Found");
         return;
     }
-    var rel_buf: [4096]u8 = undefined;
+    var rel_buf: [max_rel_bytes]u8 = undefined;
     const rel = decodePath(target, &rel_buf) catch {
         replyStatus(self, fd, "400 Bad Request");
         return;
@@ -1549,7 +1557,7 @@ fn haveFromHeadDeadline(gpa: std.mem.Allocator, io: std.Io, fd: c_int, head_buf:
 /// both shapes so URL encoding, bearer auth, and Connection framing cannot
 /// drift between them.
 fn sendRequest(io: std.Io, psk: []const u8, ip: []const u8, port: u16, rel: []const u8, range: ?proto.Range) !c_int {
-    var qbuf: [4096 * 3]u8 = undefined;
+    var qbuf: [max_rel_bytes * 3]u8 = undefined;
     const enc = try proto.urlEncode(&qbuf, rel);
     var req: [max_head_bytes]u8 = undefined;
     const s = if (range) |rg|

@@ -439,7 +439,24 @@ fn diagFailed(comptime fmt: []const u8, args: anytype) void {
     diagKind("failed", "", fmt, args);
 }
 
+/// True when `message` survives std.json encoding as valid UTF-8 JSON.
+/// Stringify copies bytes verbatim (including invalid UTF-8 such as a raw
+/// 0xFF from argv), which strict JSON consumers reject outright; an
+/// invalid message degrades to the fixed fallback below instead.
+fn jsonMessageClean(message: []const u8) bool {
+    return std.unicode.utf8ValidateSlice(message);
+}
+
 fn writeErrorJson(kind: []const u8, message: []const u8, hint: []const u8) void {
+    if (!jsonMessageClean(message) or !jsonMessageClean(kind)) {
+        const fallback = "{\"error\":{\"kind\":\"failed\",\"message\":\"failed to encode error\"}}\n";
+        if (builtin.is_test) {
+            if (captured_stderr) |b| b.appendSlice(std.testing.allocator, fallback) catch {};
+        } else {
+            std.debug.print("{s}", .{fallback});
+        }
+        return;
+    }
     const Body = struct {
         kind: []const u8,
         message: []const u8,
@@ -1013,14 +1030,19 @@ fn reportUnknownCommand(cmd: []const u8) void {
         diagUsage("missing command (want {s})\n", .{commandList()});
         return;
     }
+    // The typed word goes through the displayName echo gate, never verbatim:
+    // a command word carrying \n or terminal escapes would otherwise forge
+    // a second diagnostic line, and one carrying invisible format controls
+    // would spoof the displayed identity.
+    const shown = proto.displayName(cmd);
     if (cmd.len > 1 and cmd[0] == '-') {
-        diagUsage("unknown flag {s} (see 'modelfs help')\n", .{cmd});
+        diagUsage("unknown flag {s} (see 'modelfs help')\n", .{shown});
         return;
     }
     if (closestCommand(cmd)) |near| {
-        diagUsage("unknown command \"{s}\" (did you mean {s}? want {s})\n", .{ cmd, near, commandList() });
+        diagUsage("unknown command \"{s}\" (did you mean {s}? want {s})\n", .{ shown, near, commandList() });
     } else {
-        diagUsage("unknown command \"{s}\" (want {s})\n", .{ cmd, commandList() });
+        diagUsage("unknown command \"{s}\" (want {s})\n", .{ shown, commandList() });
     }
 }
 
@@ -6978,6 +7000,26 @@ test "cli json mode reports usage as the last stderr line" {
         try std.testing.expect(std.mem.find(u8, body.get("message").?.string, "--piece") != null);
         try std.testing.expect(body.get("hint") != null);
     }
+}
+
+test "json error encoding refuses invalid UTF-8 argv bytes" {
+    const gpa = std.testing.allocator;
+    var err: std.ArrayList(u8) = .empty;
+    defer err.deinit(gpa);
+    captured_stderr = &err;
+    defer captured_stderr = null;
+    // A raw 0xFF command word (non-UTF-8 argv) reaches diagKind verbatim;
+    // Stringify would copy it into the JSON document, which strict parsers
+    // reject as undecodable. The emitter must fall back instead.
+    writeErrorJson("usage", "unknown command \"bad\xff\"", "see 'modelfs help'");
+    try std.testing.expectEqualStrings("{\"error\":{\"kind\":\"failed\",\"message\":\"failed to encode error\"}}\n", err.items);
+    err.clearRetainingCapacity();
+    // Valid UTF-8 (including astral) still encodes as the named message.
+    writeErrorJson("usage", "unknown command \"caf\u{e9}\u{1f600}\"", "");
+    const parsed = try std.json.parseFromSlice(std.json.Value, gpa, std.mem.trimEnd(u8, err.items, "\n"), .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("usage", parsed.value.object.get("error").?.object.get("kind").?.string);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(err.items));
 }
 
 test "countManifestPairs matches pairwise manifestOverlapPrepared across edge cases" {
