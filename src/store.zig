@@ -601,6 +601,21 @@ pub const Store = struct {
         /// runs (or `openCacheUnlocked` reopens and truncates the fd) on a
         /// later `reconcile` after transfers drain. Protected by `file.mu`.
         truncate_deferred: bool = false,
+        /// Origin identity of the last `applyTruncate` wipe this entry
+        /// applied, and the size it left. A FUSE replay of that same
+        /// truncate (lost reply, kernel retry) re-stats the same origin
+        /// identity at the same size; when the entry still records it and
+        /// no write, refill, or reconcile has disturbed the cached state
+        /// since (`writes`/`write_seq`/`bits_gen` all unchanged), the
+        /// replay is a no-op instead of a second wipe that would throw
+        /// away pieces refilled after the first call. Protected by
+        /// `file.mu`; unknown (`.known == false`) until a truncate lands.
+        truncate_applied_id: OriginId = .{},
+        truncate_applied_size: u64 = 0,
+        truncate_applied_writes: u64 = 0,
+        truncate_applied_write_seq: u64 = 0,
+        truncate_applied_bits_gen: u64 = 0,
+        truncate_applied: bool = false,
         /// Conservative negative-cache flag set by `punchPieces`/`punchPiece`
         /// when `bits.lastSet() == null` and `filling.count() == 0`, cleared
         /// under `file.mu` whenever a bit is set (`finishPiece`,
@@ -3359,6 +3374,10 @@ pub const Store = struct {
     /// stale `new_size` onto a newer live entry. Always wipes cached bits and
     /// hashes even when `bf.size == new_size` so concurrent `truncate(0)` +
     /// `truncate(N)` within the same mtime tick cannot serve stale cached bytes.
+    /// Exception: a replay of the truncate this entry already applied (same
+    /// origin identity and size, generations untouched since) is a no-op, so
+    /// running the operation twice ends in the state of running it once
+    /// instead of discarding every piece refilled in between on each retry.
     pub fn applyTruncate(
         self: *Store,
         base: WriteBase,
@@ -3382,7 +3401,25 @@ pub const Store = struct {
             self.lockContentAndState(bf);
             defer self.unlockContentAndState(bf);
             const foreign_ino = origin_id.known and bf.origin_id.known and origin_id.ino != bf.origin_id.ino;
-            if (bf.dead.load(.acquire) or
+            // FUSE replay of the truncate this entry already applied: the
+            // post-truncate stat names the identical origin identity at the
+            // identical size, and writes/write_seq/bits_gen are exactly what
+            // the applied wipe left, so no write, refill, or reconcile has
+            // touched the cached state since. Wiping again would only throw
+            // away whatever those generations say is still there and detach
+            // in-flight writers on a stale base. A distinct second truncate
+            // (even to the same size after new bytes refilled) moves a
+            // generation or the identity and falls through to the wipe.
+            const replay = bf.truncate_applied and
+                bf.truncate_applied_id.eql(origin_id) and
+                bf.truncate_applied_size == new_size and
+                bf.size == new_size and
+                bf.writes == bf.truncate_applied_writes and
+                bf.write_seq == bf.truncate_applied_write_seq and
+                bf.bits_gen == bf.truncate_applied_bits_gen;
+            if (replay and !bf.dead.load(.acquire) and !foreign_ino) {
+                // Already applied: nothing to wipe, bump, or save.
+            } else if (bf.dead.load(.acquire) or
                 bf.writes != base.writes or
                 bf.write_seq != base.write_seq or
                 foreign_ino)
@@ -3420,6 +3457,16 @@ pub const Store = struct {
                     self.clearHashes(bf);
                     _ = self.saveBits(bf, false);
                     truncateCacheFd(bf, bf.size);
+                    // Remember this wipe so a replayed truncate (same
+                    // identity, same size, generations untouched) converges
+                    // as a no-op. Recorded only here, never for `.raced`
+                    // detaches: those applied nothing.
+                    bf.truncate_applied = true;
+                    bf.truncate_applied_id = origin_id;
+                    bf.truncate_applied_size = new_size;
+                    bf.truncate_applied_writes = bf.writes;
+                    bf.truncate_applied_write_seq = bf.write_seq;
+                    bf.truncate_applied_bits_gen = bf.bits_gen;
                 }
             }
         }
@@ -10679,6 +10726,37 @@ test "applyTruncate, warmupCreated, and getIdentifiedReadOnly guard concurrent r
         try std.testing.expectEqual(@as(u32, 0), f.hashes.count());
         try std.testing.expectEqual(base.writes + 1, f.writes);
         try std.testing.expectEqual(base.write_seq + 1, f.write_seq);
+        f.mu.unlock(std.testing.io);
+        // A FUSE replay of this same truncate (same identity, same size,
+        // nothing touched since) is a no-op: it must not wipe again, bump
+        // the generations past `base + 1`, or detach the entry. This
+        // subcase uses an unknown identity, so pin a known one first to
+        // prove the recorded-applied path, not the unknown-id fallthrough.
+        f.mu.lockUncancelable(std.testing.io);
+        const applied_id = OriginId{ .mtime_sec = 30, .mtime_nsec = 0, .ino = 303, .known = true };
+        f.origin_id = applied_id;
+        f.truncate_applied_id = applied_id;
+        f.truncate_applied_size = 16;
+        f.truncate_applied_writes = f.writes;
+        f.truncate_applied_write_seq = f.write_seq;
+        f.truncate_applied_bits_gen = f.bits_gen;
+        f.truncate_applied = true;
+        const applied_writes = f.writes;
+        const applied_seq = f.write_seq;
+        f.mu.unlock(std.testing.io);
+        const replay_base = st.snapshotWriteBase("tr-c.bin");
+        defer if (replay_base.file) |bf| st.releaseFile(bf);
+        try std.testing.expectEqual(@as(i32, 0), st.applyTruncate(replay_base, "tr-c.bin", 16, 16, applied_id));
+        if (st.lookupRef("tr-c.bin")) |found| {
+            defer st.releaseFile(found);
+            try std.testing.expect(found == f);
+        } else {
+            try std.testing.expect(false);
+        }
+        f.mu.lockUncancelable(std.testing.io);
+        try std.testing.expectEqual(applied_writes, f.writes);
+        try std.testing.expectEqual(applied_seq, f.write_seq);
+        try std.testing.expectEqual(@as(u64, 16), f.size);
         f.mu.unlock(std.testing.io);
     }
 

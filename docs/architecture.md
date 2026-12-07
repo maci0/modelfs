@@ -199,6 +199,12 @@ Marks are only trusted while they provably describe the object currently at the 
 * `create` (`O_TRUNC`, or `O_EXCL` which fails EEXIST and leaves the origin untouched) and
   `truncate` with no live cache entry drop persisted marks through
   `Store.distrust`, for the same replay reason.
+* A truncate replay against a live entry converges in `Store.applyTruncate`: the
+  entry records the origin identity, size, and generations (`writes`,
+  `write_seq`, `bits_gen`) of the wipe it applied, and a second call naming the
+  identical identity at the identical size with those generations untouched is
+  a no-op success instead of a second wipe. Any intervening write, refill, or
+  reconcile moves a generation and the next truncate wipes as before.
 * A cold `Store.get` whose sidecar geometry does not match the origin size persists that wipe,
   so a restart cannot reload the old marks.
 * A same-size rewrite is the same wipe (`Store.getIdentified` / `OriginId`), detected by a newer
