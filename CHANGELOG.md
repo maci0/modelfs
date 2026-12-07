@@ -10,6 +10,9 @@
 - **The cluster PSK now has a length floor (`loadPsk` in `src/main.zig`, `proto.min_psk_bytes` in `src/proto.zig`).** The loader refused an empty secret and capped the token at 4096 bytes but accepted a one-byte secret, while the peer port answers bearer guesses at line rate with no lockout, so a short secret such as `a` or `secret` was online-brute-forceable by any host reaching the listen port. Both PSK sources (file and `MODELFS_PSK_VALUE`) now refuse a trimmed secret shorter than 32 bytes with `error.PskTooShort` and a regeneration hint; the documented `openssl rand -hex 32` secret (64 chars) clears the floor. Existing deployments with shorter secrets must rotate to a generated one on every node at once.
 
 ### Documentation - 2026-12-07
+- **Stale `armChunkTimeout` references and shellcheck-enable claims corrected.** `src/peer.zig` comments named the removed `armChunkTimeout` helper; current code arms via `armRcvTimeout`/`armSndTimeout`, and the `refDigitsU64`/`refHttpStatusIs` aliases now note they are the single `src/proto.zig` copies. `.shellcheckrc`, `scripts/check.sh`, and `CONTRIBUTING.md` no longer claim the tree already passes every enabled optional check; `check-set-e-suppressed` needs ShellCheck 0.10 or newer, and older versions fail the name check instead of running a weaker gate. No daemon, CLI, or wire behavior changes.
+
+### Documentation - 2026-12-07
 - **`docs/threat-model.md` no longer misstates the status heartbeat or the self-update attestation.** `statusAgeSecs` prefers `boot_s` (suspend-inclusive CLOCK_BOOTTIME) over `mono_s`, with `now_s` last; the model said `mono_s` was preferred. The R11 summary row now notes the signed SLSA attestation operators can verify separately, while the updater itself still enforces SHA-256 only. No code changed.
 
 ### Refactor - 2026-12-07

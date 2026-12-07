@@ -21,7 +21,9 @@ shellcheck has no version pin because it is a distribution package and CI
 reads whatever the runner image ships. The name check covers the same gap
 from the other side: an older shellcheck that never defined an optional
 check ignores the name in `.shellcheckrc` without a warning, so the gate
-would otherwise pass having run fewer rules than CI does.
+would otherwise pass having run fewer rules than CI does. In particular
+`check-set-e-suppressed` needs ShellCheck 0.10 or newer; older versions
+fail the name check here rather than silently running a weaker gate.
 
 Also needed from the package manager: libfuse3 headers (`libfuse3-dev` /
 `fuse3-devel`). The gate also extracts the vendored arm64

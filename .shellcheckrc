@@ -8,17 +8,20 @@
 # appear in `shellcheck --list-optional` before it lints anything. Adding a
 # name here means the local shellcheck must already know it.
 #
-# Defect-oriented extras this tree already passes: every case statement
-# must handle an unmatched input, bare [ $x ] conditions are ambiguous,
-# which(1) is not portable, variables stay quoted even where currently
-# safe, a suppressed `set -e` cannot silently downgrade error handling,
-# an uppercase-looking assignment is always set before use, a negated
-# numeric comparison ([ ! "$x" -eq 1 ]) is written as its direct operator
-# (-ne), a return value swallowed by command/process substitution must be
-# propagated or explicitly dismissed with || true, cat piped into a
-# filter (which hides cat's exit status) is written as a direct redirect,
-# and a negated comparison of any kind is written as its direct operator
-# so a later edit cannot hide a double negation.
+# Defect-oriented extras: every case statement must handle an unmatched
+# input, bare [ $x ] conditions are ambiguous, which(1) is not portable,
+# variables stay quoted even where currently safe, a suppressed `set -e`
+# cannot silently downgrade error handling, an uppercase-looking
+# assignment is always set before use, a negated numeric comparison
+# ([ ! "$x" -eq 1 ]) is written as its direct operator (-ne), a return
+# value swallowed by command/process substitution must be propagated or
+# explicitly dismissed with || true, cat piped into a filter (which hides
+# cat's exit status) is written as a direct redirect, and a negated
+# comparison of any kind is written as its direct operator so a later
+# edit cannot hide a double negation. Note: check-set-e-suppressed
+# exists only in ShellCheck 0.10+; on an older shellcheck the name check
+# in check.sh fails closed (see CONTRIBUTING.md), so the floor there is
+# implicit in this list, not in a version pin.
 #
 # Style-only brace/double-bracket checks stay off: this tree does not
 # follow those conventions (require-double-brackets / require-variable-braces).

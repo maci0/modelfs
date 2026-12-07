@@ -612,7 +612,7 @@ fn handleConn(self: *Server, fd: c_int, peer: c.struct_sockaddr_in) void {
     // Sized to max_head_bytes: the wire form of a legal deeply-nested
     // non-ASCII path plus a full-size bearer token must complete here, or
     // the connection is dropped as malformed instead of served.
-    // readHeadFull arms head_deadline_ms via armChunkTimeout before its first
+    // readHeadFull arms head_deadline_ms via armRcvTimeout before its first
     // read and restores sock_timeout_ms on completion.
     var head_buf: [max_head_bytes]u8 = undefined;
     var n: usize = 0;
@@ -2203,7 +2203,8 @@ test "bodyDeadlineFor survives a want_len past the i64 MiB range" {
     // and a sparse file on the origin sets that size freely. Past 8 EiB the
     // MiB count stops fitting i64; the deadline must saturate, not overflow
     // (a panic under the safety build, a silent wrap to a negative budget in
-    // ReleaseFast, which armChunkTimeout would then read as already expired).
+    // ReleaseFast, which armRcvTimeout/armSndTimeout would then read as
+    // already expired).
     const huge = std.math.maxInt(u64);
     const deadline_ms = bodyDeadlineFor(io, huge);
     try std.testing.expect(deadline_ms > 0);
@@ -2549,7 +2550,7 @@ test "readFlexBodyAllocDeadline and readRangeBodyAllocDeadline keep HeadTimeout"
 }
 
 test "readHeadFullDeadline expires an injected budget without waiting real time" {
-    // Nothing staged and an already-past budget: the first armChunkTimeout
+    // Nothing staged and an already-past budget: the first armRcvTimeout
     // check must refuse before any blocking syscall, so a simulator (or this
     // test) can drive head expiry virtually instead of holding a socket
     // timeout open for sock_timeout_ms.
@@ -4657,6 +4658,8 @@ fn stageWire(wire: []const u8, out: *[2]c_int) bool {
     return staged;
 }
 
+/// Alias of `proto.refDigitsU64` (see its doc in src/proto.zig); peer.zig
+/// carries no second copy.
 const refDigitsU64 = proto.refDigitsU64;
 /// Independent restatement of HaveBits.hasPiece: a mismatched advertised
 /// grid is no-answer, and bit `idx` is packed little-endian (bit 0 of
@@ -4669,6 +4672,8 @@ fn refHasPiece(bits: []const u8, piece_size: u32, idx: u32, local_piece_size: u3
     return bits[byte_i] & (@as(u8, 1) << @intCast(idx % 8)) != 0;
 }
 
+/// Alias of `proto.refHttpStatusIs` (see its doc in src/proto.zig); peer.zig
+/// carries no second copy.
 const refHttpStatusIs = proto.refHttpStatusIs;
 
 /// Independent restatement of checkRangeReply: 206 required (exactly 3
