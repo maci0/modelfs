@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### CI - 2026-12-07
+- **Release assets carry signed build provenance.** The publish job in `.github/workflows/release.yml` now runs `actions/attest` (SHA-pinned, v4.2.2) over the packaged binaries, `modelfs-licenses.tar.gz`, `sbom.cdx.json`, and `SHA256SUMS` before publishing, with `id-token: write` and `attestations: write` scoped to that job only. Verify a download with `gh attestation verify <asset> --repo maci0/modelfs --signer-workflow maci0/modelfs/.github/workflows/release.yml`. `scripts/sbom.py` carries the new action pin (MIT) and `sbom.cdx.json` is regenerated. `modelfs update` itself still checks `SHA256SUMS` only (R11 unchanged); the attestation is for operators and scanners, not enforced by the self-updater.
+
 ### Fixed - 2026-12-07
 - Release re-runs converge on this run's assets: the workflow upload steps overwrite same-name artifacts, and the publish step reconciles a leftover draft with this run's packaged assets and notes before publishing it.
 - **`dupes` on a path with no manifest now exits 1 (kind `failed`).** `cmdDupes` (`src/main.zig`) reported the missing manifest through `diagFailed` but left the exit code 0, contradicting the clispec errors table (`failed` = exit 1) and the shipped-behavior note in `docs/architecture.md`. A missing manifest now fails the command after the report over whatever loaded (corrupt/unreadable manifests still fail with no report); all-missing still prints `no manifests to compare` on stdout in text mode.

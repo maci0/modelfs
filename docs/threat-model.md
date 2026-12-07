@@ -396,6 +396,12 @@ binaries, covered by the release `SHA256SUMS` (`scripts/package_release.sh`,
 `.github/workflows/release.yml`). It is inventory, not a signature: it records what a build
 was made against and establishes nothing about who published the release (R11). `scripts/sbom.py
 --check` fails the gate when a pin moves without regenerating it.
+Separately, the release publish job mints a signed SLSA build-provenance attestation over the
+packaged assets (`actions/attest` in `.github/workflows/release.yml`, `id-token: write`/
+`attestations: write` on that job only): `gh attestation verify <asset> --repo maci0/modelfs
+--signer-workflow maci0/modelfs/.github/workflows/release.yml` binds a download to that workflow
+and tag. `modelfs update` does not check it (R11 stands); the attestation is for operators and
+scanners.
 
 The long-lived networked image is hardened at build time: a PIE (`exe.pie`) compiled PIC
 (`exe_mod.pic`) with stack canaries and stack probes in every optimize mode (`stack_protector`,

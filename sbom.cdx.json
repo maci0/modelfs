@@ -43,6 +43,26 @@
       "hashes": [
         {
           "alg": "SHA-1",
+          "content": "1e69f48acb82d1966a394da916b4c1698aa569d6"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "name": "actions/attest",
+      "purl": "pkg:github/actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6",
+      "scope": "excluded",
+      "type": "library",
+      "version": "1e69f48acb82d1966a394da916b4c1698aa569d6"
+    },
+    {
+      "hashes": [
+        {
+          "alg": "SHA-1",
           "content": "3d3c42e5aac5ba805825da76410c181273ba90b1"
         }
       ],

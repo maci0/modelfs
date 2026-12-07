@@ -92,6 +92,7 @@ _SPDX: dict[str, str] = {
     "libfuse3": "GPL-2.0-only AND LGPL-2.1-or-later",
     "libfuse3-3": "LGPL-2.1-or-later",
     "libfuse3-dev": "GPL-2.0-only AND LGPL-2.1-or-later",
+    "actions/attest": "MIT",
     "actions/checkout": "MIT",
     "actions/download-artifact": "MIT",
     "actions/upload-artifact": "MIT",

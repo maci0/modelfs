@@ -76,6 +76,8 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -85,6 +87,22 @@ jobs:
           path: dist
       - name: package and checksum the release assets
         run: ./scripts/package_release.sh --dist dist
+      # Signed SLSA provenance over the exact packaged assets (SHA256SUMS
+      # included in dist/ by the step above). Consumers verify with
+      # `gh attestation verify <asset> --repo maci0/modelfs
+      # --signer-workflow maci0/modelfs/.github/workflows/release.yml`;
+      # see README.md and docs/threat-model.md. Runs before publish so a
+      # re-run that reconciles a draft still attests this run's bytes.
+      - name: attest build provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: |
+            dist/modelfs-x86_64-linux-musl
+            dist/modelfs-aarch64-linux-musl
+            dist/modelfs-aarch64-linux-gnu
+            dist/modelfs-licenses.tar.gz
+            dist/sbom.cdx.json
+            dist/SHA256SUMS
       - name: checksum and publish
         env:
           GH_TOKEN: ${{ github.token }}
