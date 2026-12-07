@@ -26,8 +26,10 @@ would otherwise pass having run fewer rules than CI does.
 Also needed from the package manager: libfuse3 headers (`libfuse3-dev` /
 `fuse3-devel`). The gate also extracts the vendored arm64
 packages on every host: install `dpkg-deb` (the `dpkg` package), or `binutils`
-(for `ar`), `tar`, and `zstd`. GNU tar's `--zstd` flag still requires the
-`zstd` executable.
+(for `ar`), GNU `tar`, and `zstd`. GNU tar's `--zstd` flag still requires the
+`zstd` executable. BusyBox `tar` is not enough: `require_gnu_tar`
+(`scripts/lib.sh`) probes the GNU options the extract, release-packaging,
+and repro recipes need and names the missing dialect up front.
 
 Zig itself is not packaged here: install exactly `minimum_zig_version` from
 [build.zig.zon](build.zig.zon) (0.17.1) from https://ziglang.org/download/ and

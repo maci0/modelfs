@@ -225,8 +225,37 @@ require_fuse() {
     fi
 }
 
+# True when tar on PATH speaks the GNU dialect the build/release recipes
+# need (--format/--sort/--mtime normalization for the licenses tarball,
+# --null/--ignore-failed-read for the repro tree copy,
+# --warning/--no-same-* for the vendored-.deb unpack). Probed by
+# capability, not tar --version text (GNU and BusyBox phrasing differ) or
+# OS name: BusyBox tar, the default tar on the musl/Alpine hosts the
+# shipped static binaries run on, rejects every one of these flags and
+# used to die mid-recipe with usage text. Exits 1 by name, like
+# require_zig/require_fuse, so --help handling above the call site is
+# unaffected.
+require_gnu_tar() {
+    if ! command -v tar >/dev/null 2>&1; then
+        echo "cannot run: tar not found on PATH (need GNU tar; see CONTRIBUTING.md setup)" >&2
+        exit 1
+    fi
+    if ! tar --format=gnu --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner --mode=0644 -cf /dev/null -T /dev/null >/dev/null 2>&1; then
+        echo "cannot run: tar on PATH lacks GNU options (--format/--sort/--mtime); install GNU tar (see CONTRIBUTING.md setup)" >&2
+        exit 1
+    fi
+    if ! tar --null --ignore-failed-read -T /dev/null -cf /dev/null >/dev/null 2>&1; then
+        echo "cannot run: tar on PATH lacks GNU options (--null/--ignore-failed-read); install GNU tar (see CONTRIBUTING.md setup)" >&2
+        exit 1
+    fi
+    if ! tar --warning=no-unknown-keyword --no-same-owner --no-same-permissions -cf /dev/null -T /dev/null >/dev/null 2>&1; then
+        echo "cannot run: tar on PATH lacks GNU options (--warning/--no-same-*); install GNU tar (see CONTRIBUTING.md setup)" >&2
+        exit 1
+    fi
+}
+
 # True when path is a 64-bit little-endian ELF with e_machine EM_AARCH64.
-# Reads header bytes (POSIX od) instead of file(1) text, which changes
+# Reads header bytes via POSIX od instead of file(1) text, which changes
 # across GNU file versions, locales, and busybox. Does not rely on set -e
 # (callers use the status in &&/||).
 assert_aarch64_elf() {

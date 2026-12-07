@@ -7,7 +7,7 @@
 #
 # The extractor prefers dpkg-deb (Debian-family). Other distros: a .deb is
 # an ar archive whose data.tar.zst holds the filesystem, unpacked with
-# binutils ar plus tar and zstd.
+# binutils ar plus GNU tar (require_gnu_tar) and zstd.
 set -euo pipefail
 export LC_ALL=C
 export TZ=UTC
@@ -55,7 +55,8 @@ OUT="${OUT%/}"
 DEB_DIR="${ROOT_DIR}/.deps/fuse3-arm64"
 SUMS="${DEB_DIR}/SHA256SUMS"
 
-command -v sha256sum >/dev/null 2>&1 || fail "sha256sum not found on PATH"
+require_gnu_tar
+command -v sha256sum >/dev/null 2>&1 || fail "sha256sum not found on PATH (coreutils)"
 if ! command -v dpkg-deb >/dev/null 2>&1; then
     for tool in ar tar zstd; do
         command -v "${tool}" >/dev/null 2>&1 || fail "need dpkg-deb, or binutils ar plus tar and zstd; ${tool} not found on PATH (see CONTRIBUTING.md setup)"
