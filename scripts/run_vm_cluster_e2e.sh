@@ -112,8 +112,9 @@ DISK_DIR="$(sudo -n mktemp -d /var/lib/libvirt/images/mfs-e2e-XXXXXX)"
 sudo chmod 0755 "${DISK_DIR}"
 SSH_KEY="${TEMP_DIR}/vmkey"
 PSK_FILE="${TEMP_DIR}/modelfs.psk"
-PSK_VALUE="clusterpsk_secret_key_1234567890"
-echo "${PSK_VALUE}" > "${PSK_FILE}"
+# Per-run random PSK: a committed, guessable string would authenticate
+# against any live cluster started with the same harness default.
+python3 -c 'import secrets,sys; sys.stdout.write(secrets.token_hex(32)+"\n")' > "${PSK_FILE}"
 chmod 600 "${PSK_FILE}"
 
 cleanup() {
@@ -129,6 +130,17 @@ trap cleanup EXIT
 
 ssh-keygen -q -t ed25519 -N "" -f "${SSH_KEY}"
 PUBKEY="$(cat "${SSH_KEY}.pub")"
+
+# Every ssh/scp below pins the guest host keys to this per-run file.
+# Disabling host-key checking would let any host on the libvirt NAT fabric
+# impersonate a guest and harvest the PSK scp'd to it; instead the first
+# contact records each guest's key (ssh-keyscan) and later contacts verify
+# against it, so a swapped key fails closed. The file lives in TEMP_DIR
+# (0600 parent), never the operator's ~/.ssh.
+SSH_KNOWN_HOSTS="${TEMP_DIR}/known_hosts"
+: > "${SSH_KNOWN_HOSTS}"
+chmod 600 "${SSH_KNOWN_HOSTS}"
+ssh_opts=(-i "${SSH_KEY}" -o "UserKnownHostsFile=${SSH_KNOWN_HOSTS}" -o StrictHostKeyChecking=yes -o ConnectTimeout=10 -o BatchMode=yes)
 
 # Ensure the libvirt default NAT network exists and is up (creates it on a
 # host where libvirt was never used). DHCP starts at .128 so it cannot
@@ -220,9 +232,15 @@ for vm in "${VMS[@]}"; do
 done
 
 # --- wait for SSH (bounded; cloud-init then finishes in the background) --
+# First contact pins each guest's host key (TOFU over the isolated libvirt
+# fabric, before any secret crosses); every later ssh/scp verifies against
+# the pinned file via ssh_opts.
+for vm in "${VMS[@]}"; do
+    ssh-keyscan -T 5 -t ed25519,rsa,ecdsa "${VM_IP[$vm]}" >> "${SSH_KNOWN_HOSTS}" 2>/dev/null || true
+done
 SSH_READY_DEADLINE=$((SECONDS + 180))
 for vm in "${VMS[@]}"; do
-    while ! ssh -i "${SSH_KEY}" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10 -o BatchMode=yes "ubuntu@${VM_IP[$vm]}" true 2>/dev/null; do
+    while ! ssh "${ssh_opts[@]}" "ubuntu@${VM_IP[$vm]}" true 2>/dev/null; do
         if ((SECONDS >= SSH_READY_DEADLINE)); then
             echo "Error: ${vm} never became reachable over SSH" >&2
             exit 1
@@ -235,14 +253,14 @@ done
 # cloud-init installs packages and (on the NFS VM) sets up the export;
 # wait for it to finish so the checks below see a fully provisioned guest.
 for vm in "${VMS[@]}"; do
-    if ! timeout 300 ssh -i "${SSH_KEY}" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10 -o BatchMode=yes "ubuntu@${VM_IP[$vm]}" "cloud-init status --wait >/dev/null 2>&1"; then
+    if ! timeout 300 ssh "${ssh_opts[@]}" "ubuntu@${VM_IP[$vm]}" "cloud-init status --wait >/dev/null 2>&1"; then
         echo "Error: cloud-init did not finish on ${vm}" >&2
         exit 1
     fi
 done
 
 echo "=== provisioning ==="
-if ! ssh -i "${SSH_KEY}" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10 -o BatchMode=yes "ubuntu@${NFS_IP}" "systemctl is-active nfs-server"; then
+if ! ssh "${ssh_opts[@]}" "ubuntu@${NFS_IP}" "systemctl is-active nfs-server"; then
     echo "Error: NFS server not active on ${NFS_VM}" >&2
     exit 1
 fi
@@ -264,20 +282,23 @@ zig_ver="$(sed -n 's/^[[:space:]]*\.minimum_zig_version *= *"\([^"]*\)".*/\1/p' 
 (
     cd "${ROOT_DIR}"
     git ls-files -z | tar --null --ignore-failed-read -T - -czf -
-) | ssh -i "${SSH_KEY}" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10 -o BatchMode=yes "ubuntu@${NFS_IP}" "mkdir -p /home/ubuntu/src && tar xzf - -C /home/ubuntu/src"
+) | ssh "${ssh_opts[@]}" "ubuntu@${NFS_IP}" "mkdir -p /home/ubuntu/src && tar xzf - -C /home/ubuntu/src"
 zig_cmd="test -x /home/ubuntu/zig/zig || { mkdir -p /home/ubuntu/zig && curl -fSL -o /home/ubuntu/zig/zig.tar.xz https://ziglang.org/download/${zig_ver}/zig-x86_64-linux-${zig_ver}.tar.xz && echo '${ZIG_TARBALL_SHA256}  /home/ubuntu/zig/zig.tar.xz' | sha256sum -c - && tar -xJ --strip-components=1 -f /home/ubuntu/zig/zig.tar.xz -C /home/ubuntu/zig && rm /home/ubuntu/zig/zig.tar.xz; }"
-if ! ssh -i "${SSH_KEY}" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10 -o BatchMode=yes "ubuntu@${NFS_IP}" "${zig_cmd}"; then
+# shellcheck disable=SC2029 # command is built client-side by design (pinned digest/flags expand here)
+if ! ssh "${ssh_opts[@]}" "ubuntu@${NFS_IP}" "${zig_cmd}"; then
     echo "Error: could not fetch zig ${zig_ver} into the NFS VM" >&2
     exit 1
 fi
 build_cmd="cd /home/ubuntu/src && LC_ALL=C TZ=UTC PATH=/home/ubuntu/zig:\$PATH zig build -Doptimize=fast"
-if ! ssh -i "${SSH_KEY}" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10 -o BatchMode=yes "ubuntu@${NFS_IP}" "${build_cmd}"; then
+# shellcheck disable=SC2029 # command is built client-side by design (pinned digest/flags expand here)
+if ! ssh "${ssh_opts[@]}" "ubuntu@${NFS_IP}" "${build_cmd}"; then
     echo "Error: modelfs build failed inside the NFS VM" >&2
     exit 1
 fi
 # Share the binary over the origin mount so every client picks it up.
 publish_cmd="mkdir -p /export/ai/.build && cp /home/ubuntu/src/zig-out/bin/modelfs /export/ai/.build/modelfs && chmod 755 /export/ai/.build/modelfs"
-if ! ssh -i "${SSH_KEY}" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10 -o BatchMode=yes "ubuntu@${NFS_IP}" "${publish_cmd}"; then
+# shellcheck disable=SC2029 # command is built client-side by design (pinned digest/flags expand here)
+if ! ssh "${ssh_opts[@]}" "ubuntu@${NFS_IP}" "${publish_cmd}"; then
     echo "Error: could not place the built binary on the origin" >&2
     exit 1
 fi
@@ -285,23 +306,24 @@ echo "✓ modelfs built in-VM and shared via the NFS origin"
 
 for vm in "${C1_VM}" "${C2_VM}" "${C3_VM}"; do
     ip="${VM_IP[$vm]}"
-    if ! ssh -i "${SSH_KEY}" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10 -o BatchMode=yes "ubuntu@${ip}" "test -e /dev/fuse && command -v fusermount3"; then
+    if ! ssh "${ssh_opts[@]}" "ubuntu@${ip}" "test -e /dev/fuse && command -v fusermount3"; then
         echo "Error: ${vm} missing /dev/fuse or fusermount3" >&2
         exit 1
     fi
-    scp -q -i "${SSH_KEY}" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10 -o BatchMode=yes "${PSK_FILE}" "ubuntu@${ip}:modelfs.psk"
-    if ! ssh -i "${SSH_KEY}" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10 -o BatchMode=yes "ubuntu@${ip}" "chmod 600 modelfs.psk && mkdir -p cache"; then
+    scp -q "${ssh_opts[@]}" "${PSK_FILE}" "ubuntu@${ip}:modelfs.psk"
+    if ! ssh "${ssh_opts[@]}" "ubuntu@${ip}" "chmod 600 modelfs.psk && mkdir -p cache"; then
         echo "Error: ${vm} could not stage the modelfs.psk" >&2
         exit 1
     fi
     # The origin is real NFS from the separate NFS VM: mount it, then prove
     # the mount is NFS before any daemon starts.
     mount_cmd="sudo mkdir -p /net/origin /models && sudo chown ubuntu:ubuntu /models && sudo mount -t nfs ${NFS_IP}:/export/ai /net/origin"
-    if ! ssh -i "${SSH_KEY}" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10 -o BatchMode=yes "ubuntu@${ip}" "${mount_cmd}"; then
+    # shellcheck disable=SC2029 # command is built client-side by design (pinned digest/flags expand here)
+    if ! ssh "${ssh_opts[@]}" "ubuntu@${ip}" "${mount_cmd}"; then
         echo "Error: ${vm} could not mount the NFS origin" >&2
         exit 1
     fi
-    fstype="$(ssh -i "${SSH_KEY}" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10 -o BatchMode=yes "ubuntu@${ip}" "findmnt -n -o FSTYPE /net/origin")"
+    fstype="$(ssh "${ssh_opts[@]}" "ubuntu@${ip}" "findmnt -n -o FSTYPE /net/origin")"
     if [[ "${fstype}" != "nfs"* ]]; then
         echo "Error: ${vm} origin ${fstype} is not NFS" >&2
         exit 1
@@ -309,7 +331,7 @@ for vm in "${C1_VM}" "${C2_VM}" "${C3_VM}"; do
     # The binary is built inside the NFS VM and shared over the origin
     # mount (see "building modelfs" above); copy it off the NFS tree now
     # that the mount is up.
-    if ! ssh -i "${SSH_KEY}" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10 -o BatchMode=yes "ubuntu@${ip}" "cp /net/origin/.build/modelfs modelfs && chmod +x modelfs"; then
+    if ! ssh "${ssh_opts[@]}" "ubuntu@${ip}" "cp /net/origin/.build/modelfs modelfs && chmod +x modelfs"; then
         echo "Error: ${vm} could not fetch the built modelfs binary" >&2
         exit 1
     fi
@@ -324,13 +346,14 @@ for vm in "${C1_VM}" "${C2_VM}" "${C3_VM}"; do
     ip="${VM_IP[$vm]}"
     id="${CLIENT_ID[$vm]}"
     daemon_cmd="nohup /home/ubuntu/modelfs mount /models --origin /net/origin --cache /home/ubuntu/cache --id ${id} --piece ${PIECE_SIZE_MB}M --psk /home/ubuntu/modelfs.psk </dev/null >/home/ubuntu/modelfs.log 2>&1 &"
-    ssh -i "${SSH_KEY}" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10 -o BatchMode=yes "ubuntu@${ip}" "${daemon_cmd}"
+    # shellcheck disable=SC2029 # command is built client-side by design (pinned digest/flags expand here)
+    ssh "${ssh_opts[@]}" "ubuntu@${ip}" "${daemon_cmd}"
 done
 
 echo "=== waiting for 3 cluster leases on the NFS origin ==="
 LEASE_DEADLINE=$((SECONDS + 45))
 while :; do
-    leases="$(ssh -i "${SSH_KEY}" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10 -o BatchMode=yes "ubuntu@${NFS_IP}" "ls /export/ai/.cluster/*.json 2>/dev/null | wc -l")"
+    leases="$(ssh "${ssh_opts[@]}" "ubuntu@${NFS_IP}" "ls /export/ai/.cluster/*.json 2>/dev/null | wc -l")"
     if [[ "${leases}" -ge 3 ]]; then
         break
     fi
@@ -339,7 +362,7 @@ while :; do
         for vm in "${C1_VM}" "${C2_VM}" "${C3_VM}"; do
             ip="${VM_IP[$vm]}"
             echo "--- ${vm} (${ip}) ---" >&2
-            ssh -i "${SSH_KEY}" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10 -o BatchMode=yes "ubuntu@${ip}" \
+            ssh "${ssh_opts[@]}" "ubuntu@${ip}" \
                 "pgrep -af modelfs; echo '--- log ---'; tail -30 /home/ubuntu/modelfs.log 2>/dev/null; echo '--- mount ---'; mount | grep -E '/net/origin|/models' || true; echo '--- origin ---'; ls -la /net/origin/.cluster 2>/dev/null || true" >&2
         done
         exit 1
@@ -349,7 +372,7 @@ done
 echo "✓ all 3 clients published leases on the NFS origin"
 
 echo "=== cluster peers from client 1 ==="
-PEERS_OUT="$(ssh -i "${SSH_KEY}" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10 -o BatchMode=yes "ubuntu@${C1_IP}" "/home/ubuntu/modelfs peers --origin /net/origin --psk /home/ubuntu/modelfs.psk")"
+PEERS_OUT="$(ssh "${ssh_opts[@]}" "ubuntu@${C1_IP}" "/home/ubuntu/modelfs peers --origin /net/origin --psk /home/ubuntu/modelfs.psk")"
 echo "${PEERS_OUT}"
 PEER_ROWS="$(grep -c "spark" <<<"${PEERS_OUT}" || true)"
 if [[ "${PEER_ROWS}" -lt 3 ]]; then
@@ -360,10 +383,11 @@ echo "✓ peers listing shows ${PEER_ROWS} nodes"
 
 echo "=== generating ${FILE_SIZE_MB} MB model on the NFS origin ==="
 dd_cmd="dd if=/dev/urandom of=/export/ai/big.gguf bs=1M count=${FILE_SIZE_MB} status=none"
-ssh -i "${SSH_KEY}" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10 -o BatchMode=yes "ubuntu@${NFS_IP}" "${dd_cmd}"
+# shellcheck disable=SC2029 # command is built client-side by design (pinned digest/flags expand here)
+ssh "${ssh_opts[@]}" "ubuntu@${NFS_IP}" "${dd_cmd}"
 
 echo "=== client 1 reads the model (fills from NFS origin) ==="
-if ! ssh -i "${SSH_KEY}" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10 -o BatchMode=yes "ubuntu@${C1_IP}" "cmp /models/big.gguf /net/origin/big.gguf"; then
+if ! ssh "${ssh_opts[@]}" "ubuntu@${C1_IP}" "cmp /models/big.gguf /net/origin/big.gguf"; then
     echo "Error: client 1 read of big.gguf does not match the origin" >&2
     exit 1
 fi
@@ -372,7 +396,7 @@ echo "✓ client 1 served big.gguf matching origin"
 echo "=== waiting for the piece-hash manifest on the origin ==="
 MANIFEST_DEADLINE=$((SECONDS + 30))
 while :; do
-    manifests="$(ssh -i "${SSH_KEY}" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10 -o BatchMode=yes "ubuntu@${NFS_IP}" "ls /export/ai/.cluster/manifests/ 2>/dev/null | wc -l")"
+    manifests="$(ssh "${ssh_opts[@]}" "ubuntu@${NFS_IP}" "ls /export/ai/.cluster/manifests/ 2>/dev/null | wc -l")"
     if [[ "${manifests}" -ge 1 ]]; then
         break
     fi
@@ -387,7 +411,7 @@ echo "✓ piece-hash manifest published by client 1 (${manifests} file(s))"
 echo "=== clients 2 and 3 read the model (verified peer fills from client 1) ==="
 for vm in "${C2_VM}" "${C3_VM}"; do
     ip="${VM_IP[$vm]}"
-    if ! ssh -i "${SSH_KEY}" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10 -o BatchMode=yes "ubuntu@${ip}" "cmp /models/big.gguf /net/origin/big.gguf"; then
+    if ! ssh "${ssh_opts[@]}" "ubuntu@${ip}" "cmp /models/big.gguf /net/origin/big.gguf"; then
         echo "Error: ${vm} read of big.gguf does not match the origin" >&2
         exit 1
     fi
@@ -397,7 +421,7 @@ done
 echo "=== verifying peer piece exchange over the network ==="
 PEER_FILL_DEADLINE=$((SECONDS + 20))
 while :; do
-    STATUS_OUT="$(ssh -i "${SSH_KEY}" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10 -o BatchMode=yes "ubuntu@${C2_IP}" "/home/ubuntu/modelfs status --cache /home/ubuntu/cache 2>/dev/null || true")"
+    STATUS_OUT="$(ssh "${ssh_opts[@]}" "ubuntu@${C2_IP}" "/home/ubuntu/modelfs status --cache /home/ubuntu/cache 2>/dev/null || true")"
     FILLS_PEER="$(python3 -c 'import json,sys; print(int(json.load(sys.stdin)["stats"]["fills_peer"]))' <<<"${STATUS_OUT}" 2>/dev/null || echo 0)"
     if [[ "${FILLS_PEER}" -gt 0 ]]; then
         echo "✓ client 2 filled ${FILLS_PEER} piece(s) from peers (not origin)"
@@ -408,7 +432,7 @@ while :; do
         for vm in "${C1_VM}" "${C2_VM}" "${C3_VM}"; do
             ip="${VM_IP[$vm]}"
             echo "--- ${vm} (${ip}) status ---" >&2
-            ssh -i "${SSH_KEY}" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10 -o BatchMode=yes "ubuntu@${ip}" \
+            ssh "${ssh_opts[@]}" "ubuntu@${ip}" \
                 "/home/ubuntu/modelfs status --cache /home/ubuntu/cache 2>/dev/null || echo 'no status'; echo '--- log ---'; tail -20 /home/ubuntu/modelfs.log 2>/dev/null; echo '--- cache ---'; du -sk /home/ubuntu/cache 2>/dev/null || true" >&2
         done
         echo "--- client 1 /have bitmap for big.gguf ---" >&2
@@ -418,7 +442,8 @@ while :; do
         # /proc/<pid>/cmdline (world-readable on the guest, as the ssh
         # command string is on this host).
         have_cmd="umask 077; printf \"Authorization: Bearer %s\\n\" \"\$(cat /home/ubuntu/modelfs.psk)\" > /home/ubuntu/have.hdr && chmod 600 /home/ubuntu/have.hdr && curl -s -D - -o /dev/null -H @/home/ubuntu/have.hdr \"http://127.0.0.1:18080/have?path=big.gguf\" | head -8; echo; curl -s -H @/home/ubuntu/have.hdr \"http://127.0.0.1:18080/have?path=big.gguf\" | xxd | head -5; rm -f /home/ubuntu/have.hdr"
-        ssh -i "${SSH_KEY}" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10 -o BatchMode=yes "ubuntu@${C1_IP}" "${have_cmd}" >&2
+        # shellcheck disable=SC2029 # command is built client-side by design (pinned digest/flags expand here)
+        ssh "${ssh_opts[@]}" "ubuntu@${C1_IP}" "${have_cmd}" >&2
         exit 1
     fi
     sleep 1
@@ -427,7 +452,7 @@ done
 echo "=== integrity held across the cluster ==="
 for vm in "${C1_VM}" "${C2_VM}" "${C3_VM}"; do
     ip="${VM_IP[$vm]}"
-    STATUS_OUT="$(ssh -i "${SSH_KEY}" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10 -o BatchMode=yes "ubuntu@${ip}" "/home/ubuntu/modelfs status --cache /home/ubuntu/cache 2>/dev/null || true")"
+    STATUS_OUT="$(ssh "${ssh_opts[@]}" "ubuntu@${ip}" "/home/ubuntu/modelfs status --cache /home/ubuntu/cache 2>/dev/null || true")"
     VERIFY_FAIL="$(python3 -c 'import json,sys; print(int(json.load(sys.stdin)["stats"]["fill_err_verify"]))' <<<"${STATUS_OUT}" 2>/dev/null || echo n/a)"
     SERVE_FAIL="$(python3 -c 'import json,sys; print(int(json.load(sys.stdin)["stats"]["serve_verify_fail"]))' <<<"${STATUS_OUT}" 2>/dev/null || echo n/a)"
     if [[ "${VERIFY_FAIL}" != "0" || "${SERVE_FAIL}" != "0" ]]; then
@@ -438,7 +463,7 @@ for vm in "${C1_VM}" "${C2_VM}" "${C3_VM}"; do
 done
 
 echo "=== modelfs verify on client 2 (cached pieces vs origin manifest) ==="
-VERIFY_OUT="$(ssh -i "${SSH_KEY}" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10 -o BatchMode=yes "ubuntu@${C2_IP}" "/home/ubuntu/modelfs verify big.gguf --origin /net/origin --cache /home/ubuntu/cache")"
+VERIFY_OUT="$(ssh "${ssh_opts[@]}" "ubuntu@${C2_IP}" "/home/ubuntu/modelfs verify big.gguf --origin /net/origin --cache /home/ubuntu/cache")"
 echo "${VERIFY_OUT}"
 if ! grep -q "0 mismatch(es)" <<<"${VERIFY_OUT}"; then
     echo "Error: modelfs verify reported mismatches on client 2" >&2
@@ -447,7 +472,7 @@ fi
 echo "✓ client 2 cache verifies clean"
 
 echo "=== modelfs dupes --all from client 1 (whole manifest store) ==="
-DUPES_OUT="$(ssh -i "${SSH_KEY}" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10 -o BatchMode=yes "ubuntu@${C1_IP}" "/home/ubuntu/modelfs dupes --all --origin /net/origin")"
+DUPES_OUT="$(ssh "${ssh_opts[@]}" "ubuntu@${C1_IP}" "/home/ubuntu/modelfs dupes --all --origin /net/origin")"
 echo "${DUPES_OUT}"
 if ! grep -q "scanned 1 manifest(s), ${TOTAL_PIECES} piece(s) total" <<<"${DUPES_OUT}"; then
     echo "Error: dupes --all did not scan the expected single manifest" >&2
@@ -458,7 +483,7 @@ echo "✓ dupes --all scanned the published manifest"
 echo "=== cache bounds ==="
 for vm in "${C1_VM}" "${C2_VM}" "${C3_VM}"; do
     ip="${VM_IP[$vm]}"
-    du_out="$(ssh -i "${SSH_KEY}" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10 -o BatchMode=yes "ubuntu@${ip}" "du -sk /home/ubuntu/cache 2>/dev/null | cut -f1" || true)"
+    du_out="$(ssh "${ssh_opts[@]}" "ubuntu@${ip}" "du -sk /home/ubuntu/cache 2>/dev/null | cut -f1" || true)"
     if [[ -z "${du_out}" ]]; then
         echo "Error: cannot measure cache on ${vm} (ssh failed); refusing to fake a passing bound" >&2
         exit 1

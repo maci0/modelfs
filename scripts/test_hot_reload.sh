@@ -74,7 +74,9 @@ mkdir -p "${W}/origin/sub" "${W}/cache" "${MNT}"
 # boundary and the read after the swap has to hydrate, not just replay.
 head -c 5000000 /dev/urandom > "${W}/origin/model.bin"
 echo hello > "${W}/origin/sub/note.txt"
-printf 'hot-reload-psk-padded-past-the-floor\n' > "${W}/psk"
+# Per-run random PSK: a committed, guessable string would authenticate
+# against any live cluster started with the same harness default.
+python3 -c 'import secrets,sys; sys.stdout.write(secrets.token_hex(32)+"\n")' > "${W}/psk"
 chmod 600 "${W}/psk"
 
 port_open() {

@@ -52,7 +52,9 @@ PIECE_SIZE_MB=4
 TOTAL_PIECES=$((FILE_SIZE_MB / PIECE_SIZE_MB))
 
 mkdir -p "${ORIGIN_DIR}"
-echo "clusterpsk_secret_key_1234567890" > "${PSK_FILE}"
+# Per-run random PSK: a committed, guessable string would authenticate
+# against any live cluster started with the same harness default.
+python3 -c 'import secrets,sys; sys.stdout.write(secrets.token_hex(32)+"\n")' > "${PSK_FILE}"
 chmod 600 "${PSK_FILE}"
 
 echo "=== Step 1: Generating ${FILE_SIZE_MB}MB model file on NFS origin ==="

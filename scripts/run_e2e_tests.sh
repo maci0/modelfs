@@ -35,7 +35,9 @@ CACHE_DIR_2="${TEMP_DIR}/cache2"
 PSK_FILE="${TEMP_DIR}/modelfs.psk"
 
 mkdir -p "${ORIGIN_DIR}" "${CACHE_DIR_1}" "${CACHE_DIR_2}"
-echo "supersecretkey1234567890abcdef12345678" > "${PSK_FILE}"
+# Per-run random PSK: a committed, guessable string would authenticate
+# against any live cluster started with the same harness default.
+python3 -c 'import secrets,sys; sys.stdout.write(secrets.token_hex(32)+"\n")' > "${PSK_FILE}"
 chmod 600 "${PSK_FILE}"
 
 echo "=== Test Case 1: CLI Help & Status ==="
