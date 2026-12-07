@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Reproduce every CI job locally as one step: the static gate, the aarch64
+# Reproduce the host-runnable CI jobs locally as one step: the static gate, the aarch64
 # cross compile, this host's static musl leg, and the byte-identical rebuild
 # proof. Same recipes as .github/workflows/ci.yml; the cross and static
 # artifacts land under .scratch so a native zig-out/bin/modelfs is not
@@ -16,7 +16,7 @@ cd "${ROOT_DIR}"
 usage_no_args "$@" <<'EOF'
 Usage: ./scripts/ci.sh
 
-Run every CI job locally (check, aarch64 cross-compile, this host's static
+Run the host-runnable CI jobs locally (check, aarch64 cross-compile, this host's static
 musl build and smoke run, reproducibility).
 See CONTRIBUTING.md and `zig build --help` for the rest of the contributor
 commands. Daily loop is ./scripts/check.sh; this is the pre-push full gate.

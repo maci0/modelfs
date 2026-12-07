@@ -178,7 +178,7 @@ lock, the vendored libfuse3 debs, the vendored libfuse3 static source the releas
 compile in, the SHA-pinned GitHub Actions, and the pinned Zig toolchain (its
 version and the sha256 of the tarball behind it, `ZIG_TARBALL_SHA256` in
 `scripts/lib.sh`);
-`python3 scripts/sbom.py --check` holds it to them in the gate.
+`.venv/bin/python3 scripts/sbom.py --check` holds it to them in the gate.
 
 ## Documentation
 

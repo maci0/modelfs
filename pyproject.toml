@@ -15,7 +15,7 @@ required-version = ">=0.12.13"
 # no third-party dependencies; zig (0.17) and shellcheck come from the system
 # and are intentionally not listed. Exact pins: a range would let `uv lock`
 # float a newer ruff/mypy without a diff here. Bump a pin, run `uv lock`,
-# then `python3 scripts/sbom.py --write`. uv.lock carries every artifact's
+# then `.venv/bin/python3 scripts/sbom.py --write`. uv.lock carries every artifact's
 # sha256 and `uv sync --frozen` installs exactly that.
 [dependency-groups]
 dev = ["mypy==2.4.1", "ruff==0.17.6"]

@@ -917,12 +917,15 @@ def main(argv: list[str]) -> int:
         print(f"wrote {path}")
         return 0
     if not path.is_file():
-        print(f"{path} is missing; generate with: python3 scripts/sbom.py --write", file=sys.stderr)
+        print(
+            f"{path} is missing; generate with: .venv/bin/python3 scripts/sbom.py --write",
+            file=sys.stderr,
+        )
         return 1
     got = path.read_text(encoding="utf-8")
     if got != text:
         print(
-            f"{path} is out of date; regenerate with: python3 scripts/sbom.py --write",
+            f"{path} is out of date; regenerate with: .venv/bin/python3 scripts/sbom.py --write",
             file=sys.stderr,
         )
         return 1

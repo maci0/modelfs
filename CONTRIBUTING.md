@@ -25,6 +25,13 @@ would otherwise pass having run fewer rules than CI does. In particular
 `check-set-e-suppressed` needs ShellCheck 0.10 or newer; older versions
 fail the name check here rather than silently running a weaker gate.
 
+Install the unpinned tools from your package manager before the first
+gate run (Debian/Ubuntu names shown): `shellcheck`, `coreutils` (for
+`timeout`, `sha256sum`, `dd`, `cmp`, `od` — `check.sh` names whichever
+one is missing), and `uv` itself (no distro package is assumed: follow
+https://docs.astral.sh/uv/getting-started/installation/ and put the
+binary on `PATH` before `uv sync --frozen` below).
+
 Also needed from the package manager: libfuse3 headers (`libfuse3-dev` /
 `fuse3-devel`). The gate also extracts the vendored arm64
 packages on every host: install `dpkg-deb` (the `dpkg` package), or `binutils`
@@ -45,7 +52,12 @@ uv sync --frozen
 `uv sync` installs into this clone's `.venv` even when another virtual
 environment is active: it warns and ignores `VIRTUAL_ENV`.
 
-If uv cannot find an interpreter, run `uv python install 3.12` first.
+If uv cannot find an interpreter, run `uv python install 3.12` first
+(the version `.python-version` names). Use `.venv/bin/python3` — not a
+bare `python3` — for every manual `scripts/*.py` command below
+(`sbom.py`, the benchmark harness): a system python3.11 dies on the
+3.12-only `tomllib` import and a newer one silently runs a different
+interpreter than the gate pins.
 `scripts/check.sh` puts `.venv/bin` on PATH itself, so you never activate it,
 but it refuses anything other than that lock's `python3`, `ruff`, and `mypy`:
 a bare `uv venv` or the OS copies disagree with CI and fail either here or
@@ -150,7 +162,7 @@ Other build checks:
 ./scripts/repro_check.sh               # two ReleaseFast builds from different paths, byte-compared
 ./scripts/package_release.sh --dist D # flatten, bundle licenses, checksum the release assets
 ./scripts/install_libfuse3_dev.sh      # the apt install CI does (needs passwordless sudo -n)
-python3 scripts/run_benchmarks_and_plots.py   # live benchmarks into .scratch/benchmarks/
+.venv/bin/python3 scripts/run_benchmarks_and_plots.py  # live benchmarks into .scratch/benchmarks/
 ```
 
 The benchmark script measures the machine it runs on and writes to gitignored
@@ -194,11 +206,11 @@ shipped in a version nests as `###` under it: a sibling `## [Name] - date`
 reads as a release.
 
 **Dependency changes carry inventory work.** [sbom.cdx.json](sbom.cdx.json) is
-the CycloneDX record and `python3 scripts/sbom.py --check` holds the tree to it:
+the CycloneDX record and `.venv/bin/python3 scripts/sbom.py --check` holds the tree to it:
 
 * A `[dependency-groups] dev` edit in [pyproject.toml](pyproject.toml) must be
   reflected in [uv.lock](uv.lock) (`uv lock`) and in the SBOM
-  (`python3 scripts/sbom.py --write`). A new package also needs its SPDX id
+  (`.venv/bin/python3 scripts/sbom.py --write`). A new package also needs its SPDX id
   in `_SPDX` in `scripts/sbom.py`, taken from the wheel's
   `License-Expression`.
 * GitHub Actions in `.github/workflows` must be pinned to a 40- or 64-character

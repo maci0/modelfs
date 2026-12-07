@@ -208,7 +208,7 @@ pub fn build(b: *std.Build) void {
 
     const ci_cmd = b.addSystemCommand(&.{"./scripts/ci.sh"});
     ci_cmd.setCwd(b.path("."));
-    const ci_step = b.step("ci", "Run every CI job locally (scripts/ci.sh)");
+    const ci_step = b.step("ci", "Run host-runnable CI jobs locally (scripts/ci.sh)");
     ci_step.dependOn(&ci_cmd.step);
 
     const test_step = b.step("test", "Run unit tests");
