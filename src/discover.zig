@@ -223,6 +223,10 @@ pub const Catalog = struct {
     /// Bootstrap peers used only while origin/.cluster has no live lease.
     seeds: []const proto.LeaseAddr = &.{},
     local_ips: []const []const u8,
+    /// Live paths, sorted by pathListLess (peer_id, then ip, then port):
+    /// `refresh` sorts before installing, so equal peer ids are adjacent
+    /// (peerCount, collectCachedCands) and snapshot order is a function of
+    /// the membership set, not lease readdir order.
     paths: std.ArrayList(Path) = .empty,
     // owned strings for paths
     arena: std.heap.ArenaAllocator,
@@ -623,7 +627,7 @@ pub const Catalog = struct {
         var n: usize = 0;
         var last_peer_id: ?[]const u8 = null;
         var last_answered: ?bool = null;
-        for (paths) |p| {
+        for (paths, 0..) |p, pi| {
             if (p.ip.len > ip4_text_max) return null;
             var answered: ?bool = null;
             if (last_peer_id) |lpid| {
@@ -632,8 +636,12 @@ pub const Catalog = struct {
                 }
             }
             if (answered == null) {
-                for (paths) |q| {
-                    if (!std.mem.eql(u8, q.peer_id, p.peer_id)) continue;
+                // Sorted by peer_id (see `paths`), so this peer's entries
+                // are the contiguous run starting at pi: scan only that
+                // run for a cache line instead of rescanning every path
+                // from zero for each peer.
+                for (paths[pi..]) |q| {
+                    if (!std.mem.eql(u8, q.peer_id, p.peer_id)) break;
                     if (self.haveLookup(rel, q.ip, q.port, now_ms)) |e| {
                         answered = (proto.HaveBits{ .bits = e.bits, .piece_size = e.piece_size }).hasPiece(idx, local_piece_size);
                         break;
@@ -1134,6 +1142,9 @@ pub const Catalog = struct {
             }
             out.deinit(gpa);
         }
+        // One grow up front instead of log-many realloc+copy as the list
+        // fills: snapshot runs per probe walk.
+        try out.ensureTotalCapacity(gpa, self.paths.items.len);
         for (self.paths.items) |p| {
             // Own each string before the struct literal: a failed ip dupe must
             // free the id copy instead of leaking it past the errdefer above
@@ -1166,20 +1177,18 @@ pub const Catalog = struct {
 
     /// Unique peer ids currently in the path list. Allocation-free so the
     /// discovery tick can log membership changes without a snapshot.
+    /// O(paths): `refresh` sorts the installed list by pathListLess
+    /// (peer_id first) before assigning `self.paths`, so equal peer ids
+    /// are adjacent and only the previous entry needs comparing. The old
+    /// rescan of `items[0..i]` per entry made this O(paths^2) on every
+    /// status tick.
     pub fn peerCount(self: *Catalog) u32 {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
         var n: u32 = 0;
         for (self.paths.items, 0..) |p, i| {
             if (i > 0 and std.mem.eql(u8, self.paths.items[i - 1].peer_id, p.peer_id)) continue;
-            var dup = false;
-            for (self.paths.items[0..i]) |q| {
-                if (std.mem.eql(u8, q.peer_id, p.peer_id)) {
-                    dup = true;
-                    break;
-                }
-            }
-            if (!dup) n += 1;
+            n += 1;
         }
         return n;
     }

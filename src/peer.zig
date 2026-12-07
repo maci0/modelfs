@@ -1904,6 +1904,7 @@ fn probeSlots(
 ) !void {
     var todo: std.ArrayList(usize) = .empty;
     defer todo.deinit(gpa);
+    try todo.ensureTotalCapacity(gpa, groups.len);
     // One edge instant for the whole fill: cache-hit decisions across groups
     // share the same clock sample instead of drifting mid-walk, and the
     // probe workers stamp their fresh answers into the have cache with this
@@ -1976,9 +1977,14 @@ fn probeOrderLess(a: discover.Path, b: discover.Path) bool {
 /// not follow lease-readdir first-seen order. Caller frees the outer slice
 /// and every inner group with gpa.
 fn groupPathsByPeerId(gpa: std.mem.Allocator, paths: []const discover.Path) ![][]usize {
-    var groups: std.ArrayList([]usize) = .empty;
+    // Groups are ArrayLists until the sort below: the old per-element
+    // realloc(+1) plus insertion sort paid O(k) allocation/copy and O(k)
+    // swaps per address of one peer. Append amortized, then sort each
+    // group once by the same total order (probeOrderLess is total over
+    // distinct addresses, so the sorted result is identical).
+    var groups: std.ArrayList(std.ArrayList(usize)) = .empty;
     errdefer {
-        for (groups.items) |g| gpa.free(g);
+        for (groups.items) |*g| g.deinit(gpa);
         groups.deinit(gpa);
     }
     var group_of: std.StringHashMapUnmanaged(usize) = .empty;
@@ -1986,33 +1992,40 @@ fn groupPathsByPeerId(gpa: std.mem.Allocator, paths: []const discover.Path) ![][
     for (paths, 0..) |p, pi| {
         const gop = try group_of.getOrPut(gpa, p.peer_id);
         if (!gop.found_existing) {
-            const g = try gpa.alloc(usize, 1);
-            errdefer gpa.free(g);
-            g[0] = pi;
+            var g: std.ArrayList(usize) = .empty;
+            errdefer g.deinit(gpa);
+            try g.append(gpa, pi);
             try groups.append(gpa, g);
             gop.value_ptr.* = groups.items.len - 1;
             continue;
         }
-        const g = try gpa.realloc(groups.items[gop.value_ptr.*], groups.items[gop.value_ptr.*].len + 1);
-        groups.items[gop.value_ptr.*] = g;
-        // Insertion sort by the total order: equal-score addresses land in
-        // ip/port order instead of lease arrival order (see probeOrderLess).
-        g[g.len - 1] = pi;
-        var j = g.len - 1;
-        while (j > 0 and probeOrderLess(paths[g[j]], paths[g[j - 1]])) {
-            std.mem.swap(usize, &g[j], &g[j - 1]);
-            j -= 1;
-        }
+        try groups.items[gop.value_ptr.*].append(gpa, pi);
+    }
+    for (groups.items) |*g| {
+        std.mem.sort(usize, g.items, paths, struct {
+            fn lessThan(p: []const discover.Path, a: usize, b: usize) bool {
+                return probeOrderLess(p[a], p[b]);
+            }
+        }.lessThan);
     }
     // Outer list in peer-id order so probe todo (and sequential havePut
     // insertion on the single-thread path) is a function of the peer set,
     // never of which lease refresh happened to visit first.
-    std.mem.sort([]usize, groups.items, paths, struct {
-        fn lessThan(p: []const discover.Path, a: []usize, b: []usize) bool {
-            return std.mem.order(u8, p[a[0]].peer_id, p[b[0]].peer_id) == .lt;
+    std.mem.sort(std.ArrayList(usize), groups.items, paths, struct {
+        fn lessThan(p: []const discover.Path, a: std.ArrayList(usize), b: std.ArrayList(usize)) bool {
+            return std.mem.order(u8, p[a.items[0]].peer_id, p[b.items[0]].peer_id) == .lt;
         }
     }.lessThan);
-    return groups.toOwnedSlice(gpa);
+    var out: [][]usize = try gpa.alloc([]usize, groups.items.len);
+    errdefer gpa.free(out);
+    for (groups.items, 0..) |*g, i| {
+        out[i] = g.toOwnedSlice(gpa) catch |err| {
+            for (out[0..i]) |done| gpa.free(done);
+            return err;
+        };
+    }
+    groups.deinit(gpa);
+    return out;
 }
 
 /// Snapshot of the catalog reduced to one candidate per lease path, each
