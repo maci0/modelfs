@@ -12,6 +12,9 @@
 ### Documentation - 2026-12-07
 - **Stale `armChunkTimeout` references and shellcheck-enable claims corrected.** `src/peer.zig` comments named the removed `armChunkTimeout` helper; current code arms via `armRcvTimeout`/`armSndTimeout`, and the `refDigitsU64`/`refHttpStatusIs` aliases now note they are the single `src/proto.zig` copies. `.shellcheckrc`, `scripts/check.sh`, and `CONTRIBUTING.md` no longer claim the tree already passes every enabled optional check; `check-set-e-suppressed` needs ShellCheck 0.10 or newer, and older versions fail the name check instead of running a weaker gate. No daemon, CLI, or wire behavior changes.
 
+### Tests - 2026-12-07
+- **Every-job-once coverage for the peer worker pool and the probe fan-out.** `Server`'s bounded pool (`src/peer.zig`, `dispatchConn`/`poolWorker`) and `probeSlots`' concurrent `/have` walk now have tests that run batches of 1, 7, 15, 16, and 31 jobs (and 6 probe groups: 5 holders plus 1 dead peer) and assert each job/group ran exactly once — the pool counted on `http_unauthorized` per wrong-PSK request with a drain wait, the probe walk on per-group slots plus have-cache lines and exactly one dead-peer probe error. Both tests also require more than one worker spawned, so a silent fall back to one thread cannot pass them. No code changed.
+
 ### Documentation - 2026-12-07
 - **`docs/threat-model.md` no longer misstates the status heartbeat or the self-update attestation.** `statusAgeSecs` prefers `boot_s` (suspend-inclusive CLOCK_BOOTTIME) over `mono_s`, with `now_s` last; the model said `mono_s` was preferred. The R11 summary row now notes the signed SLSA attestation operators can verify separately, while the updater itself still enforces SHA-256 only. No code changed.
 

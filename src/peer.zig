@@ -4601,6 +4601,104 @@ test "fillFromPeers excludes peers whose advertised piece size differs" {
     try std.testing.expectEqual(@as(u64, 0), stats.fill_err_peer.load(.monotonic));
 }
 
+test "probeSlots runs every group exactly once under concurrent workers" {
+    const gpa = std.testing.allocator;
+    var ob: [128]u8 = undefined;
+    var cb: [128]u8 = undefined;
+    const origin_d = try sys.scratchDir(&ob, "modelfs-o-probe-once");
+    defer sys.deleteTree(std.testing.io, origin_d);
+    const cache_d = try sys.scratchDir(&cb, "modelfs-c-probe-once");
+    defer sys.deleteTree(std.testing.io, cache_d);
+
+    // Plant the origin file so every holder can warm it.
+    {
+        var fbuf: [192]u8 = undefined;
+        var fz: [192]u8 = undefined;
+        const fp = try std.mem.print(&fbuf, "{s}/probe-once.bin", .{origin_d});
+        const pattern: [16]u8 = @splat(0x5a);
+        try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&fz, fp), &pattern));
+    }
+
+    // Five holding peers (one warmed piece each) and one dead peer, each a
+    // distinct peer id so each is its own probe group. Holders answer true
+    // and land in the have cache; the dead group must end null with no
+    // cache line, so a group skipped by the fan-out (still null, no cache
+    // line after a holder answer) or replayed (double probe error on the
+    // dead peer) shows instead.
+    const n_groups = 6;
+    const n_holders = 5;
+    var holders: [n_holders]*TestServer = undefined;
+    for (&holders) |*srv| {
+        var hb: [128]u8 = undefined;
+        const hcache = try sys.scratchDir(&hb, "modelfs-c-probe-holder");
+        srv.* = try TestServer.start(gpa, origin_d, hcache, 16, "secret");
+    }
+    defer for (&holders) |srv| srv.stop();
+    for (&holders) |srv| {
+        const warm = try fetchRange(gpa, std.testing.io, "secret", "127.0.0.1", srv.port(), "probe-once.bin", 0, 15);
+        gpa.free(warm);
+    }
+
+    var cat = discover.Catalog.init(gpa, std.testing.io, origin_d, "me", &.{}, &.{}, &.{});
+    defer cat.deinit();
+    var pid_bufs: [n_groups][16]u8 = undefined;
+    for (&holders, 0..n_holders) |srv, gi| {
+        const pb = &pid_bufs[gi];
+        const pid = try std.mem.print(pb, "holder{d}", .{gi});
+        try cat.paths.append(gpa, .{
+            .peer_id = pid,
+            .ip = "127.0.0.1",
+            .port = srv.port(),
+            .ewma_bps = 1e9,
+            .hops = 0,
+        });
+    }
+    const dead_pid = try std.mem.print(&pid_bufs[n_groups - 1], "dead", .{});
+    const dead_port = try freeTcpPort();
+    try cat.paths.append(gpa, .{
+        .peer_id = dead_pid,
+        .ip = "127.0.0.1",
+        .port = dead_port,
+        .ewma_bps = 1e9,
+        .hops = 0,
+    });
+
+    const paths = try cat.snapshot(gpa);
+    defer discover.Catalog.freeSnapshot(gpa, paths);
+    const groups = try groupPathsByPeerId(gpa, paths);
+    defer {
+        for (groups) |g| gpa.free(g);
+        gpa.free(groups);
+    }
+    try std.testing.expectEqual(@as(usize, n_groups), groups.len);
+
+    var slots: [n_groups]?bool = @splat(null);
+    var stats: store_mod.Stats = .{};
+    try probeSlots(gpa, "secret", &cat, "probe-once.bin", 0, 16, paths, groups, &slots, &stats);
+
+    // Every group probed exactly once: holders answer true, the dead one
+    // ends null (no answer), and exactly one probe error was counted for
+    // the dead address. A dropped group stays null or never reaches the
+    // have cache; a replayed group double-counts the dead peer's error.
+    var seen_holder: [n_holders]bool = @splat(false);
+    var seen_dead = false;
+    for (groups, 0..) |g, gi| {
+        const pid = paths[g[0]].peer_id;
+        if (std.mem.startsWith(u8, pid, "holder")) {
+            try std.testing.expectEqual(@as(?bool, true), slots[gi]);
+            seen_holder[pid[pid.len - 1] - '0'] = true;
+            try std.testing.expectEqual(@as(?bool, true), cat.haveHas("probe-once.bin", paths[g[0]].ip, paths[g[0]].port, 0, 16, sys.monoMs(cat.io)));
+        } else {
+            try std.testing.expectEqual(@as(?bool, null), slots[gi]);
+            seen_dead = true;
+        }
+    }
+    for (seen_holder) |seen| try std.testing.expect(seen);
+    try std.testing.expect(seen_dead);
+    try std.testing.expectEqual(@as(?bool, null), cat.haveHas("probe-once.bin", "127.0.0.1", dead_port, 0, 16, sys.monoMs(cat.io)));
+    try std.testing.expectEqual(@as(u64, 1), stats.probe_err.load(.monotonic));
+}
+
 const seed_reply_ok = fuzzcorpus.entry("HTTP/1.1 200 OK\r\nContent-Length: 3\r\nX-Piece-Size: 4096\r\nConnection: close\r\n\r\nabc");
 const seed_reply_206 = fuzzcorpus.entry("HTTP/1.1 206 Partial Content\r\nContent-Length: 2\r\nConnection: close\r\n\r\nhi");
 const seed_reply_miss = fuzzcorpus.entry("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
@@ -5985,6 +6083,70 @@ test "Server worker pool reuses warm threads across sequential requests" {
     const spawned = srv.server.pool_spawned;
     srv.server.pool_mu.unlock(std.testing.io);
     try std.testing.expectEqual(@as(u32, 1), spawned);
+}
+
+test "Server worker pool runs every concurrent job exactly once" {
+    const gpa = std.testing.allocator;
+    var ob: [128]u8 = undefined;
+    var cb: [128]u8 = undefined;
+    const origin_d = try sys.scratchDir(&ob, "modelfs-o-pool-once");
+    defer sys.deleteTree(std.testing.io, origin_d);
+    const cache_d = try sys.scratchDir(&cb, "modelfs-c-pool-once");
+    defer sys.deleteTree(std.testing.io, cache_d);
+
+    const srv = try TestServer.start(gpa, origin_d, cache_d, 16, "secret");
+    defer srv.stop();
+
+    // Distinct batch sizes, including fewer jobs than workers, one job, a
+    // full ring, and more jobs than the ring (reused workers): every batch
+    // must run each job exactly once. Counted on http_unauthorized: each
+    // job is a wrong-PSK /ping, so one run bumps it once, a dropped job
+    // leaves it short, a double-run overshoots. A planted ring fault (a
+    // worker not advancing pool_head, or the head restoring from a
+    // successor batch) either starves a job or replays one, and the count
+    // catches it.
+    const req = "GET /ping HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer wrong\r\nConnection: close\r\n\r\n";
+    for ([_]usize{ 1, 7, Server.max_inflight, Server.max_inflight - 1, 31 }) |n_jobs| {
+        const before = srv.store.stats.http_unauthorized.load(.monotonic);
+        var clients: [31]c_int = undefined;
+        var addr = loopbackAddr(srv.port());
+        for (clients[0..n_jobs]) |*fd| {
+            fd.* = c.socket(c.AF_INET, c.SOCK_STREAM, 0);
+            try std.testing.expect(fd.* >= 0);
+            try std.testing.expectEqual(@as(i32, 0), sys.connectIn(std.testing.io, fd.*, &addr, 5000));
+            try std.testing.expect(sys.writeAll(fd.*, req) == @as(isize, @intCast(req.len)));
+        }
+        defer for (clients[0..n_jobs]) |fd| sys.close(fd);
+
+        // Wait for the batch to fully drain: a job still queued beside a
+        // live worker would run during the next batch and smear the count.
+        const deadline = sys.monoMs(std.testing.io) +| 10_000;
+        var done = false;
+        while (sys.monoMs(std.testing.io) < deadline) {
+            srv.server.pool_mu.lockUncancelable(std.testing.io);
+            const len = srv.server.pool_len;
+            srv.server.pool_mu.unlock(std.testing.io);
+            const inflight = srv.server.http_inflight.load(.monotonic);
+            const cnt = srv.store.stats.http_unauthorized.load(.monotonic);
+            if (len == 0 and inflight == 0 and cnt - before == n_jobs) {
+                done = true;
+                break;
+            }
+            // A double-run overshoots as soon as it lands; fail at once
+            // instead of draining into the surrounding test.
+            if (cnt - before > n_jobs) break;
+            sys.sleepMs(std.testing.io, 1);
+        }
+        try std.testing.expect(done);
+
+        // The batch must have used more than one worker: with exactly one
+        // worker the test would only prove the serial path, and a pool
+        // that silently fell back to one thread would pass it.
+        srv.server.pool_mu.lockUncancelable(std.testing.io);
+        const spawned = srv.server.pool_spawned;
+        srv.server.pool_mu.unlock(std.testing.io);
+        if (n_jobs > 1) try std.testing.expect(spawned > 1);
+    }
 }
 
 test "fillFromPeers releases probe_inflight before data transfer starts" {
