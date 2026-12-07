@@ -17,10 +17,12 @@ Your goal is the layer above idiom: module layering and import direction, filena
 `src/` is deliberately flat. Dependencies point downward and there are no cycles:
 
 ```
-main -> fuse_fs -> peer -> (store, discover) -> (piece, proto, cull, sys) -> c
+main -> fuse_fs -> peer -> store -> (piece, proto, cull, sys) -> c
+discover -> (proto, sys)   # sibling of store: neither imports the other
+proto -> piece             # proto reads piece's bitfield codec; they share the last group
 ```
 
-`fuzzcorpus` is a leaf framing helper: every module imports it, `piece.zig` and `proto.zig` included, and it imports no project module. An `@import("fuzzcorpus.zig")` anywhere in `src/` is therefore in the map.
+`fuzzcorpus` is a leaf framing helper: modules import it only for test seed corpora (the daemon modules that carry `fuzzcorpus.entry` seeds, plus its own framing), and it imports no project module. An `@import("fuzzcorpus.zig")` for test seeds is therefore in the map; a production (non-test) import of it is not — flag it here, not as a missing-door finding.
 
 `handover`, `hf`, and `update` sit beside `fuse_fs` and `main`: none of the three speaks FUSE, and `hf` and `update` are the two modules that reach a host outside the cluster. `root.zig` is the test aggregator and depends on everything. The authoritative per-module role table is docs/architecture.md; read it before ruling that something is in the wrong file. **A flat `src/` is the design, not a finding: do not propose subdirectories.**
 
@@ -28,7 +30,7 @@ main -> fuse_fs -> peer -> (store, discover) -> (piece, proto, cull, sys) -> c
 
 **A. Import direction.** Every `@import` must point down the chain above, to the `fuzzcorpus` leaf, or sideways to a leaf. A `store.zig` that imports `peer.zig`, or a `piece.zig` that imports `store.zig`, is P0: it makes the low layer untestable alone and invites a cycle. Verify by reading the import block of each file, not by counting.
 
-**B. Concern ownership.** New code goes in the module that already owns that concern. The recurring drift: path gating outside `store.relOk`/`proto.relIsCluster`, cache-artifact path construction outside `Store` (`cacheMetaPath`, `sidecarPieceSize`, `manifestPath`, `manifestsDirPath`), wire helpers outside `proto.zig`, and syscalls outside `sys.zig`. A second copy of any of those is P1 even when byte-correct, because the two copies will drift.
+**B. Concern ownership.** New code goes in the module that already owns that concern. The recurring drift: path gating outside `proto.relOk`/`proto.relIsCluster` (there is no `store.relOk`), cache-artifact path construction outside `Store` (`cacheMetaPath`, `sidecarPieceSize`, `manifestPath`, `manifestsDirPath`), wire helpers outside `proto.zig`, and syscalls outside `sys.zig`. A second copy of any of those is P1 even when byte-correct, because the two copies will drift.
 
 **C. The C door.** `src/c.h` is the sole header door, translated once in `build.zig` and reached through `c.zig` or `sys.c`. A new `@cImport` anywhere in `src/` is P0. A C declaration hand-written in Zig instead of added to `c.h` is P1: it silently disagrees when the vendored libfuse3 version changes. The exception, which is documented at its definition, is a kernel ABI struct the headers do not expose (`FuseInitMsg`-style wire structs); those carry a comment naming the ABI they mirror.
 
@@ -44,7 +46,7 @@ main -> fuse_fs -> peer -> (store, discover) -> (piece, proto, cull, sys) -> c
 
 | Situation | Correct | Wrong |
 |---|---|---|
-| Wire, sidecar, or manifest integer narrowing | `std.math.cast` then handle null, or a proven range check before `@intCast` | Out-of-range `@intCast`: safety-checked illegal behavior, not guaranteed wrapping when safety checks are disabled |
+| Wire, sidecar, or manifest integer narrowing | `std.math.cast` then handle null, or a proven range check before `@intCast` | Out-of-range `@intCast` (panics in safe builds, wraps silently in ReleaseFast) |
 | A value an invariant bounds | `@intCast` plus a comment naming the invariant | a silent `@truncate` |
 | Deliberately dropping high bits | `@truncate` with a comment saying why | `@intCast` |
 | Reinterpreting a hostile length or pointer | do not | `@ptrCast` on untrusted input |
@@ -73,6 +75,7 @@ rg -n '^(//!|/// )' src/ | wc -l
 |---|---|
 | Location | code `path:line` |
 | Practice | which item above |
+| Failure mode | who can trigger it and what breaks (cycle, unreachable tests, drift, misread name) |
 | Evidence | the import edge, the second copy, the caller that reads the name wrong, or the input whose range the builtin cannot prove |
 | Fix direction | smallest correct change; name the owning module |
 | Severity | P0-P3 |
