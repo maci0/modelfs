@@ -115,6 +115,17 @@ else
 fi
 if [[ "${AGE_ONLY}" -eq 0 ]]; then
     mkdir -p "${SCRATCH_DIR}" || die "cannot create scratch dir ${SCRATCH_DIR}"
+    # One drill at a time per scratch dir: a second run (timer + manual,
+    # or a retry while the first still clones) otherwise races the fixed
+    # clone name and mountpoint -- one run dies on the other's clone, or
+    # worse, one's cleanup destroys the other's in-flight clone. flock -n
+    # keeps the duplicate a clean alarm instead of a half-drill; the lock
+    # file is released by the kernel on exit, crash included, so a dead
+    # holder never blocks the next monthly run. --age-only is read-only
+    # and stays unlocked (the hourly alarm may overlap itself harmlessly).
+    command -v flock >/dev/null 2>&1 || die "flock not found; this drill runs on the NAS (util-linux)"
+    exec 9>"${SCRATCH_DIR}/drill.lock"
+    flock -n 9 || die "another restore drill is already running (lock ${SCRATCH_DIR}/drill.lock); wait for it or inspect it before retrying"
 fi
 command -v zfs >/dev/null 2>&1 || die "zfs not found; this drill runs on the NAS"
 # GNU findutils/coreutils are required for the sampler below: find -printf,

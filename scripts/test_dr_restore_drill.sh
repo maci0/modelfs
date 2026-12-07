@@ -449,6 +449,20 @@ else
     pass "happy path destroyed the clone"
 fi
 
+# A concurrent second drill (timer + manual rerun) must refuse cleanly
+# on the run lock instead of racing the fixed clone name: the holder
+# here is this test process on the same scratch dir the drill uses.
+(
+    exec 8>"${TEMP}/scratch/drill.lock"
+    flock -n 8
+    expect_fail "concurrent drill refuses on the run lock" "already running" "${LIVE1}" "${TEMP}/locked.log"
+    if [[ -f "${TEMP}/locked.log" && -s "${TEMP}/locked.log" ]]; then
+        fail "refused concurrent drill wrote a success log"
+    else
+        pass "refused concurrent drill wrote no log line"
+    fi
+)
+
 expect_ok "second drill succeeds without resetting clone state" "${LIVE1}" "${LOG1}"
 LOG_LINES="$(wc -l <"${LOG1}")"
 if [[ ! -f "${STUB_STATE}/clone" && "${LOG_LINES}" -eq 2 ]]; then

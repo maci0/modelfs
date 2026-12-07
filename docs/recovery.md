@@ -426,6 +426,11 @@ A backup never restored is a hypothesis. Monthly, on the NAS:
    before rerunning. A failed clone command never triggers dataset deletion.
 5. Appends the log line that proves the drill ran.
 
+A full drill holds an flock on `${SCRATCH_DIR}/drill.lock` for its whole run: a second
+invocation (timer plus manual rerun) refuses cleanly instead of racing the fixed clone
+name, and the kernel releases the lock on exit, crash included. `--age-only` is read-only
+and does not take it.
+
 `.cluster` leases and the `.zfs` snapdir are skipped in the file count, the diff, and the
 sample, so a snapshot of only heartbeats counts as zero files and fails.
 

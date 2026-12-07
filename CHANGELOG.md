@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Fixed - 2026-12-07
+- **The restore drill refuses a concurrent second run instead of racing itself (`scripts/dr_restore_drill.sh`).** A full drill now holds an flock on `${SCRATCH_DIR}/drill.lock` (`flock -n`, released by the kernel on exit) before cloning: a timer-plus-manual overlap previously raced the fixed clone dataset/mountpoint, so one run died on the other's clone or one's cleanup destroyed the other's in-flight clone. The duplicate is now a clean alarm naming the lock; `--age-only` (read-only) stays unlocked. `scripts/test_dr_restore_drill.sh` pins both the refusal and that a later sequential run still succeeds; `docs/recovery.md` section 6 states the lock.
+
 ### Refactor - 2026-12-07
 - **Shared gates moved to the modules that own them (`relOk` in `src/proto.zig`, `parseV4`/`isDialableHost` in `src/sys.zig`).** The origin-relative path gate sat in `src/store.zig` beside the cache it guards, split from its sibling predicates (`relIsCluster`, `containsControl` in `src/proto.zig`), so the CLI-only `src/hf.zig` imported the whole cache module to gate a listing path; it now imports only `proto`. IPv4 text parsing sat in `src/discover.zig` (lease membership) beside only half of itself — rendering (`dottedQuad`) already lived in `src/sys.zig` — so `src/main.zig` imported the lease module to parse `--seed`/`--advertise` addresses. Both moves are behavior-preserving (same functions, same tests, relocated); `src/determinism.zig` pins the new homes so a copy cannot drift back. No daemon, CLI, or wire behavior changes.
 
