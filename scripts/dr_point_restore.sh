@@ -168,11 +168,61 @@ if [[ "${CLONE_MP}" == "${LIVE}" || "${LIVE}" == "${CLONE_MP}"/* ]]; then
     die "clone ${CLONE} mounted at ${CLONE_MP}, which shadows the live export ${LIVE}"
 fi
 
+# Every path is refused before the first copy runs, symlink component
+# included. A snapshot holding a symlink (at the copy path, or in a
+# directory above it) would otherwise make cp -a follow it out of the
+# clone and write the target's bytes over the live export; a live-tree
+# symlink at the destination does the same in reverse, overwriting the
+# link target outside LIVE. `-f` and `-d` follow links, so they never
+# saw either. Refusing links also matches the FUSE layer, which serves
+# regular files only (operations.md: hub-cache symlink farms refused).
+# -L on the destination file is a refusal, not a follow: cp -a replaces
+# a symlink destination only when dest is a plain name, and this is the
+# one name a planted link must never be allowed to resolve.
+# Directory components first: a symlink above the file in either tree
+# sends cp outside that tree even when the file itself is plain, and
+# the -f check below would follow it and call the target a file. The
+# rel was already refused if it escapes with ..; a link component
+# escapes without ever spelling one.
+refuse_link_dirs() {
+    local root="$1" where="$2" rel="$3"
+    local rel_dir="${rel%/*}"
+    [[ "${rel_dir}" != "${rel}" ]] || return 0
+    local probe="${root}" rest="" comp=""
+    rest="${rel_dir}"
+    while [[ -n "${rest}" ]]; do
+        comp="${rest%%/*}"
+        if [[ "${rest}" == "${comp}" ]]; then
+            rest=""
+        else
+            rest="${rest#*/}"
+        fi
+        probe="${probe}/${comp}"
+        if [[ -L "${probe}" ]]; then
+            die "${rel}: directory component ${probe#"${root}"/} is a symlink in ${where}; refusing to copy through it"
+        fi
+    done
+}
+for rel in "${COPY_PATHS[@]}"; do
+    refuse_link_dirs "${CLONE_MP}" "${SNAPSHOT}" "${rel}"
+    refuse_link_dirs "${LIVE}" "the live export" "${rel}"
+done
 for rel in "${COPY_PATHS[@]}"; do
     src="${CLONE_MP}/${rel}"
     dst="${LIVE}/${rel}"
+    if [[ -L "${src}" ]]; then
+        die "${rel} is a symlink in ${SNAPSHOT}: refusing to follow it out of the clone; restore the regular file it names explicitly"
+    fi
     [[ -f "${src}" ]] || die "${rel} is not a file in ${SNAPSHOT}: nothing to restore for that path"
+    if [[ -L "${dst}" ]]; then
+        die "${rel} is a symlink in the live export: refusing to overwrite its target; remove the link and restore the file explicitly"
+    fi
     [[ -d "${dst%/*}" ]] || die "destination directory $(dirname -- "${dst}") does not exist under ${LIVE}"
+done
+
+for rel in "${COPY_PATHS[@]}"; do
+    src="${CLONE_MP}/${rel}"
+    dst="${LIVE}/${rel}"
     cp -a "${src}" "${dst}" || die "copy of ${rel} back to the live export failed"
     sync -f "${dst}" || die "could not flush ${rel} to stable storage; the async export window (recovery.md section 2) applies"
     cmp "${src}" "${dst}" || die "restored ${rel} does not match ${SNAPSHOT}"

@@ -1984,11 +1984,94 @@ expect_point "point restore onto an existing clone mountpoint is an alarm" 1 "al
     "${POINT_SNAP}" --copy gguf/model.gguf --execute
 rm -rf "${TEMP}/recover"
 
+# Symlink copy paths are refused before any copy runs: a snapshot
+# (or live tree) holding a symlink at the copy path or above it would
+# otherwise make cp -a follow it out of its tree. Each case also
+# plants a later --copy that alone would succeed, so a partial
+# restore before the refusal is visible wherever the refusal sits in
+# the list. Clean up every link planted here before the next case.
+POINT_VICTIM="${TEMP}/point-victim"
+mkdir -p "${POINT_VICTIM}"
+printf 'victim\n' >"${POINT_VICTIM}/target"
+printf 'corrupt weights\n' >"${POINT_LIVE_TREE}/gguf/model.gguf"
+rm -f "${POINT_SNAP_TREE}/gguf/model.gguf"
+ln -s "../../../point-victim/target" "${POINT_SNAP_TREE}/gguf/model.gguf"
+rm -rf "${TEMP}/recover"
+expect_point "point restore of a snapshot symlink is an alarm" 1 "is a symlink in" \
+    "${POINT}" --live "${POINT_LIVE_TREE}" --clone-mp "${TEMP}/recover" \
+    "${POINT_SNAP}" --copy gguf/model.gguf --copy gguf/other.gguf --execute
+if [[ "$(<"${POINT_LIVE_TREE}/gguf/other.gguf")" == "untouched" ]]; then
+    pass "snapshot-symlink refusal copied nothing"
+else
+    fail "snapshot-symlink refusal still copied a later path"
+fi
+rm -f "${POINT_SNAP_TREE}/gguf/model.gguf"
+printf 'good weights\n' >"${POINT_SNAP_TREE}/gguf/model.gguf"
+rm -f "${POINT_LIVE_TREE}/gguf/model.gguf"
+ln -s "../../../point-victim/target" "${POINT_LIVE_TREE}/gguf/model.gguf"
+rm -rf "${TEMP}/recover"
+expect_point "point restore onto a live symlink is an alarm" 1 "is a symlink in the live export" \
+    "${POINT}" --live "${POINT_LIVE_TREE}" --clone-mp "${TEMP}/recover" \
+    "${POINT_SNAP}" --copy gguf/model.gguf --copy gguf/other.gguf --execute
+if [[ "$(<"${POINT_VICTIM}/target")" == "victim" && "$(<"${POINT_LIVE_TREE}/gguf/other.gguf")" == "untouched" ]]; then
+    pass "live-symlink refusal left the target and later paths alone"
+else
+    fail "live-symlink refusal overwrote its target or a later path"
+fi
+rm -f "${POINT_LIVE_TREE}/gguf/model.gguf"
+printf 'corrupt weights\n' >"${POINT_LIVE_TREE}/gguf/model.gguf"
+rm -rf "${POINT_SNAP_TREE}/gguf" "${TEMP}/recover"
+mkdir -p "${POINT_SNAP_TREE}/realdir"
+printf 'snapdir file\n' >"${POINT_SNAP_TREE}/realdir/model.gguf"
+ln -s realdir "${POINT_SNAP_TREE}/gguf"
+printf 'snap other\n' >"${POINT_SNAP_TREE}/realdir/other.gguf"
+expect_point "point restore through a snapshot dir symlink is an alarm" 1 "directory component" \
+    "${POINT}" --live "${POINT_LIVE_TREE}" --clone-mp "${TEMP}/recover" \
+    "${POINT_SNAP}" --copy gguf/other.gguf --copy gguf/model.gguf --execute
+if [[ "$(<"${POINT_LIVE_TREE}/gguf/other.gguf")" == "untouched" ]]; then
+    pass "snapshot dir-symlink refusal copied nothing"
+else
+    fail "snapshot dir-symlink refusal still copied a path"
+fi
+rm -f "${POINT_SNAP_TREE}/gguf"
+mkdir -p "${POINT_SNAP_TREE}/gguf"
+printf 'good weights\n' >"${POINT_SNAP_TREE}/gguf/model.gguf"
+mkdir -p "${POINT_LIVE_TREE}/realdir"
+printf 'live dir file\n' >"${POINT_LIVE_TREE}/realdir/model.gguf"
+rm -rf "${POINT_LIVE_TREE}/gguf" "${TEMP}/recover"
+ln -s realdir "${POINT_LIVE_TREE}/gguf"
+expect_point "point restore through a live dir symlink is an alarm" 1 "directory component" \
+    "${POINT}" --live "${POINT_LIVE_TREE}" --clone-mp "${TEMP}/recover" \
+    "${POINT_SNAP}" --copy gguf/model.gguf --execute
+if [[ "$(<"${POINT_LIVE_TREE}/realdir/model.gguf")" == "live dir file" ]]; then
+    pass "live dir-symlink refusal left the pointed-at file alone"
+else
+    fail "live dir-symlink refusal overwrote the pointed-at file"
+fi
+rm -f "${POINT_LIVE_TREE}/gguf"
+mkdir -p "${POINT_LIVE_TREE}/gguf"
+printf 'corrupt weights\n' >"${POINT_LIVE_TREE}/gguf/model.gguf"
+printf 'untouched\n' >"${POINT_LIVE_TREE}/gguf/other.gguf"
+rm -rf "${POINT_LIVE_TREE}/realdir" "${TEMP}/recover"
+run_point "point restore copies back again after symlink fixtures are removed" 0 "restored gguf/model.gguf" --execute
+
 # --- dr_pool_restore.sh: procedure C as a dry-run-default command
 RESTORE="${SCRIPTS_DIR}/dr_pool_restore.sh"
 RESTORE_BIN="${TEMP}/restorebin"
 RESTORE_STATE="${TEMP}/restorestub"
 mkdir -p "${RESTORE_BIN}" "${RESTORE_STATE}"
+# Payload the post-restore verification scans: a real file outside
+# .cluster/.zfs at the mountpoint the stub reports. RESTORE_PAYLOAD_MP
+# is the knob write_restore_env sets to point the stub mountpoint at a
+# tree that holds (or, for the empty cases, holds none of) the payload.
+RESTORE_PAYLOAD="${TEMP}/restore-payload"
+mkdir -p "${RESTORE_PAYLOAD}/gguf"
+printf 'restored weights\n' >"${RESTORE_PAYLOAD}/gguf/model.gguf"
+RESTORE_EMPTY_PAYLOAD="${TEMP}/restore-empty"
+mkdir -p "${RESTORE_EMPTY_PAYLOAD}/.cluster" "${RESTORE_EMPTY_PAYLOAD}/.zfs/snapshot"
+printf '{}\n' >"${RESTORE_EMPTY_PAYLOAD}/.cluster/lease.json"
+# shellcheck disable=SC2034 # read by the stub zfs/syncoid through the env file
+RESTORE_PAYLOAD_MP="${RESTORE_PAYLOAD}"
 cat >"${RESTORE_BIN}/zfs" <<'RESTUB'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -2079,14 +2162,14 @@ case "${sub}" in
         case "${prop}" in
             mounted)
                 if [[ "${dataset}" == "${DEST:-}" ]]; then
-                    printf '%s\n' "${DEST_MOUNTED:-no}"
+                    printf '%s\n' "${DEST_MOUNTED_AFTER:-${DEST_MOUNTED:-no}}"
                     exit 0
                 fi
                 exit 1
                 ;;
             mountpoint)
                 if [[ "${dataset}" == "${DEST:-}" ]]; then
-                    printf '%s\n' "${DEST_MP:-/export/ai}"
+                    printf '%s\n' "${DEST_MP:-${RESTORE_PAYLOAD_MP}}"
                     exit 0
                 fi
                 exit 1
@@ -2115,7 +2198,7 @@ case "${sub}" in
         if [[ -n "${LOCAL_SNAP:-}" && -n "${dest}" ]]; then
             snap="${dest}@${LOCAL_SNAP#*@}"
         fi
-        printf 'DEST_EXISTS=1\nDEST_MOUNTED=yes\nDEST_MP=/export/ai\nDEST_RECV_SNAP=%q\n' "${snap}" >"${STATE}/runtime"
+        printf 'DEST_EXISTS=1\nDEST_MOUNTED=yes\nDEST_MP=%q\nDEST_RECV_SNAP=%q\n' "${RESTORE_PAYLOAD_MP}" "${snap}" >"${STATE}/runtime"
         exit 0
         ;;
     set)
@@ -2138,7 +2221,7 @@ case "${sub}" in
             esac
         done
         read_state
-        printf 'DEST_EXISTS=1\nDEST_MOUNTED=yes\nDEST_MP=%q\nDEST_RECV_SNAP=%q\n' "${mp:-/export/ai}" "${DEST_RECV_SNAP:-}" >"${STATE}/runtime"
+        printf 'DEST_EXISTS=1\nDEST_MOUNTED=%q\nDEST_MP=%q\nDEST_RECV_SNAP=%q\n' "${DEST_MOUNTED_AFTER:-yes}" "${mp:-${RESTORE_PAYLOAD_MP}}" "${DEST_RECV_SNAP:-}" >"${STATE}/runtime"
         printf 'zfs set dest=%s mp=%s nfs=%s\n' "${dest}" "${mp}" "${nfs}" >>"${STATE}/set.log"
         exit 0
         ;;
@@ -2160,8 +2243,10 @@ cat >"${RESTORE_BIN}/syncoid" <<'SYNSTUB'
 #!/usr/bin/env bash
 set -euo pipefail
 STATE="${RESTORE_STATE:?}"
+# shellcheck source=/dev/null
+source "${STATE}/env"
 printf '%s\n' "$*" >"${STATE}/syncoid.args"
-printf 'DEST_EXISTS=1\nDEST_MOUNTED=yes\nDEST_MP=/export/ai\n' >"${STATE}/runtime"
+printf 'DEST_EXISTS=1\nDEST_MOUNTED=yes\nDEST_MP=%q\nDEST_MOUNTED_AFTER=${RESTORE_MOUNTED_AFTER:-yes}\n' "${RESTORE_PAYLOAD_MP}" >"${STATE}/runtime"
 exit 0
 SYNSTUB
 chmod +x "${RESTORE_BIN}/syncoid"
@@ -2175,6 +2260,8 @@ DEST_MP=$(printf '%q' "$4")
 LOCAL_FROM=$(printf '%q' "${5-}")
 LOCAL_SNAP=$(printf '%q' "${6-}")
 LOCAL_CREATION=$(printf '%q' "${7-}")
+RESTORE_PAYLOAD_MP=$(printf '%q' "${8-${RESTORE_PAYLOAD}}")
+RESTORE_MOUNTED_AFTER=$(printf '%q' "${9-yes}")
 EOF
     rm -f "${RESTORE_STATE}/runtime" "${RESTORE_STATE}/commands.log" \
         "${RESTORE_STATE}/syncoid.args" "${RESTORE_STATE}/set.log" \
@@ -2188,7 +2275,7 @@ expect_restore() {
     shift 3
     local out rc
     rc=0
-    out="$(env RESTORE_STATE="${RESTORE_STATE}" PATH="${RESTORE_BIN}:${PATH}" "$@" 2>&1)" || rc=$?
+    out="$(env RESTORE_STATE="${RESTORE_STATE}" MF_RESTORE_MOUNTPOINT="${RESTORE_PAYLOAD}" PATH="${RESTORE_BIN}:${PATH}" "$@" 2>&1)" || rc=$?
     if [[ "${rc}" -ne "${want_rc}" ]]; then
         fail "${name}: expected rc=${want_rc}, got ${rc}: ${out}"
         return 0
@@ -2200,7 +2287,7 @@ expect_restore() {
     pass "${name}"
 }
 
-write_restore_env tank/ai 0 no /export/ai
+write_restore_env tank/ai 0 no "${RESTORE_PAYLOAD}"
 expect_restore "pool restore dry-run --from prints the plan" 0 "without --execute" \
     "${RESTORE}" --from replica-host:tank/ai
 expect_restore "pool restore dry-run --from names recursive syncoid" 0 "syncoid --recursive" \
@@ -2220,28 +2307,28 @@ expect_restore "pool restore with both sources is an alarm" 1 "only one of" \
 expect_restore "pool restore dest must be nested" 1 "must be nested" \
     "${RESTORE}" --from replica-host:tank/ai models
 
-write_restore_env tank/ai 1 yes /export/ai
+write_restore_env tank/ai 1 yes "${RESTORE_PAYLOAD}"
 expect_restore "pool restore refuses a mounted dest" 1 "is mounted" \
     "${RESTORE}" --from replica-host:tank/ai
 
 expect_restore "pool restore dry-run --force on mounted dest prints the plan" 0 "without --execute" \
     "${RESTORE}" --force --from replica-host:tank/ai
 
-write_restore_env tank/ai 0 no /export/ai \
+write_restore_env tank/ai 0 no "${RESTORE_PAYLOAD}" \
     tank/ai-backup tank/ai-backup@autosnap_ok "${FRESH}"
 expect_restore "pool restore dry-run --local-from names the newest snap" 0 "zfs send -R tank/ai-backup@autosnap_ok" \
     "${RESTORE}" --local-from tank/ai-backup
 
-write_restore_env tank/ai 0 no /export/ai tank/ai-backup "" "${FRESH}"
+write_restore_env tank/ai 0 no "${RESTORE_PAYLOAD}" tank/ai-backup "" "${FRESH}"
 expect_restore "pool restore --local-from with no snapshots is an alarm" 1 "has no snapshots" \
     "${RESTORE}" --local-from tank/ai-backup
 
-write_restore_env tank/ai 0 no /export/ai tank/ai tank/ai@snap "${FRESH}"
+write_restore_env tank/ai 0 no "${RESTORE_PAYLOAD}" tank/ai tank/ai@snap "${FRESH}"
 expect_restore "pool restore --local-from DEST is an alarm" 1 "is DEST" \
     "${RESTORE}" --local-from tank/ai
 
 for RESTORE_SOURCE in tank/ai/backup tank; do
-    write_restore_env tank/ai 0 no /export/ai \
+    write_restore_env tank/ai 0 no "${RESTORE_PAYLOAD}" \
         "${RESTORE_SOURCE}" "${RESTORE_SOURCE}@autosnap_ok" "${FRESH}"
     OVERLAP_LOG="${TEMP}/overlap-restore.log"
     expect_restore "pool restore refuses overlapping source ${RESTORE_SOURCE} even with --force" 1 "overlaps destination" \
@@ -2254,7 +2341,7 @@ for RESTORE_SOURCE in tank/ai/backup tank; do
 done
 
 RLOG="${TEMP}/pool-restore.log"
-write_restore_env tank/ai 0 no /export/ai
+write_restore_env tank/ai 0 no "${RESTORE_PAYLOAD}"
 expect_restore "pool restore --execute --from pulls and sets properties" 0 "pool-restore OK" \
     MF_RESTORE_LOG="${RLOG}" "${RESTORE}" --execute --from replica-host:tank/ai
 if [[ ! -f "${RESTORE_STATE}/syncoid.args" ]]; then
@@ -2269,7 +2356,7 @@ elif ! grep -q -- "BatchMode=yes" "${RESTORE_STATE}/syncoid.args"; then
     fail "pool restore syncoid lost SSH BatchMode: $(cat "${RESTORE_STATE}/syncoid.args" 2>/dev/null || true)"
 elif [[ ! -f "${RESTORE_STATE}/set.log" ]]; then
     fail "pool restore --execute --from did not zfs set"
-elif ! grep -q "mp=/export/ai" "${RESTORE_STATE}/set.log"; then
+elif ! grep -q "mp=${RESTORE_PAYLOAD}" "${RESTORE_STATE}/set.log"; then
     fail "pool restore zfs set lost mountpoint: $(cat "${RESTORE_STATE}/set.log" 2>/dev/null || true)"
 elif ! grep -qF "nfs=rw=192.168.0.77:192.168.0.211:192.168.0.212,sync,root_squash,no_subtree_check" "${RESTORE_STATE}/set.log"; then
     fail "pool restore lost the ZFS-controlled, restricted synchronous NFS policy"
@@ -2299,7 +2386,7 @@ else
 fi
 printf '%s\n' '2026-01-01T00:00:00Z tank/other ok recv_s=1.0 source=local:tank/ai-backup@autosnap_ok' \
     >>"${RLOG}"
-write_restore_env tank/ai 1 yes /export/ai \
+write_restore_env tank/ai 1 yes "${RESTORE_PAYLOAD}" \
     tank/ai-backup tank/ai-backup@autosnap_ok "${FRESH}"
 expect_restore "pool restore from a new local snapshot is a new log line" 0 "recorded in" \
     MF_RESTORE_LOG="${RLOG}" "${RESTORE}" --execute --force --local-from tank/ai-backup
@@ -2311,7 +2398,7 @@ else
 fi
 
 RLOG2="${TEMP}/pool-restore-local.log"
-write_restore_env tank/ai 0 no /export/ai \
+write_restore_env tank/ai 0 no "${RESTORE_PAYLOAD}" \
     tank/ai-backup tank/ai-backup@autosnap_ok "${FRESH}"
 expect_restore "pool restore --execute --local-from send/recv" 0 "cache/modelfs" \
     MF_RESTORE_LOG="${RLOG2}" "${RESTORE}" --execute --local-from tank/ai-backup
@@ -2338,6 +2425,32 @@ if [[ "${RECV_AFTER}" == "${RECV_BEFORE}" ]]; then
     pass "pool restore --local-from rerun did not recv -F again"
 else
     fail "pool restore --local-from rerun ran recv -F again (${RECV_BEFORE} -> ${RECV_AFTER})"
+fi
+
+# A recv that lands empty or unmounted must not be recorded as the
+# RTO: the log line recovery.md cites would then claim a recovery
+# that recovered nothing. The empty case points the stub mountpoint
+# at a tree holding only leases; the unmounted case answers
+# mounted=no after the pull. Neither may append a line or hold.
+RLOG_EMPTY="${TEMP}/pool-restore-empty.log"
+write_restore_env tank/ai 0 no "${RESTORE_EMPTY_PAYLOAD}"
+rm -f "${RESTORE_STATE}/hold.log"
+expect_restore "pool restore of an empty source is an alarm" 1 "holds no files" \
+    MF_RESTORE_LOG="${RLOG_EMPTY}" MF_RESTORE_MOUNTPOINT="${RESTORE_EMPTY_PAYLOAD}" "${RESTORE}" --execute --from replica-host:tank/ai
+if grep -q " ok recv_s=" "${RLOG_EMPTY}" 2>/dev/null || [[ -e "${RESTORE_STATE}/hold.log" ]]; then
+    fail "empty pool restore logged success or held monthlies"
+else
+    pass "empty pool restore appends no log line and holds nothing"
+fi
+RLOG_UNMOUNTED="${TEMP}/pool-restore-unmounted.log"
+write_restore_env tank/ai 0 no "${RESTORE_PAYLOAD}" "" "" "" "${RESTORE_PAYLOAD}" no
+rm -f "${RESTORE_STATE}/hold.log"
+expect_restore "pool restore left unmounted is an alarm" 1 "not mounted" \
+    MF_RESTORE_LOG="${RLOG_UNMOUNTED}" "${RESTORE}" --execute --from replica-host:tank/ai
+if grep -q " ok recv_s=" "${RLOG_UNMOUNTED}" 2>/dev/null || [[ -e "${RESTORE_STATE}/hold.log" ]]; then
+    fail "unmounted pool restore logged success or held monthlies"
+else
+    pass "unmounted pool restore appends no log line and holds nothing"
 fi
 
 # --- backup_config.sh: the drop-in values a rebuilt host needs

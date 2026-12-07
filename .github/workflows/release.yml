@@ -41,6 +41,7 @@ jobs:
         # cannot drift between the gate and the release. A YAML run step
         # is not sourced, so lib.sh is sourced here.
         run: |
+          # shellcheck disable=SC1091 # stdin lint cannot follow; lib.sh is in-tree
           source ./scripts/lib.sh
           static_test_flags "${{ matrix.target }}"
           zig build test "${STATIC_TEST_FLAGS[@]}"

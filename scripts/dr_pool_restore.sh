@@ -154,6 +154,13 @@ if zfs list -H -o name "${DEST}" >/dev/null 2>&1; then
     fi
 fi
 
+# GNU find -quit gates the post-restore payload scan below (same
+# requirement check_offsite.sh enforces); without it a restore would
+# log itself ok having verified nothing.
+if ! find / -maxdepth 0 -quit >/dev/null 2>&1; then
+    die "GNU find is required for the post-restore payload check (need find -quit)"
+fi
+
 SOURCE_LABEL=""
 SEND_SNAP=""
 if [[ -n "${LOCAL_FROM}" ]]; then
@@ -248,6 +255,30 @@ GOT_MP="$(zfs get -H -o value mountpoint "${DEST}")" \
     || die "cannot read mountpoint of ${DEST} after zfs set"
 if [[ "${GOT_MP}" != "${MOUNTPOINT}" ]]; then
     die "destination ${DEST} mountpoint is ${GOT_MP}, expected ${MOUNTPOINT}"
+fi
+
+# A recv can exit 0 and still leave DEST unmounted or empty (a syncoid
+# pull of an empty dataset, a mountpoint nobody mounted). The ok log
+# line below is the pool-loss RTO record recovery.md cites, so it may
+# only be appended once DEST is mounted and holds payload -- the same
+# two legs check_offsite.sh verifies on its copy. The mounted
+# property, not the mountpoint property: the latter is set at import
+# whether or not the filesystem is mounted.
+GOT_MOUNTED="$(zfs get -H -o value mounted "${DEST}")" \
+    || die "cannot read mount state of ${DEST} after zfs set"
+if [[ "${GOT_MOUNTED}" != "yes" ]]; then
+    die "restore left ${DEST} not mounted at ${MOUNTPOINT}: the recv landed but nothing can read it; mount or import it, then re-run"
+fi
+if [[ ! -d "${MOUNTPOINT}" ]]; then
+    die "restore mountpoint ${MOUNTPOINT} for ${DEST} is not a directory; the recv landed but the export is not there"
+fi
+# .cluster leases republish every 10 s and are not the dataset; .zfs is
+# the snapshot directory. Counting either would let a lease-only
+# restore pass as the pool recovery.
+FIRST_FILE="$(find "${MOUNTPOINT}" \( -name .cluster -o -name .zfs \) -prune -o -type f -print -quit)" \
+    || die "find failed under ${MOUNTPOINT} after the restore"
+if [[ -z "${FIRST_FILE}" ]]; then
+    die "restore of ${DEST} holds no files outside .cluster and .zfs at ${MOUNTPOINT}: the source was empty, so this restored nothing (docs/recovery.md sections 3 and 4D)"
 fi
 
 # Holds are local and do not travel with zfs send / syncoid. The replica

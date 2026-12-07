@@ -101,6 +101,7 @@ jobs:
         # between jobs. A YAML run step is not sourced, so lib.sh is
         # sourced here; it locates the root by walking up from its own path.
         run: |
+          # shellcheck disable=SC1091 # stdin lint cannot follow; lib.sh is in-tree
           source ./scripts/lib.sh
           static_test_flags "${{ matrix.target }}"
           zig build test "${STATIC_TEST_FLAGS[@]}"

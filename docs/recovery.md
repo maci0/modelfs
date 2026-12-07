@@ -264,9 +264,13 @@ zfs list -H -t snapshot -o name,creation "${SNAP}"
 the copy-back below against that snapshot. It is dry-run by default, `--execute` restores. It
 refuses a snapshot of another dataset, a `--copy` path that is absolute or escapes the dataset
 root, a clone dataset or mountpoint that already exists, and a clone mountpoint equal to or
-inside the live export. It takes the pre-restore snapshot before it clones, so a failed run
-still leaves the current state preserved, and it leaves the clone mounted on success for
-inspection.
+inside the live export. Every `--copy` path is validated before the first copy runs, including
+symlinks: a symlink in the snapshot or the live tree at the copy path, or in any directory
+above it, is refused rather than followed out of its tree. The FUSE layer serves regular files
+only (operations.md: hub-cache symlink farms refused), so a symlink in a snapshot is never a
+restore source; name the regular file explicitly. It takes the pre-restore snapshot before it
+clones, so a failed run still leaves the current state preserved, and it leaves the clone
+mounted on success for inspection.
 
 ```bash
 ./scripts/dr_point_restore.sh "${SNAP}" --copy gguf/broken-model.gguf
@@ -331,6 +335,10 @@ recv, the property set, and the monthly hold. It is dry-run by default; `--execu
   second `--execute --local-from` skips `zfs recv -F` when `DEST@that snapshot` is already
   present: `-F` would roll the restored dataset back and drop snapshots taken after the first
   recv, including the monthlies this script holds. Property set and holds still run.
+* After the recv and the property set, it verifies DEST is mounted and holds at least one
+  file outside `.cluster` and `.zfs` at the mountpoint -- the same two legs `check_offsite.sh`
+  verifies on its copy. An empty or unmounted restore exits nonzero and appends no `ok` line:
+  the RTO record (`recv_s`) is the restore that recovered data, not the recv that exited 0.
 * Holds do not travel with the stream, so after a successful recv the script holds monthlies on
   DEST the same way the replica's `ExecStartPost` does.
 * It refuses a mounted DEST unless `--force`, so it cannot `--force-delete` the live export by
