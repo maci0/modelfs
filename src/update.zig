@@ -37,8 +37,6 @@ pub fn assetFetchTimeout(max_bytes: usize) std.Io.Timeout {
     return .{ .duration = .{ .raw = .fromMilliseconds(ms), .clock = .awake } };
 }
 
-pub const fetch_timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(fetch_timeout_ms), .clock = .awake } };
-
 pub const Verdict = enum {
     current,
     /// The running build is newer than the published tag. Nothing to

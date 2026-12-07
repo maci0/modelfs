@@ -6,19 +6,6 @@
 const std = @import("std");
 const elf = std.elf;
 
-pub const VerifyError = error{
-    NotPieType,
-    MissingRelro,
-    MissingGnuStack,
-    BadGnuStackFlags,
-    MissingDynamic,
-    MissingBindNow,
-    MissingPieFlag,
-    HasRpath,
-    HasRunpath,
-    TruncatedDynamic,
-};
-
 pub fn verifyHardenedElf(io: std.Io, file: std.Io.File) !void {
     var read_buf: [4096]u8 = undefined;
     var reader = file.reader(io, &read_buf);

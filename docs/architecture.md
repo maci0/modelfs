@@ -548,7 +548,7 @@ Verification happens twice:
   are discarded unmarked and the piece refills from the origin (`fill_err_verify`).
 * **Before every `/data` serve.** Cached bytes are rehashed
   (`verifyRange` in src/peer.zig). A mismatch drops the transfer with a 500, counts
-  `serve_verify_fail`, and **self-heals**: `Store.healPiece` clears the piece's mark so the next
+  `serve_verify_fail`, and **self-heals**: `Store.healPieceIfGen` clears the piece's mark so the next
   fill re-hydrates from the origin instead of failing every serve of that piece.
 
 `modelfs verify <rel>` rehashes a whole file's cached pieces against the manifest and clears

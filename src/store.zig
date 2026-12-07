@@ -476,7 +476,7 @@ pub const Store = struct {
         last_access: std.atomic.Value(i64) = .init(0),
         /// Reader-writer content lock (`content_mu` then `file.mu`):
         /// - Exclusive (`lockContent`): write-through `copyIntoCache`,
-        ///   `punchPiece`/`punchPieces`, `healPiece`, and size mutations
+        ///   `punchPiece`/`punchPieces`, `healPieceIfGen`, and size mutations
         ///   (`reconcile`, `mf_truncate`, `cacheFillIdentified`). Sets
         ///   `content_active = true` with `seq_cst` to pair with `beginXfer`.
         /// - Shared (`lockSharedUncancelable`): `completeFill` of disjoint
@@ -501,8 +501,8 @@ pub const Store = struct {
         /// in `WriteBase` so concurrent out-of-order writers always detect each
         /// other even when the newer writer hits the identical-content fast path.
         write_seq: u64 = 0,
-        /// Monotonic counter incremented under `file.mu` whenever `healPiece`
-        /// or `healPieceIfGen` clears a corrupt piece mark. Paired with
+        /// Monotonic counter incremented under `file.mu` whenever
+        /// `healPieceIfGen` clears a corrupt piece mark. Paired with
         /// `writes` in `VerifyExpect.hash` so a second concurrent verifier
         /// cannot ABA-evict a piece freshly refilled after the first healed it
         /// (without bumping `writes`, which would disable peer fills).
@@ -514,8 +514,8 @@ pub const Store = struct {
         /// `content_mu`, or `sidecar_mu`).
         manifest_mu: std.Io.Mutex = .init,
         /// Serializes out-of-`file.mu` sidecar writes (`persistSidecar`) and
-        /// sidecar unlinks/purges (`forget`, `distrust`, `persistDiscardedWipe`,
-        /// `noteOriginId`) so `finishPiece` releases `file.mu` before doing 4
+        /// sidecar unlinks/purges (`forget`, `distrust`, `persistDiscardedWipe`)
+        /// so `finishPiece` releases `file.mu` before doing 4
         /// VFS syscalls while never racing artifact removal or older snapshots.
         /// Lock order: `store.mu` / `content_mu` -> `sidecar_mu` -> `file.mu`.
         sidecar_mu: std.Io.Mutex = .init,
@@ -1502,9 +1502,9 @@ pub const Store = struct {
             const need_adopt = origin_id.known and !f.origin_id.known;
             f.mu.unlock(self.io);
             if (!need_adopt) return .{ .entry = f };
-            // Re-validate under `sidecar_mu -> file.mu` instead of calling
-            // `noteOriginId`: if a concurrent thread adopted a conflicting
-            // `origin_id`, changed `f.size`, or left a healable deferred
+            // Re-validate under `sidecar_mu -> file.mu`: if a concurrent
+            // thread adopted a conflicting `origin_id`, changed `f.size`, or
+            // left a healable deferred
             // resize/truncate while `f.mu` was dropped, fall through to the
             // exclusive `lockContent` path instead of silently skipping it.
             f.sidecar_mu.lockUncancelable(self.io);
@@ -2182,8 +2182,8 @@ pub const Store = struct {
     /// without setting `content_active`) so concurrent cold fills of disjoint
     /// unmarked pieces execute in parallel without blocking warm FUSE reads or
     /// peer `/data` serves on the same file, while remaining mutually exclusive
-    /// with `copyIntoCache`, `punchPiece`/`punchPieces`, `healPiece`, and size
-    /// mutations.
+    /// with `copyIntoCache`, `punchPiece`/`punchPieces`, `healPieceIfGen`, and
+    /// size mutations.
     pub fn completeFillMarked(self: *Store, file: *Cached, idx: u32, buf: []const u8, hash: ?[piece.digest_len]u8, now_sec: i64, marked_out: ?*bool) i32 {
         file.content_mu.lockSharedUncancelable(self.io);
         defer file.content_mu.unlockShared(self.io);
@@ -2687,29 +2687,14 @@ pub const Store = struct {
     }
 
     /// Clears a piece's mark after its cached bytes failed at-rest
-    /// verification (verifyRange), so the next fill re-hydrates
+    /// verification (`peer.verifyRange`), so the next fill re-hydrates
     /// from origin -- the serving node self-heals instead of failing every
     /// serve of the piece until a cull or `modelfs verify`. The bytes are
     /// left in place (no punch): the trusted digest is kept as the refill's
     /// expectation, and the fetching node's own verify-before-admit
     /// (hydratePiece) rejects any torn bytes a concurrent refill could
     /// introduce into an in-flight send. Same lock discipline as
-    /// punchPiece: content_mu then file.mu.
-    pub fn healPiece(self: *Store, file: *Cached, idx: u32) void {
-        self.lockContent(file);
-        defer self.unlockContent(file);
-        file.mu.lockUncancelable(self.io);
-        defer file.mu.unlock(self.io);
-        if (file.dead.load(.acquire)) return;
-        if (!file.bits.get(idx)) return;
-        file.bits.clear(idx);
-        file.markInvalidatedUnderXfer();
-        file.heal_gen += 1;
-        _ = self.saveBits(file, false);
-    }
-
-    /// Generation- and geometry-checked variant of `healPiece` for
-    /// `peer.verifyRange`. Clears bit `idx` and returns `true` only when the
+    /// punchPiece: content_mu then file.mu. Returns `true` only when the
     /// entry is still live, still at `(want_writes, want_heal_gen)`, still has
     /// piece length `want_len`, and still has bit `idx` set; returns `false`
     /// when a concurrent same-size rewrite, resize, forget, or an earlier
@@ -3592,31 +3577,6 @@ pub const Store = struct {
         _ = self.copyIntoCacheLocked(file, off, data, pre_cfd, pre_writes);
     }
 
-    /// Grows `file` to `end`, stamps recency, adopts `origin_id`, and copies
-    /// `data` at `off` into the cache fd under a single exclusive `content_mu`
-    /// window and a single sidecar write (for `mf_write` when NFS attribute
-    /// lag reports a pre-write origin size).
-    pub fn growAndCopyIntoCache(self: *Store, file: *Cached, end: u64, off: u64, data: []const u8, origin_id: OriginId, now_sec: i64) bool {
-        self.lockContent(file);
-        defer self.unlockContent(file);
-        var pre_cfd: ?i32 = null;
-        var pre_writes: u64 = 0;
-        {
-            file.mu.lockUncancelable(self.io);
-            defer file.mu.unlock(self.io);
-            self.growToLocked(file, end);
-            file.touch(now_sec);
-            recordWriteOriginIdLocked(file, origin_id);
-            file.write_seq += 1;
-            if (!self.shouldCopyWriteLocked(file, off, data.len)) {
-                return self.finishUncachedWriteLocked(file, off, data.len);
-            }
-            pre_writes = file.writes;
-            if (!file.xferBusy()) pre_cfd = self.openCacheUnlocked(file);
-        }
-        return self.copyIntoCacheLocked(file, off, data, pre_cfd, pre_writes);
-    }
-
     /// Caller holds `file.mu`. True when a write at `[off, off+data_len)` must
     /// touch the local cache fd: either it fully covers at least one piece
     /// (which will be marked filled) or it overlaps an already-marked piece
@@ -3660,20 +3620,6 @@ pub const Store = struct {
         // node replaced the path on origin.
         if (id.known and (!file.origin_id.known or (file.origin_id.ino == id.ino and OriginId.contentChanged(file.origin_id, id))))
             file.origin_id = id;
-    }
-
-    /// Records a post-write origin identity on a live entry without wiping
-    /// marks. Same-ino older mtime is NFS lag and is ignored.
-    pub fn noteOriginId(self: *Store, file: *Cached, id: OriginId) void {
-        if (!id.known) return;
-        file.sidecar_mu.lockUncancelable(self.io);
-        defer file.sidecar_mu.unlock(self.io);
-        file.mu.lockUncancelable(self.io);
-        defer file.mu.unlock(self.io);
-        if (!file.origin_id.known or OriginId.contentChanged(file.origin_id, id)) {
-            file.origin_id = id;
-            if (file.bits.lastSet() != null) _ = self.saveBits(file, false);
-        }
     }
 
     /// Copies a landed origin write into the cache fd and marks the pieces it
