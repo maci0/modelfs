@@ -1238,7 +1238,12 @@ test "lease json roundtrip" {
     try std.testing.expectEqualStrings("spark1", parsed.value.id);
     try std.testing.expectEqual(@as(i64, 1710000060), parsed.value.until);
     try std.testing.expectEqual(@as(usize, 2), parsed.value.addrs.len);
-    try std.testing.expectEqual(@as(u32, 200000), parsed.value.addrs[0].mbps);
+    try std.testing.expectEqualStrings("192.168.100.1", parsed.value.addrs[0].ip);
+    try std.testing.expectEqual(@as(u16, 18080), parsed.value.addrs[0].port);
+    try std.testing.expectEqual(@as(u32, 200_000), parsed.value.addrs[0].mbps);
+    try std.testing.expectEqualStrings("192.168.0.11", parsed.value.addrs[1].ip);
+    try std.testing.expectEqual(@as(u16, 18080), parsed.value.addrs[1].port);
+    try std.testing.expectEqual(@as(u32, 10000), parsed.value.addrs[1].mbps);
 
     // Lease documents come off shared NFS storage: unknown fields from a
     // newer peer must be tolerated...

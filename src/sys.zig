@@ -1712,5 +1712,9 @@ test "writeFileExec sets 0755 permissions and selfExe resolves" {
 
     var exe_buf: [c.PATH_MAX]u8 = undefined;
     const exe = try selfExe(std.testing.io, &exe_buf);
-    try std.testing.expect(exe.len > 0);
+    try std.testing.expect(exe[0] == '/');
+    try std.testing.expect(std.mem.findScalar(u8, exe, 0) == null);
+    try std.testing.expect(exe.ptr == exe_buf[0..].ptr);
+    var exe_buf2: [c.PATH_MAX]u8 = undefined;
+    try std.testing.expectEqualStrings(exe, try selfExe(std.testing.io, &exe_buf2));
 }

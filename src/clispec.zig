@@ -529,3 +529,48 @@ test "schema path filter keeps the top-level document" {
     try std.testing.expectEqualStrings("status", commandNamed(parsed.value, "status").?.get("name").?.string);
     try std.testing.expectError(error.UnknownCommand, schemaJson(gpa, "0.22.0", "nope"));
 }
+
+test "parseOutput accepts only the three documented modes" {
+    // Bug pinned: a case-folding or prefix match ("JSON", "js") lets an
+    // operator believe output is JSON while every callsite falls back to
+    // its default; null is the only refusal signal peelOutput/parseArgs
+    // have, so any other string must be null, not a guessed mode.
+    try std.testing.expectEqual(Output.auto, parseOutput("auto").?);
+    try std.testing.expectEqual(Output.text, parseOutput("text").?);
+    try std.testing.expectEqual(Output.json, parseOutput("json").?);
+    for ([_][]const u8{ "", "JSON", "Json", "TEXT", "Auto", "js", "json ", " json", "text\x00x", "auto\n" }) |raw| {
+        try std.testing.expectEqual(@as(?Output, null), parseOutput(raw));
+    }
+}
+
+test "asJson and asTextTable resolve auto from the terminal, not the legacy flag" {
+    // Bug pinned: auto+tty must be text table and NOT json, auto+pipe the
+    // reverse; swapping stdoutIsTty() polarity (or honoring
+    // legacy_json_on_auto outside test-auto) flips status/peers to the
+    // wrong shape on every real terminal invocation.
+    try std.testing.expect(asJson(.json, false));
+    try std.testing.expect(asJson(.json, true));
+    try std.testing.expect(!asJson(.text, true));
+    try std.testing.expect(!asTextTable(.json));
+    try std.testing.expect(asTextTable(.text));
+    const prev_tty = tty_override;
+    defer tty_override = prev_tty;
+    const prev_err = errors_as_json;
+    defer errors_as_json = prev_err;
+    tty_override = true;
+    try std.testing.expect(!asJson(.auto, false));
+    try std.testing.expect(!asJson(.auto, true));
+    try std.testing.expect(asTextTable(.auto));
+    setErrorMode(.auto);
+    try std.testing.expect(!errors_as_json);
+    setErrorMode(.json);
+    try std.testing.expect(errors_as_json);
+    setErrorMode(.text);
+    try std.testing.expect(!errors_as_json);
+    tty_override = false;
+    try std.testing.expect(asJson(.auto, false));
+    try std.testing.expect(asJson(.auto, true));
+    try std.testing.expect(!asTextTable(.auto));
+    setErrorMode(.auto);
+    try std.testing.expect(errors_as_json);
+}

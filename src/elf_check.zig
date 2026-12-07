@@ -238,6 +238,16 @@ test "verifyHardenedElf rejects missing or weakened hardening flags" {
     try std.testing.expectError(error.BadGnuStackFlags, checkSynthetic(.{
         .stack_flags = .{ .R = true, .W = true, .X = true },
     }));
+    try std.testing.expectError(error.BadGnuStackFlags, checkSynthetic(.{
+        .stack_flags = .{ .W = true },
+    }));
+    try std.testing.expectError(error.BadGnuStackFlags, checkSynthetic(.{
+        .stack_flags = .{ .R = true },
+    }));
+    try std.testing.expectError(error.BadGnuStackFlags, checkSynthetic(.{
+        .stack_flags = .{},
+    }));
+    try std.testing.expectError(error.TruncatedDynamic, checkSynthetic(.{ .dyn_entries = &.{} }));
     try std.testing.expectError(error.MissingDynamic, checkSynthetic(.{ .has_dynamic = false }));
     try std.testing.expectError(error.MissingBindNow, checkSynthetic(.{
         .dyn_entries = &.{
