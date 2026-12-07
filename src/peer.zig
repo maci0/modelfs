@@ -4657,14 +4657,7 @@ fn stageWire(wire: []const u8, out: *[2]c_int) bool {
     return staged;
 }
 
-fn refDigitsU64(s: []const u8) ?u64 {
-    if (s.len == 0) return null;
-    for (s) |ch| {
-        if (ch < '0' or ch > '9') return null;
-    }
-    return std.fmt.parseInt(u64, s, 10) catch null;
-}
-
+const refDigitsU64 = proto.refDigitsU64;
 /// Independent restatement of HaveBits.hasPiece: a mismatched advertised
 /// grid is no-answer, and bit `idx` is packed little-endian (bit 0 of
 /// byte 0) with an index past the slice unset. Digit-shift math instead
@@ -4676,22 +4669,7 @@ fn refHasPiece(bits: []const u8, piece_size: u32, idx: u32, local_piece_size: u3
     return bits[byte_i] & (@as(u8, 1) << @intCast(idx % 8)) != 0;
 }
 
-/// Independent restatement of httpStatusIs: "HTTP/1.1" SP 3DIGIT, then
-/// end-of-line or SP. Digit math instead of parseU64Fast so a corrupted
-/// 3-digit slice cannot self-confirm.
-fn refHttpStatusIs(status_line: []const u8, code: u16) bool {
-    const tag = "HTTP/1.1 ";
-    if (status_line.len < tag.len + 3) return false;
-    if (!std.mem.eql(u8, status_line[0..tag.len], tag)) return false;
-    const d0 = status_line[tag.len];
-    const d1 = status_line[tag.len + 1];
-    const d2 = status_line[tag.len + 2];
-    if (d0 < '0' or d0 > '9' or d1 < '0' or d1 > '9' or d2 < '0' or d2 > '9') return false;
-    const n: u16 = (@as(u16, d0 - '0') * 100) + (@as(u16, d1 - '0') * 10) + (d2 - '0');
-    if (n != code) return false;
-    if (status_line.len == tag.len + 3) return true;
-    return status_line[tag.len + 3] == ' ';
-}
+const refHttpStatusIs = proto.refHttpStatusIs;
 
 /// Independent restatement of checkRangeReply: 206 required (exactly 3
 /// digits), first Content-Range header parsed with digit-only integers,

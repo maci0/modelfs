@@ -3018,6 +3018,19 @@ fn serve(st: *State, inherit_fd: ?c_int) c_int {
     return rc;
 }
 
+/// Polls `fd` against the handover wakeup fd and returns its revents via
+/// `revents_0`; -2 when handover was asked for during the wait.
+fn pollFuseOrWakeup(st: *State, fd: c_int, revents_0: *c_short) c_int {
+    var pfds = [2]sys.c.pollfd{
+        .{ .fd = fd, .events = sys.c.POLLIN, .revents = 0 },
+        .{ .fd = st.wakeup_r, .events = sys.c.POLLIN, .revents = 0 },
+    };
+    const pr = sys.c.poll(&pfds, 2, -1);
+    revents_0.* = pfds[0].revents;
+    if (pr > 0 and st.handover_asked.load(.acquire)) return -2;
+    return pr;
+}
+
 fn ioRead(fd: c_int, buf: ?*anyopaque, size: usize, userdata: ?*anyopaque) callconv(.c) isize {
     const st: *State = @ptrCast(@alignCast(userdata.?));
     while (true) {
@@ -3045,11 +3058,12 @@ fn ioRead(fd: c_int, buf: ?*anyopaque, size: usize, userdata: ?*anyopaque) callc
             const err = sys.errno();
             if (err == sys.c.EINTR) continue;
             if ((err == sys.c.EAGAIN or err == sys.c.EWOULDBLOCK) and st.wakeup_r >= 0) {
-                var pfds = [2]sys.c.pollfd{
-                    .{ .fd = fd, .events = sys.c.POLLIN, .revents = 0 },
-                    .{ .fd = st.wakeup_r, .events = sys.c.POLLIN, .revents = 0 },
-                };
-                const pr = sys.c.poll(&pfds, 2, -1);
+                var revents_0: c_short = 0;
+                const pr = pollFuseOrWakeup(st, fd, &revents_0);
+                if (pr == -2) {
+                    std.c._errno().* = sys.c.EINTR;
+                    return -1;
+                }
                 if (pr < 0) {
                     if (sys.errno() == sys.c.EINTR) continue;
                     return pr;
@@ -3059,20 +3073,17 @@ fn ioRead(fd: c_int, buf: ?*anyopaque, size: usize, userdata: ?*anyopaque) callc
             return n;
         }
         if (st.wakeup_r >= 0) {
-            var pfds = [2]sys.c.pollfd{
-                .{ .fd = fd, .events = sys.c.POLLIN, .revents = 0 },
-                .{ .fd = st.wakeup_r, .events = sys.c.POLLIN, .revents = 0 },
-            };
-            const pr = sys.c.poll(&pfds, 2, -1);
+            var revents_0: c_short = 0;
+            const pr = pollFuseOrWakeup(st, fd, &revents_0);
+            if (pr == -2) {
+                std.c._errno().* = sys.c.EINTR;
+                return -1;
+            }
             if (pr < 0) {
                 if (sys.errno() == sys.c.EINTR) continue;
                 return pr;
             }
-            if (st.handover_asked.load(.acquire)) {
-                std.c._errno().* = sys.c.EINTR;
-                return -1;
-            }
-            if (pfds[0].revents & sys.c.POLLIN == 0) continue;
+            if (revents_0 & sys.c.POLLIN == 0) continue;
         }
         const n = sys.c.read(fd, buf, size);
         if (n > 0) {

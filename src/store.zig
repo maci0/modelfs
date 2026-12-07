@@ -1048,20 +1048,20 @@ pub const Store = struct {
         return rc;
     }
 
-    /// Unlinks the data/meta/pin artifacts keyed to rel. A path that no
+    /// Unlinks the data/meta[/pin] artifacts keyed to rel. A path that no
     /// longer fits PATH_MAX cannot name an existing artifact, so build
     /// failures join ENOENT as already-gone.
-    fn purgeArtifacts(self: *Store, rel: []const u8) void {
+    fn unlinkArtifacts(self: *Store, rel: []const u8, include_pin: bool) void {
         var buf: [sys.c.PATH_MAX]u8 = undefined;
-        if (self.cacheDataPath(&buf, rel)) |cp| {
-            unlinkOrWarn(cp, "data", rel);
-        } else |_| {}
-        if (self.cacheMetaPath(&buf, rel)) |mp| {
-            unlinkOrWarn(mp, "meta", rel);
-        } else |_| {}
-        if (self.cachePinPath(&buf, rel)) |pp| {
-            unlinkOrWarn(pp, "pin", rel);
-        } else |_| {}
+        if (self.cacheDataPath(&buf, rel)) |cp| unlinkOrWarn(cp, "data", rel) else |_| {}
+        if (self.cacheMetaPath(&buf, rel)) |mp| unlinkOrWarn(mp, "meta", rel) else |_| {}
+        if (include_pin) {
+            if (self.cachePinPath(&buf, rel)) |pp| unlinkOrWarn(pp, "pin", rel) else |_| {}
+        }
+    }
+
+    fn purgeArtifacts(self: *Store, rel: []const u8) void {
+        self.unlinkArtifacts(rel, true);
     }
 
     /// Drop all cache state keyed to rel. The namespace mutates through
@@ -1089,13 +1089,7 @@ pub const Store = struct {
     /// (preventing late writes or replacement truncates from aliasing the same
     /// on-disk data inode) while preserving operator pin markers.
     fn unlinkDataAndMeta(self: *Store, rel: []const u8) void {
-        var buf: [sys.c.PATH_MAX]u8 = undefined;
-        if (self.cacheDataPath(&buf, rel)) |cp| {
-            unlinkOrWarn(cp, "data", rel);
-        } else |_| {}
-        if (self.cacheMetaPath(&buf, rel)) |mp| {
-            unlinkOrWarn(mp, "meta", rel);
-        } else |_| {}
+        self.unlinkArtifacts(rel, false);
     }
 
     /// Drop all cache state keyed to rel (data, meta, and pin).

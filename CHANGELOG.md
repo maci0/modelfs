@@ -5,6 +5,9 @@
 ### Documentation - 2026-12-07
 - **`docs/threat-model.md` no longer misstates the status heartbeat or the self-update attestation.** `statusAgeSecs` prefers `boot_s` (suspend-inclusive CLOCK_BOOTTIME) over `mono_s`, with `now_s` last; the model said `mono_s` was preferred. The R11 summary row now notes the signed SLSA attestation operators can verify separately, while the updater itself still enforces SHA-256 only. No code changed.
 
+### Refactor - 2026-12-07
+- Behavior-preserving dedupe: `purgeArtifacts`/`unlinkDataAndMeta` share one `unlinkArtifacts` helper in `src/store.zig` (also fixes a doc block describing `detachAndDistrust` that sat on `unlinkDataAndMeta`); the duplicated FUSE poll in `ioRead` (`src/fuse_fs.zig`) is one `pollFuseOrWakeup` helper; the identical `refDigitsU64`/`refHttpStatusIs` test restatements in `src/peer.zig` alias the single copies in `src/proto.zig`; the `sweepLeases` tests in `src/discover.zig` share `sweepWriteLease`/`sweepExists`; the benchmark sweep cleanup blocks in `scripts/run_benchmarks_and_plots.py` share `_cleanup_sweep_mount`. No daemon, CLI, or wire behavior changes.
+
 ### CI - 2026-12-07
 - **Release assets carry signed build provenance.** The publish job in `.github/workflows/release.yml` now runs `actions/attest` (SHA-pinned, v4.2.2) over the packaged binaries, `modelfs-licenses.tar.gz`, `sbom.cdx.json`, and `SHA256SUMS` before publishing, with `id-token: write` and `attestations: write` scoped to that job only. Verify a download with `gh attestation verify <asset> --repo maci0/modelfs --signer-workflow maci0/modelfs/.github/workflows/release.yml`. `scripts/sbom.py` carries the new action pin (MIT) and `sbom.cdx.json` is regenerated. `modelfs update` itself still checks `SHA256SUMS` only (R11 unchanged); the attestation is for operators and scanners, not enforced by the self-updater.
 

@@ -1785,6 +1785,27 @@ test "fuzz cluster id gate keeps ids name-safe log-safe and json round-trippable
     try std.testing.fuzz({}, fuzzIdGateOne, .{ .corpus = &fuzz_id_corpus });
 }
 
+const sweep_lease_json = "{\"id\":\"x\",\"until\":1,\"addrs\":[]}";
+
+/// Writes `body` to `{cluster_d}/{name}`. Returns the path in `path_buf`.
+fn sweepWriteLease(
+    zbuf: *[192]u8,
+    path_buf: *[192]u8,
+    cluster_d: []const u8,
+    name: []const u8,
+    body: []const u8,
+) ![]const u8 {
+    const fp = try std.mem.print(path_buf, "{s}/{s}", .{ cluster_d, name });
+    try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(zbuf, fp), body));
+    return fp;
+}
+
+fn sweepExists(zbuf: *[192]u8, fp: []const u8) bool {
+    var stbuf: c.struct_stat = undefined;
+    const z = sys.toZ(zbuf, fp) catch return false;
+    return sys.statPath(z, &stbuf) == 0;
+}
+
 test "sweepLeases removes stale claims, keeps fresh and own" {
     const gpa = std.testing.allocator;
     var ob: [128]u8 = undefined;
@@ -1794,25 +1815,16 @@ test "sweepLeases removes stale claims, keeps fresh and own" {
     const cluster_d = try std.mem.print(&cbuf, "{s}/.cluster", .{origin_d});
     try std.testing.expectEqual(@as(i32, 0), sys.mkdirAll(cluster_d, 0o755));
 
-    const lease_json = "{\"id\":\"x\",\"until\":1,\"addrs\":[]}";
     var zbuf: [192]u8 = undefined;
-    // stale peer lease: swept
     var old_buf: [192]u8 = undefined;
-    const old_fp = try std.mem.print(&old_buf, "{s}/dead.json", .{cluster_d});
-    try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zbuf, old_fp), lease_json));
-    // fresh peer lease: kept
+    const old_fp = try sweepWriteLease(&zbuf, &old_buf, cluster_d, "dead.json", sweep_lease_json);
     var new_buf: [192]u8 = undefined;
-    const new_fp = try std.mem.print(&new_buf, "{s}/alive.json", .{cluster_d});
-    try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zbuf, new_fp), lease_json));
-    // abandoned staging file: swept
+    const new_fp = try sweepWriteLease(&zbuf, &new_buf, cluster_d, "alive.json", sweep_lease_json);
     var tmpf_buf: [192]u8 = undefined;
-    const tmp_fp = try std.mem.print(&tmpf_buf, "{s}/crashed.json.tmp", .{cluster_d});
-    try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zbuf, tmp_fp), "half"));
-    // own lease: kept (self-id skip). Left at write mtime so it is the
-    // origin-clock sample the cutoff uses; aged after the first sweep.
+    const tmp_fp = try sweepWriteLease(&zbuf, &tmpf_buf, cluster_d, "crashed.json.tmp", "half");
+    // Own lease kept (self-id skip), left at write mtime as the clock sample.
     var me_buf: [192]u8 = undefined;
-    const me_fp = try std.mem.print(&me_buf, "{s}/me.json", .{cluster_d});
-    try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zbuf, me_fp), lease_json));
+    const me_fp = try sweepWriteLease(&zbuf, &me_buf, cluster_d, "me.json", sweep_lease_json);
 
     // Age dead.json and crashed.json.tmp beyond the sweep cutoff. me.json
     // stays at its write mtime: production publishes then sweeps, so the
@@ -1829,7 +1841,6 @@ test "sweepLeases removes stale claims, keeps fresh and own" {
     const addrs = [_]proto.LeaseAddr{};
     var cat = Catalog.init(gpa, std.testing.io, origin_d, "me", &addrs, &.{}, &.{});
     defer cat.deinit();
-    var stbuf: c.struct_stat = undefined;
     for (0..2) |pass| {
         if (pass == 1) {
             // Own lease with stale mtime: still kept (publish failures must stay
@@ -1838,10 +1849,10 @@ test "sweepLeases removes stale claims, keeps fresh and own" {
             try std.testing.expectEqual(@as(i32, 0), sys.touchPath(std.testing.io, me_fp, past_sec));
         }
         cat.sweepLeases();
-        try std.testing.expect(sys.statPath(try sys.toZ(&zbuf, old_fp), &stbuf) != 0);
-        try std.testing.expect(sys.statPath(try sys.toZ(&zbuf, tmp_fp), &stbuf) != 0);
-        try std.testing.expect(sys.statPath(try sys.toZ(&zbuf, new_fp), &stbuf) == 0);
-        try std.testing.expect(sys.statPath(try sys.toZ(&zbuf, me_fp), &stbuf) == 0);
+        try std.testing.expect(!sweepExists(&zbuf, old_fp));
+        try std.testing.expect(!sweepExists(&zbuf, tmp_fp));
+        try std.testing.expect(sweepExists(&zbuf, new_fp));
+        try std.testing.expect(sweepExists(&zbuf, me_fp));
     }
 }
 
@@ -1856,20 +1867,15 @@ test "sweepLeases unlinks stale names as a set, not readdir arrival order" {
     const cluster_d = try std.mem.print(&cbuf, "{s}/.cluster", .{origin_d});
     try std.testing.expectEqual(@as(i32, 0), sys.mkdirAll(cluster_d, 0o755));
 
-    const lease_json = "{\"id\":\"x\",\"until\":1,\"addrs\":[]}";
     var zbuf: [192]u8 = undefined;
     var zzz_buf: [192]u8 = undefined;
-    const zzz_fp = try std.mem.print(&zzz_buf, "{s}/zzz.json", .{cluster_d});
-    try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zbuf, zzz_fp), lease_json));
+    const zzz_fp = try sweepWriteLease(&zbuf, &zzz_buf, cluster_d, "zzz.json", sweep_lease_json);
     var mmm_buf: [192]u8 = undefined;
-    const mmm_fp = try std.mem.print(&mmm_buf, "{s}/mmm.json", .{cluster_d});
-    try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zbuf, mmm_fp), lease_json));
+    const mmm_fp = try sweepWriteLease(&zbuf, &mmm_buf, cluster_d, "mmm.json", sweep_lease_json);
     var aaa_buf: [192]u8 = undefined;
-    const aaa_fp = try std.mem.print(&aaa_buf, "{s}/aaa.json", .{cluster_d});
-    try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zbuf, aaa_fp), lease_json));
+    const aaa_fp = try sweepWriteLease(&zbuf, &aaa_buf, cluster_d, "aaa.json", sweep_lease_json);
     var me_buf: [192]u8 = undefined;
-    const me_fp = try std.mem.print(&me_buf, "{s}/me.json", .{cluster_d});
-    try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zbuf, me_fp), lease_json));
+    const me_fp = try sweepWriteLease(&zbuf, &me_buf, cluster_d, "me.json", sweep_lease_json);
 
     const sweep_now = sys.nowSec(std.testing.io);
     const past_sec = sweep_now - 2 * Catalog.sweep_min_age_secs;
@@ -1881,11 +1887,10 @@ test "sweepLeases unlinks stale names as a set, not readdir arrival order" {
     defer cat.deinit();
     cat.sweepLeases();
 
-    var stbuf: c.struct_stat = undefined;
-    try std.testing.expect(sys.statPath(try sys.toZ(&zbuf, zzz_fp), &stbuf) != 0);
-    try std.testing.expect(sys.statPath(try sys.toZ(&zbuf, mmm_fp), &stbuf) != 0);
-    try std.testing.expect(sys.statPath(try sys.toZ(&zbuf, aaa_fp), &stbuf) != 0);
-    try std.testing.expect(sys.statPath(try sys.toZ(&zbuf, me_fp), &stbuf) == 0);
+    try std.testing.expect(!sweepExists(&zbuf, zzz_fp));
+    try std.testing.expect(!sweepExists(&zbuf, mmm_fp));
+    try std.testing.expect(!sweepExists(&zbuf, aaa_fp));
+    try std.testing.expect(sweepExists(&zbuf, me_fp));
 }
 
 test "sweepLeases ages origin mtimes against our own lease, not CLOCK_REALTIME" {
@@ -1901,17 +1906,13 @@ test "sweepLeases ages origin mtimes against our own lease, not CLOCK_REALTIME" 
     const cluster_d = try std.mem.print(&cbuf, "{s}/.cluster", .{origin_d});
     try std.testing.expectEqual(@as(i32, 0), sys.mkdirAll(cluster_d, 0o755));
 
-    const lease_json = "{\"id\":\"x\",\"until\":1,\"addrs\":[]}";
     var zbuf: [192]u8 = undefined;
     var me_buf: [192]u8 = undefined;
-    const me_fp = try std.mem.print(&me_buf, "{s}/me.json", .{cluster_d});
-    try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zbuf, me_fp), lease_json));
+    const me_fp = try sweepWriteLease(&zbuf, &me_buf, cluster_d, "me.json", sweep_lease_json);
     var new_buf: [192]u8 = undefined;
-    const new_fp = try std.mem.print(&new_buf, "{s}/alive.json", .{cluster_d});
-    try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zbuf, new_fp), lease_json));
+    const new_fp = try sweepWriteLease(&zbuf, &new_buf, cluster_d, "alive.json", sweep_lease_json);
     var old_buf: [192]u8 = undefined;
-    const old_fp = try std.mem.print(&old_buf, "{s}/dead.json", .{cluster_d});
-    try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zbuf, old_fp), lease_json));
+    const old_fp = try sweepWriteLease(&zbuf, &old_buf, cluster_d, "dead.json", sweep_lease_json);
 
     const sweep_now = sys.nowSec(std.testing.io);
     const nas_lag: i64 = Catalog.sweep_min_age_secs + 100;
@@ -1927,10 +1928,9 @@ test "sweepLeases ages origin mtimes against our own lease, not CLOCK_REALTIME" 
     defer cat.deinit();
     cat.sweepLeases();
 
-    var stbuf: c.struct_stat = undefined;
-    try std.testing.expect(sys.statPath(try sys.toZ(&zbuf, old_fp), &stbuf) != 0);
-    try std.testing.expect(sys.statPath(try sys.toZ(&zbuf, new_fp), &stbuf) == 0);
-    try std.testing.expect(sys.statPath(try sys.toZ(&zbuf, me_fp), &stbuf) == 0);
+    try std.testing.expect(!sweepExists(&zbuf, old_fp));
+    try std.testing.expect(sweepExists(&zbuf, new_fp));
+    try std.testing.expect(sweepExists(&zbuf, me_fp));
 }
 
 test "sweepLeases skips cleanup without an origin clock reference" {

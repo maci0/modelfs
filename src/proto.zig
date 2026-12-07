@@ -1553,8 +1553,9 @@ fn refQueryGet(target: []const u8, key: []const u8) ?[]const u8 {
 /// Overflow via parseInt's machinery instead of parseU64Fast's hand-rolled
 /// mul/add ladder, so a corrupted ladder cannot self-confirm (same shape as
 /// main.zig's refParseSize). The digit pre-scan keeps parseInt's sign and
-/// underscore tolerance out of the accepted set.
-fn refDigitsU64(s: []const u8) ?u64 {
+/// underscore tolerance out of the accepted set. Test-only; peer.zig
+/// aliases this copy instead of carrying a second one.
+pub fn refDigitsU64(s: []const u8) ?u64 {
     if (s.len == 0) return null;
     for (s) |ch| {
         if (ch < '0' or ch > '9') return null;
@@ -1606,7 +1607,7 @@ fn refParseContentRange(h: []const u8) ?ContentRange {
 /// Independent restatement of httpStatusIs: "HTTP/1.1" SP 3DIGIT, then
 /// end-of-line or SP. Digit math instead of parseU64Fast so a corrupted
 /// 3-digit slice cannot self-confirm.
-fn refHttpStatusIs(status_line: []const u8, code: u16) bool {
+pub fn refHttpStatusIs(status_line: []const u8, code: u16) bool {
     const tag = "HTTP/1.1 ";
     if (status_line.len < tag.len + 3) return false;
     if (!std.mem.eql(u8, status_line[0..tag.len], tag)) return false;

@@ -384,6 +384,19 @@ class _EngineSweep:
     span_bytes: int
 
 
+def _cleanup_sweep_mount(
+    sweep: _EngineSweep,
+    p: subprocess.Popen[bytes],
+    mount_dir: Path,
+    cache_dir: Path,
+) -> None:
+    stop_mount(p, os.fspath(mount_dir))
+    shutil.rmtree(Path(sweep.origin_dir) / ".cluster", ignore_errors=True)
+    shutil.rmtree(cache_dir, ignore_errors=True)
+    shutil.rmtree(mount_dir, ignore_errors=True)
+    os.sync()
+
+
 def _measure_sendfile_config(
     sweep: _EngineSweep,
     idx: int,
@@ -429,11 +442,7 @@ def _measure_sendfile_config(
             3, lambda: _fetch_span(port, headers, sweep.span_bytes, label, filename=test_file)
         )
     finally:
-        stop_mount(p, os.fspath(mount_dir))
-        shutil.rmtree(Path(sweep.origin_dir) / ".cluster", ignore_errors=True)
-        shutil.rmtree(cache_dir, ignore_errors=True)
-        shutil.rmtree(mount_dir, ignore_errors=True)
-        os.sync()
+        _cleanup_sweep_mount(sweep, p, mount_dir, cache_dir)
 
 
 def _rate_range_mibs(mib: float, passes: list[float]) -> tuple[float, float]:
@@ -649,11 +658,7 @@ def _measure_engine_config(
 
         return r_passes, w_passes, h_passes
     finally:
-        stop_mount(p, os.fspath(mount_dir))
-        shutil.rmtree(Path(sweep.origin_dir) / ".cluster", ignore_errors=True)
-        shutil.rmtree(cache_dir, ignore_errors=True)
-        shutil.rmtree(mount_dir, ignore_errors=True)
-        os.sync()
+        _cleanup_sweep_mount(sweep, p, mount_dir, cache_dir)
 
 
 @dataclass(slots=True)
