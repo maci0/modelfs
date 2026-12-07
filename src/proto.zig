@@ -437,6 +437,17 @@ pub const HaveBits = struct {
 /// sendRequest's frame and silently disable the peer tier for that node).
 pub const max_psk_bytes: usize = 4096;
 
+/// Lower bound on a bearer token in bytes, after surrounding-whitespace
+/// trim. The peer port answers bearer guesses at line rate with no
+/// lockout, so a short secret ("a", "secret") is online-brute-forceable by
+/// any host that can reach the listen port; 32 bytes keeps even a
+/// low-entropy human-chosen passphrase out of that class, and the
+/// documented `openssl rand -hex 32` secret (64 chars) clears it twice
+/// over. Enforced in `loadPsk` (src/main.zig), the one boundary where an
+/// operator-supplied secret enters; the handover image inherits the
+/// running daemon's already-gated secret instead of re-asking.
+pub const min_psk_bytes: usize = 32;
+
 /// Default TCP port of the peer HTTP protocol; every --advertise/--seed
 /// address without an explicit ":PORT" resolves to it. --listen does not: a
 /// bare word there is error.BadListen, never a silent fallback to this.

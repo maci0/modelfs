@@ -74,7 +74,7 @@ mkdir -p "${W}/origin/sub" "${W}/cache" "${MNT}"
 # boundary and the read after the swap has to hydrate, not just replay.
 head -c 5000000 /dev/urandom > "${W}/origin/model.bin"
 echo hello > "${W}/origin/sub/note.txt"
-printf 'hot-reload-psk\n' > "${W}/psk"
+printf 'hot-reload-psk-padded-past-the-floor\n' > "${W}/psk"
 chmod 600 "${W}/psk"
 
 port_open() {

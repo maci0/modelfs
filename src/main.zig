@@ -1420,6 +1420,13 @@ fn loadPsk(gpa: std.mem.Allocator, opts: Opts) ![]u8 {
                 std.log.err("MODELFS_PSK_VALUE is longer than {d} bytes; refusing", .{proto.max_psk_bytes});
             return error.PskTooLarge;
         }
+        // Floor, like the cap above: the peer port answers guesses at
+        // line rate, so a short secret is online-brute-forceable.
+        if (trimmed.len < proto.min_psk_bytes) {
+            if (!builtin.is_test)
+                std.log.err("MODELFS_PSK_VALUE is shorter than {d} bytes; refusing a guessable shared secret (generate one: umask 077; openssl rand -hex 32)", .{proto.min_psk_bytes});
+            return error.PskTooShort;
+        }
         return dupeHeaderSafePsk(gpa, trimmed);
     }
     var z: [sys.c.PATH_MAX]u8 = undefined;
@@ -1477,6 +1484,13 @@ fn loadPsk(gpa: std.mem.Allocator, opts: Opts) ![]u8 {
         if (!builtin.is_test)
             std.log.err("PSK at {s} is longer than {d} bytes after trimming; refusing", .{ opts.psk_file, proto.max_psk_bytes });
         return error.PskTooLarge;
+    }
+    // Floor, like the cap above: the peer port answers guesses at
+    // line rate, so a short secret is online-brute-forceable.
+    if (trimmed.len < proto.min_psk_bytes) {
+        if (!builtin.is_test)
+            std.log.err("PSK at {s} is shorter than {d} bytes; refusing a guessable shared secret (regenerate: umask 077; openssl rand -hex 32 > {s})", .{ opts.psk_file, proto.min_psk_bytes, opts.psk_file });
+        return error.PskTooShort;
     }
     return dupeHeaderSafePsk(gpa, trimmed);
 }
@@ -6291,22 +6305,32 @@ test "loadPsk refuses empty secrets and trims file contents" {
 
     // Inline value passes through interior spaces...
     {
-        const psk = try loadPsk(gpa, .{ .psk_value = "inline secret" });
+        const psk = try loadPsk(gpa, .{ .psk_value = "inline secret with enough length" });
         defer gpa.free(psk);
-        try std.testing.expectEqualStrings("inline secret", psk);
+        try std.testing.expectEqualStrings("inline secret with enough length", psk);
     }
     // ...and surrounding whitespace/newlines, matching the file form, so
     // EnvironmentFile lines and `$(cat psk)`-shaped copies of a file secret
     // produce the same token. bearerOk trims only the received token.
     {
-        const psk = try loadPsk(gpa, .{ .psk_value = "  topsecret \r\n" });
+        const psk = try loadPsk(gpa, .{ .psk_value = "  topsecret padded well past the floor  \r\n" });
         defer gpa.free(psk);
-        try std.testing.expectEqualStrings("topsecret", psk);
+        try std.testing.expectEqualStrings("topsecret padded well past the floor", psk);
     }
     // ...but an empty or whitespace-only one would authenticate every
     // "Bearer " request (or 401 forever against a trimmed wire token).
     try std.testing.expectError(error.EmptyPsk, loadPsk(gpa, .{ .psk_value = "" }));
     try std.testing.expectError(error.EmptyPsk, loadPsk(gpa, .{ .psk_value = " \t\n" }));
+    // Below the floor is refused, not merely warned about: the peer port
+    // takes bearer guesses at line rate with no lockout, so a one-word
+    // secret is brute-forceable online. The boundary itself loads.
+    try std.testing.expectError(error.PskTooShort, loadPsk(gpa, .{ .psk_value = "a" }));
+    try std.testing.expectError(error.PskTooShort, loadPsk(gpa, .{ .psk_value = &@as([proto.min_psk_bytes - 1]u8, @splat('k')) }));
+    {
+        const psk = try loadPsk(gpa, .{ .psk_value = &@as([proto.min_psk_bytes]u8, @splat('k')) });
+        defer gpa.free(psk);
+        try std.testing.expectEqual(@as(usize, proto.min_psk_bytes), psk.len);
+    }
     // The file form is capped at proto.max_psk_bytes; the inline form must
     // match or a huge env value would start the daemon and then fail the
     // peer request head.
@@ -6353,11 +6377,11 @@ test "loadPsk refuses empty secrets and trims file contents" {
     {
         var pb: [160]u8 = undefined;
         const fp = try std.mem.print(&pb, "{s}/trimmed.psk", .{scratch});
-        try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zb, fp), "  topsecret \r\n"));
+        try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zb, fp), "  topsecret padded well past the floor \r\n"));
         try std.testing.expectEqual(@as(i32, 0), sys.c.chmod(try sys.toZ(&zb, fp), 0o600));
         const psk = try loadPsk(gpa, .{ .psk_file = fp });
         defer gpa.free(psk);
-        try std.testing.expectEqualStrings("topsecret", psk);
+        try std.testing.expectEqualStrings("topsecret padded well past the floor", psk);
     }
     // A whitespace-only file is an empty secret: refuse it too.
     {
@@ -6377,11 +6401,19 @@ test "loadPsk refuses empty secrets and trims file contents" {
         try std.testing.expectEqual(@as(i32, 0), sys.c.chmod(try sys.toZ(&zb, world), 0o644));
         try std.testing.expectError(error.PskWorldReadable, loadPsk(gpa, .{ .psk_file = world }));
         const group = try std.mem.print(&pb, "{s}/group.psk", .{scratch});
-        try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zb, group), "secret"));
+        try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zb, group), "secret padded well past the floor"));
         try std.testing.expectEqual(@as(i32, 0), sys.c.chmod(try sys.toZ(&zb, group), 0o640));
         const psk = try loadPsk(gpa, .{ .psk_file = group });
         defer gpa.free(psk);
-        try std.testing.expectEqualStrings("secret", psk);
+        try std.testing.expectEqualStrings("secret padded well past the floor", psk);
+    }
+    // A short file secret hits the same floor as the inline form.
+    {
+        var pb: [160]u8 = undefined;
+        const fp = try std.mem.print(&pb, "{s}/short.psk", .{scratch});
+        try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zb, fp), "secret"));
+        try std.testing.expectEqual(@as(i32, 0), sys.c.chmod(try sys.toZ(&zb, fp), 0o600));
+        try std.testing.expectError(error.PskTooShort, loadPsk(gpa, .{ .psk_file = fp }));
     }
 }
 
@@ -6424,15 +6456,15 @@ test "loadPsk refuses line breaks but rides every other byte header-safe" {
     // interior CR/LF splits the head there, so both nodes' fetches 401
     // forever while reads silently fall back to NFS. Refused at load, for
     // the inline value...
-    try std.testing.expectError(error.PskNotHeaderSafe, loadPsk(gpa, .{ .psk_value = "ab\rcd" }));
-    try std.testing.expectError(error.PskNotHeaderSafe, loadPsk(gpa, .{ .psk_value = "ab\ncd" }));
-    try std.testing.expectError(error.PskNotHeaderSafe, loadPsk(gpa, .{ .psk_value = "a\r\nb" }));
+    try std.testing.expectError(error.PskNotHeaderSafe, loadPsk(gpa, .{ .psk_value = "ab\rcd padded well past the floor ok" }));
+    try std.testing.expectError(error.PskNotHeaderSafe, loadPsk(gpa, .{ .psk_value = "ab\ncd padded well past the floor ok" }));
+    try std.testing.expectError(error.PskNotHeaderSafe, loadPsk(gpa, .{ .psk_value = "a\r\nb padded well past the floor ok" }));
     // ...and for the file form (surrounding breaks are trim, not content).
     var zb: [192]u8 = undefined;
     {
         var pb: [160]u8 = undefined;
         const fp = try std.mem.print(&pb, "{s}/wrapped.psk", .{scratch});
-        try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zb, fp), "first\r\nsecond\n"));
+        try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zb, fp), "first part padded\r\nsecond part padded\n"));
         try std.testing.expectEqual(@as(i32, 0), sys.c.chmod(try sys.toZ(&zb, fp), 0o600));
         try std.testing.expectError(error.PskNotHeaderSafe, loadPsk(gpa, .{ .psk_file = fp }));
     }
@@ -6440,9 +6472,9 @@ test "loadPsk refuses line breaks but rides every other byte header-safe" {
     // only the token's ends), high bytes, and multi-byte UTF-8 spellings of
     // the same secret ride the slice-based head parser byte-exact.
     {
-        const psk = try loadPsk(gpa, .{ .psk_value = "ke\u{e9}y \ttw\xfeice" });
+        const psk = try loadPsk(gpa, .{ .psk_value = "ke\u{e9}y \ttw\xfeice padded well past the floor" });
         defer gpa.free(psk);
-        try std.testing.expectEqualStrings("ke\xc3\xa9y \ttw\xfeice", psk);
+        try std.testing.expectEqualStrings("ke\xc3\xa9y \ttw\xfeice padded well past the floor", psk);
     }
 }
 

@@ -30,7 +30,7 @@ trap 'kill $(jobs -p) 2>/dev/null || true; rm -rf "${TEMP_DIR}"' EXIT
 ORIGIN_DIR="${TEMP_DIR}/origin"
 PSK_FILE="${TEMP_DIR}/modelfs.psk"
 mkdir -p "${ORIGIN_DIR}"
-echo "correct_psk_key_12345" > "${PSK_FILE}"
+echo "correct_psk_key_1234567890abcdef" > "${PSK_FILE}"
 chmod 600 "${PSK_FILE}"
 
 echo "=== Test 1: Invalid PSK Auth Rejection ==="

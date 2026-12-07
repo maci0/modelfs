@@ -349,7 +349,10 @@ which beats never being done.
 
 Same secret on every spark: `/etc/modelfs.psk` mode 0600, or `MODELFS_PSK_VALUE` in the
 environment. The mount refuses to start without one. A world-readable PSK file is refused at
-load; group-readable warns.
+load and group-readable warns; either source must also be at least `proto.min_psk_bytes` (32)
+bytes after trimming (`loadPsk` in src/main.zig) — the peer port answers bearer guesses at
+line rate with no lockout, so a one-word secret would be online-brute-forceable, and the
+documented `openssl rand -hex 32` secret (64 chars) clears the floor.
 
 On mount the daemon zeros `RLIMIT_CORE` so a crash cannot dump the secret (the mount exits if
 that limit cannot be set), overwrites `MODELFS_PSK_VALUE` in the process environment in
