@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Status | Living document; describes `src/` and the shipped NAS units and wrappers as of the date below |
-| Last reviewed | 2026-11-12 |
+| Last reviewed | 2026-12-07 |
 | Covers | modelfs daemon (`mount`) and CLI as of `v0.26.0`, peer HTTP protocol, lease discovery, FUSE surface, handover IPC, Hugging Face pull, GitHub release self-update, and the shipped NAS snapshot/replica/drill/offsite plane (`scripts/nas/`, the restore and alarm wrappers) |
 | Security owner | Unassigned |
 | Review cadence | Unassigned; re-verify against `src/` after any protocol, auth, or listener change |
@@ -33,7 +33,7 @@ inside the binary.
 | [R7](#r7-cache-artifacts-trusted-without-verification) | Cache bitfields trusted at load, so a tampered sidecar serves hole zeros as data | local user to cache | **Not prevented** |
 | [R8](#r8-crash-time-psk-spill-mitigated) | A crash dumping process memory that holds the secret | secrets to code | Mitigated: `RLIMIT_CORE` zeroed at mount |
 | [R9](#r9-rejected-request-anonymity-mitigated) | Rejected peer requests leaving no attributable trace | network to peer server | Mitigated: source-attributed 401/405 logging |
-| [R10](#r10-pulled-origin-artifacts-land-world-readable) | `modelfs pull` writes weights 0644 on the shared origin, unlike the 0600 cache | local uid / NFS export reader to origin | **Not prevented** |
+| [R10](#r10-pulled-origin-artifacts-land-owner-only-mitigated) | `modelfs pull` now writes weights 0600 on the shared origin, matching the cache | local uid / NFS export reader to origin | Mitigated for newly pulled files: `stagePartial` fchmods 0600; pre-existing and operator-copied origin files keep their mode, directories stay 0755 |
 | [R11](#r11-self-update-trusts-the-publisher-not-just-the-bytes) | `modelfs update` checks the digest against a sidecar fetched from the same release, so publisher identity is never established | CLI to GitHub Releases | **Not mitigated**: SHA-256 only, no signature, no pinned digest |
 | [R12](#r12-self-update-replaces-the-installed-binary-and-triggers-handover) | The same command rewrites the on-disk binary and then drives the live daemon's image replacement | CLI to local filesystem / B4 handover | **No mitigation**: write access to the binary's directory is the only gate |
 | [R13](#r13-replica-pull-authenticates-with-one-key-and-verifies-nothing-in-the-stream) | The daily replica pull authenticates with one root SSH key and `zfs send` | replica host to NAS (B8) | Partially mitigated: `BatchMode`, `ConnectTimeout`, unit sandbox, monthlies held |
@@ -48,7 +48,7 @@ renumbered, so a citation stays valid across passes.
 
 | Asset | Where it lives | Impact if lost |
 |---|---|---|
-| LLM weights | origin tree (authoritative copy), per-node piece caches (`data/`) | Exfiltration of valuable or licensed models; silent corruption poisons training and serving runs. The origin copy's mode is whatever published it, and `modelfs pull` sets 0644 itself (R10) |
+| LLM weights | origin tree (authoritative copy), per-node piece caches (`data/`) | Exfiltration of valuable or licensed models; silent corruption poisons training and serving runs. The origin copy's mode is whatever published it; `modelfs pull` now creates new weights 0600 (`stagePartial` src/hf.zig), but files already on the origin keep their published mode (R10) |
 | Cluster PSK | `/etc/modelfs.psk` or `MODELFS_PSK_VALUE`, process memory, and every request's `Authorization` header (src/main.zig, src/peer.zig) | Full impersonation of any node: read every weight, serve poisoned pieces |
 | Availability of the read path | `/models` mount, peer port, NFS origin | Reads block until a piece fills; stalled peers degrade the cluster to origin-tier throughput |
 | Cache integrity | `data/` sparse files, `meta/*.pieces` bitfields, and per-piece blake3 digests in memory and in the origin manifest (`Store.hashes`/`expectedHash` src/store.zig) | Punched holes read as zeros. Peer fills are verified against a trusted digest before admit and serves before streaming, and `modelfs verify` rehashes against the manifest; the sidecars themselves are still trusted at load (R7) |
@@ -180,9 +180,12 @@ a redirect to a signed CDN host.
 Every listed path is refused unless it passes `relOk` and, joined onto `--dest`, `relOk` again
 plus `relIsCluster`, so a listing cannot write outside the destination or plant a lease file.
 Names are percent-encoded into the download URL. Bodies stream to `<name>.part` opened
-`O_NOFOLLOW` at mode 0644 and are renamed only when complete, so the staging file and the
-weight it becomes are world-readable on the shared origin, unlike the 0600 cache path
-([R10](#r10-pulled-origin-artifacts-land-world-readable)). Transport is HTTPS with the platform
+`O_NOFOLLOW` and `fchmod`ed to 0600 by `stagePartial` (src/hf.zig) before any body lands,
+and are renamed only when complete, so neither the staging file nor the weight it becomes
+is readable by another local uid, matching the 0600 cache path. Destination directories
+are still requested 0755 and a file already present at the listed size is skipped without
+being re-moded, so origin files published by other means keep their mode
+([R10](#r10-pulled-origin-artifacts-land-owner-only-mitigated)). Transport is HTTPS with the platform
 trust store, and the `HF_TOKEN` bearer travels as a privileged header so it is stripped on the
 cross-host redirect.
 
@@ -433,12 +436,12 @@ over HTTPS to fetch model file trees and weights into the origin directory (`src
   - Fixed-size 8 MiB writer for tree listings (`max_listing_bytes`) preventing unbounded allocation from a hostile endpoint.
   - JSON tree parsing (`parseTree` `src/hf.zig`) validates every listed path against `relOk` and `relIsCluster`,
     both bare and joined with `--dest`, preventing path escape or planting files inside `.cluster/`.
-  - Staged download: streams to `<name>.part` opened `O_NOFOLLOW` and atomically renamed to the
-    real name only upon complete download (`fetchOne` `src/hf.zig`). Neither the `.part` file nor
-    the renamed weight is owner-only: both are created 0644 under the caller's umask, and
-    destination directories are requested 0755, so a pull's output is readable by every local
-    uid on the node and by every host that can read the NFS export
-    ([R10](#r10-pulled-origin-artifacts-land-world-readable)).
+  - Staged download: streams to `<name>.part` opened `O_NOFOLLOW`, `fchmod`ed to 0600 on
+    the fd by `stagePartial` (`fetchOne` via `openPartial` src/hf.zig), and atomically renamed
+    to the real name only upon complete download, so the `.part` and the renamed weight are
+    owner-only regardless of the caller's umask or a leftover looser-mode `.part`. Destination
+    directories are still requested 0755, and an already-present file at the listed size is
+    skipped without re-moding ([R10](#r10-pulled-origin-artifacts-land-owner-only-mitigated)).
   - Credential containment: `HF_TOKEN` travels only to the primary host (`huggingface.co`) as a privileged
     header and is stripped by `std.http.Client` on cross-host redirects to CDNs. The token is bounded to
     4096 bytes (`max_token_bytes`), core dumps are disabled during execution (`disableCoreDumps` `src/main.zig`),
@@ -692,15 +695,15 @@ loops, and authenticated requests force per-piece origin reads plus NVMe writes
 | **S** spoofing the model hub or CDN | Mitigated by HTTPS and TLS certificate verification using the platform system trust store |
 | **T** tampering with origin tree via malicious listing or redirect | Mitigated: listing paths must pass `relOk` and `relIsCluster` both individually and joined under `--dest`, blocking path traversal and `.cluster` overwrites; downloads stream to `.part` files opened `O_NOFOLLOW` and atomically rename on complete (`parseTree`/`fetchOne` src/hf.zig) |
 | **R** repudiation of downloaded files | The CLI logs pulled and skipped file counts to stdout; no cryptographic commit signature verification is performed beyond TLS transport integrity |
-| **I** disclosure of Hugging Face access token | Mitigated: token is sent as a privileged header to `huggingface.co` and stripped on cross-host CDN redirects; core dumps disabled during pull when token is present; token buffer wiped with `secureZero` on exit (src/hf.zig, src/main.zig). The weights the pull writes are not contained: they land 0644 on the shared origin ([R10](#r10-pulled-origin-artifacts-land-world-readable)) |
+| **I** disclosure of Hugging Face access token | Mitigated: token is sent as a privileged header to `huggingface.co` and stripped on cross-host CDN redirects; core dumps disabled during pull when token is present; token buffer wiped with `secureZero` on exit (src/hf.zig, src/main.zig). The weights the pull writes are owner-only: `.part` and finished weights land 0600 via `stagePartial`, though 0755 destination directories still list their names and pre-existing origin files keep their published mode ([R10](#r10-pulled-origin-artifacts-land-owner-only-mitigated)) |
 | **D** denial of service via huge listing or stall | Mitigated: JSON listing is capped at 8 MiB (`max_listing_bytes`) via fixed-size writer; aborted/stalled downloads leave `.part` files without corrupting existing destination files; streaming uses 1 MiB chunk buffers |
-| **E** elevation of privilege on origin filesystem | Mitigated: paths cannot escape `--dest` or write into `.cluster` (`relOk`, `relIsCluster`); created files take mode 0644 under the caller's umask and cannot carry setuid/setgid bits |
+| **E** elevation of privilege on origin filesystem | Mitigated: paths cannot escape `--dest` or write into `.cluster` (`relOk`, `relIsCluster`); created files land 0600 (`stagePartial` fchmod) and cannot carry setuid/setgid bits |
 
 **Input containment and validation.** Model IDs and revisions are validated against strict character sets and bounded lengths before URL construction (`repoOk`, `revisionOk` src/hf.zig). Repository tree listings are parsed by `parseTree` (src/hf.zig), which refuses any entry that violates `relOk` or names `.cluster`, ensuring upstream JSON cannot escape destination directories or plant discovery leases.
 
 **Transport and credential protection.** Network communication uses platform TLS. Bearer tokens travel exclusively to `huggingface.co` and are stripped on cross-host redirects to download CDNs. Core dumps are disabled while tokens reside in memory (`disableCoreDumps` src/main.zig), and token allocations are zeroed with `secureZero` upon deinitialization.
 
-**Staged downloads.** Downloads stream into temporary `.part` files created with `O_NOFOLLOW` and mode 0644, and are atomically renamed into place only after the body lands at exactly the listed size, preventing interrupted downloads from leaving partial models that could be mistaken for valid weights. The rename preserves that mode, so the finished weight is 0644 on the shared origin as well; see [R10](#r10-pulled-origin-artifacts-land-world-readable).
+**Staged downloads.** Downloads stream into temporary `.part` files created with `O_NOFOLLOW` and fchmoded to 0600 on the fd (`stagePartial` src/hf.zig), and are atomically renamed into place only after the body lands at exactly the listed size, preventing interrupted downloads from leaving partial models that could be mistaken for valid weights. The rename preserves that mode, so the finished weight is 0600 on the shared origin as well; destination directories stay 0755 and skipped pre-existing files are not re-moded. See [R10](#r10-pulled-origin-artifacts-land-owner-only-mitigated).
 
 ### B7: CLI to GitHub Releases (self-update)
 
@@ -767,7 +770,7 @@ Controls that exist in code, grouped by what they defend.
 | Client-supplied FUSE create/mkdir/chmod modes masked to permission bits, stripping setuid, setgid, and sticky before any origin create or attribute change | `clientCreateMode` src/fuse_fs.zig, applied at `mf_create`, `mf_mkdir`, `mf_chmod` | B1/E: planting daemon-owned special-bit executables through the mount, or granting special bits to existing daemon-owned files post-create |
 | O_NOFOLLOW on origin and cache data-plane opens, status.json, lease reads, and staged writes | src/sys.zig, src/discover.zig, src/store.zig, src/fuse_fs.zig, src/main.zig | Local attackers redirecting privileged reads or writes: a planted `status.json` or `.cluster` lease name fails closed instead of serving its target |
 | O_NOFOLLOW on FUSE chmod, readdir, and statfs, with no lstat-then-follow window (`statOrigin` is still lstat; `mf_open` rejects `S_IFLNK`) | `sys.chmod` / `sys.opendirNoFollow` / `sys.statfsNoFollow`; `mf_chmod`/`mf_readdir` src/fuse_fs.zig; `originStatfs` src/store.zig | B1/E: a planted origin symlink steering the daemon's chmod (setuid included), listing a client-local directory through the mount, or leaking the host root's size and free space via `df` |
-| Cache data 0600, cache dirs 0700, sidecars and pins 0600, `status.json` 0600, with leftover looser modes tightened on the next open or publish | `cache_data_mode` / `cache_dir_mode` / `openCache` / `ensureLayout` / `tightenCacheDir` / `setPin` src/store.zig; `writeFileOwnerOnly` src/sys.zig | B1/I: a local uid blocked by origin modes and FUSE `default_permissions` cannot read cached weights, list which nested paths are cached or pinned, read piece bitfields or pin markers, or read operational state |
+| Cache data 0600, cache dirs 0700, sidecars and pins 0600, `status.json` 0600, pulled origin weights 0600 (`.part` opened 0600 and fchmoded on the fd, so umask and a leftover 0644 part cannot widen it), with leftover looser modes tightened on the next open or publish | `cache_data_mode` / `cache_dir_mode` / `openCache` / `ensureLayout` / `tightenCacheDir` / `setPin` src/store.zig; `writeFileOwnerOnly` src/sys.zig; `pull_file_mode` / `stagePartial` src/hf.zig (via `openPartial` in `fetchOne`) | B1/I: a local uid blocked by origin modes and FUSE `default_permissions` cannot read cached weights, list which nested paths are cached or pinned, read piece bitfields or pin markers, or read operational state. B6/I: another local uid reading a pull in flight or a finished pulled weight (R10); pull destination dirs stay 0755 and pre-existing origin files are skipped without re-moding |
 | Disk-cull walk samples cache entries with lstat and skips non-regular files, with a depth cap on nesting; leading-dot `relOk` names are sampled | `walkData` src/store.zig | B1/E: planted symlinks in a writable cache tree steering fallocate punches outside `data/`. B1/D: hidden cache files filling the filesystem past the watermarks after a restart |
 | Cull punch refuses to hole a piece with bytes in flight: the `xfer` counter is held across peer `/data` hydration and send and across FUSE warm cache reads, and entries are punchable only when recency-idle and transfer-free | `punchPiece` / `xfer` src/store.zig (`readCache` holds `xfer` for the warm-read path) | B1/D and the R2/R7 residual: closes the punch-versus-in-flight-read race that would serve hole zeros behind set bits |
 | Cache-identity drop on origin unlink and rename, including FUSE retries that see ENOENT | `Store.unlinkOrigin` / `Store.renameOrigin` src/store.zig | B1/T and the R7 crash window: a lost FUSE reply after origin unlink or rename used to leave `meta/*.pieces` behind, so a same-size recreate served the deleted file's bytes |
@@ -1043,26 +1046,30 @@ Residual: the secret still lives in process memory for the mount's lifetime.
 Residuals: successful requests still carry no per-source audit trail, and a multi-source flood
 names at most one source per window.
 
-### R10: pulled origin artifacts land world-readable
+### R10: pulled origin artifacts land owner-only (mitigated)
 
-**Not prevented.** `fetchOne` (src/hf.zig) opens `<name>.part` with
-`O_CREAT | O_WRONLY | O_TRUNC | O_NOFOLLOW | O_NONBLOCK` at mode 0644, `sys.mkdirAll` requests
-0755 for destination directories, and the completing `rename` keeps that mode, so every model
-`modelfs pull` fetches lands on the shared origin readable by any local uid on the node and by
-any host that can read the NFS export. The in-progress `.part` file is readable at the same mode
-for the whole download, so a partially fetched multi-gigabyte model is exposed before it has a
-complete body.
+**Mitigated for files `modelfs pull` creates.** `stagePartial` (src/hf.zig, via `openPartial`
+in `fetchOne`) opens `<name>.part` with
+`O_CREAT | O_WRONLY | O_TRUNC | O_NOFOLLOW | O_NONBLOCK` at `pull_file_mode` 0600 and
+`fchmod`s the fd to 0600 before any body streams, so the caller's umask and a leftover
+0644 `.part` both end at 0600; the completing `rename` keeps that mode, so neither the
+in-progress `.part` nor the finished weight is readable by another local uid on the pull
+node. This matches the cache path, which holds weights 0600 in 0700 directories
+(`cache_data_mode` / `cache_dir_mode` src/store.zig), and `status.json`, sidecars, and pin
+markers at 0600 (`writeFileOwnerOnly` src/sys.zig).
 
-This is the opposite of the cache path, which holds weights 0600 in 0700 directories
-(`cache_data_mode` / `cache_dir_mode` src/store.zig), and of `status.json`, sidecars, and pin
-markers at 0600 (`writeFileOwnerOnly` src/sys.zig). Weights already published to the origin by
-an operator's own copy step carry whatever mode that step chose, so the exposure exists
-regardless; `modelfs pull` is the path that sets the mode itself rather than inheriting one.
+Residuals, named plainly: destination directories are still requested 0755 (`sys.mkdirAll`
+in `fetchOne`), so pulled paths and their existence remain listable by other uids even
+though file contents are owner-only; a file already present at the listed size is skipped
+(`pull` src/hf.zig) without re-moding, so a pre-0600 or operator-copied origin file keeps
+its published mode; and over NFS the 0600 still yields to the export's own access
+discipline, so any host the export admits as the owner or root reads the file regardless.
+Weights already published to the origin by an operator's own copy step carry whatever mode
+that step chose.
 
 The blast radius is the origin tree's own mode discipline, not a traversal: paths are gated by
 `relOk` and `relIsCluster` in both `parseTree` and `cmdPull`, so a hostile listing cannot place
-these files. The fix belongs to a sec-review pass, and the choice is the operator's (restrict
-the NFS export, or have pull create 0600).
+these files.
 
 ### R11: self-update trusts the publisher, not just the bytes
 
@@ -1198,11 +1205,16 @@ holding the installed binary.
    src/handover.zig) and inherits the FUSE session and peer HTTP listen sockets. This enables
    credential extraction and execution persistence even on systems with `ptrace` restricted
    (`kernel.yama.ptrace_scope`).
-8. **Reading a pull in flight, locally.** Any uid on a node where an operator runs `modelfs pull`
-   can open the growing `<name>.part` at its 0644 mode, and the finished weight after the rename,
-   with no PSK and no mount access ([R10](#r10-pulled-origin-artifacts-land-world-readable)). Over
-   NFS the same files are reachable by every host the export admits, so a pull into a
-   broadly-shared export publishes licensed weights to all of its readers.
+8. **Reading a pull's listing, and any pre-existing origin file, locally.** A weight freshly
+   pulled by `modelfs pull` is no longer readable this way: `stagePartial` (src/hf.zig)
+   fchmods the `.part` fd to 0600 and the rename keeps it
+   ([R10](#r10-pulled-origin-artifacts-land-owner-only-mitigated)). What another uid on the pull
+   node can still do, with no PSK and no mount access, is list the 0755 destination
+   directories (`sys.mkdirAll` in `fetchOne`) and read any weight already on the origin at a
+   looser mode: an operator-copied file, or one a rerun skips at the listed size without
+   re-moding (`pull` src/hf.zig). Over NFS the same listing and those looser-mode files are
+   reachable by every host the export admits, so a broadly-shared export still publishes the
+   origin's layout, and any non-0600 weights on it, to all of its readers.
 9. **Shipping code through a release an operator trusts.** A publisher holding the GitHub account
    publishes an ordinary release whose asset is built from an attacker-controlled source tree, with
    a matching `SHA256SUMS` line, because both files come from that same account. `trustedGithubUrl`
@@ -1237,8 +1249,10 @@ holding the installed binary.
 
 **Closed:** reading `status.json` as another uid. The artifact is 0600. Cross-uid theft from the
 per-node cache stays closed by 0600 files and 0700 dirs; leftover 0755 `data/`/`meta/`/`pin/`,
-which listed cached and pinned names, are tightened on `ensureLayout`. The origin copy is a
-separate exposure with its own mode discipline, and `modelfs pull` sets that mode itself (R10).
+which listed cached and pinned names, are tightened on `ensureLayout`. Origin copies
+`modelfs pull` creates land 0600 like the cache (`stagePartial`, R10); origin files published
+by other means keep whatever mode that step chose, and destination directories stay 0755, so
+pulled names remain listable even where their contents are owner-only.
 
 **Trust placed in client-side enforcement: none found.** The server validates path, method,
 range, and auth independently. Clients trust peer-supplied bitmaps only for routing
