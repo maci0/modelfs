@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Fixed - 2026-12-07
+- **`modelfs schema` now names the mount defaults it previously omitted, and its `--log`/`--output` enums cannot drift from the parser.** The mount args for `--listen` (18080), `--piece` (8388608), `--psk` (`/etc/modelfs.psk`), `--brun`/`--bcull`/`--bstop` (10/7/3), `--direct-io`/`--kernel-cache`, `--allow-other`, `--detach`, and `--foreground` carried no `default`, so a schema consumer had no machine-readable statement of the shipped knobs. `--direct-io`/`--kernel-cache` and `--detach`/`--foreground` also now state that the later flag wins. The `--log` and `--output` enums are derived from the `std.log.Level` and `Output` tags, and `parseLogLevel`/`parseOutput` match against those tags, so a new enum variant cannot be advertised in the schema but refused by the parser (or printed by `config` but unselectable). No daemon, wire, or on-disk behavior changes; only the schema document gains fields.
+
 ### Documentation - 2026-12-07
 - **`docs/threat-model.md` no longer misstates the status heartbeat or the self-update attestation.** `statusAgeSecs` prefers `boot_s` (suspend-inclusive CLOCK_BOOTTIME) over `mono_s`, with `now_s` last; the model said `mono_s` was preferred. The R11 summary row now notes the signed SLSA attestation operators can verify separately, while the updater itself still enforces SHA-256 only. No code changed.
 

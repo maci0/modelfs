@@ -715,10 +715,9 @@ fn envValue(environ: *const std.process.Environ.Map, name: []const u8) ?[]const 
 /// ("Info", "warning", "verbose") is refused by the caller instead of
 /// silently leaving the default ceiling in force.
 fn parseLogLevel(s: []const u8) ?std.log.Level {
-    if (std.mem.eql(u8, s, "err")) return .err;
-    if (std.mem.eql(u8, s, "warn")) return .warn;
-    if (std.mem.eql(u8, s, "info")) return .info;
-    if (std.mem.eql(u8, s, "debug")) return .debug;
+    inline for (std.enums.values(std.log.Level)) |v| {
+        if (std.mem.eql(u8, s, @tagName(v))) return v;
+    }
     return null;
 }
 
@@ -5679,10 +5678,18 @@ test "parseArgs trims surrounding whitespace on environment values" {
 }
 
 test "parseLogLevel accepts the documented names only" {
-    try std.testing.expectEqual(std.log.Level.err, parseLogLevel("err").?);
-    try std.testing.expectEqual(std.log.Level.warn, parseLogLevel("warn").?);
-    try std.testing.expectEqual(std.log.Level.info, parseLogLevel("info").?);
-    try std.testing.expectEqual(std.log.Level.debug, parseLogLevel("debug").?);
+    // Every std.log.Level tag must parse, and parseLogLevel's accept set must
+    // equal the schema's --log enum (clispec.log_names): a level added to the
+    // stdlib enum but missing from either list would stay unselectable from
+    // the CLI while @tagName prints it in `config`.
+    inline for (std.enums.values(std.log.Level)) |level| {
+        try std.testing.expectEqual(level, parseLogLevel(@tagName(level)).?);
+    }
+    try std.testing.expectEqual(clispec.log_names.len, std.enums.values(std.log.Level).len);
+    for (clispec.log_names, std.enums.values(std.log.Level)) |name, level| {
+        try std.testing.expectEqualStrings(@tagName(level), name);
+        try std.testing.expectEqual(level, parseLogLevel(name).?);
+    }
     // Near-misses must refuse rather than silently keep the default
     // ceiling: the operator asked for a verbosity change and would never
     // learn it did not happen.

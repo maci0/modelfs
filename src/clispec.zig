@@ -6,9 +6,9 @@ const builtin = @import("builtin");
 pub const Output = enum { auto, text, json };
 
 pub fn parseOutput(raw: []const u8) ?Output {
-    if (std.mem.eql(u8, raw, "auto")) return .auto;
-    if (std.mem.eql(u8, raw, "text")) return .text;
-    if (std.mem.eql(u8, raw, "json")) return .json;
+    inline for (std.enums.values(Output)) |v| {
+        if (std.mem.eql(u8, raw, @tagName(v))) return v;
+    }
     return null;
 }
 
@@ -113,8 +113,19 @@ const Doc = struct {
     errors: []const ErrKind,
 };
 
-const output_enum = [_][]const u8{ "auto", "text", "json" };
-const log_enum = [_][]const u8{ "err", "warn", "info", "debug" };
+pub const output_names = blk: {
+    var names: [std.enums.values(Output).len][]const u8 = undefined;
+    for (std.enums.values(Output), &names) |v, *name| name.* = @tagName(v);
+    break :blk names;
+};
+const output_enum: []const []const u8 = &output_names;
+
+pub const log_names = blk: {
+    var names: [std.enums.values(std.log.Level).len][]const u8 = undefined;
+    for (std.enums.values(std.log.Level), &names) |v, *name| name.* = @tagName(v);
+    break :blk names;
+};
+const log_enum: []const []const u8 = &log_names;
 const usage_failed = [_][]const u8{ "usage", "failed" };
 
 const global_args = [_]Arg{
@@ -122,7 +133,7 @@ const global_args = [_]Arg{
         .name = "--output",
         .short = "-o",
         .type = "string",
-        .@"enum" = &output_enum,
+        .@"enum" = output_enum,
         .default = "auto",
         .description = "auto is a text table on a terminal and JSON when stdout is not a terminal. An explicit value wins, including -o text on a pipe.",
     },
@@ -141,7 +152,7 @@ const global_args = [_]Arg{
     .{
         .name = "--log",
         .type = "string",
-        .@"enum" = &log_enum,
+        .@"enum" = log_enum,
         .default = "info",
         .description = "Journal ceiling. MODELFS_LOG sets the same value; the flag wins.",
     },
@@ -225,19 +236,19 @@ const mount_args = [_]Arg{
     origin_arg,
     cache_arg,
     .{ .name = "--id", .type = "string", .description = "Node id. Default is the short hostname. MODELFS_ID is mount and config only." },
-    .{ .name = "--listen", .type = "string", .description = "Peer HTTP [IP:]PORT. The IP is ignored; the socket binds all interfaces." },
+    .{ .name = "--listen", .type = "string", .default = "18080", .description = "Peer HTTP [IP:]PORT. The IP is ignored; the socket binds all interfaces." },
     .{ .name = "--advertise", .type = "string", .description = "Comma-separated lease addresses. Repeatable." },
-    .{ .name = "--psk", .type = "path", .description = "PSK file path. The secret itself is MODELFS_PSK_VALUE or the file, never a flag value." },
+    .{ .name = "--psk", .type = "path", .default = "/etc/modelfs.psk", .description = "PSK file path. The secret itself is MODELFS_PSK_VALUE or the file, never a flag value." },
     .{ .name = "--seed", .type = "string", .description = "Peer seed HOST[:PORT]. Repeatable." },
-    .{ .name = "--piece", .type = "string", .description = "Piece size, a positive multiple of the cache filesystem block size." },
-    .{ .name = "--direct-io", .type = "boolean" },
-    .{ .name = "--kernel-cache", .type = "boolean" },
-    .{ .name = "--brun", .type = "integer" },
-    .{ .name = "--bcull", .type = "integer" },
-    .{ .name = "--bstop", .type = "integer" },
-    .{ .name = "--allow-other", .type = "boolean" },
-    .{ .name = "--detach", .type = "boolean" },
-    .{ .name = "--foreground", .short = "-f", .type = "boolean" },
+    .{ .name = "--piece", .type = "string", .default = "8388608", .description = "Piece size in bytes, a positive multiple of the cache filesystem block size." },
+    .{ .name = "--direct-io", .type = "boolean", .default = "true", .description = "FUSE direct_io (default; skips kernel cache). The later of --direct-io/--kernel-cache wins." },
+    .{ .name = "--kernel-cache", .type = "boolean", .default = "false", .description = "Allow kernel page cache (uses UMA RAM, can OOM). The later of --direct-io/--kernel-cache wins." },
+    .{ .name = "--brun", .type = "integer", .default = "10", .description = "Percent free on the cache filesystem that ends culling." },
+    .{ .name = "--bcull", .type = "integer", .default = "7", .description = "Percent free that starts culling." },
+    .{ .name = "--bstop", .type = "integer", .default = "3", .description = "Percent free at or below which hard culling punches to the floor." },
+    .{ .name = "--allow-other", .type = "boolean", .default = "false" },
+    .{ .name = "--detach", .type = "boolean", .default = "false", .description = "Background after mount. The later of --detach/--foreground wins." },
+    .{ .name = "--foreground", .short = "-f", .type = "boolean", .default = "false", .description = "Stay in the foreground. The later of --detach/--foreground wins." },
 };
 
 const status_args = [_]Arg{cache_arg};
@@ -516,6 +527,27 @@ test "schema document is clispec 0.3 and names output, errors, and effects" {
     try std.testing.expectEqualStrings("stream", commandNamed(parsed.value, "dupes").?.get("output_kind").?.string);
     try std.testing.expect(std.mem.find(u8, commandNamed(parsed.value, "mount").?.get("description").?.string, "cannot be made safe") != null);
     try std.testing.expect(std.mem.find(u8, commandNamed(parsed.value, "update").?.get("description").?.string, "cannot be made safe") != null);
+
+    // Mount defaults in the schema must name the daemon's real defaults
+    // (Opts in main.zig, Water in cull.zig, piece.default_size): a schema
+    // consumer sizing a cache from `default` must not be told nothing.
+    var mount_defaults: std.StringHashMap([]const u8) = .init(gpa);
+    defer mount_defaults.deinit();
+    for (commandNamed(parsed.value, "mount").?.get("args").?.array.items) |arg| {
+        if (arg.object.get("default")) |d| try mount_defaults.put(arg.object.get("name").?.string, d.string);
+    }
+    try std.testing.expectEqualStrings("18080", mount_defaults.get("--listen").?);
+    try std.testing.expectEqualStrings("8388608", mount_defaults.get("--piece").?);
+    try std.testing.expectEqualStrings("/etc/modelfs.psk", mount_defaults.get("--psk").?);
+    try std.testing.expectEqualStrings("/var/cache/modelfs", mount_defaults.get("--cache").?);
+    try std.testing.expectEqualStrings("10", mount_defaults.get("--brun").?);
+    try std.testing.expectEqualStrings("7", mount_defaults.get("--bcull").?);
+    try std.testing.expectEqualStrings("3", mount_defaults.get("--bstop").?);
+    try std.testing.expectEqualStrings("true", mount_defaults.get("--direct-io").?);
+    try std.testing.expectEqualStrings("false", mount_defaults.get("--kernel-cache").?);
+    try std.testing.expectEqualStrings("false", mount_defaults.get("--allow-other").?);
+    try std.testing.expectEqualStrings("false", mount_defaults.get("--detach").?);
+    try std.testing.expectEqualStrings("false", mount_defaults.get("--foreground").?);
 }
 
 test "schema path filter keeps the top-level document" {
