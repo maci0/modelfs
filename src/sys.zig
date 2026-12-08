@@ -1033,20 +1033,22 @@ fn timeoutTimeval(ms: u32) c.timeval {
     };
 }
 
-pub fn setSockRcvTimeout(fd: c_int, ms: u32) void {
+fn setSockOptTimeout(fd: c_int, optname: c_int, ms: u32) void {
     var tv = timeoutTimeval(ms);
-    setsockoptMem(fd, c.SOL_SOCKET, c.SO_RCVTIMEO, &tv);
+    setsockoptMem(fd, c.SOL_SOCKET, optname, &tv);
+}
+
+pub fn setSockRcvTimeout(fd: c_int, ms: u32) void {
+    setSockOptTimeout(fd, c.SO_RCVTIMEO, ms);
 }
 
 pub fn setSockSndTimeout(fd: c_int, ms: u32) void {
-    var tv = timeoutTimeval(ms);
-    setsockoptMem(fd, c.SOL_SOCKET, c.SO_SNDTIMEO, &tv);
+    setSockOptTimeout(fd, c.SO_SNDTIMEO, ms);
 }
 
 pub fn setSockTimeout(fd: c_int, ms: u32) void {
-    var tv = timeoutTimeval(ms);
-    setsockoptMem(fd, c.SOL_SOCKET, c.SO_RCVTIMEO, &tv);
-    setsockoptMem(fd, c.SOL_SOCKET, c.SO_SNDTIMEO, &tv);
+    setSockRcvTimeout(fd, ms);
+    setSockSndTimeout(fd, ms);
 }
 
 /// connect(2) with a bounded wait. A blocking connect can sit for minutes on

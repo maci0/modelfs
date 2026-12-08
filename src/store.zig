@@ -352,6 +352,15 @@ pub const OriginId = struct {
         std.mem.writeInt(i64, out[32..40], self.ctime_nsec, .little);
     }
 
+    /// Appends the v2 trailer at body.len in buf, returning the extended
+    /// slice. Callers size buf for body + trailer when known.
+    fn appendTo(self: OriginId, buf: []u8, body: []const u8) []const u8 {
+        var trailer: [encoded_len]u8 = undefined;
+        self.write(&trailer);
+        @memcpy(buf[body.len..][0..encoded_len], &trailer);
+        return buf[0 .. body.len + encoded_len];
+    }
+
     /// Floor-carry normalization for one (sec, nsec) stamp off shared
     /// storage. The kernel only ever writes `0 <= nsec < 1_000_000_000`,
     /// and the predicates order `(sec, nsec)` lexicographically, so an
@@ -1484,12 +1493,7 @@ pub const Store = struct {
             std.log.warn("bitfield encode failed for {s}; cache state resets on restart", .{file.rel});
             return false;
         };
-        const blob: []const u8 = if (!file.origin_id.known) bits_blob else blk: {
-            var trailer: [OriginId.encoded_len]u8 = undefined;
-            file.origin_id.write(&trailer);
-            @memcpy(buf[bits_blob.len..][0..OriginId.encoded_len], &trailer);
-            break :blk buf[0 .. bits_blob.len + OriginId.encoded_len];
-        };
+        const blob: []const u8 = if (!file.origin_id.known) bits_blob else file.origin_id.appendTo(buf, bits_blob);
         var path_buf: [sys.c.PATH_MAX]u8 = undefined;
         const p = self.cacheMetaPath(&path_buf, file.rel) catch {
             std.log.warn("bitfield save failed for {s}; cache path does not fit; cache state resets on restart", .{file.rel});
@@ -1541,14 +1545,7 @@ pub const Store = struct {
                 std.log.warn("bitfield encode failed for {s}; cache state resets on restart", .{file.rel});
                 return;
             };
-            if (file.origin_id.known) {
-                var trailer: [OriginId.encoded_len]u8 = undefined;
-                file.origin_id.write(&trailer);
-                @memcpy(buf[bits_blob.len..][0..OriginId.encoded_len], &trailer);
-                blob_len = bits_blob.len + OriginId.encoded_len;
-            } else {
-                blob_len = bits_blob.len;
-            }
+            blob_len = if (file.origin_id.known) file.origin_id.appendTo(buf, bits_blob).len else bits_blob.len;
         }
 
         const blob: []const u8 = if (heap.len != 0) heap[0..blob_len] else stack[0..blob_len];
@@ -2745,12 +2742,7 @@ pub const Store = struct {
             std.log.warn("piece manifest build failed for {s} ({t}); retried on next close", .{ file.rel, err });
             return;
         };
-        const enc: []const u8 = if (!snap_id.known) enc_body else blk: {
-            var trailer: [OriginId.encoded_len]u8 = undefined;
-            snap_id.write(&trailer);
-            @memcpy(blob[enc_body.len..][0..OriginId.encoded_len], &trailer);
-            break :blk blob[0..need];
-        };
+        const enc: []const u8 = if (!snap_id.known) enc_body else snap_id.appendTo(blob, enc_body);
 
         var pbuf: [sys.c.PATH_MAX]u8 = undefined;
         const p = self.manifestPath(&pbuf, file.rel) catch {
@@ -4587,7 +4579,7 @@ pub const Store = struct {
             return 0;
         };
         if (loaded.id.known)
-            loaded.id.write(blob_mem[bits_blob.len..][0..OriginId.encoded_len]);
+            _ = loaded.id.appendTo(blob_mem, bits_blob);
         const blob = blob_mem[0..need];
         var mbuf: [sys.c.PATH_MAX]u8 = undefined;
         const mp = self.cacheMetaPath(&mbuf, rel) catch {

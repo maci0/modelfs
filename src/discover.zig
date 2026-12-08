@@ -883,8 +883,7 @@ pub const Catalog = struct {
             arena: std.mem.Allocator,
             paths: *std.ArrayList(Path),
 
-            pub fn visit(acc: *@This(), name: []const u8, parsed: std.json.Parsed(proto.Lease)) void {
-                _ = name;
+            pub fn visit(acc: *@This(), _: []const u8, parsed: std.json.Parsed(proto.Lease)) void {
                 const lease = parsed.value;
                 if (!leaseLive(lease.until, acc.now_sec)) return;
                 if (std.mem.eql(u8, lease.id, acc.cat.self_id)) return;
@@ -2361,8 +2360,7 @@ test "walkLeases visits parsed leases and skips hidden corrupt and missing" {
     const Acc = struct {
         gpa: std.mem.Allocator,
         names: std.ArrayList([]u8) = .empty,
-        pub fn visit(acc: *@This(), name: []const u8, parsed: std.json.Parsed(proto.Lease)) void {
-            _ = parsed;
+        pub fn visit(acc: *@This(), name: []const u8, _: std.json.Parsed(proto.Lease)) void {
             const owned = acc.gpa.dupe(u8, name) catch return;
             acc.names.append(acc.gpa, owned) catch acc.gpa.free(owned);
         }

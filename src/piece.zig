@@ -393,8 +393,6 @@ pub const ManifestEntry = struct {
 /// `store.OriginId.readV1` decodes. Older manifests carry only these
 /// 24 bytes or none; they decode under the mtime-only rules.
 pub const manifest_identity_len: usize = 24;
-/// Pre-ctime trailer length (mtime_sec, mtime_nsec, ino).
-pub const manifest_identity_legacy_len: usize = 24;
 
 /// v2 identity trailer: the v1 fields plus ctime_sec/ctime_nsec appended.
 /// ctime moves on every content or metadata change and cannot be set back
@@ -1058,12 +1056,12 @@ test "bitfield decode rejects truncated bodies and incomplete identity trailers"
     for (0..body.len) |n| {
         try std.testing.expectError(error.BadBitfield, Bitfield.decode(gpa, buf[0..n], 4096, 40960));
     }
-    for (1..manifest_identity_legacy_len) |n| {
+    for (1..manifest_identity_len) |n| {
         try std.testing.expectError(error.BadBitfield, Bitfield.decode(gpa, buf[0 .. body.len + n], 4096, 40960));
     }
     // The legacy 24-byte trailer still decodes (zero-padded); only widths
     // between it and the current 40 are incomplete.
-    for (manifest_identity_legacy_len + 1..manifest_identity_len_v2) |n| {
+    for (manifest_identity_len + 1..manifest_identity_len_v2) |n| {
         try std.testing.expectError(error.BadBitfield, Bitfield.decode(gpa, buf[0 .. body.len + n], 4096, 40960));
     }
     try std.testing.expectError(error.BadBitfield, Bitfield.decode(gpa, buf[0 .. body.len + manifest_identity_len_v2 + 1], 4096, 40960));
@@ -1373,9 +1371,9 @@ fn fuzzBitfieldDecodeOne(_: void, smith: *std.testing.Smith) anyerror!void {
         // a tail that is neither empty nor a full trailer.
         const recorded_n = @min(@divCeil(fs, @as(u64, ps)), std.math.maxInt(u32));
         const recorded_body = 16 + Bitfield.bytesLen(@intCast(recorded_n));
-        if (blob.len != recorded_body and blob.len != recorded_body + manifest_identity_legacy_len and blob.len != recorded_body + manifest_identity_len_v2) break :blk false;
+        if (blob.len != recorded_body and blob.len != recorded_body + manifest_identity_len and blob.len != recorded_body + manifest_identity_len_v2) break :blk false;
         const caller_body = 16 + Bitfield.bytesLen(count(geo.fs, geo.ps));
-        break :blk blob.len == caller_body or blob.len == caller_body + manifest_identity_legacy_len or blob.len == caller_body + manifest_identity_len_v2;
+        break :blk blob.len == caller_body or blob.len == caller_body + manifest_identity_len or blob.len == caller_body + manifest_identity_len_v2;
     };
     if (!valid) {
         try std.testing.expectError(error.BadBitfield, Bitfield.decode(gpa, blob, geo.ps, geo.fs));

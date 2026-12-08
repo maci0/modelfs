@@ -1032,8 +1032,7 @@ test "rename flag passthrough keeps NOREPLACE and EXCHANGE semantics" {
     try std.testing.expectEqualStrings("AAA", try sys.readFileBuf(&rb, b_z));
 }
 
-fn mf_getattr(path: [*c]const u8, stbuf: ?*fuse.struct_stat, fi: ?*fuse.fuse_file_info) callconv(.c) c_int {
-    _ = fi;
+fn mf_getattr(path: [*c]const u8, stbuf: ?*fuse.struct_stat, _: ?*fuse.fuse_file_info) callconv(.c) c_int {
     const st = statePtr();
     const getattr_t0 = sys.monoNs(st.io);
     defer _ = st.store.stats.getattr_nanos.fetchAdd(@intCast(@max(sys.monoNs(st.io) - getattr_t0, 0)), .monotonic);
@@ -1474,8 +1473,7 @@ fn fileForRead(st: *State, rel: []const u8) union(enum) { err: c_int, bypass, fi
     }
 }
 
-fn mf_read(path: [*c]const u8, buf: [*c]u8, size: usize, off: fuse.off_t, fi: ?*fuse.fuse_file_info) callconv(.c) c_int {
-    _ = fi;
+fn mf_read(path: [*c]const u8, buf: [*c]u8, size: usize, off: fuse.off_t, _: ?*fuse.fuse_file_info) callconv(.c) c_int {
     if (buf == null) return -sys.c.EFAULT;
     const st = statePtr();
     // Latency covers the whole handler: warm reads too, so the tick line's
@@ -1557,8 +1555,7 @@ fn mf_read(path: [*c]const u8, buf: [*c]u8, size: usize, off: fuse.off_t, fi: ?*
     return @intCast(got);
 }
 
-fn mf_write(path: [*c]const u8, buf: [*c]const u8, size: usize, off: fuse.off_t, fi: ?*fuse.fuse_file_info) callconv(.c) c_int {
-    _ = fi;
+fn mf_write(path: [*c]const u8, buf: [*c]const u8, size: usize, off: fuse.off_t, _: ?*fuse.fuse_file_info) callconv(.c) c_int {
     if (buf == null) return -sys.c.EFAULT;
     const st = statePtr();
     // Same whole-handler coverage as mf_read: origin pwrite is the stall,
@@ -1602,8 +1599,7 @@ fn mf_write(path: [*c]const u8, buf: [*c]const u8, size: usize, off: fuse.off_t,
     return @intCast(n);
 }
 
-fn mf_fsync(path: [*c]const u8, datasync: c_int, fi: ?*fuse.fuse_file_info) callconv(.c) c_int {
-    _ = fi;
+fn mf_fsync(path: [*c]const u8, datasync: c_int, _: ?*fuse.fuse_file_info) callconv(.c) c_int {
     const st = statePtr();
     var rel: []const u8 = "";
     // Lookup-shaped denial: open/write on /.cluster already fail ENOENT,
@@ -1625,8 +1621,7 @@ fn mf_fsync(path: [*c]const u8, datasync: c_int, fi: ?*fuse.fuse_file_info) call
     return rc;
 }
 
-fn mf_release(path: [*c]const u8, fi: ?*fuse.fuse_file_info) callconv(.c) c_int {
-    _ = fi;
+fn mf_release(path: [*c]const u8, _: ?*fuse.fuse_file_info) callconv(.c) c_int {
     const st = statePtr();
     var rel: []const u8 = "";
     // Same lookup-shaped denial as every other op: a release on a hidden
@@ -1649,8 +1644,7 @@ fn mf_truncate(path: [*c]const u8, size: fuse.off_t, fi: ?*fuse.fuse_file_info) 
     return truncateWithClose(path, size, fi, sys.closeWrite);
 }
 
-fn truncateWithClose(path: [*c]const u8, size: fuse.off_t, fi: ?*fuse.fuse_file_info, comptime closeWrite: anytype) c_int {
-    _ = fi;
+fn truncateWithClose(path: [*c]const u8, size: fuse.off_t, _: ?*fuse.fuse_file_info, comptime closeWrite: anytype) c_int {
     const st = statePtr();
     var rel: []const u8 = "";
     // Mutation-shaped denial: without this, ftruncate through the mount
@@ -1744,8 +1738,7 @@ fn mf_rename(old: [*c]const u8, new: [*c]const u8, flags: c_uint) callconv(.c) c
     return st.store.renameOrigin(orel, nrel, flags);
 }
 
-fn mf_chmod(path: [*c]const u8, mode: fuse.mode_t, fi: ?*fuse.fuse_file_info) callconv(.c) c_int {
-    _ = fi;
+fn mf_chmod(path: [*c]const u8, mode: fuse.mode_t, _: ?*fuse.fuse_file_info) callconv(.c) c_int {
     const st = statePtr();
     var rel: []const u8 = "";
     // Mutation-shaped denial: chmod on lease files was reachable here even
@@ -1863,8 +1856,7 @@ fn mf_statfs(path: [*c]const u8, stbuf: ?*fuse.struct_statvfs) callconv(.c) c_in
     return 0;
 }
 
-export fn ll_init(ud: ?*anyopaque, conn: ?*fuse.fuse_conn_info) callconv(.c) void {
-    _ = conn;
+export fn ll_init(ud: ?*anyopaque, _: ?*fuse.fuse_conn_info) callconv(.c) void {
     const st: *State = @ptrCast(@alignCast(ud));
     tls_state = st;
     st.init_seen.store(true, .release);
@@ -2946,8 +2938,7 @@ const LlDirFiller = struct {
     }
 };
 
-export fn ll_readdir(req: fuse.fuse_req_t, ino: fuse.fuse_ino_t, size: usize, off: fuse.off_t, fi: ?*fuse.fuse_file_info) callconv(.c) void {
-    _ = fi;
+export fn ll_readdir(req: fuse.fuse_req_t, ino: fuse.fuse_ino_t, size: usize, off: fuse.off_t, _: ?*fuse.fuse_file_info) callconv(.c) void {
     const st = llEnter(req);
     var pbuf: [sys.c.PATH_MAX]u8 = undefined;
     const p = pathForIno(st, ino, &pbuf) orelse return replyErr(req, sys.c.ENOENT);
@@ -2998,9 +2989,7 @@ fn llOps() fuse.fuse_lowlevel_ops {
     return o;
 }
 
-// ---------------------------------------------------------------------------
-// Session lifecycle: mount, attach across exec, and the handover exec itself
-// ---------------------------------------------------------------------------
+// Session lifecycle: mount, attach across exec, and the handover exec itself.
 
 const mount_opts_max: usize = 192;
 

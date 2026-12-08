@@ -79,5 +79,5 @@ fi
 if [[ "${AUTH_SKIPPED}" -eq 1 ]]; then
     echo "=== Fault tolerance: expired-lease passed; PSK auth skipped (no peer) ==="
 else
-    echo "=== All Fault Tolerance Tests Passed Successfully ==="
+    echo "=== All fault-tolerance tests passed ==="
 fi

@@ -167,4 +167,4 @@ else
     exit 1
 fi
 
-echo "=== All E2E Integration Tests Passed Successfully ==="
+echo "=== All E2E integration tests passed ==="
