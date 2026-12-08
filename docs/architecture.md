@@ -57,7 +57,9 @@ shared store is not implemented.
 
 Every origin open is hostile-tree-safe. The data plane (`originPread` / `originPwrite` in
 src/store.zig) uses `O_NOFOLLOW`, so a planted symlink is `ELOOP`, and `O_NONBLOCK`, so a FIFO
-at the name cannot hang a FUSE worker. `sys.chmod`, `sys.statfsNoFollow`, and
+at the name cannot hang a FUSE worker. Span fills (`ensureRange` in src/fuse_fs.zig,
+`hydrateRange` in src/peer.zig) open once per span via `originOpenRead` and pread per piece
+through `originPreadFd` on that fd instead of opening per piece. `sys.chmod`, `sys.statfsNoFollow`, and
 `sys.opendirNoFollow` are `O_NOFOLLOW` the same way (`opendirNoFollow` is `O_NONBLOCK` too).
 `sys.chmod` falls back to `/proc/self/fd` on every libc spelling of a missing
 `AT_EMPTY_PATH` fchmodat (`EOPNOTSUPP` from musl, `ENOSYS`/`EINVAL` from glibc
@@ -407,8 +409,11 @@ field.
 
 Hits and healthy 404 misses are both cached, a 404 as an empty bitmap. A stale hit can at worst
 route a fetch to a peer that no longer has the piece, which the next-path fallback already
-handles; a stale miss delays noticing that peer for one TTL. Connection failures are never
-cached, so a down peer is retried on the next piece.
+handles; a stale miss delays noticing that peer for one TTL. Connection failures are not cached
+as answers, but `Catalog.probeBackoffActive` suppresses re-dials to that peer for the same TTL
+(`probeSlots` answers the group "no piece" without dialing when every address is suppressed);
+a success clears the mark, and a grid mismatch (`Catalog.noteProbeMismatch`) logs once without
+ever suppressing, since that peer answered.
 
 Concurrent fills of the same file (a large FUSE read covering many pieces, or a TTL expiry
 under several workers) share one probe walk (`Catalog.probeTryClaim` in src/discover.zig, taken

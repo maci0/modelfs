@@ -1203,8 +1203,8 @@ fn mf_create(path: [*c]const u8, mode: fuse.mode_t, fi: ?*fuse.fuse_file_info) c
     return 0;
 }
 
-fn originFillBuf(st: *State, file: *store_mod.Store.Cached, idx: u32, buf: []u8) i32 {
-    const n = st.store.originPread(file.rel, buf, piece.offset(idx, st.store.piece_size));
+fn originFillBuf(st: *State, file: *store_mod.Store.Cached, idx: u32, buf: []u8, origin_fd: c_int) i32 {
+    const n = st.store.originPreadFd(file.rel, origin_fd, buf, piece.offset(idx, st.store.piece_size));
     if (n == @as(isize, @intCast(buf.len))) return 0;
     st.store.abortFill(file, idx, sys.monoSec(st.io));
     _ = st.store.stats.fill_err_origin.fetchAdd(1, .monotonic);
@@ -1219,7 +1219,7 @@ fn originFillBuf(st: *State, file: *store_mod.Store.Cached, idx: u32, buf: []u8)
     return -sys.c.EIO;
 }
 
-fn hydratePiece(st: *State, file: *store_mod.Store.Cached, idx: u32, scratch: []u8) i32 {
+fn hydratePiece(st: *State, file: *store_mod.Store.Cached, idx: u32, scratch: []u8, origin_fd: c_int) i32 {
     // piece.len() never exceeds piece_size, even when a concurrent append
     // grows the tail piece after cover() was computed, so the caller's
     // piece-size scratch always fits. An allocation failure claiming the
@@ -1297,7 +1297,7 @@ fn hydratePiece(st: *State, file: *store_mod.Store.Cached, idx: u32, scratch: []
             }
         }
         if (!from_peer) {
-            const oe = originFillBuf(st, file, idx, buf);
+            const oe = originFillBuf(st, file, idx, buf, origin_fd);
             if (oe != 0) return oe;
             // Origin bytes are the trust root: their digest is the trusted
             // reference for every later fill of this piece, recorded at admit
@@ -1372,6 +1372,13 @@ fn ensureRange(st: *State, file: *store_mod.Store.Cached, span: piece.Span, file
     // claimed lazily only when some covered piece actually lacks its bit.
     var hbuf: ?store_mod.Store.HydrateBuf = null;
     defer if (hbuf) |hb| hb.release();
+    // One origin open for the whole span: a cold read covering hundreds
+    // of pieces previously paid an NFS open/close per piece. Peer fills
+    // never touch this fd; a negative value is never opened (all pieces
+    // peer-filled) and origin fills surface it as their open errno.
+    var origin_fd: c_int = -sys.c.EIO;
+    var origin_opened = false;
+    defer if (origin_opened and origin_fd >= 0) sys.close(origin_fd);
     var i = cov.start;
     while (i < cov.end) : (i += 1) {
         if (file.dead.load(.acquire) or file.invalPending()) return 0;
@@ -1384,8 +1391,10 @@ fn ensureRange(st: *State, file: *store_mod.Store.Cached, span: piece.Span, file
                 std.log.warn("hydration buffer alloc failed for {s}; failing read", .{file.rel});
                 return -sys.c.ENOMEM;
             };
+            origin_fd = st.store.originOpenRead(file.rel);
+            origin_opened = true;
         }
-        const rc = hydratePiece(st, file, i, hbuf.?.bytes);
+        const rc = hydratePiece(st, file, i, hbuf.?.bytes, origin_fd);
         if (rc != 0) return rc;
     }
     return 0;
@@ -4620,7 +4629,9 @@ test "hydratePiece fails closed when write generation keeps discarding fills" {
     var holding_content = true;
     const hydrator = try std.Thread.spawn(.{}, struct {
         fn run(state: *State, f: *store_mod.Store.Cached, buf: []u8, out_rc: *i32) void {
-            out_rc.* = hydratePiece(state, f, 0, buf);
+            const fd = state.store.originOpenRead(f.rel);
+            defer if (fd >= 0) sys.close(fd);
+            out_rc.* = hydratePiece(state, f, 0, buf, fd);
         }
     }.run, .{ &st, file, scratch[0..], &rc });
     var joined = false;
@@ -4941,7 +4952,9 @@ test "hydratePiece returns 0 immediately without sleeping when invalPending is a
     f.markInvalidatedUnderXfer();
 
     var scratch: [16]u8 = undefined;
-    try std.testing.expectEqual(@as(i32, 0), hydratePiece(&st, f, 0, &scratch));
+    const ofd = st.store.originOpenRead(f.rel);
+    defer if (ofd >= 0) sys.close(ofd);
+    try std.testing.expectEqual(@as(i32, 0), hydratePiece(&st, f, 0, &scratch, ofd));
 }
 
 test "ensureRange skips hydration for spans straddling piece.trackedEnd" {

@@ -3134,25 +3134,44 @@ pub const Store = struct {
         return self.originPread(file.rel, slice, off);
     }
 
-    pub fn originPread(self: *Store, rel: []const u8, buf: []u8, off: u64) isize {
+    /// Opens `rel` on the origin for reading with the same hostile-tree
+    /// contract as `originPread` (O_NOFOLLOW / O_NONBLOCK). Negative on
+    /// failure. Caller closes. A span fill that hydrates many pieces
+    /// opens once here and preads per piece instead of paying an NFS
+    /// open/close per piece.
+    pub fn originOpenRead(self: *Store, rel: []const u8) c_int {
         var path: [sys.c.PATH_MAX]u8 = undefined;
         const p = self.originPath(&path, rel) catch return -c.ENAMETOOLONG;
-        // O_NOFOLLOW: a symlink planted at this name on the shared origin
-        // would otherwise have the daemon read the link's target (resolved
-        // client-side) and serve those bytes to peers. ELOOP fails closed.
-        // O_NONBLOCK: a FIFO at the name must not hang a FUSE worker or
-        // peer /data hydration (same contract as lease reads); ignored on
-        // regular files.
         const fd = sys.open(p, c.O_RDONLY | c.O_NOFOLLOW | c.O_NONBLOCK, 0);
         if (fd < 0) {
             const rc = sys.negErrno();
             self.noteOriginIo(rel, rc, "read");
             return rc;
         }
-        defer sys.close(fd);
+        return fd;
+    }
+
+    /// Reads `buf` at `off` from a fd returned by `originOpenRead`.
+    /// A negative fd is the open's errno, returned unchanged so callers
+    /// keep the same error split as the open-per-piece path.
+    pub fn originPreadFd(self: *Store, rel: []const u8, fd: c_int, buf: []u8, off: u64) isize {
+        if (fd < 0) return fd;
         const n = sys.preadAll(fd, buf, off);
         self.noteOriginIo(rel, if (n < 0) @intCast(n) else 0, "read");
         return n;
+    }
+
+    pub fn originPread(self: *Store, rel: []const u8, buf: []u8, off: u64) isize {
+        // O_NOFOLLOW: a symlink planted at this name on the shared origin
+        // would otherwise have the daemon read the link's target (resolved
+        // client-side) and serve those bytes to peers. ELOOP fails closed.
+        // O_NONBLOCK: a FIFO at the name must not hang a FUSE worker or
+        // peer /data hydration (same contract as lease reads); ignored on
+        // regular files.
+        const fd = self.originOpenRead(rel);
+        if (fd < 0) return fd;
+        defer sys.close(fd);
+        return self.originPreadFd(rel, fd, buf, off);
     }
 
     pub fn originPwrite(self: *Store, rel: []const u8, buf: []const u8, off: u64) isize {

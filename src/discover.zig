@@ -334,11 +334,27 @@ pub const Catalog = struct {
     const addr_down_cap: usize = 32;
 
     /// (ip, port) mark for an edge-triggered outage (probe_down, fetch_down).
-    /// No TTL: a peer that stays down logs once until it answers again.
+    /// probe_down also carries the failed probe's instant so sequential
+    /// fills suppress re-dials to a down peer for `probe_backoff_ms`
+    /// instead of paying one dial per piece; fetch_down leaves it 0 and
+    /// never consults it. No TTL on the log mark itself: a peer that
+    /// stays down logs once until it answers again.
     const AddrDown = struct {
         ip: []u8,
         port: u16,
+        failed_ms: i64 = 0,
+        /// True only for failed /have connections (see `probeBackoffActive`).
+        /// A grid mismatch notes the log edge with this false: the peer
+        /// answered, so it must never be dial-suppressed.
+        suppress: bool = false,
     };
+
+    /// How long a failed /have probe suppresses re-dialing that peer.
+    /// Matches the positive have TTL: a sequential fill reuses the same
+    /// window for hits, healthy misses, and down peers. Without it a
+    /// queue of pieces against a dead peer paid one connect (up to
+    /// dial timeout) per piece.
+    const probe_backoff_ms: i64 = 2000;
 
     const HaveEntry = struct {
         rel: []u8,
@@ -430,15 +446,21 @@ pub const Catalog = struct {
     /// First failure for (ip, port) since the last clear: true so the caller
     /// logs once. Repeats return false and ride their counter. Cap eviction
     /// drops the (ip, port)-least entry, so a still-down peer may log once more.
-    fn noteAddrDown(self: *Catalog, list: *std.ArrayList(AddrDown), len_atomic: *std.atomic.Value(usize), ip: []const u8, port: u16) bool {
+    fn noteAddrDown(self: *Catalog, list: *std.ArrayList(AddrDown), len_atomic: *std.atomic.Value(usize), ip: []const u8, port: u16, now_ms: i64, suppress: bool) bool {
         const gpa = self.gpa;
         self.have_mu.lockUncancelable(self.io);
         defer {
             len_atomic.store(list.items.len, .release);
             self.have_mu.unlock(self.io);
         }
-        for (list.items) |e| {
-            if (e.port == port and std.mem.eql(u8, e.ip, ip)) return false;
+        for (list.items) |*e| {
+            if (e.port == port and std.mem.eql(u8, e.ip, ip)) {
+                // Repeat failure refreshes the suppression window; the
+                // log edge already fired on the first failure.
+                if (suppress) e.suppress = true;
+                e.failed_ms = now_ms;
+                return false;
+            }
         }
         if (list.items.len >= addr_down_cap) {
             if (list.items.len == 0) return false;
@@ -447,7 +469,7 @@ pub const Catalog = struct {
             _ = list.orderedRemove(vi);
         }
         const ip_own = gpa.dupe(u8, ip) catch return false;
-        list.append(gpa, .{ .ip = ip_own, .port = port }) catch {
+        list.append(gpa, .{ .ip = ip_own, .port = port, .failed_ms = now_ms, .suppress = suppress }) catch {
             gpa.free(ip_own);
             return false;
         };
@@ -482,7 +504,29 @@ pub const Catalog = struct {
     /// clears its entry. The casualty is a function of the address set,
     /// not of which worker locked have_mu first.
     pub fn noteProbeDown(self: *Catalog, ip: []const u8, port: u16) bool {
-        return self.noteAddrDown(&self.probe_down, &self.probe_down_len, ip, port);
+        return self.noteAddrDown(&self.probe_down, &self.probe_down_len, ip, port, sys.monoMs(self.io), true);
+    }
+
+    /// Log edge for a healthy peer whose /have grid mismatches ours. Same
+    /// once-per-outage warn as `noteProbeDown`, but never sets the dial
+    /// suppression flag: the peer answered.
+    pub fn noteProbeMismatch(self: *Catalog, ip: []const u8, port: u16) bool {
+        return self.noteAddrDown(&self.probe_down, &self.probe_down_len, ip, port, sys.monoMs(self.io), false);
+    }
+
+    /// Whether a failed /have probe to (ip, port) at `now_ms` is still
+    /// inside the suppression window: the caller treats the peer as
+    /// "does not have this piece" without dialing. Cleared by any
+    /// successful probe (`clearProbeDown`).
+    pub fn probeBackoffActive(self: *Catalog, ip: []const u8, port: u16, now_ms: i64) bool {
+        if (self.probe_down_len.load(.acquire) == 0) return false;
+        self.have_mu.lockUncancelable(self.io);
+        defer self.have_mu.unlock(self.io);
+        for (self.probe_down.items) |e| {
+            if (e.port == port and std.mem.eql(u8, e.ip, ip))
+                return e.suppress and now_ms < e.failed_ms +| probe_backoff_ms;
+        }
+        return false;
     }
 
     /// True when a /have probe-down mark was removed so the caller can log
@@ -502,7 +546,7 @@ pub const Catalog = struct {
     /// entry. Same total order as probe_down, so insert order cannot pick
     /// the casualty.
     pub fn noteFetchDown(self: *Catalog, ip: []const u8, port: u16) bool {
-        return self.noteAddrDown(&self.fetch_down, &self.fetch_down_len, ip, port);
+        return self.noteAddrDown(&self.fetch_down, &self.fetch_down_len, ip, port, 0, false);
     }
 
     /// True when a /data fetch-down mark was removed so the caller can log
@@ -3017,6 +3061,26 @@ fn expectEdgeTriggeredDown(
 
 test "probeDown edge-triggers /have failures and clears on recovery" {
     try expectEdgeTriggeredDown(Catalog.noteProbeDown, Catalog.clearProbeDown);
+}
+
+test "probe backoff suppresses re-dials for one TTL, cleared on recovery" {
+    const gpa = std.testing.allocator;
+    var cat = Catalog.init(gpa, std.testing.io, "/unused", "me", &.{}, &.{}, &.{});
+    defer cat.deinit();
+    const t0 = sys.monoMs(std.testing.io);
+    try std.testing.expect(cat.noteProbeDown("10.0.0.9", 18080));
+    // Inside the window the peer counts as absent without a dial; at the
+    // window's end it is probed again. Unknown addresses never suppress.
+    try std.testing.expect(cat.probeBackoffActive("10.0.0.9", 18080, t0));
+    try std.testing.expect(cat.probeBackoffActive("10.0.0.9", 18080, t0 + Catalog.probe_backoff_ms - 1));
+    try std.testing.expect(!cat.probeBackoffActive("10.0.0.9", 18080, t0 + Catalog.probe_backoff_ms));
+    try std.testing.expect(!cat.probeBackoffActive("10.0.0.7", 18080, t0));
+    // A grid mismatch logs once but never suppresses: the peer answered.
+    try std.testing.expect(cat.noteProbeMismatch("10.0.0.8", 18080));
+    try std.testing.expect(!cat.probeBackoffActive("10.0.0.8", 18080, t0));
+    // Recovery clears suppression immediately.
+    try std.testing.expect(cat.clearProbeDown("10.0.0.9", 18080));
+    try std.testing.expect(!cat.probeBackoffActive("10.0.0.9", 18080, t0));
 }
 
 test "fetchDown edge-triggers /data fetch failures and clears on recovery" {

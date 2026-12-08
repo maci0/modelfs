@@ -1058,6 +1058,12 @@ fn hydrateRange(self: *Server, fd: c_int, file: *store_mod.Store.Cached, span: p
         .missing => {},
     }
     const piece_size = self.store.piece_size;
+    // One origin open for every piece this span hydrates (opened lazily
+    // on the first missing piece): a fleet-wide /data for a cold file
+    // previously paid an NFS open/close per piece.
+    var origin_fd: c_int = -c.EIO;
+    var origin_opened = false;
+    defer if (origin_opened and origin_fd >= 0) sys.close(origin_fd);
     var pi = cov.start;
     while (pi < cov.end) : (pi += 1) {
         const want_len = piece.len(file_size, pi, piece_size);
@@ -1079,6 +1085,10 @@ fn hydrateRange(self: *Server, fd: c_int, file: *store_mod.Store.Cached, span: p
             replyStatus(self, fd, "500 Internal Server Error");
             return false;
         };
+        if (!origin_opened) {
+            origin_fd = self.store.originOpenRead(file.rel);
+            origin_opened = true;
+        }
         // Claim and completion take separate samples, like the FUSE
         // hydration path: a fill that streamed for minutes must land a
         // fresh recency stamp at completion, not the claim's.
@@ -1116,7 +1126,7 @@ fn hydrateRange(self: *Server, fd: c_int, file: *store_mod.Store.Cached, span: p
                 // leave fills_origin and fill_err_* flat while this node
                 // hammered NFS on behalf of the fleet.
                 const fill_t0 = sys.monoNs(self.io);
-                const got = self.store.originPread(file.rel, buf[0..ln], piece.offset(pi, piece_size));
+                const got = self.store.originPreadFd(file.rel, origin_fd, buf[0..ln], piece.offset(pi, piece_size));
                 if (got == @as(isize, @intCast(ln))) {
                     // Origin bytes are the trust root: record their digest
                     // at admit so this node can verify later refills and
@@ -1903,8 +1913,11 @@ fn probeWorker(ctx: *ProbeCtx) void {
             };
             defer ctx.gpa.free(rep.bits);
             if (rep.piece_size != 0 and rep.piece_size != ctx.local_piece_size) {
+                // A grid mismatch is a healthy peer on another piece size,
+                // not an outage: log once via the non-suppressing edge and
+                // never dial-suppress a peer that answers fine.
                 _ = ctx.stats.probe_err.fetchAdd(1, .monotonic);
-                if (ctx.cat.noteProbeDown(p.ip, p.port))
+                if (ctx.cat.noteProbeMismatch(p.ip, p.port))
                     std.log.warn("peer {s}:{d} /have grid mismatch for {s}: {d}, expected {d}; trying next path", .{ p.ip, p.port, ctx.rel, rep.piece_size, ctx.local_piece_size });
                 continue;
             }
@@ -1944,13 +1957,19 @@ fn probeSlots(
     // same sample (see ProbeCtx.now_ms).
     const now_ms = sys.monoMs(cat.io);
     for (groups, 0..) |g, gi| {
+        var suppressed = g.len > 0;
         for (g) |pi| {
             const p = paths[pi];
             if (cat.haveHas(rel, p.ip, p.port, idx, local_piece_size, now_ms)) |has| {
                 slots[gi] = has;
                 break;
             }
+            if (!cat.probeBackoffActive(p.ip, p.port, now_ms)) suppressed = false;
         }
+        // Every address in the group failed a probe inside the backoff
+        // window: answer "no piece" without dialing. A sequential fill
+        // against a dead peer previously paid one connect per piece.
+        if (slots[gi] == null and suppressed) slots[gi] = false;
         if (slots[gi] == null) try todo.append(gpa, gi);
     }
     if (todo.items.len == 0) return;
