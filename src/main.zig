@@ -60,7 +60,7 @@ const usage =
     \\  modelfs config [mount options]
     \\  modelfs schema [command]
     \\  modelfs version
-    \\  modelfs help
+    \\  modelfs help [command]
     \\
     \\config prints the knobs a mount would run with, one per line as
     \\"key = value (source)", where source is the flag, the variable, or
@@ -800,6 +800,11 @@ fn classifyMeta(args: []const []const u8) enum { none, help, version, bad, bad_o
             help = true;
             continue;
         }
+        // `help <command>` names the topic of the one help document:
+        // every command's usage line lives there, so a known command
+        // word is consumed like the global flags. An unknown word is
+        // still a bad extra, named by the caller as a usage error.
+        if (first_help and knownCommand(a)) continue;
         if (isVersionTok(a)) continue;
         if (std.mem.eql(u8, a, "-o") or std.mem.eql(u8, a, "--output")) {
             if (i + 1 >= args.len) return .bad_output;
@@ -1196,12 +1201,17 @@ fn parseArgs(gpa: std.mem.Allocator, environ: *const std.process.Environ.Map, ar
         return error.UnknownCommand;
     }
     var opts = Opts{};
+    // Schema prints the document with no config read: an ambient typo'd
+    // MODELFS_* line or a bad MODELFS_LOG must not keep the document from
+    // a consumer that has no daemon configuration at all (the flag forms
+    // below still validate). Every other command keeps the strict gate.
+    const read_env = !std.mem.eql(u8, cmd, "schema");
     // A MODELFS_* variable outside the documented set is a typo'd knob
     // (MODELFS_CACHEE, MODELFS_ORIGN): applied-and-ignored it would silently
     // drop the operator's setting (mount onto /var/cache/modelfs instead of
     // the intended cache, wrong origin) and surface only as a later
     // incident. Refused here like every unknown flag.
-    try checkKnownEnv(environ);
+    if (read_env) try checkKnownEnv(environ);
     // Environment variables are only reachable via the main function's
     // process.Init; the map is threaded in instead of reading global environ.
     // Every knob comes from env_knobs, the same list checkKnownEnv accepts
@@ -1213,6 +1223,7 @@ fn parseArgs(gpa: std.mem.Allocator, environ: *const std.process.Environ.Map, ar
     // mount can refuse the pair instead of picking one.
     var psk_file_set = false;
     for (env_knobs) |knob| {
+        if (!read_env) continue;
         switch (knob.field) {
             .origin => if (envValue(environ, knob.name)) |v| {
                 opts.origin = v;
@@ -1494,7 +1505,7 @@ fn parseArgs(gpa: std.mem.Allocator, environ: *const std.process.Environ.Map, ar
             try rest.append(gpa, a);
         }
     }
-    if (!log_set) {
+    if (read_env and !log_set) {
         if (envValue(environ, envName(.log))) |v| {
             opts.log_level = try takeLogLevel(envName(.log), v);
             opts.from_env.log = true;
@@ -3153,18 +3164,21 @@ fn mountRel(path: []const u8) []const u8 {
 /// Prints the same refusal those commands used to inline. Call before any
 /// cache or origin I/O so a refused path cannot create dirs or read.
 fn refuseCliRel(cmd: []const u8, rel: []const u8) bool {
+    // A refused relpath is a usage error like pull's bad owner/repo: the
+    // operator named a path no command may touch, and nothing was
+    // attempted. Callers return 2 on the same verdict.
     if (!proto.relOk(rel)) {
         // `/models/` strips to empty (the prefix convenience for the default
         // mountpoint) and `..` would write outside the tree: name which.
         if (rel.len == 0)
-            diagFailed("{s}: empty path (need a path relative to the mount, not /models itself)\n", .{cmd})
+            diagUsage("{s}: empty path (need a path relative to the mount, not /models itself)\n", .{cmd})
         else
-            diagFailed("{s}: refusing path outside the mount root\n", .{cmd});
+            diagUsage("{s}: refusing path outside the mount root\n", .{cmd});
         return true;
     }
     // Same control-plane hide FUSE and peer HTTP apply.
     if (proto.relIsCluster(rel)) {
-        diagFailed("{s}: refusing cluster control path\n", .{cmd});
+        diagUsage("{s}: refusing cluster control path\n", .{cmd});
         return true;
     }
     return false;
@@ -3185,7 +3199,7 @@ fn cmdPin(io: std.Io, gpa: std.mem.Allocator, opts: Opts, path: []const u8, on: 
     }
     const rel = mountRel(path);
     // Gate before ensureLayout so a refused path cannot create cache dirs.
-    if (refuseCliRel(if (on) "pin" else "unpin", rel)) return 1;
+    if (refuseCliRel(if (on) "pin" else "unpin", rel)) return 2;
     // Same process Io the daemon and cmdDupes use: Store recency and mutex
     // waits stay on the injected clock, not a second Threaded wall clock.
     var store = store_mod.Store.init(gpa, io, opts.origin.?, opts.cache, opts.piece);
@@ -3322,7 +3336,7 @@ fn cmdVerify(io: std.Io, gpa: std.mem.Allocator, opts: Opts, path: []const u8) !
         return 2;
     }
     const rel = mountRel(path);
-    if (refuseCliRel("verify", rel)) return 1;
+    if (refuseCliRel("verify", rel)) return 2;
     // Same process Io as cmdPin/cmdDupes: expectedHash retry instants and
     // recency stamps stay on the injected clock.
     var store = store_mod.Store.init(gpa, io, origin, cache, opts.piece);
@@ -4767,20 +4781,20 @@ test "cmdPin pins through the /models prefix, refuses escapes, and unpins" {
     const pin_fp = try std.mem.print(&pin_buf, "{s}/pin/gguf/big.gguf", .{cache_d});
     try std.testing.expect(sys.statPath(try sys.toZ(&zb, pin_fp), &stbuf) == 0);
 
-    // A ".." component would write outside cache/pin: refused with exit 1,
-    // and nothing may be written for the escaped name.
-    try std.testing.expectEqual(@as(u8, 1), try cmdPin(std.testing.io, gpa, opts, "../escape.bin", true));
+    // A ".." component would write outside cache/pin: refused with exit 2
+    // (usage, nothing attempted), and nothing may be written for it.
+    try std.testing.expectEqual(@as(u8, 2), try cmdPin(std.testing.io, gpa, opts, "../escape.bin", true));
     const escape_fp = try std.mem.print(&pbuf, "{s}/pin/escape.bin", .{cache_d});
     try std.testing.expect(sys.statPath(try sys.toZ(&zb, escape_fp), &stbuf) != 0);
 
     // `/models/` is the mount-root prefix strip, not a pinable path: empty
-    // after the convenience strip, same exit-1 refusal as an escape.
-    try std.testing.expectEqual(@as(u8, 1), try cmdPin(std.testing.io, gpa, opts, "/models/", true));
+    // after the convenience strip, same exit-2 refusal as an escape.
+    try std.testing.expectEqual(@as(u8, 2), try cmdPin(std.testing.io, gpa, opts, "/models/", true));
 
     // `.cluster` is the discovery control plane: FUSE and peer HTTP hide it,
     // so pin must not mark those names either. Prefix, not substring.
-    try std.testing.expectEqual(@as(u8, 1), try cmdPin(std.testing.io, gpa, opts, ".cluster/spark1.json", true));
-    try std.testing.expectEqual(@as(u8, 1), try cmdPin(std.testing.io, gpa, opts, "/models/.cluster", true));
+    try std.testing.expectEqual(@as(u8, 2), try cmdPin(std.testing.io, gpa, opts, ".cluster/spark1.json", true));
+    try std.testing.expectEqual(@as(u8, 2), try cmdPin(std.testing.io, gpa, opts, "/models/.cluster", true));
     const cluster_pin = try std.mem.print(&pbuf, "{s}/pin/.cluster/spark1.json", .{cache_d});
     try std.testing.expect(sys.statPath(try sys.toZ(&zb, cluster_pin), &stbuf) != 0);
     try std.testing.expectEqual(@as(u8, 0), try cmdPin(std.testing.io, gpa, opts, ".clusterfoo", true));
@@ -4793,10 +4807,10 @@ test "cmdPin pins through the /models prefix, refuses escapes, and unpins" {
         const cache2 = try sys.scratchDir(&nb, "modelfs-pin-refuse");
         defer sys.deleteTree(std.testing.io, cache2);
         const opts2 = Opts{ .origin = origin_d, .cache = cache2 };
-        try std.testing.expectEqual(@as(u8, 1), try cmdPin(std.testing.io, gpa, opts2, "../escape.bin", true));
+        try std.testing.expectEqual(@as(u8, 2), try cmdPin(std.testing.io, gpa, opts2, "../escape.bin", true));
         const pin_dir = try std.mem.print(&pbuf, "{s}/pin", .{cache2});
         try std.testing.expect(sys.statPath(try sys.toZ(&zb, pin_dir), &stbuf) != 0);
-        try std.testing.expectEqual(@as(u8, 1), try cmdPin(std.testing.io, gpa, opts2, ".cluster/spark1.json", true));
+        try std.testing.expectEqual(@as(u8, 2), try cmdPin(std.testing.io, gpa, opts2, ".cluster/spark1.json", true));
         try std.testing.expect(sys.statPath(try sys.toZ(&zb, pin_dir), &stbuf) != 0);
     }
 
@@ -5021,8 +5035,8 @@ test "cmdVerify checks cached pieces against the origin manifest and clears mism
 
     // Path gates match pin's: escapes and control-plane names are refused
     // before any cache or origin I/O.
-    try std.testing.expectEqual(@as(u8, 1), try cmdVerify(std.testing.io, gpa, opts, "../escape.bin"));
-    try std.testing.expectEqual(@as(u8, 1), try cmdVerify(std.testing.io, gpa, opts, ".cluster/spark1.json"));
+    try std.testing.expectEqual(@as(u8, 2), try cmdVerify(std.testing.io, gpa, opts, "../escape.bin"));
+    try std.testing.expectEqual(@as(u8, 2), try cmdVerify(std.testing.io, gpa, opts, ".cluster/spark1.json"));
     try std.testing.expectEqual(@as(u8, 2), try cmdVerify(std.testing.io, gpa, .{ .cache = cache_d, .piece = grid }, "m.bin"));
 }
 
@@ -5360,7 +5374,15 @@ fn cmdDupesAll(io: std.Io, gpa: std.mem.Allocator, opts: Opts) !u8 {
         };
     }
 
-    if (skipped > 0) return 1;
+    if (skipped > 0) {
+        // The per-manifest warns above are journal lines at the warn
+        // ceiling: at `--log err` they vanish, and exit 1 alone told a
+        // script nothing. Name the count on the diagnostic channel so
+        // text mode gets one line and JSON mode gets its error object
+        // as the last stderr line, with no stdout report at all.
+        diagFailed("dupes --all: {d} manifest(s) could not be read or decoded; scan incomplete\n", .{skipped});
+        return 1;
+    }
     if (manifests.items.len == 0) {
         if (clispec.asJson(opts.output, false)) {
             return if (writeDupesAllJson(io, gpa, 0, 0, 0, 0)) 0 else 1;
@@ -5626,7 +5648,7 @@ fn cmdDupes(io: std.Io, gpa: std.mem.Allocator, opts: Opts, paths: []const []con
     // Gate every rel before any origin I/O (same refusals as verify): a
     // bad path must not create cache dirs or read anything.
     for (paths) |path| {
-        if (refuseCliRel("dupes", mountRel(path))) return 1;
+        if (refuseCliRel("dupes", mountRel(path))) return 2;
     }
     var store = store_mod.Store.init(gpa, io, origin, opts.cache, opts.piece);
     defer store.deinit();
@@ -5825,8 +5847,8 @@ test "cmdDupes reports manifest overlap and gates its paths" {
     try std.testing.expectEqual(@as(u8, 1), try cmdDupes(std.testing.io, gpa, opts, &.{"missing.bin"}));
     try std.testing.expect(std.mem.find(u8, out.items, "no manifests to compare") != null);
     // Path gates match verify's; a missing origin is a usage error.
-    try std.testing.expectEqual(@as(u8, 1), try cmdDupes(std.testing.io, gpa, opts, &.{"../escape.bin"}));
-    try std.testing.expectEqual(@as(u8, 1), try cmdDupes(std.testing.io, gpa, opts, &.{".cluster/spark1.json"}));
+    try std.testing.expectEqual(@as(u8, 2), try cmdDupes(std.testing.io, gpa, opts, &.{"../escape.bin"}));
+    try std.testing.expectEqual(@as(u8, 2), try cmdDupes(std.testing.io, gpa, opts, &.{".cluster/spark1.json"}));
     try std.testing.expectEqual(@as(u8, 2), try cmdDupes(std.testing.io, gpa, .{}, &.{"a.bin"}));
     // A corrupt manifest fails the command instead of undercounting the
     // overlap the report exists to measure.
@@ -5942,10 +5964,19 @@ test "cmdDupesAll rejects unusable published manifests without a partial report"
     defer out.deinit(gpa);
     captured_stdout = &out;
     defer captured_stdout = null;
+    var err: std.ArrayList(u8) = .empty;
+    defer err.deinit(gpa);
+    captured_stderr = &err;
+    defer captured_stderr = null;
     for ([_][]const u8{ "", "MFS", "junk", "MFSM junk" }) |blob| {
         try std.testing.expectEqual(@as(i32, 0), sys.writeFileNoFollow(path, blob));
+        err.clearRetainingCapacity();
         try std.testing.expectEqual(@as(u8, 1), try cmdDupesAll(io, gpa, .{ .origin = origin }));
         try std.testing.expectEqual(@as(usize, 0), out.items.len);
+        // The skipped-manifest verdict is a diagnostic, not only a warn
+        // line: at `--log err` the warn would vanish and exit 1 alone
+        // would name nothing.
+        try std.testing.expect(std.mem.find(u8, err.items, "dupes --all: 1 manifest(s) could not be read or decoded; scan incomplete") != null);
         try std.testing.expectEqual(@as(u8, 1), try cmdDupes(io, gpa, .{ .origin = origin }, &.{ "good.bin", "bad.bin" }));
         try std.testing.expectEqual(@as(usize, 0), out.items.len);
     }
@@ -6311,6 +6342,25 @@ test "parseLogLevel accepts the documented names only" {
     try std.testing.expect(parseLogLevel("warning") == null);
     try std.testing.expect(parseLogLevel("verbose") == null);
     try std.testing.expect(parseLogLevel("") == null);
+}
+
+test "parseArgs reads no environment for schema" {
+    // Bug pinned: schema printed the document only after checkKnownEnv
+    // and the MODELFS_LOG gate had read the ambient config, so a shell
+    // with MODELFS_LOG=verbose or a typo'd MODELFS_* line kept the
+    // document from a consumer with no daemon configuration at all,
+    // contradicting the declared "no config ... read". Explicit flags
+    // still validate; only the environment is unread.
+    const gpa = std.testing.allocator;
+    var environ = std.process.Environ.Map.init(gpa);
+    defer environ.deinit();
+    try environ.put("MODELFS_LOG", "verbose");
+    try environ.put("MODELFS_BOGUSXYZ", "1");
+    const parsed = try parseArgs(gpa, &environ, &.{"schema"});
+    defer freeParsed(parsed, gpa);
+    try std.testing.expectEqualStrings("schema", parsed.cmd);
+    try std.testing.expectEqual(std.log.Level.info, parsed.opts.log_level);
+    try std.testing.expectError(error.BadLogLevel, parseArgs(gpa, &environ, &.{ "schema", "--log", "verbose" }));
 }
 
 test "parseArgs refuses an unknown MODELFS_LOG value on every command" {
@@ -6765,6 +6815,13 @@ test "classifyMeta answers help/version and refuses real extras" {
     try std.testing.expectEqual(.help, classifyMeta(&.{ "help", "--version" }));
     try std.testing.expectEqual(.version, classifyMeta(&.{ "version", "-V" }));
     try std.testing.expectEqual(.bad, classifyMeta(&.{ "help", "junk" }));
+    // Bug pinned: `help status` (and `--help status`) died as a bad extra
+    // while `status --help` printed the same document with exit 0. A known
+    // command word after a help token names the topic; an unknown one
+    // stays refused above.
+    try std.testing.expectEqual(.help, classifyMeta(&.{ "help", "status" }));
+    try std.testing.expectEqual(.help, classifyMeta(&.{ "--help", "pin" }));
+    try std.testing.expectEqual(.bad, classifyMeta(&.{ "version", "status" }));
     try std.testing.expectEqual(.bad, classifyMeta(&.{ "version", "junk" }));
     try std.testing.expectEqual(.none, classifyMeta(&.{"mount"}));
     try std.testing.expectEqual(.none, classifyMeta(&.{}));
