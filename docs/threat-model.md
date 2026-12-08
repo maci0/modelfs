@@ -394,7 +394,8 @@ rather than corrupting silently. The host build links whatever libfuse3 dev pack
 so host provenance is an operator concern.
 
 Releases ship `sbom.cdx.json` (the CycloneDX inventory of every pinned input: uv.lock
-artifacts, vendored libfuse3, SHA-pinned actions, the Zig tarball digest) alongside the
+artifacts, vendored libfuse3, SHA-pinned actions, the Zig tarball digest, and the
+exact uv and CPython pins the gate ran under) alongside the
 binaries, covered by the release `SHA256SUMS` (`scripts/package_release.sh`,
 `.github/workflows/release.yml`). It is inventory, not a signature: it records what a build
 was made against and establishes nothing about who published the release (R11). `scripts/sbom.py

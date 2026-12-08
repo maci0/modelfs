@@ -34,9 +34,9 @@ recreates the `lib/` symlinks. The only requirements are `ar` and `zstd` or
 Downloaded from the Ubuntu noble archive (main/f/fuse3 pool):
 
 - `libfuse3-3_3.14.0-5build1_arm64.deb`
-  http://archive.ubuntu.com/ubuntu/pool/main/f/fuse3/libfuse3-3_3.14.0-5build1_arm64.deb
+  https://archive.ubuntu.com/ubuntu/pool/main/f/fuse3/libfuse3-3_3.14.0-5build1_arm64.deb
 - `libfuse3-dev_3.14.0-5build1_arm64.deb`
-  http://archive.ubuntu.com/ubuntu/pool/main/f/fuse3/libfuse3-dev_3.14.0-5build1_arm64.deb
+  https://archive.ubuntu.com/ubuntu/pool/main/f/fuse3/libfuse3-dev_3.14.0-5build1_arm64.deb
 
 Digests: [SHA256SUMS](SHA256SUMS) (GNU `sha256sum` text format). That file
 is the single list [scripts/extract_fuse3_arm64.sh](../../scripts/extract_fuse3_arm64.sh)

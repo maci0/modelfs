@@ -6,7 +6,8 @@ Reads the dev dependency group in pyproject.toml, uv.lock,
 SHA256SUMS, the SHA-pinned `uses:` in .github/workflows and
 .github/actions, the ZIG_TARBALL_SHA256 toolchain pin and the default
 apt snapshot date in scripts/lib.sh and scripts/install_libfuse3_dev.sh,
-and build.zig.zon.
+the uv version CI installs in .github/actions/setup-gate-tooling and the
+Python pin in .python-version, and build.zig.zon.
 No network. Stdlib only.
 """
 
@@ -74,6 +75,15 @@ _APT_SNAPSHOT = re.compile(
     r'^APT_SNAPSHOT_DATE="\$\{MF_APT_SNAPSHOT_DATE:-([0-9]{8}T[0-9]{6}Z)\}"$',
     re.MULTILINE,
 )
+# CI installs uv at an exact version through setup-uv's `version` input
+# (pyproject.toml's [tool.uv] required-version is only a floor, so it
+# names a range, not the bytes CI runs). Indented and quoted like the
+# action input, so a ranged or reflowed pin fails generation instead of
+# inventoring a version nobody runs.
+_SETUP_UV_ACTION_REL = ".github/actions/setup-gate-tooling/action.yml"
+_UV_VERSION = re.compile(r'^\s+version: "([0-9]+\.[0-9]+\.[0-9]+)"$', re.MULTILINE)
+_PYTHON_VERSION_REL = ".python-version"
+_PYTHON_VERSION = re.compile(r"^([0-9]+\.[0-9]+\.[0-9]+)$")
 # Vendored-tree provenance docs are inputs too: a refresh that rewrites the
 # arm64 README's URLs or the static README's tarball digest without touching
 # SHA256SUMS would otherwise edit the story the inventory tells unchecked.
@@ -96,7 +106,8 @@ _SUMS_NAME = "SHA256SUMS"
 # License-Expression). Deb ids follow .deps/fuse3-arm64/NOTICE and
 # copyright. The vendored source id follows the license texts shipped beside
 # it (LGPL2.txt for lib/, GPL2.txt for the rest of the tree).
-# Action ids are LICENSE at the pinned commit. zig is MIT (ziglang/zig).
+# Action ids are LICENSE at the pinned commit. zig is MIT (ziglang/zig),
+# uv is MIT (astral-sh/uv), CPython is PSF-2.0.
 _SPDX: dict[str, str] = {
     "ast-serialize": "MIT",
     "librt": "MIT",
@@ -115,6 +126,8 @@ _SPDX: dict[str, str] = {
     "astral-sh/setup-uv": "MIT",
     "mlugg/setup-zig": "MIT",
     "zig": "MIT",
+    "uv": "MIT",
+    "python": "PSF-2.0",
     "libfuse3-dev (apt noble, snapshot)": "GPL-2.0-only AND LGPL-2.1-or-later",
 }
 
@@ -191,6 +204,37 @@ def apt_snapshot_date(root: Path) -> str:
         sys.exit(f"no pinned APT_SNAPSHOT_DATE default in {_APT_INSTALLER_REL}")
     digest: str = match.group(1)
     return digest
+
+
+def uv_version(root: Path) -> str:
+    """The exact uv version CI installs, from setup-uv's `version` input.
+
+    pyproject.toml's [tool.uv] required-version is a floor every clone
+    must meet, not a pin, so it cannot name the bytes CI runs; the
+    setup-uv input in .github/actions/setup-gate-tooling is the exact
+    pin. Exactly one quoted `version:` line must match: zero or two
+    would leave the inventoried version ambiguous.
+    """
+    text = (root / _SETUP_UV_ACTION_REL).read_text(encoding="utf-8")
+    found: list[str] = _UV_VERSION.findall(text)
+    if len(found) != 1:
+        sys.exit(f"expected one pinned uv version in {_SETUP_UV_ACTION_REL}, found {found}")
+    return found[0]
+
+
+def python_version(root: Path) -> str:
+    """The exact CPython patch the gate venv runs, from .python-version.
+
+    check.sh already refuses a venv on any other patch; inventoried
+    here so a scanner sees the interpreter the gate tooling ran under,
+    beside the zig and uv toolchains it ran alongside.
+    """
+    text = (root / _PYTHON_VERSION_REL).read_text(encoding="utf-8").strip()
+    match = _PYTHON_VERSION.fullmatch(text)
+    if match is None:
+        sys.exit(f"{_PYTHON_VERSION_REL} must pin an exact patch (X.Y.Z), got {text!r}")
+    version: str = match.group(1)
+    return version
 
 
 def _pep503(name: str) -> str:
@@ -593,16 +637,36 @@ def build_bom(root: Path) -> dict[str, object]:
         }
         for src in vendored
     )
-    components.append(
-        {
-            "type": "application",
-            "name": "zig",
-            "version": min_zig,
-            "purl": f"pkg:github/ziglang/zig@{min_zig}",
-            "hashes": hashes_cdx([zig_tarball_sha256(root)]),
-            "licenses": licenses_cdx("zig", required=True),
-            "scope": "excluded",
-        }
+    uv_ver = uv_version(root)
+    py_version = python_version(root)
+    components.extend(
+        (
+            {
+                "type": "application",
+                "name": "zig",
+                "version": min_zig,
+                "purl": f"pkg:github/ziglang/zig@{min_zig}",
+                "hashes": hashes_cdx([zig_tarball_sha256(root)]),
+                "licenses": licenses_cdx("zig", required=True),
+                "scope": "excluded",
+            },
+            {
+                "type": "application",
+                "name": "uv",
+                "version": uv_ver,
+                "purl": f"pkg:github/astral-sh/uv@{uv_ver}",
+                "licenses": licenses_cdx("uv", required=True),
+                "scope": "excluded",
+            },
+            {
+                "type": "application",
+                "name": "python",
+                "version": py_version,
+                "purl": f"pkg:generic/python@{py_version}",
+                "licenses": licenses_cdx("python", required=True),
+                "scope": "excluded",
+            },
+        )
     )
     components.sort(key=lambda c: str(c["purl"]))
     return {
@@ -939,6 +1003,52 @@ def _self_test_bom_apt_pins(root: Path, by_name: dict[str, dict[str, object]]) -
         sys.exit("self-test failed: libfuse3-dev deb missing README/NOTICE digests")
 
 
+def _self_test_toolchain_pins(root: Path) -> None:
+    # Real tree: both pins parse and are exact patches.
+    if uv_version(root) != "0.12.13":
+        sys.exit(f"self-test failed: uv_version {uv_version(root)!r}")
+    if python_version(root) != "3.12.16":
+        sys.exit(f"self-test failed: python_version {python_version(root)!r}")
+    scratch = root / ".scratch"
+    scratch.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=scratch) as tmp:
+        fake = Path(tmp)
+        action = fake / _SETUP_UV_ACTION_REL
+        action.parent.mkdir(parents=True)
+        action.write_text('        version: "0.12.13"\n', encoding="utf-8")
+        if uv_version(fake) != "0.12.13":
+            sys.exit("self-test failed: uv_version parse")
+        for bad in (
+            '        version: ">=0.12.13"\n',
+            "        version: 0.12.13\n",
+            '        version: "0.12"\n',
+            "        # no uv pin here\n",
+            '        version: "0.12.13"\n        version: "0.12.14"\n',
+        ):
+            action.write_text(bad, encoding="utf-8")
+            _must_exit(lambda: uv_version(fake), "pinned uv version")
+        pin = fake / _PYTHON_VERSION_REL
+        pin.write_text("3.12.16\n", encoding="utf-8")
+        if python_version(fake) != "3.12.16":
+            sys.exit("self-test failed: python_version parse")
+        for bad in ("3.12\n", "3.12.x\n", "\n", "3.12.16\n3.13.0\n"):
+            pin.write_text(bad, encoding="utf-8")
+            _must_exit(lambda: python_version(fake), "must pin an exact patch")
+
+
+def _self_test_bom_toolchain_pins(root: Path, by_name: dict[str, dict[str, object]]) -> None:
+    uv = by_name.get("uv")
+    if uv is None or uv.get("version") != uv_version(root):
+        sys.exit("self-test failed: BOM missing uv from setup-gate-tooling")
+    if "licenses" not in uv:
+        sys.exit("self-test failed: uv component has no licenses")
+    py = by_name.get("python")
+    if py is None or py.get("version") != python_version(root):
+        sys.exit("self-test failed: BOM missing python from .python-version")
+    if "licenses" not in py:
+        sys.exit("self-test failed: python component has no licenses")
+
+
 def _self_test_bom_pins(root: Path, wanted: set[str]) -> None:
     by_name = _bom_by_name(build_bom(root))
     min_zig = zon_string(
@@ -954,6 +1064,7 @@ def _self_test_bom_pins(root: Path, wanted: set[str]) -> None:
     if zig.get("hashes") != hashes_cdx([tarball]):
         sys.exit("self-test failed: zig component does not carry ZIG_TARBALL_SHA256")
     _self_test_bom_apt_pins(root, by_name)
+    _self_test_bom_toolchain_pins(root, by_name)
     vendored = by_name.get(_VENDORED_NAME)
     versions = {src.version for src in vendored_sources(root)}
     if vendored is None or vendored.get("version") not in versions:
@@ -992,6 +1103,7 @@ def self_test(root: Path) -> None:
     _self_test_zon()
     _self_test_zig_tarball(root)
     _self_test_apt_snapshot(root)
+    _self_test_toolchain_pins(root)
     _self_test_sums()
     _self_test_vendored(root)
     _self_test_actions()
