@@ -414,7 +414,21 @@ pub fn replaceVerifiedPath(io: std.Io, dest_path: []const u8, asset_bytes: []con
     var stage_buf: [sys.c.PATH_MAX]u8 = undefined;
     const staged = sys.appendExt(&stage_buf, dest_z_slice, ext) catch return error.NameTooLong;
 
-    if (sys.writeFileExec(staged, asset_bytes) != 0) {
+    // O_EXCL create on our own fd: the staged name sits in the
+    // destination directory, which a local writer can also reach on a
+    // permissive install. writeFileExec alone truncates a planted name
+    // (following a symlink past O_NOFOLLOW only for the final component);
+    // owning the fd from creation closes the unlink-swap window between
+    // write and verify/rename that a same-uid attacker could race.
+    const sfd = sys.open(staged, sys.c.O_WRONLY | sys.c.O_CREAT | sys.c.O_EXCL | sys.c.O_NOFOLLOW | sys.c.O_NONBLOCK, 0o755);
+    if (sfd < 0) return error.WriteFailed;
+    defer sys.close(sfd);
+    _ = sys.c.fchmod(sfd, 0o755);
+    if (sys.writeAll(sfd, asset_bytes) < 0) {
+        _ = sys.unlink(staged);
+        return error.WriteFailed;
+    }
+    if (sys.fsync(sfd) != 0) {
         _ = sys.unlink(staged);
         return error.WriteFailed;
     }
@@ -890,4 +904,33 @@ test "replaceVerifiedPath refuses non-ELF and script asset bytes" {
     var rbuf: [64]u8 = undefined;
     const read = try sys.readFileBuf(&rbuf, bin_path);
     try std.testing.expectEqualStrings("old_version", read);
+}
+
+test "replaceVerifiedPath refuses a pre-planted staged file" {
+    // A writer who plants `<dest>.tmp.<pid>` first must not have the
+    // update follow it: O_EXCL creation fails closed instead of
+    // truncating the planted name.
+    const io = std.testing.io;
+    var ob: [128]u8 = undefined;
+    const dir = try sys.scratchDir(&ob, "modelfs-oexcl-stage");
+    defer sys.deleteTree(io, dir);
+    var dest_buf: [256]u8 = undefined;
+    const dest = try std.fmt.bufPrint(&dest_buf, "{s}/modelfs", .{dir});
+    var dest_z: [256:0]u8 = undefined;
+    const dest_zs = try sys.toZ(&dest_z, dest);
+    // Plant the staged name the update would create.
+    var ext_buf: [32]u8 = undefined;
+    const ext = try std.fmt.bufPrint(&ext_buf, ".tmp.{d}", .{sys.pidSelf()});
+    var stage_buf: [256]u8 = undefined;
+    const staged = try sys.appendExt(&stage_buf, dest_zs, ext);
+    try std.testing.expectEqual(@as(i32, 0), sys.writeFileExec(staged, "planted"));
+    // Bytes are not a hardened ELF anyway, but creation must refuse
+    // before any verify/rename: the error is WriteFailed, not UnverifiedElf.
+    // (Use a valid-ish asset would also fail verify; the planted-name
+    // refusal is the closed door.)
+    const err = replaceVerifiedPath(io, dest, "x");
+    try std.testing.expectError(error.WriteFailed, err);
+    // The planted file is untouched for the operator to inspect.
+    var st: sys.c.struct_stat = undefined;
+    try std.testing.expectEqual(@as(i32, 0), sys.lstatPath(staged, &st));
 }

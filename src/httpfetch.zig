@@ -56,6 +56,17 @@ pub fn fetchWithTimeout(
 /// (`fetch` follows three when no behavior is named).
 const max_redirects: usize = 3;
 
+/// True when `url` parses with the given scheme (case-insensitive).
+/// An https first hop never follows a downgrade to http: the hop would
+/// cross the network in cleartext and, for `modelfs update`, feed
+/// attacker-controlled bytes into the SHA256SUMS-verified install path
+/// after a plaintext leg. The privileged-header strip does not cover
+/// that downgrade.
+pub fn uriSchemeIs(url: []const u8, want: []const u8) bool {
+    const uri = std.Uri.parse(url) catch return false;
+    return std.ascii.eqlIgnoreCase(uri.scheme, want);
+}
+
 /// Perform a fetch without ever letting a privileged header ride a
 /// redirect, and actually send it on the first hop. Two stdlib facts
 /// force the manual loop:
@@ -171,6 +182,15 @@ fn fetchNoRedirectLeak(
             error.InvalidHostName => return error.HttpRedirectLocationInvalid,
             error.NoSpaceLeft => return error.HttpRedirectLocationOversize,
         };
+        // No-downgrade: an https first hop (`cur_uri` at loop entry for
+        // hop 1 is the caller's URL; later hops keep the scheme just
+        // checked) never follows a cleartext hop. `want` is the scheme
+        // of the URL being redirected from, captured before overwrite.
+        if (!std.ascii.eqlIgnoreCase(cur_uri.scheme, "http") and
+            std.ascii.eqlIgnoreCase(new_uri.scheme, "http"))
+        {
+            return error.HttpRedirectLocationInvalid;
+        }
         // From here on, no hop carries the token, whatever host it names.
         extra = options.extra_headers;
         cur_uri = new_uri;
@@ -278,4 +298,12 @@ test "a redirect hop is followed without the privileged header" {
     try std.testing.expect(probe.first_had_token);
     try std.testing.expect(!probe.second_had_token);
     try std.testing.expect(probe.second_body_seen);
+}
+
+test "uriSchemeIs matches case-insensitively and fails closed" {
+    try std.testing.expect(uriSchemeIs("https://github.com/x", "https"));
+    try std.testing.expect(uriSchemeIs("HTTPS://github.com/x", "https"));
+    try std.testing.expect(!uriSchemeIs("http://github.com/x", "https"));
+    try std.testing.expect(!uriSchemeIs("not a url", "https"));
+    try std.testing.expect(!uriSchemeIs("/relative", "https"));
 }
