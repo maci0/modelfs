@@ -873,7 +873,7 @@ fn serveHave(self: *Server, fd: c_int, rel: []const u8) void {
                 .entry => |f| break :blk f,
                 .failed => return,
                 .raced => {
-                    if (attempt + 1 < 4) continue;
+                    if (attempt + 1 < store_mod.Store.raced_attempts_max) continue;
                     std.log.warn("have entry raced concurrent mutation for {s}; replying 500", .{rel});
                     replyStatus(self, fd, "500 Internal Server Error");
                     return;
@@ -1397,7 +1397,7 @@ fn serveData(self: *Server, fd: c_int, rel: []const u8, rg: proto.Range) void {
                 .entry => |f| break :blk .{ .size = size, .rg_end = rg_end, .file = f },
                 .failed => return,
                 .raced => {
-                    if (attempt + 1 < 4) continue;
+                    if (attempt + 1 < store_mod.Store.raced_attempts_max) continue;
                     std.log.warn("data entry raced concurrent mutation for {s}; replying 500", .{rel});
                     replyStatus(self, fd, "500 Internal Server Error");
                     return;

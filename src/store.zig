@@ -1659,10 +1659,12 @@ pub const Store = struct {
                 var healed_bits = false;
                 if (f.bits.nbits != want_bits) {
                     const keep_bits = @min(f.bits.nbits, want_bits);
-                    const full_bytes = keep_bits / 8;
+                    // Floor: only whole bytes copy verbatim; the partial
+                    // tail byte below is masked to `rem_bits_count` bits.
+                    const full_bytes = @divFloor(@as(usize, keep_bits), 8);
                     if (full_bytes > 0) @memcpy(nb.bytes[0..full_bytes], f.bits.bytes[0..full_bytes]);
-                    const rem_bits: u3 = @intCast(keep_bits % 8);
-                    if (rem_bits != 0) nb.bytes[full_bytes] = f.bits.bytes[full_bytes] & ((@as(u8, 1) << rem_bits) - 1);
+                    const rem_bits_count: u3 = @intCast(keep_bits -| @as(u32, @intCast(full_bytes * 8)));
+                    if (rem_bits_count != 0) nb.bytes[full_bytes] = f.bits.bytes[full_bytes] & ((@as(u8, 1) << rem_bits_count) - 1);
                     ob = f.bits;
                     f.bits = nb;
                     nb_used = true;
@@ -1813,6 +1815,16 @@ pub const Store = struct {
     /// storm fails fast instead of livelocking the caller; it is not a
     /// tuning knob.
     const rebuilds_max: u32 = 100000;
+
+    /// Passes a guarded caller (`getIdentifiedGuarded`) tolerates when a
+    /// concurrent purge/rename keeps racing its stat->insert window before
+    /// it stops retrying and falls back (open succeeds cache-less,
+    /// read bypasses to origin, peer serve replies 500). One constant for
+    /// every `while (true) : (attempt += 1)` guarded loop in fuse_fs.zig
+    /// and peer.zig so the five sites cannot drift to different budgets:
+    /// four passes is one try plus three re-stats, long enough for a
+    /// transient mutation storm to settle without masking a wedged path.
+    pub const raced_attempts_max: u32 = 4;
 
     fn getIdentifiedInner(self: *Store, rel: []const u8, file_size: u64, origin_id: OriginId, now_sec: i64, want_epoch: ?u64, read_only: bool) !EpochInsert {
         // Every pass probes the map first and serves a hit without any disk
@@ -11062,6 +11074,15 @@ test "getIdentifiedInner fails fast past rebuilds_max discarded builds" {
     defer st.releaseFile(f);
     try std.testing.expectEqual(@as(u64, 16), f.size);
     try std.testing.expect(Store.rebuilds_max > 0);
+}
+
+test "raced_attempts_max bounds every guarded re-stat loop" {
+    // The five guarded loops in fuse_fs.zig/peer.zig share this bound:
+    // one try plus (max-1) re-stats. Pin it positive and far below
+    // rebuilds_max so a tuning change cannot silently widen a FUSE
+    // handler's stall into a rebuild storm (see rebuilds_max doc).
+    try std.testing.expect(Store.raced_attempts_max > 1);
+    try std.testing.expect(Store.raced_attempts_max < Store.rebuilds_max);
 }
 
 test "getIdentifiedGuarded and reconcile prevent stale-stat rollback and zombie resurrection" {

@@ -1006,7 +1006,7 @@ fn mf_open(path: [*c]const u8, fi: ?*fuse.fuse_file_info) callconv(.c) c_int {
         const file = switch (opened) {
             .entry => |f| f,
             .raced => {
-                if (attempt + 1 < 4) continue;
+                if (attempt + 1 < store_mod.Store.raced_attempts_max) continue;
                 // Concurrent mutation persisted across retries: the origin
                 // file exists, so succeed open without applying a stale stat
                 // or inserting a zombie entry (next read/open observes the
@@ -1326,7 +1326,7 @@ fn fileForRead(st: *State, rel: []const u8) union(enum) { err: c_int, bypass, fi
                 _ = bf.refs.fetchAdd(1, .monotonic);
                 return .{ .file = bf };
             }
-            if (attempt + 1 < 4) continue;
+            if (attempt + 1 < store_mod.Store.raced_attempts_max) continue;
             return .bypass;
         }
         // Report the real origin failure (EIO on NFS, ENOENT, ...): collapsing it
@@ -1358,7 +1358,7 @@ fn fileForRead(st: *State, rel: []const u8) union(enum) { err: c_int, bypass, fi
             .entry => |file| return .{ .file = file },
             .raced => {
                 if (st.store.lookupRef(rel)) |live| return .{ .file = live };
-                if (attempt + 1 < 4) continue;
+                if (attempt + 1 < store_mod.Store.raced_attempts_max) continue;
                 // Sustained concurrent mutation on this path: bypass cache
                 // insertion and let mf_read serve directly from originPread
                 // rather than returning non-POSIX -EAGAIN on a regular file.

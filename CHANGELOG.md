@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Refactor - 2026-12-08
+- **Guarded re-stat loops share one named bound and bitfield pack math names its rounding (`Store.raced_attempts_max` in `src/store.zig`, `bitInByte` in `src/piece.zig`).** The five `while (true) : (attempt += 1)` loops in `mf_open`/`fileForRead` (`src/fuse_fs.zig`) and `serveHave`/`serveData` (`src/peer.zig`) each carried a bare `attempt + 1 < 4`, so the retry budget that bounds those `while (true)` loops could drift at one site without this ever naming it; they now read `Store.raced_attempts_max`. `piece.bitInByte` names the floor remainder paired with `bitByte` so `set`/`clear`/`nextSet`/`bitIsSet` cannot restate `idx % 8` differently, the bitfield-heal copy in `src/store.zig` spells its floor byte count and remainder count (`full_bytes`, `rem_bits_count`) instead of `/ 8` and `% 8`, and the decode fuzz oracle uses `@divCeil`/`Bitfield.bytesLen` instead of `fs / ps + bool` and `(n + 7) / 8`. No daemon, CLI, or wire behavior changes; every bound and byte is identical for every input the old code handled.
+
 ### Fixed - 2026-12-08
 - **Three configuration gaps that let a refused value look accepted are closed (`refuseEmpty`/`parseArgs` in `src/main.zig`, `decode`/`checkKnobs` in `src/handover.zig`).** A whitespace-only `--origin`/`--cache`/`--psk` flag now takes the same missing-value refusal as an empty one (env values still trim to unset; a real flag value keeps its spelling, whitespace included). `modelfs config` shares mount's scope, so it refuses the `MODELFS_PSK_VALUE` + `--psk`/`MODELFS_PSK` pair mount refuses instead of printing both sources as one resolved configuration. A handover blob carrying a zero piece, a zero listen port, an id discovery would skip, or a non-dialable advertise/seed address is refused at `decode` with `BadKnob` rather than after layout on an unusable mount; blobs a mount accepted decode byte-identically. No wire or on-disk format changes.
 

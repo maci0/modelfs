@@ -50,13 +50,24 @@ fn bitByte(idx: u32) usize {
     return @divFloor(@as(usize, idx), 8);
 }
 
+/// Position of bit `idx` inside its byte (0..7). Floor remainder: bit 8 is
+/// position 0 of byte 1, the inverse of `bitByte`. Naming the rounding
+/// keeps set/clear/get from restating `idx % 8` and drifting if the pack
+/// ever changes.
+fn bitInByte(idx: u32) u3 {
+    // Unsigned `%` is the floor remainder here (`idx` cannot be negative),
+    // so this is `idx - 8 * bitByte(idx)` written once.
+    const byte_i: u32 = @intCast(bitByte(idx));
+    return @intCast(idx -| byte_i * 8);
+}
+
 /// Whether bit `idx` is set in packed little-endian `bytes`. An index past
 /// the slice is unset. Shared by Bitfield.get and the /have wire bitmap so
 /// the two cannot disagree on the packing.
 pub fn bitIsSet(bytes: []const u8, idx: u32) bool {
     const byte_i = bitByte(idx);
     if (byte_i >= bytes.len) return false;
-    return bytes[byte_i] & (@as(u8, 1) << @intCast(idx % 8)) != 0;
+    return bytes[byte_i] & (@as(u8, 1) << bitInByte(idx)) != 0;
 }
 
 fn indexAt(file_off: u64, piece_size: u32) u32 {
@@ -206,12 +217,12 @@ pub const Bitfield = struct {
 
     pub fn set(self: *Bitfield, i: u32) void {
         if (i >= self.nbits) return;
-        self.bytes[bitByte(i)] |= @as(u8, 1) << @intCast(i % 8);
+        self.bytes[bitByte(i)] |= @as(u8, 1) << bitInByte(i);
     }
 
     pub fn clear(self: *Bitfield, i: u32) void {
         if (i >= self.nbits) return;
-        self.bytes[bitByte(i)] &= ~(@as(u8, 1) << @intCast(i % 8));
+        self.bytes[bitByte(i)] &= ~(@as(u8, 1) << bitInByte(i));
     }
 
     pub fn filled(self: Bitfield) u32 {
@@ -279,8 +290,8 @@ pub const Bitfield = struct {
     /// `lastSet`) so sparse bitfields skip empty 64-bit words in O(1).
     pub fn nextSet(self: Bitfield, from: u32) ?u32 {
         if (from >= self.nbits) return null;
-        var byte_i: usize = @as(usize, from) / 8;
-        const start_bit: u3 = @intCast(from % 8);
+        var byte_i: usize = bitByte(from);
+        const start_bit: u3 = bitInByte(from);
         if (start_bit != 0) {
             const lo: u32 = @intCast(byte_i * 8);
             var b = self.bytes[byte_i] & (~@as(u8, 0) << start_bit);
@@ -1025,6 +1036,17 @@ test "bitfield set get persist" {
     try std.testing.expectError(error.NoSpaceLeft, bf.encodeTo(4096, 40960, direct[0..8]));
 }
 
+test "bitByte and bitInByte round-trip every index" {
+    // bitInByte is the floor remainder of bitByte: the pair must agree at
+    // every byte boundary so set/get/nextSet cannot drift apart.
+    var idx: u32 = 0;
+    while (idx < 130) : (idx += 1) {
+        try std.testing.expectEqual(idx / 8, bitByte(idx));
+        try std.testing.expectEqual(@as(u3, @intCast(idx % 8)), bitInByte(idx));
+        try std.testing.expectEqual(idx, @as(u32, @intCast(bitByte(idx) * 8)) + bitInByte(idx));
+    }
+}
+
 test "bitfield decode rejects truncated bodies and incomplete identity trailers" {
     const gpa = std.testing.allocator;
     var bf = try Bitfield.init(gpa, 10);
@@ -1349,10 +1371,10 @@ fn fuzzBitfieldDecodeOne(_: void, smith: *std.testing.Smith) anyerror!void {
         // identity trailer. The blob's own geometry passing is not enough:
         // a caller-geometry field shorter than the blob's body would leave
         // a tail that is neither empty nor a full trailer.
-        const recorded_n = @min(fs / ps + @intFromBool(fs % ps != 0), std.math.maxInt(u32));
-        const recorded_body = 16 + (recorded_n + 7) / 8;
+        const recorded_n = @min(@divCeil(fs, @as(u64, ps)), std.math.maxInt(u32));
+        const recorded_body = 16 + Bitfield.bytesLen(@intCast(recorded_n));
         if (blob.len != recorded_body and blob.len != recorded_body + manifest_identity_legacy_len and blob.len != recorded_body + manifest_identity_len_v2) break :blk false;
-        const caller_body = 16 + (count(geo.fs, geo.ps) + 7) / 8;
+        const caller_body = 16 + Bitfield.bytesLen(count(geo.fs, geo.ps));
         break :blk blob.len == caller_body or blob.len == caller_body + manifest_identity_legacy_len or blob.len == caller_body + manifest_identity_len_v2;
     };
     if (!valid) {
@@ -1375,7 +1397,7 @@ fn fuzzBitfieldDecodeOne(_: void, smith: *std.testing.Smith) anyerror!void {
         const copy = @min(Bitfield.bytesLen(bf.nbits), src.len);
         var i: u32 = 0;
         while (i < bf.nbits) : (i += 1) {
-            const kept = bitByte(i) < copy and (src[bitByte(i)] >> @as(u3, @intCast(i % 8))) & 1 != 0;
+            const kept = bitByte(i) < copy and (src[bitByte(i)] >> bitInByte(i)) & 1 != 0;
             try std.testing.expectEqual(kept, bf.get(i));
         }
     } else {
