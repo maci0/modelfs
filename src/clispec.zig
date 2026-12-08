@@ -285,7 +285,7 @@ const dupes_args = [_]Arg{
     psk_arg,
 };
 const pull_args = [_]Arg{
-    .{ .name = "repo", .type = "string", .required = true, .description = "Hugging Face owner/repo. The token is HF_TOKEN, else $HF_HOME/token, else ~/.cache/huggingface/token. There is no token flag." },
+    .{ .name = "repo", .type = "string", .required = true, .description = "Hugging Face owner/repo. The token is HF_TOKEN, else $HF_HOME/token, else $XDG_CACHE_HOME/huggingface/token, else ~/.cache/huggingface/token. There is no token flag." },
     .{ .name = "--origin", .type = "path", .required = true, .description = origin_arg.description },
     .{ .name = "--revision", .type = "string", .default = "main" },
     .{ .name = "--dest", .type = "path", .description = "Path under the origin. Default is the repo id." },

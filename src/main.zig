@@ -142,7 +142,7 @@ const usage =
     \\value counts as unset (defaults apply), except a whitespace-only
     \\MODELFS_PSK_VALUE which is refused as empty. pull reads its Hugging
     \\Face token from HF_TOKEN, else $HF_HOME/token, else
-    \\~/.cache/huggingface/token; there is no token flag, because argv is
+    \\$XDG_CACHE_HOME/huggingface/token, else ~/.cache/huggingface/token; there is no token flag, because argv is
     \\world-readable through /proc. Without one, only public repos pull.
     \\
     \\Examples:
@@ -2615,11 +2615,11 @@ fn cmdPull(io: std.Io, gpa: std.mem.Allocator, environ: *const std.process.Envir
             return 1;
         },
         error.TokenPathTooLong => {
-            printErr("modelfs: Hugging Face token path is too long; check HF_HOME or HOME\n", .{});
+            printErr("modelfs: Hugging Face token path is too long; check HF_HOME, XDG_CACHE_HOME, or HOME\n", .{});
             return 1;
         },
         error.TokenFileUnreadable => {
-            printErr("modelfs: cannot read Hugging Face token file; check HF_HOME/token or HOME/.cache/huggingface/token and its permissions\n", .{});
+            printErr("modelfs: cannot read Hugging Face token file; check HF_HOME/token, XDG_CACHE_HOME/huggingface/token, or HOME/.cache/huggingface/token and its permissions\n", .{});
             return 1;
         },
         error.TokenNotHeaderSafe => {

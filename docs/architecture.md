@@ -282,7 +282,11 @@ never shows a lease the daemon would not dial.
 ## Discovery
 
 Node identity is the hostname, not an IP. IDs are limited to 246 bytes so the atomic
-`<id>.json.tmp` staging name fits Linux's 255-byte filename limit. Each spark writes a lease
+`<id>.json.tmp` staging name fits Linux's 255-byte filename limit. `hostname` in
+src/discover.zig reads into scratch sized for the longest name either libc allows
+(glibc `HOST_NAME_MAX` 64, musl 255) and any valid id, and falls back to `node` loudly
+on a truncated read instead of publishing a shared prefix another node's longer
+kernel hostname could collide with. Each spark writes a lease
 on the **origin** (not through FUSE):
 
 ```
@@ -852,7 +856,7 @@ mount can still walk them.
 `--revision` takes a branch, tag, or commit (default `main`); `--dest` sets where under the
 origin the files land (default: the repo id, and an explicit empty `--dest ""` is refused rather
 than publishing at the origin root). The token comes from `HF_TOKEN`, else
-`$HF_HOME/token`, else `~/.cache/huggingface/token`, and travels as a privileged header so it is
+`$HF_HOME/token`, else `$XDG_CACHE_HOME/huggingface/token`, else `~/.cache/huggingface/token`, and travels as a privileged header so it is
 dropped on the redirect to the signed CDN host. There is no token flag because argv is
 world-readable, and core dumps are disabled for the run when a token is in play.
 JSON output (`-o json`, or a pipe) is one object: `repo`, `revision`, `dest`, `pulled`,
@@ -860,8 +864,10 @@ JSON output (`-o json`, or a pipe) is one object: `repo`, `revision`, `dest`, `p
 command still exits 0. Text output stays the one-line summary. A branch tip can move
 between runs; a commit revision converges to the listed sizes. There is no idempotency key.
 
-`HF_HOME` and `HOME` are trimmed of surrounding spaces, tabs, CR, and LF; an empty
-`HF_HOME` falls back to `HOME`. Tokens are trimmed the same way, but embedded CR or LF
+`HF_HOME`, `XDG_CACHE_HOME`, and `HOME` are trimmed of surrounding spaces, tabs, CR, and LF; an empty
+`HF_HOME` falls through to an absolute `XDG_CACHE_HOME` (`huggingface/token` under it, the
+same root huggingface_hub honors, with a relative value counting as unset per the XDG
+basedir spec) and then to `HOME`. Tokens are trimmed the same way, but embedded CR or LF
 is refused with exit 1 before downloading (`loadToken` src/hf.zig). A missing or empty token
 file permits anonymous pulls; unreadable files, files over 4096 bytes, and overlong token
 paths fail before any network request. Allocation failures propagate rather than silently

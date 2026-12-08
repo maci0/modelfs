@@ -55,7 +55,7 @@ renumbered, so a citation stays valid across passes.
 | Origin write authority | The NFS export itself | Out of modelfs' control: anyone with origin write access rewrites weights and leases directly |
 | Operational state (`status.json`) | cache root, created 0600 (`writeFileOwnerOnly` src/sys.zig) | The daemon's uid and root can read pid, peer count, cache fill, and `origin_down`; not weights, not the PSK |
 | Cluster topology | `<origin>/.cluster/<id>.json`, `.cluster` created 0755 and lease documents written 0644 (`Catalog.publish` src/discover.zig, `sys.writeFileNoFollow` src/sys.zig) | Node ids, IPv4 addresses, and advertised ports are readable by any local uid and any host the NFS export admits, with no PSK. Useful for targeting (R5) and for finding the plaintext peer port, not a credential |
-| Hugging Face Hub token | `HF_TOKEN`, `$HF_HOME/token`, or `~/.cache/huggingface/token`, CLI memory during `modelfs pull` (src/hf.zig, src/main.zig) | Unauthorized read/write access to user's private models and gated repositories on huggingface.co |
+| Hugging Face Hub token | `HF_TOKEN`, `$HF_HOME/token`, `$XDG_CACHE_HOME/huggingface/token`, or `~/.cache/huggingface/token`, CLI memory during `modelfs pull` (src/hf.zig, src/main.zig) | Unauthorized read/write access to user's private models and gated repositories on huggingface.co |
 | The installed binary | `/proc/self/exe`, rewritten in place by `modelfs update` (`update.replaceVerifiedPath` src/update.zig) | Whoever replaces it owns the daemon's next start and, through the handover, the running mount's FUSE session, peer sockets, and PSK (R12) |
 | GitHub API token | `GITHUB_TOKEN`, read into the `Authorization` header by `update.githubBearer` src/update.zig, sent only to hosts passing `trustedGithubUrl` | Whatever read or write access that token carries on `api.github.com`: private repo metadata, release contents, or the ability to publish a release (R11) |
 | The backup chain's credentials and artifacts | The replica host's SSH key under `/root/.ssh` (`scripts/nas/syncoid-models.service`), the `MF_SYNCOID_SRC` / `MF_DRILL_REPLICA` / `MF_OFFSITE_DATASET` drop-in values (`scripts/backup_config.sh`), and the drill and restore logs `/var/log/modelfs-drill.log`, `/var/log/modelfs-pool-restore.log` (`scripts/dr_restore_drill.sh`, `scripts/dr_pool_restore.sh`) | The key that may `zfs send` the whole origin is root-equivalent write on every host that trusts it (R13). The logs are the only record a drill or restore ran, so a stale or forged one is a green alarm (R14) |
@@ -207,7 +207,7 @@ or inject terminal escapes. Origin-write precondition, CLI-triggered (B3).
 | Source | Code | Accepted |
 |---|---|---|
 | PSK file (`--psk`/`MODELFS_PSK`, default `/etc/modelfs.psk`) or `MODELFS_PSK_VALUE` | `loadPsk` src/main.zig | Up to 4096 bytes after surrounding-whitespace trim (`proto.max_psk_bytes` src/proto.zig) and at least 32 bytes (`proto.min_psk_bytes` src/proto.zig, `error.PskTooShort`): the peer port answers bearer guesses at line rate with no lockout, so a shorter secret is refused as guessable. Files may contain at most 4098 raw bytes, allowing a maximum-length secret with LF or CRLF. A whitespace-only value is empty and refused; interior CR/LF is refused |
-| Hugging Face token: `HF_TOKEN`, else `$HF_HOME/token`, else `~/.cache/huggingface/token` | `loadToken` src/hf.zig | Up to 4096 bytes after trimming for `HF_TOKEN`; files are capped at 4096 raw bytes, including whitespace. Whitespace-only counts as unset. No flag carries it, and `cmdPull` disables core dumps for the run when one is loaded |
+| Hugging Face token: `HF_TOKEN`, else `$HF_HOME/token`, else `$XDG_CACHE_HOME/huggingface/token`, else `~/.cache/huggingface/token` | `loadToken` src/hf.zig | Up to 4096 bytes after trimming for `HF_TOKEN`; files are capped at 4096 raw bytes, including whitespace. Whitespace-only counts as unset. No flag carries it, and `cmdPull` disables core dumps for the run when one is loaded |
 | `MODELFS_ORIGIN/CACHE/PSK/PSK_VALUE/ID/LOG` | src/main.zig | Same values as their flags; an explicit flag wins. Whitespace-trimmed (`envValue`), empty counts as unset, except a whitespace-only `MODELFS_PSK_VALUE` which is refused as empty. Any other `MODELFS_*` name is refused as a typo (`checkKnownEnv` over the `env_knobs` table) |
 | `GITHUB_TOKEN` (outbound, `modelfs update` only) | `githubBearer` src/update.zig | Trimmed of surrounding whitespace; empty counts as unset and no bearer is sent. Interior CR or LF is refused (`TokenNotHeaderSafe`) and a value over 4096 bytes (`max_token_bytes`) is refused (`TokenTooLarge`), both as errors rather than as no token: an oversized token used to fall through to the anonymous rate limit, which `updateFetchHint` then described as the endpoint being unreachable. No flag or file carries it, and `--reload` reads nothing because it makes no request. `updateFetchHint` names the 401/403 an API answers a bad or rate-limited token with |
 
@@ -426,7 +426,7 @@ over HTTPS to fetch model file trees and weights into the origin directory (`src
 
 * **Untrusted data**: JSON model tree listings (capped at `max_listing_bytes` = 8 MiB in `src/hf.zig`),
   HTTP redirect URLs from `/resolve/` endpoints to CDN hosts, and binary model payloads streamed from CDNs.
-* **Outbound credentials**: Hugging Face user access token (`HF_TOKEN`, `$HF_HOME/token`, or `~/.cache/huggingface/token`).
+* **Outbound credentials**: Hugging Face user access token (`HF_TOKEN`, `$HF_HOME/token`, `$XDG_CACHE_HOME/huggingface/token`, or `~/.cache/huggingface/token`).
 * **Authority transition**: Fetched files land on the shared origin directory under the destination prefix,
   becoming authoritative models served to all cluster nodes.
 * **Validation & controls**:
@@ -548,7 +548,7 @@ handover, not re-asked: the replacement image takes the running daemon's already
 Rotation means regenerating the file on every node simultaneously. There is no versioning,
 overlap window, or revocation.
 
-Hugging Face tokens enter via `HF_TOKEN` in the environment, `$HF_HOME/token`, or
+Hugging Face tokens enter via `HF_TOKEN` in the environment, `$HF_HOME/token`, `$XDG_CACHE_HOME/huggingface/token`, or
 `~/.cache/huggingface/token` when `modelfs pull` runs (`loadToken` src/hf.zig). The token is
 capped at 4096 bytes (`max_token_bytes`), core dumps are disabled during execution (`disableCoreDumps`
 src/main.zig), and the memory buffer is wiped with `secureZero` on exit. The token leaves the host

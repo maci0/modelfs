@@ -55,8 +55,10 @@ const pull_file_mode: sys.c.mode_t = 0o600;
 /// exist. `HF_TOKEN` first, then the file `huggingface-cli login` writes.
 pub const token_env = "HF_TOKEN";
 const home_env = "HF_HOME";
+const xdg_cache_env = "XDG_CACHE_HOME";
 const token_under_home = "token";
 const token_under_cache = ".cache/huggingface/token";
+const token_under_xdg_cache = "huggingface/token";
 
 /// Cap on the token file, matching `proto.max_psk_bytes` for the other
 /// secret this tree reads off disk. A larger file is a wrong file.
@@ -272,6 +274,13 @@ pub fn loadToken(gpa: std.mem.Allocator, environ: *const std.process.Environ.Map
         if (environ.get(home_env)) |raw_home| {
             const hf_home = std.mem.trim(u8, raw_home, " \t\r\n");
             if (hf_home.len != 0) break :blk sys.joinZ(&path_buf, hf_home, token_under_home) catch return error.TokenPathTooLong;
+        }
+        // XDG_CACHE_HOME names the cache root huggingface_hub itself
+        // honors; a relative value is invalid per the XDG basedir spec and
+        // counts as unset, so it cannot redirect the lookup into cwd.
+        if (environ.get(xdg_cache_env)) |raw_xdg| {
+            const xdg = std.mem.trim(u8, raw_xdg, " \t\r\n");
+            if (xdg.len != 0 and xdg[0] == '/') break :blk sys.joinZ(&path_buf, xdg, token_under_xdg_cache) catch return error.TokenPathTooLong;
         }
         const raw_home = environ.get("HOME") orelse return null;
         const home = std.mem.trim(u8, raw_home, " \t\r\n");
@@ -694,6 +703,29 @@ test "loadToken prefers the environment and never needs a flag" {
     const from_home = (try loadToken(gpa, &env)).?;
     defer gpa.free(from_home);
     try std.testing.expectEqualStrings("hf_from_home_cache", from_home);
+    _ = env.orderedRemove("HOME");
+    try env.put(home_env, home);
+
+    // XDG_CACHE_HOME outranks HOME/.cache the way huggingface_hub honors
+    // it, and a relative value is invalid XDG so it falls through.
+    var xdg_buf: [256]u8 = undefined;
+    const xdg_path = try sys.joinZ(&xdg_buf, home, token_under_xdg_cache);
+    const xdg_dir = std.Io.Dir.path.dirname(std.mem.span(xdg_path)) orelse return error.TestUnexpectedValue;
+    _ = sys.mkdirAll(xdg_dir, 0o755);
+    try std.testing.expectEqual(@as(i32, 0), sys.writeFile(xdg_path, "hf_from_xdg\n"));
+    _ = env.orderedRemove(home_env);
+    const xdg_home = try sys.realpathAlloc(std.testing.io, gpa, home);
+    defer gpa.free(xdg_home);
+    try env.put(xdg_cache_env, xdg_home);
+    const from_xdg = (try loadToken(gpa, &env)).?;
+    defer gpa.free(from_xdg);
+    try std.testing.expectEqualStrings("hf_from_xdg", from_xdg);
+    try env.put(xdg_cache_env, "relative/cache");
+    try env.put("HOME", home);
+    const from_home_rel = (try loadToken(gpa, &env)).?;
+    defer gpa.free(from_home_rel);
+    try std.testing.expectEqualStrings("hf_from_home_cache", from_home_rel);
+    _ = env.orderedRemove(xdg_cache_env);
     _ = env.orderedRemove("HOME");
     try env.put(home_env, home);
 

@@ -1398,30 +1398,50 @@ fn shortName(s: []const u8) []const u8 {
     return s;
 }
 
+/// Scratch size for one gethostname read: enough for the longest name
+/// either libc's HOST_NAME_MAX allows (glibc 64, musl 255, both plus NUL) or
+/// the longest id validId accepts, whichever is larger. A buffer sized by
+/// the build libc alone read a 65..246-byte kernel hostname fully on musl
+/// hosts and truncated it silently on glibc hosts, where two nodes sharing
+/// a 64-byte prefix would publish under one lease id.
+const hostname_buf_bytes: usize = @max(c.HOST_NAME_MAX + 1, max_id_bytes + 1);
+
+/// The usable cluster id for a raw kernel hostname, copied into buf, or
+/// null when the short name is empty, does not fit buf, or fails validId:
+/// the same gate --id answers to, since a hostname is kernel-set operator
+/// input and one with a quote or slash would publish a lease document or
+/// file name every peer's parser refuses.
+fn copyHostnameId(raw: []const u8, buf: []u8) ?[]const u8 {
+    const s = shortName(raw);
+    if (s.len == 0 or s.len >= buf.len or !validId(s)) return null;
+    @memcpy(buf[0..s.len], s);
+    return buf[0..s.len];
+}
+
 /// Cluster id for this node, written into buf ("node" when unnamed). The
 /// returned slice aliases buf (or static text), never gethostname's own
 /// storage.
 pub fn hostname(buf: []u8) []const u8 {
-    // HOST_NAME_MAX + 1: POSIX guarantees no truncation at that size.
-    var host_buf: [c.HOST_NAME_MAX + 1]u8 = undefined;
+    var host_buf: [hostname_buf_bytes]u8 = undefined;
     if (c.gethostname(&host_buf, host_buf.len) != 0) {
         // A shared fallback id makes every such node publish the same lease
         // file and overwrite each other; operators must see why.
         std.log.warn("hostname unavailable; using cluster id \"node\"", .{});
         return "node";
     }
-    const s = shortName(std.mem.sliceTo(&host_buf, 0));
-    // The same gate --id answers to: a hostname is kernel-set operator
-    // input, and one with a quote or slash would publish a lease document
-    // or file name every peer's parser refuses.
-    if (s.len == 0 or s.len >= buf.len or !validId(s)) {
-        // Same echo policy as refresh/sweepLeases: a name failing the
-        // printable gate must not forge log lines or inject terminal escapes.
-        std.log.warn("hostname \"{s}\" unusable as cluster id; using \"node\"", .{proto.displayName(s)});
+    // gethostname may truncate without a NUL when the name exceeds the
+    // buffer; a truncated read must fall back loudly below, never publish
+    // a prefix another node's longer name could collide with.
+    const raw = std.mem.sliceTo(&host_buf, 0);
+    if (raw.len == host_buf.len) {
+        std.log.warn("hostname exceeds {d} bytes; using cluster id \"node\"", .{host_buf.len});
         return "node";
     }
-    @memcpy(buf[0..s.len], s);
-    return buf[0..s.len];
+    if (copyHostnameId(raw, buf)) |name| return name;
+    // Same echo policy as refresh/sweepLeases: a name failing the
+    // printable gate must not forge log lines or inject terminal escapes.
+    std.log.warn("hostname \"{s}\" unusable as cluster id; using \"node\"", .{proto.displayName(shortName(raw))});
+    return "node";
 }
 
 test "have cache stores, replaces, evicts at cap, and frees" {
@@ -2002,6 +2022,24 @@ test "hostname copies into buf" {
         // unusable as a cluster id. A static string, never an alias of buf.
         try std.testing.expectEqualStrings("node", name);
     }
+}
+
+test "copyHostnameId accepts a name past glibc HOST_NAME_MAX" {
+    // 100 bytes: past glibc's 64-byte HOST_NAME_MAX, inside musl's 255 and
+    // validId's 246. A buffer sized by the build libc alone truncated this
+    // silently on glibc hosts; the shared scratch now carries it whole.
+    var buf: [512]u8 = undefined;
+    const long_name = @as([100]u8, @splat('x'));
+    const copied = copyHostnameId(&long_name, &buf).?;
+    try std.testing.expectEqual(@as(usize, 100), copied.len);
+    try std.testing.expectEqualSlices(u8, &long_name, copied);
+    // Domain suffix still strips before the gate, and buffers one byte
+    // short of the name still refuse rather than truncate.
+    try std.testing.expectEqualStrings("spark1", copyHostnameId("spark1.lan", &buf).?);
+    try std.testing.expect(copyHostnameId(&long_name, buf[0..50]) == null);
+    try std.testing.expect(copyHostnameId(".hidden", &buf) == null);
+    try std.testing.expect(hostname_buf_bytes > c.HOST_NAME_MAX);
+    try std.testing.expect(hostname_buf_bytes >= max_id_bytes + 1);
 }
 
 test "shouldAdvertise skips loopback and link-local" {
