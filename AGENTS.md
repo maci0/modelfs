@@ -13,12 +13,12 @@ edit to `docs/architecture.md` when shipped behavior moves.
 
 | Path | Contents |
 |---|---|
-| `src/*.zig` | The daemon. Tests live beside the code they cover; a new file is invisible to `zig build test` until `root.zig` imports it. `-Dtest-filter=` matches test names, not files |
-| `src/c.h`, `src/c.zig` | Sole C-header door (libfuse3 + libc types). `build.zig` translates `c.h` once (through `src/c_musl.h` for musl). Change the maintained headers or `build.zig`, never the generated bindings; `src/c.zig` is a maintained re-export. Import via `c.zig` / `sys.zig`, never `@cImport` |
+| `src/*.zig` | The daemon. Tests live beside the code they cover; a new file is invisible to `zig build test` until `root.zig` imports it (`c.zig` is wired as a build module, not imported there). `-Dtest-filter=` matches test names, not files |
+| `src/c.h`, `src/c.zig` | Sole C-header door (libfuse3 + libc types). `build.zig` translates `src/c.h` once, or `src/c_musl.h` for musl (which includes `src/c.h` after its guard define). Change the maintained headers or `build.zig`, never the generated bindings; `src/c.zig` is a maintained re-export. Import via `c.zig` / `sys.zig`, never `@cImport` |
 | `scripts/` | Gates and harnesses. `lib.sh` defines `ROOT_DIR`/`SCRATCH_DIR`/`SCRIPTS_DIR`; shell scripts source it before using those variables; a script reading none of the three is exempt only when `check.sh` names it in `no_lib_sh`. `SCRIPTS_DIR` is the on-disk name; leave the spelling alone: every suite that sources `lib.sh` reads it |
 | `docs/` | `README.md` indexes them. `architecture.md` is shipped behavior. `review-guides/` holds the per-subject review prompts, each with its own applicability gate |
 | `.github/` | Workflows plus the composite action in `.github/actions/` (the gate toolchain both check jobs share) and `dependabot.yml`, which proposes the action-pin bumps in PRs. `scripts/sbom.py` reads the SHA pins out of both directories: an unpinned `uses:` fails generation, a bumped pin fails `--check` until the generated `sbom.cdx.json` (repo root) is regenerated with `scripts/sbom.py --write`; never hand-edit `sbom.cdx.json` |
-| `.deps/fuse3-arm64/` | Vendored arm64 libfuse3 `.deb` files, `SHA256SUMS`, NOTICE, and copyright. `build.zig` and `scripts/extract_fuse3_arm64.sh` verify the digests; extract writes under `.scratch/fuse3-arm64/`; `check.sh` checks them too. Pinned input, not a place to patch: a fix goes in `build.zig`, `src/c.h`, or a version bump, and an edit here fails the digest checks |
+| `.deps/fuse3-arm64/` | Vendored arm64 libfuse3 `.deb` files, `SHA256SUMS`, NOTICE, and copyright. `build.zig`, `scripts/extract_fuse3_arm64.sh`, and `check.sh` verify the digests; extract writes under `.scratch/fuse3-arm64/`. Pinned input, not a place to patch: a fix goes in `build.zig`, `src/c.h`, or a version bump, and an edit here fails the digest checks |
 | `.deps/libfuse3-3.16.2/` | Vendored libfuse3 3.16.2 source for the static single-file release builds (`-Dfuse-static` compiles it in; `scripts/build_static.sh` drives it, `.github/workflows/release.yml` publishes the artifacts). `build.zig` and `check.sh` verify its `SHA256SUMS` too, including that the sums list every file present. Pinned input, not a place to patch: same rule as `.deps/fuse3-arm64/` |
 
 ## Gates
@@ -45,8 +45,10 @@ It runs:
 - release packaging rerun (`test_package_release.sh`), because the release job
   is re-runnable
 - harness policy checks no linter can see: every `mktemp` line names
-  `SCRATCH_DIR` except the two sites the scan skips by text, named in the
-  `.scratch/` constraint below; a `scripts/**/*.sh` that reads `ROOT_DIR`,
+  `SCRATCH_DIR` except the two exempt sites named in the `.scratch/`
+  constraint below (the NAS staging line naming `dest_path`, and the
+  `run_vm_cluster_e2e.sh` call under `/var/lib/libvirt/images`); a Python
+  `tempfile` call without `dir=`; a `scripts/**/*.sh` that reads `ROOT_DIR`,
   `SCRATCH_DIR`, or `SCRIPTS_DIR` sources `lib.sh`, and one that reads none of
   the three is on `check.sh`'s `no_lib_sh` exemption list; a
   `scripts/nas/*.service` or a `scripts/nas/drop-ins/*/*.conf` exports
@@ -83,7 +85,7 @@ and `repro_check.sh` need nothing):
 | `dr_pool_restore.sh`, `dr_point_restore.sh` | the NAS | recovery procedures C and B: replay a pool-loss copy, copy named paths back from a known-good snapshot. Both print the plan and write nothing without `--execute` |
 | `check_drill_log.sh`, `check_offsite.sh` | a drill log, a mounted offsite copy | alarm when the monthly drill log or the site-loss copy is missing or stale |
 | `repro_check.sh` | nothing | every shipped build recipe, two ReleaseFast builds, byte-identical or fail |
-| `cross_aarch64.sh` | nothing beyond the vendored `.deb` | aarch64 ReleaseFast; `ci.sh` gives it a `--prefix` under `.scratch/` so a native `zig-out/` survives |
+| `cross_aarch64.sh` | nothing beyond the vendored `.deb` | aarch64 ReleaseFast; `ci.sh` gives it a `--prefix` under `.scratch/cross-aarch64` so a native `zig-out/` survives |
 
 ## Constraints
 
@@ -113,7 +115,7 @@ and `repro_check.sh` need nothing):
   caches, mounts, origins, and logs sets `dir=` to the repo's `.scratch/`, not
   the system default.
   `dr_restore_drill.sh` resolves its scratch in that order: `MF_DRILL_SCRATCH`
-  when set, else the repo `.scratch/` while `lib.sh` sits beside it, else
+  when set, else the repo `.scratch/` sourced via the sibling `lib.sh`, else
   `/var/tmp/modelfs-drill` for the copy `install_nas_backup.sh` plants on
   the NAS, which has no checkout above it.
 - **Harness knobs use `MF_`, never `MODELFS_`.** The daemon refuses unknown
@@ -129,11 +131,14 @@ and `repro_check.sh` need nothing):
   then that same `relOk`/`relIsCluster` pair.
 - **No hot-path allocation beyond the reusable hydration buffer, on the
   FUSE read/hydrate path (`src/fuse_fs.zig`) or the peer `handleConn` serve
-  path (`src/peer.zig`).** Piece hydration (`hydrateRange` in `src/peer.zig`)
-  and peer request parsing use stack buffers or one reusable piece-sized
-  buffer (`RangeScratch`/`Store.claimHydrateBuf`, claimed once per response,
-  not per piece); request parsing must not allocate. Allocating functions
-  elsewhere take an explicit `gpa`.
+  path (`src/peer.zig`).** Piece hydration (`hydrateRange` in `src/peer.zig`,
+  FUSE hydrate via `Store.claimHydrateBuf` in `src/fuse_fs.zig`) and peer
+  request parsing use stack buffers, one reusable piece-sized buffer
+  (`RangeScratch`/`Store.claimHydrateBuf`, claimed once per response, not
+  per piece), or a claimed read slot (`claimReadBuf` in `src/fuse_fs.zig`,
+  whose overflow past the last slot is its documented heap fallback);
+  request parsing must not allocate. Allocating functions elsewhere take an
+  explicit `gpa`.
 - **`zig fmt` decides formatting, and `minimum_zig_version` decides the
   toolchain.** `zig fmt` itself consults no pin: `require_zig`
   (`scripts/lib.sh`, called from `check.sh` and the build suites) compares
