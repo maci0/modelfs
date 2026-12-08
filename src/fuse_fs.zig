@@ -1157,7 +1157,7 @@ fn mf_create(path: [*c]const u8, mode: fuse.mode_t, fi: ?*fuse.fuse_file_info) c
     // node's file must fail EEXIST, not O_TRUNC it out of existence.
     const excl = (fiFlags(fi) & sys.c.O_EXCL) != 0;
     const cflags: c_int = sys.c.O_CREAT | sys.c.O_RDWR | sys.c.O_NOFOLLOW | sys.c.O_NONBLOCK |
-        (if (excl) sys.c.O_EXCL else sys.c.O_TRUNC);
+        (if (excl) sys.c.O_EXCL else @as(c_int, 0));
     const fd = sys.open(op, cflags, clientCreateMode(mode));
     if (fd < 0) {
         // A refusal here (no space, read-only export, permissions) is the
@@ -1169,16 +1169,24 @@ fn mf_create(path: [*c]const u8, mode: fuse.mode_t, fi: ?*fuse.fuse_file_info) c
         st.store.noteOriginIo(rel, rc, "create");
         return rc;
     }
-    // FUSE replay of a create whose reply was lost: the open above already
-    // re-truncated (a no-op on the still-empty file), and the fd's identity
-    // still names the empty file the first create left with generations
-    // untouched, so this second execution must end where the first did --
-    // keep the live entry instead of detaching it and unlinking its
-    // data/meta a second time. Any bytes written in between moved the
-    // identity or a generation, and the replay check answers false.
+    // FUSE replay of a create whose reply was lost: opening without O_TRUNC
+    // when !excl avoids bumping mtime/ctime on filesystems (e.g. btrfs)
+    // where O_TRUNC on an already-empty file updates inode timestamps. If
+    // the file is non-empty we ftruncate(fd, 0) below; if it is already
+    // empty and its identity + generations match, keep the live entry
+    // instead of detaching it and unlinking its data/meta a second time.
     var fst: sys.c.struct_stat = undefined;
-    const replay = !excl and sys.fstat(fd, &fst) == 0 and
-        (fst.st_mode & sys.c.S_IFMT) == sys.c.S_IFREG and
+    const fstat_ok = sys.fstat(fd, &fst) == 0;
+    const is_reg = fstat_ok and (fst.st_mode & sys.c.S_IFMT) == sys.c.S_IFREG;
+    if (!excl and is_reg and sys.sizeFromStat(fst.st_size) != 0) {
+        const tr = sys.ftruncate(fd, 0);
+        if (tr != 0) {
+            _ = sys.closeWrite(fd);
+            st.store.noteOriginIo(rel, tr, "create");
+            return tr;
+        }
+    }
+    const replay = !excl and is_reg and
         sys.sizeFromStat(fst.st_size) == 0 and
         st.store.createReplayApplied(rel, store_mod.OriginId.fromStat(fst));
     const cr = sys.closeWrite(fd);

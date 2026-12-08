@@ -6,6 +6,7 @@
 # replaced. The static job's other leg is CI's other architecture, so a host
 # runs the leg it can execute.
 set -euo pipefail
+shopt -s inherit_errexit
 export LC_ALL=C
 export TZ=UTC
 

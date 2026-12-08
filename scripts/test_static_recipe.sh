@@ -79,7 +79,8 @@ installer_snapshot="$(sed -n 's/^APT_SNAPSHOT_DATE="\${MF_APT_SNAPSHOT_DATE-\([^
     || fail "cannot read apt snapshot stamps from run_vm_cluster_e2e.sh / install_libfuse3_dev.sh"
 [[ "${vm_snapshot}" == "${installer_snapshot}" ]] \
     || fail "run_vm_cluster_e2e.sh pins apt snapshot ${vm_snapshot} != installer ${installer_snapshot}"
-if sed -n '/^runcmd:/,/^RUNC$/p' "${vm_harness}" | grep -Fq 'Acquire::SnapshotDate'; then
+runcmd_block="$(sed -n '/^runcmd:/,/^RUNC$/p' "${vm_harness}")"
+if grep -Fq 'Acquire::SnapshotDate' <<<"${runcmd_block}"; then
     fail "run_vm_cluster_e2e.sh writes the apt snapshot conf from runcmd, after packages install"
 fi
 
