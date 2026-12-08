@@ -100,7 +100,9 @@ and `repro_check.sh` need nothing):
   A handover passes both knobs and PSK on a sealed memfd for the same
   reason.
 - **Only `src/hf.zig` and `src/update.zig` may contact hosts outside the
-  cluster, and only `cmdPull`/`cmdUpdate` in `src/main.zig` may call them.**
+  cluster (the shared timed fetch in `src/httpfetch.zig` carries no URL of
+  its own and is called only from those two), and only
+  `cmdPull`/`cmdUpdate` in `src/main.zig` may call them.**
   `cmdPull` constructs the `std.http.Client` it hands to `hf.pull`;
   `update.fetchUrl` constructs its own. The daemon
   talks to peers and the origin; `modelfs pull` and `modelfs update` are the two paths that contact

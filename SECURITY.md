@@ -21,7 +21,7 @@ validation, the cluster-id bound, and the secret-handling hardening recorded und
 `v0.14.1`–`v0.26.x` additionally predate the 32-byte PSK floor (`proto.min_psk_bytes`
 in `src/proto.zig`, `error.PskTooShort` in `loadPsk` in `src/main.zig`) and the
 `modelfs pull`/`modelfs update` fetch deadlines (`fetchWithTimeout` in
-`src/update.zig`), both under `## [0.27.0]` in [CHANGELOG.md](CHANGELOG.md).
+`src/httpfetch.zig`), both under `## [0.27.0]` in [CHANGELOG.md](CHANGELOG.md).
 
 If you build from an intermediate revision rather than a tag, pin the commit hash it
 came from, so you know exactly what you are running and can rebuild from a fixed

@@ -10,6 +10,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
 const sys = @import("sys.zig");
+const httpfetch = @import("httpfetch.zig");
 
 pub const default_repo = "maci0/modelfs";
 pub const tool_name = "modelfs";
@@ -357,53 +358,6 @@ pub fn statusError(status: std.http.Status) error{ HttpDenied, HttpNotFound, Htt
     };
 }
 
-/// One HTTP fetch under a wall-clock timeout. The fetch itself takes no
-/// timeout, so the call runs as an Io task raced against a sleep on the
-/// same injected clock; the loser is canceled, which the fetch connection
-/// I/O observes at its next cancelation point. A task whose fetch ignores
-/// cancelation still finishes here only after cancel joins it, so the
-/// timeout bounds the wait plus one cancelation drain, never less than
-/// the fetch needs to unwind. When the fetch wins the race its result
-/// (including a real error) is returned unchanged; Timeout is reported
-/// only when the sleep wins. The client must outlive the call, which
-/// every caller guarantees by owning it for the whole request.
-pub fn fetchWithTimeout(
-    io: std.Io,
-    client: *std.http.Client,
-    options: std.http.Client.FetchOptions,
-    timeout: std.Io.Timeout,
-) !std.http.Client.FetchResult {
-    if (timeout == .none) return client.fetch(options);
-    const Fetched = struct { res: anyerror!std.http.Client.FetchResult };
-    const Outcome = union(enum) { fetched: Fetched, slept: void };
-    var buffer: [2]Outcome = undefined;
-    var select = std.Io.Select(Outcome).init(io, &buffer);
-    select.async(.fetched, struct {
-        fn run(c: *std.http.Client, o: std.http.Client.FetchOptions) Fetched {
-            return .{ .res = c.fetch(o) };
-        }
-    }.run, .{ client, options });
-    select.async(.slept, struct {
-        fn nap(t: std.Io.Timeout, i: std.Io) void {
-            t.sleep(i) catch {};
-        }
-    }.nap, .{ timeout, io });
-    const first = select.await() catch |err| {
-        select.cancelDiscard();
-        return err;
-    };
-    switch (first) {
-        .fetched => |f| {
-            select.cancelDiscard();
-            return f.res;
-        },
-        .slept => {
-            select.cancelDiscard();
-            return error.Timeout;
-        },
-    }
-}
-
 pub fn fetchUrl(
     io: std.Io,
     gpa: std.mem.Allocator,
@@ -426,7 +380,7 @@ pub fn fetchUrl(
     var writer = std.Io.Writer.fixed(buf);
     var head_buf: [16 << 10]u8 = undefined;
 
-    const res = fetchWithTimeout(io, &client, .{
+    const res = httpfetch.fetchWithTimeout(io, &client, .{
         .location = .{ .url = url },
         .headers = .{
             .user_agent = .{ .override = tool_name ++ "/" ++ build_options.version },

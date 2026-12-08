@@ -6,14 +6,14 @@ const std = @import("std");
 const proto = @import("proto.zig");
 const sys = @import("sys.zig");
 const fuzzcorpus = @import("fuzzcorpus.zig");
-const update_mod = @import("update.zig");
+const httpfetch = @import("httpfetch.zig");
 
 pub const host = "huggingface.co";
 pub const default_revision = "main";
 
 /// Wall budget for one listing request. The HTTP client fetch takes no
 /// timeout in 0.17.1, so the request runs through the timed fetch in
-/// src/update.zig raced against a sleep on the injected clock. 30 s
+/// src/httpfetch.zig raced against a sleep on the injected clock. 30 s
 /// matches the peer socket timeout (`peer.sock_timeout_ms` in
 /// src/peer.zig); the listing is small (capped at `max_listing_bytes`)
 /// next to a multi-GiB weight download. File downloads size their own
@@ -362,7 +362,7 @@ pub fn pull(
     const listing_buf = try gpa.alloc(u8, max_listing_bytes);
     defer gpa.free(listing_buf);
     var listing_writer = std.Io.Writer.fixed(listing_buf);
-    const listing_res = update_mod.fetchWithTimeout(io, client, .{
+    const listing_res = httpfetch.fetchWithTimeout(io, client, .{
         .location = .{ .url = listing_url },
         .privileged_headers = auth,
         .response_writer = &listing_writer,
@@ -459,7 +459,7 @@ fn fetchOne(
     defer gpa.free(url);
     var file_writer = (std.Io.File{ .handle = fd, .flags = .{ .nonblocking = false } }).writerStreaming(io, body_buf);
     var head_buf: [head_buffer_bytes]u8 = undefined;
-    const res = update_mod.fetchWithTimeout(io, client, .{
+    const res = httpfetch.fetchWithTimeout(io, client, .{
         .location = .{ .url = url },
         .privileged_headers = auth,
         .redirect_buffer = &head_buf,

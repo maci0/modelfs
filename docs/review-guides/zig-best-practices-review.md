@@ -21,12 +21,12 @@ main -> (fuse_fs, hf, update, handover, clispec; and everything below)  # CLI ro
 fuse_fs -> peer -> store -> (piece, proto, cull, sys) -> c
 discover -> (proto, sys)   # sibling of store: neither imports the other
 proto -> piece             # proto reads piece's bitfield codec; they share the last group
-hf -> update               # hf calls update.fetchWithTimeout for its timed fetches
+(hf, update) -> httpfetch  # both CLI network paths call httpfetch.fetchWithTimeout; hf does not import update
 ```
 
 `fuzzcorpus` is a leaf framing helper: modules import it only for test seed corpora (the daemon modules that carry `fuzzcorpus.entry` seeds, plus its own framing), and it imports no project module. An `@import("fuzzcorpus.zig")` for test seeds is therefore in the map; a production (non-test) import of it is not — flag it here, not as a missing-door finding.
 
-`handover`, `hf`, and `update` sit beside `fuse_fs` and `main`: none of the three speaks FUSE, and `hf` and `update` are the two modules that reach a host outside the cluster. `root.zig` is the test aggregator and depends on everything. The authoritative per-module role table is docs/architecture.md; read it before ruling that something is in the wrong file. **A flat `src/` is the design, not a finding: do not propose subdirectories.**
+`handover`, `hf`, and `update` sit beside `fuse_fs` and `main`: none of the three speaks FUSE, and `hf` and `update` are the two modules that reach a host outside the cluster (through the shared `httpfetch` leaf, which reaches no host of its own). `root.zig` is the test aggregator and depends on everything. The authoritative per-module role table is docs/architecture.md; read it before ruling that something is in the wrong file. **A flat `src/` is the design, not a finding: do not propose subdirectories.**
 
 ## Review the following
 

@@ -89,6 +89,7 @@ New code goes in the module that already owns that concern.
 | `peer.zig` | Peer HTTP server and fetch client |
 | `fuse_fs.zig` | FUSE handlers, daemon `State` (`init`/`spawnWorkers`/`deinit`/`run`/`attach`), discovery/cull loops, process-image handover |
 | `handover.zig` | Sealed-memfd knobs+PSK codec and `update` request/ack for `modelfs update` |
+| `httpfetch.zig` | Timed HTTP fetch (`fetchWithTimeout`) shared by `hf` and `update`; imports no project module |
 | `hf.zig` | Hugging Face pulls: id and ref validation, listing/download endpoints, and the download loop for `modelfs pull` |
 | `clispec.zig` | CLI output-mode and `modelfs schema` clispec 0.3 document (no config, token, or network) |
 | `update.zig` | Self-update from GitHub Releases: release check, asset selection, SHA256SUMS verification, and binary replacement |
@@ -103,7 +104,7 @@ imports the other and the lease sweep reaches the manifest dir by appending `pro
 rather than spelling it again. `proto` and `piece` share the last group, not two levels of it:
 `proto` reads `piece`'s bitfield codec, and `store` needs both. `handover`, `hf`, and `update` sit beside
 `fuse_fs`/`main`: none of the three speaks FUSE, and `hf` and `update` are the two places that reach a host outside
-the cluster (HTTPS through `std.http.Client`, CLI only).
+the cluster (HTTPS through `std.http.Client`, CLI only, timed through the shared `fetchWithTimeout` in `src/httpfetch.zig`).
 
 Time and entropy are the two nondeterminism doors, and both are parameters rather than
 globals. `sys.zig` holds the clock (`nowSec` for cross-host lease instants, `monoSec` /

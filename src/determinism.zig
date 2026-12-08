@@ -35,6 +35,7 @@ const modules = [_][]const u8{
     "peer.zig",
     "fuse_fs.zig",
     "handover.zig",
+    "httpfetch.zig",
     "hf.zig",
     "update.zig",
     "clispec.zig",
@@ -278,4 +279,21 @@ test "cluster-namespace predicate lives in proto, not discover" {
     try std.testing.expect(std.mem.find(u8, sys_src, "pub fn isDialableHost(") != null);
     try std.testing.expect(std.mem.find(u8, discover_src, "pub fn parseV4(") == null);
     try std.testing.expect(std.mem.find(u8, discover_src, "pub fn isDialableHost(") == null);
+}
+
+test "timed fetch lives in httpfetch, not in a feature module" {
+    // hf (pull) and update (self-update) are siblings: neither owns the
+    // other's concern. The timed fetch is shared by both CLI network
+    // paths, so it sits in the httpfetch leaf both import; a copy back
+    // into update would force hf to import update's release logic for a
+    // deadline race, and a copy into hf would do the reverse.
+    const httpfetch_src = @embedFile("httpfetch.zig");
+    const hf_src = @embedFile("hf.zig");
+    const update_src = @embedFile("update.zig");
+    try std.testing.expect(std.mem.find(u8, httpfetch_src, "pub fn fetchWithTimeout(") != null);
+    try std.testing.expect(std.mem.find(u8, update_src, "pub fn fetchWithTimeout(") == null);
+    try std.testing.expect(std.mem.find(u8, hf_src, "pub fn fetchWithTimeout(") == null);
+    try std.testing.expect(std.mem.find(u8, hf_src, "httpfetch.zig") != null);
+    try std.testing.expect(std.mem.find(u8, update_src, "httpfetch.zig") != null);
+    try std.testing.expect(std.mem.find(u8, hf_src, "@import(\"update.zig\")") == null);
 }

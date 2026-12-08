@@ -13,6 +13,7 @@ test {
     _ = @import("peer.zig");
     _ = @import("fuse_fs.zig");
     _ = @import("handover.zig");
+    _ = @import("httpfetch.zig");
     _ = @import("hf.zig");
     _ = @import("update.zig");
     _ = @import("clispec.zig");
