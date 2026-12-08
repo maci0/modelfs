@@ -2744,6 +2744,13 @@ fn cmdPeers(io: std.Io, gpa: std.mem.Allocator, opts: Opts) !u8 {
         // slice has no valid tail to free.
         pub fn visit(acc: *@This(), name: []const u8, parsed: std.json.Parsed(proto.Lease)) void {
             const lease = parsed.value;
+            // Same id gate Catalog.refresh applies to incoming leases: an id
+            // failing validId (a planted non-ASCII `caféte`, an astral emoji,
+            // a control-bearing string) is never a peer, so it must not list
+            // as one either -- shownOr would still echo the printable
+            // non-ASCII spellings verbatim onto a line that reads as a live
+            // node the daemon will never dial.
+            if (!discover.validId(lease.id)) return;
             var owned_name: ?[]u8 = null;
             var owned_id: ?[]u8 = null;
             var addrs: ?[]Addr = null;
@@ -2758,13 +2765,26 @@ fn cmdPeers(io: std.Io, gpa: std.mem.Allocator, opts: Opts) !u8 {
             }
             owned_name = acc.gpa.dupe(u8, name) catch return;
             owned_id = acc.gpa.dupe(u8, lease.id) catch return;
-            addrs = acc.gpa.alloc(Addr, lease.addrs.len) catch return;
-            while (n < lease.addrs.len) : (n += 1) {
+            // PushPath's dialable gate, applied at the copy: an address field
+            // that is not a dotted quad (planted hostname, non-ASCII string),
+            // a port 0, or an undialable host (0.0.0.0) can never be dialed,
+            // and shownOr would echo the printable spellings while JSON mode
+            // emitted them raw. Count first so the copy allocates exactly
+            // the addresses it keeps.
+            var quad: [4]u8 = undefined;
+            var kept: usize = 0;
+            for (lease.addrs) |a| {
+                if (a.port != 0 and sys.parseV4(a.ip, &quad) and sys.isDialableHost(&quad)) kept += 1;
+            }
+            addrs = acc.gpa.alloc(Addr, kept) catch return;
+            for (lease.addrs) |a| {
+                if (a.port == 0 or !sys.parseV4(a.ip, &quad) or !sys.isDialableHost(&quad)) continue;
                 addrs.?[n] = .{
-                    .ip = acc.gpa.dupe(u8, lease.addrs[n].ip) catch return,
-                    .port = lease.addrs[n].port,
-                    .mbps = lease.addrs[n].mbps,
+                    .ip = acc.gpa.dupe(u8, a.ip) catch return,
+                    .port = a.port,
+                    .mbps = a.mbps,
                 };
+                n += 1;
             }
             acc.rows.append(acc.gpa, .{
                 .name = owned_name.?,
@@ -4239,6 +4259,43 @@ test "verify and dupes refuse a file origin instead of scanning empty" {
     try std.testing.expectEqual(@as(u8, 1), try cmdDupes(std.testing.io, gpa, .{ .origin = absent }, &.{"a.bin"}));
     try std.testing.expectEqual(@as(u8, 1), try cmdVerify(std.testing.io, gpa, .{ .origin = file_origin, .cache = scratch, .piece = 16 }, "m.bin"));
     try std.testing.expectEqual(@as(u8, 1), try cmdVerify(std.testing.io, gpa, .{ .origin = absent, .cache = scratch, .piece = 16 }, "m.bin"));
+}
+
+test "cmdPeers skips leases whose id fails validId and drops non-quad addrs" {
+    const gpa = std.testing.allocator;
+    var cb: [128]u8 = undefined;
+    const origin_d = try sys.scratchDir(&cb, "modelfs-peers-badid");
+    defer sys.deleteTree(std.testing.io, origin_d);
+    var cbuf: [160]u8 = undefined;
+    const cluster_d = try std.mem.print(&cbuf, "{s}/.cluster", .{origin_d});
+    try std.testing.expectEqual(@as(i32, 0), sys.mkdirAll(cluster_d, 0o755));
+
+    var zbuf: [256]u8 = undefined;
+    var pbuf: [192]u8 = undefined;
+    // Planted leases: a non-ASCII id (valid UTF-8 after JSON \u decoding,
+    // printable, so shownOr alone would echo it as a live peer the daemon
+    // never dials), an astral-emoji id, and a good id carrying one
+    // non-quad address beside a dialable one. Catalog.refresh already
+    // skips the first two and drops the third's bad address at pushPath;
+    // the listing must agree.
+    const bad_fp = try std.mem.print(&pbuf, "{s}/badid.json", .{cluster_d});
+    try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zbuf, bad_fp), "{\"id\":\"caf\\u00e9te\",\"until\":4102444800,\"addrs\":[{\"ip\":\"10.0.0.9\",\"port\":18081,\"mbps\":0}]}"));
+    const emoji_fp = try std.mem.print(&pbuf, "{s}/emoji.json", .{cluster_d});
+    try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zbuf, emoji_fp), "{\"id\":\"\\ud83d\\ude00bot\",\"until\":4102444800,\"addrs\":[]}"));
+    const good_fp = try std.mem.print(&pbuf, "{s}/good.json", .{cluster_d});
+    try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zbuf, good_fp), "{\"id\":\"good\",\"until\":4102444800,\"addrs\":[{\"ip\":\"caf\\u00e9.local\",\"port\":18081,\"mbps\":0},{\"ip\":\"0.0.0.0\",\"port\":18082,\"mbps\":0},{\"ip\":\"10.0.0.1\",\"port\":0,\"mbps\":0},{\"ip\":\"10.0.0.1\",\"port\":18080,\"mbps\":1}]}"));
+
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    captured_stdout = &out;
+    defer captured_stdout = null;
+    try std.testing.expectEqual(@as(u8, 0), try cmdPeers(std.testing.io, gpa, .{ .origin = origin_d }));
+    try std.testing.expectEqualStrings("good (until=4102444800, live)\n  -> 10.0.0.1:18080 (speed=1mbps)\n", out.items);
+
+    // JSON mode carries the same filtered row set.
+    out.clearRetainingCapacity();
+    try std.testing.expectEqual(@as(u8, 0), try cmdPeers(std.testing.io, gpa, .{ .origin = origin_d, .output = .json }));
+    try std.testing.expectEqualStrings("{\"id\":\"good\",\"until\":4102444800,\"live\":true,\"addrs\":[{\"ip\":\"10.0.0.1\",\"port\":18080,\"mbps\":1}]}\n", out.items);
 }
 
 test "cmdPeers skips an unleasable lease entry instead of failing the listing" {

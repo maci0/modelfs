@@ -255,7 +255,9 @@ Names that fail `relOk` (C0/DEL, UTF-8 C1, Default_Ignorable, and the remaining
 invisible Cf signs in `containsControl` src/proto.zig) are omitted from FUSE `readdir`
 the same way open and getattr refuse them. NFC/NFD spellings and non-UTF-8 names still list:
 identity is byte-exact. Incoming lease JSON whose `id` fails `validId` is ignored at
-`Catalog.refresh`, so a planted `"id":"spark1\u200b"` is not a peer.
+`Catalog.refresh`, so a planted `"id":"spark1\u200b"` is not a peer; `modelfs peers`
+applies the same `validId` and dialable-address gates when copying rows, so the listing
+never shows a lease the daemon would not dial.
 
 ---
 
