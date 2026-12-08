@@ -299,8 +299,6 @@ pub const Catalog = struct {
     };
 
     const addr_down_cap: usize = 32;
-    const probe_down_cap: usize = addr_down_cap;
-    const fetch_down_cap: usize = addr_down_cap;
 
     /// (ip, port) mark for an edge-triggered outage (probe_down, fetch_down).
     /// No TTL: a peer that stays down logs once until it answers again.
@@ -2883,13 +2881,13 @@ test "probeDown and fetchDown cap evict by addr, never insert order" {
         fn probeToCap(cat: *Catalog, first: []const u16) void {
             for (first) |port| _ = cat.noteProbeDown("10.0.0.1", port);
             var port: u16 = @intCast(first.len + 1);
-            while (@as(usize, port) <= Catalog.probe_down_cap) : (port += 1)
+            while (@as(usize, port) <= Catalog.addr_down_cap) : (port += 1)
                 _ = cat.noteProbeDown("10.0.0.1", port);
         }
         fn fetchToCap(cat: *Catalog, first: []const u16) void {
             for (first) |port| _ = cat.noteFetchDown("10.0.0.1", port);
             var port: u16 = @intCast(first.len + 1);
-            while (@as(usize, port) <= Catalog.fetch_down_cap) : (port += 1)
+            while (@as(usize, port) <= Catalog.addr_down_cap) : (port += 1)
                 _ = cat.noteFetchDown("10.0.0.1", port);
         }
         fn probeHas(cat: *Catalog, port: u16) bool {

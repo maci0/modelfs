@@ -118,14 +118,11 @@ pub const output_names = blk: {
     for (std.enums.values(Output), &names) |v, *name| name.* = @tagName(v);
     break :blk names;
 };
-const output_enum: []const []const u8 = &output_names;
-
 pub const log_names = blk: {
     var names: [std.enums.values(std.log.Level).len][]const u8 = undefined;
     for (std.enums.values(std.log.Level), &names) |v, *name| name.* = @tagName(v);
     break :blk names;
 };
-const log_enum: []const []const u8 = &log_names;
 const usage_failed = [_][]const u8{ "usage", "failed" };
 
 const global_args = [_]Arg{
@@ -133,7 +130,7 @@ const global_args = [_]Arg{
         .name = "--output",
         .short = "-o",
         .type = "string",
-        .@"enum" = output_enum,
+        .@"enum" = &output_names,
         .default = "auto",
         .description = "auto is a text table on a terminal and JSON when stdout is not a terminal. An explicit value wins, including -o text on a pipe.",
     },
@@ -152,7 +149,7 @@ const global_args = [_]Arg{
     .{
         .name = "--log",
         .type = "string",
-        .@"enum" = log_enum,
+        .@"enum" = &log_names,
         .default = "info",
         .description = "Journal ceiling. MODELFS_LOG sets the same value; the flag wins.",
     },

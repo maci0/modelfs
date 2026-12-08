@@ -528,27 +528,9 @@ pub const Overlap = struct {
     identical: bool = false,
 };
 
-/// Lexicographical order for 32-byte digests. Big-endian u64 comparisons
-/// evaluate 8 bytes at a time and produce identical ordering to byte-by-byte
-/// comparison, while resolving 99.6% of random digests on the first compare.
+/// Lexicographical order for 32-byte digests.
 pub fn digestOrder(a: *const [digest_len]u8, b: *const [digest_len]u8) std.math.Order {
-    const a0 = std.mem.readInt(u64, a[0..8], .big);
-    const b0 = std.mem.readInt(u64, b[0..8], .big);
-    if (a0 < b0) return .lt;
-    if (a0 > b0) return .gt;
-    const a1 = std.mem.readInt(u64, a[8..16], .big);
-    const b1 = std.mem.readInt(u64, b[8..16], .big);
-    if (a1 < b1) return .lt;
-    if (a1 > b1) return .gt;
-    const a2 = std.mem.readInt(u64, a[16..24], .big);
-    const b2 = std.mem.readInt(u64, b[16..24], .big);
-    if (a2 < b2) return .lt;
-    if (a2 > b2) return .gt;
-    const a3 = std.mem.readInt(u64, a[24..32], .big);
-    const b3 = std.mem.readInt(u64, b[24..32], .big);
-    if (a3 < b3) return .lt;
-    if (a3 > b3) return .gt;
-    return .eq;
+    return std.mem.order(u8, a, b);
 }
 
 /// Equality test for 32-byte digests via portable SIMD vector compare.

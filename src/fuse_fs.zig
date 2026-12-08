@@ -1091,13 +1091,6 @@ fn originFillBuf(st: *State, file: *store_mod.Store.Cached, idx: u32, buf: []u8)
     return -sys.c.EIO;
 }
 
-/// Extra fill attempts after completeFill discards a claim because a local
-/// write bumped the generation. The first retry is from origin so a peer
-/// fill cannot overwrite in-flight write-through bytes; a second discard
-/// fails the read instead of spinning the FUSE worker for as long as
-/// writers keep landing.
-const fill_discard_retries_max: u32 = 1;
-
 fn hydratePiece(st: *State, file: *store_mod.Store.Cached, idx: u32, scratch: []u8) i32 {
     // piece.len() never exceeds piece_size, even when a concurrent append
     // grows the tail piece after cover() was computed, so the caller's
@@ -1205,7 +1198,9 @@ fn hydratePiece(st: *State, file: *store_mod.Store.Cached, idx: u32, scratch: []
         // past that would stall this FUSE worker for as long as writers keep
         // bumping the generation, and returning 0 unmarked would serve hole
         // zeros. Fail the read so the client retries.
-        if (discard_retries >= fill_discard_retries_max) {
+        // One origin retry after a discard: a second discard fails the read
+        // instead of spinning this worker while writers keep landing.
+        if (discard_retries >= 1) {
             std.log.warn("fill discarded for {s} piece {d} after origin retry; piece unmarked", .{ file.rel, idx });
             return -sys.c.EIO;
         }
