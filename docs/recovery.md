@@ -241,10 +241,12 @@ treats every previously pinned file as an ordinary LRU candidate. Capture the li
 loss with the supported export, on the spark itself:
 
 ```bash
-modelfs pins --cache /var/cache/modelfs >~/modelfs-pins.txt
+modelfs -o text pins --cache /var/cache/modelfs >~/modelfs-pins.txt
 ```
 
-Text mode is one origin-relative path per line, sorted. Replay it after the rebuild, in order:
+Text mode is one origin-relative path per line, sorted. `-o text` is required here: `auto`
+(piped stdout) is JSON, so a bare `pins` capture would replay JSON lines through `pin` below.
+Replay it after the rebuild, in order:
 
 ```bash
 while IFS= read -r rel; do

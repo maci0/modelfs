@@ -179,7 +179,7 @@ while IFS= read -r opt; do
     grep -qxF -- "${opt}" <<<"${optional_checks}" || unknown_optional="${unknown_optional} ${opt}"
 done <<<"${enabled_optional}"
 [[ -z "${unknown_optional}" ]] \
-    || fail "shellcheck on PATH does not define the optional checks${unknown_optional} enabled in .shellcheckrc; install a newer shellcheck (see CONTRIBUTING.md)"
+    || fail "shellcheck on PATH ($(shellcheck --version | sed -n 's/^version:[[:space:]]*//p' || true)) does not define the optional checks${unknown_optional} enabled in .shellcheckrc; install ShellCheck 0.10 or newer (see CONTRIBUTING.md)"
 
 # The venv on PATH must be the lockfile's ruff/mypy and the interpreter
 # .python-version names. ruff's required-version also refuses a mismatch,

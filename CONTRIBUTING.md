@@ -15,7 +15,7 @@ both at once:
 | Python | exactly 3.12.16 | [.python-version](.python-version) (setup-uv reads it; check.sh pins the venv to this patch) |
 | uv | 0.12.13 or newer | `[tool.uv] required-version` in [pyproject.toml](pyproject.toml); CI installs 0.12.13 itself through setup-uv's `version` input |
 | ruff, mypy | exact | `[dependency-groups] dev` in [pyproject.toml](pyproject.toml), hash-locked in [uv.lock](uv.lock) |
-| shellcheck | any that defines every `enable=` in [.shellcheckrc](.shellcheckrc) | [.shellcheckrc](.shellcheckrc): `check.sh` compares those names against `shellcheck --list-optional` and fails on one it does not know |
+| shellcheck | 0.10 or newer (the floor the `enable=` names in [.shellcheckrc](.shellcheckrc) imply) | [.shellcheckrc](.shellcheckrc): `check.sh` compares those names against `shellcheck --list-optional` and fails naming the PATH version on one it does not know |
 
 shellcheck has no version pin because it is a distribution package and CI
 reads whatever the runner image ships. The name check covers the same gap

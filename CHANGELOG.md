@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed - 2026-12-08
+- **The documented no-FUSE e2e suite and the DR pin capture now request text output explicitly (`scripts/run_e2e_tests.sh`, `docs/recovery.md`).** `modelfs pins` in auto mode is JSON on a pipe, so the harness's bare `pins` capture compared a JSON object against text and failed on a clean run, and the recovery runbook's `pins >pins.txt` capture would replay JSON lines through `pin`. Both now pass `-o text`; no daemon, CLI, or wire behavior changes.
+- **The shellcheck floor is named where a contributor sees it (`scripts/check.sh`, `CONTRIBUTING.md`).** An older distro shellcheck failed the gate's optional-check name check with no version in the message, so the fix ("install newer") had no target; the refusal now names the PATH version and the 0.10 floor, and the setup table states that floor instead of "any that defines every enable=". No analyzer, rule, or CI behavior changes.
+
 ### CI - 2026-12-08
 - **A gate-timings upload that finds no file now fails instead of succeeding silently, and the `require_python` venv-preference case fails loudly when the pinned venv is absent (`.github/workflows/ci.yml`, `scripts/test_static_recipe.sh`, `scripts/test_scripts_help.sh`).** Both `check` jobs uploaded `.scratch/gate-timings.txt` with `if-no-files-found: ignore`, so a job that died in checkout, toolchain, or setup -- before `check.sh` ever wrote the file -- uploaded nothing and reported success, hiding that no gate time was kept for that run. Both uploads now say `error`, as `release.yml`'s artifact uploads already did, and `test_static_recipe.sh` pins exactly two `error` uploads and no `ignore` upload in `ci.yml`. `test_scripts_help.sh`'s `require_python` venv-vs-stale-PATH case was wrapped in `if [[ -x .venv/bin/python3 ]]` with no else, so a gate reached without the pinned venv passed having exercised nothing; it now fails by name, matching `check.sh`'s own refusal. No check runs less, and no daemon, CLI, or wire behavior changes.
 

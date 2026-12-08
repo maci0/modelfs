@@ -146,8 +146,10 @@ fi
 
 # pins lists every pin marker sorted (the DR capture, docs/recovery.md A):
 # no origin needed, and an empty cache is an empty list, not an error.
+# Capture the text form explicitly: auto is JSON on a pipe (see -o in
+# `modelfs help`), so a bare `pins` here would compare JSON against text.
 "${MODELFS_BIN}" pin "gguf/big.gguf" --origin "${ORIGIN_DIR}" --cache "${CACHE_DIR_1}" --psk "${PSK_FILE}"
-PINS_OUT="$("${MODELFS_BIN}" pins --cache "${CACHE_DIR_1}")"
+PINS_OUT="$("${MODELFS_BIN}" -o text pins --cache "${CACHE_DIR_1}")"
 if [[ "${PINS_OUT}" == "gguf/big.gguf" ]]; then
     echo "✓ pins listed the pin marker"
 else
