@@ -11,8 +11,11 @@
 # this same file, and that output's last line is prose, not a UTC stamp.
 # Aging the newest non-empty line then fails every day until someone
 # edits the log, which is how an alarm that pages constantly gets
-# silenced. A line counts only when its first field is the UTC stamp the
-# drill writes and the rest of the line contains " ok ".
+# silenced. A line counts only when it is the stamp-plus-snapshot
+# " ok " record the drill appends, with the measured fields the drill
+# stamps beside it. A bare "stamp <anything> ok" is not counted: a
+# forged or stray note with that shape would silence the monthly alarm
+# for 35 days without any restore having run.
 set -euo pipefail
 
 die() {
@@ -24,15 +27,19 @@ if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
     cat <<'EOF'
 Usage: ./scripts/check_drill_log.sh
 
+Failure to find a drill record is an alarm, including a file whose only
+records are bare "stamp ... ok" notes with none of the measured fields
+the drill appends.
+
 Fail if the restore-drill artifact log is missing, empty, unparseable,
 stamped in the future, or older than MF_DRILL_LOG_MAX_AGE seconds
 (default 3024000 = 35 days). MF_DRILL_LOG relocates the log (default
-/var/log/modelfs-drill.log). A drill record is a line whose first
-field is a UTC stamp and whose remainder contains " ok "; other lines
-(an older backup-config capture appended to this file) are skipped.
-Exit 0 means the newest such record is inside that window. A file whose
-newest line is not a drill record still passes when an earlier record
-is fresh.
+/var/log/modelfs-drill.log). A drill record is a UTC stamp, a snapshot
+name, " ok ", and the measured fields (snap_age_s=, clone_s=, drift=,
+sample=, replica=) the drill stamps beside it; other lines are skipped.
+Exit 0 means the newest such record is inside that window. A
+file whose newest line is not a drill record still passes when an
+earlier record is fresh.
 EOF
     exit 0
 fi
@@ -73,12 +80,18 @@ fi
 # operator to append backup_config.sh's capture here, and that capture
 # ends in prose; treating that line as the record makes the daily alarm
 # fail until an operator deletes it. A line counts only when it is the
-# stamp-plus-" ok " record the drill appends. Newest means the greatest
-# stamp, not the last line: a clock step back during an append can leave
-# a fresh record above an older one, and last-line aging then alarms on
-# a drill that ran an hour ago. Fixed-width stamps sort as strings.
+# record dr_restore_drill.sh appends: UTC stamp, snapshot name, " ok ",
+# and every measured field (snap_age_s=, clone_s=, drift=, sample=,
+# replica=). A bare stamp-plus-" ok " note matches none of the field
+# checks and cannot silence the alarm. Newest means the greatest stamp,
+# not the last line: a clock step back during an append can leave a
+# fresh record above an older one, and last-line aging then alarms on a
+# drill that ran an hour ago. Fixed-width stamps sort as strings.
 LINE="$(awk '
-    NF && $1 ~ /^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]Z$/ && index($0, " ok ") {
+    NF && $1 ~ /^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]Z$/ \
+        && $2 ~ /@/ && $3 == "ok" \
+        && index($0, " snap_age_s=") && index($0, " clone_s=") \
+        && index($0, " drift=") && index($0, " sample=") && index($0, " replica=") {
         if ($1 > stamp) {
             stamp = $1
             line = $0
@@ -87,7 +100,7 @@ LINE="$(awk '
     END { print line }
 ' "${LOG_FILE}")"
 if [[ -z "${LINE}" ]]; then
-    die "drill log ${LOG_FILE} has no drill record (a UTC stamp followed by \" ok \"): the monthly restore drill has no successful run recorded"
+    die "drill log ${LOG_FILE} has no drill record (a UTC stamp, snapshot, \" ok \", and snap_age_s=/clone_s=/drift=/sample=/replica= fields): the monthly restore drill has no successful run recorded"
 fi
 
 STAMP="${LINE%% *}"

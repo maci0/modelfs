@@ -155,7 +155,7 @@ pointer width, so an x32 ABI cross build from a 64-bit host is refused too),
 and `sys.requireKernelFloor` probes `uname`
 at mount and handover startup against the documented 3.17 floor.
 
-The commands that skip FUSE (`status`, `peers`, `pin`, `unpin`, `verify`, `dupes`, `pull`,
+The commands that skip FUSE (`status`, `peers`, `pin`, `pins`, `unpin`, `verify`, `dupes`, `pull`,
 `update`, `schema`) import `store` and `discover` directly. `schema` is the exception: it
 prints the clispec 0.3 document and reads no store, config, or token. `-o` / `--output`
 selects `auto` (text on a terminal, JSON otherwise), `text`, or `json`, before or after
@@ -578,7 +578,10 @@ flowchart TD
 `fallocate(PUNCH_HOLE)` calls), stopping early when nothing can be culled. At or
 below `--bstop`, the wait between rounds drops from 1 s to 500 ms.
 
-`pin` is a marker under `pin/`. Culling itself never unlinks: after every piece is punched,
+`pin` is a marker under `pin/`. `pins` (`Store.listPins` in `src/store.zig`, `cmdPins` in
+`src/main.zig`) lists every marker sorted — one relpath per line, one JSON object per pin —
+the capture a cache-loss rebuild replays through `pin` (`docs/recovery.md` section A). It is
+origin-free and creates no layout, so the capture runs before and after a wipe. Culling itself never unlinks: after every piece is punched,
 `reapIdle` (every 30 s, 300 s idle) closes the fd of an idle unpinned entry and unlinks the
 artifacts of entries that are still fully empty. That bounds per-path bookkeeping, not the map
 itself: an entry that has cached a piece is never evicted before `Store.forget`, so the files map

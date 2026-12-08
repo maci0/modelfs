@@ -212,6 +212,11 @@ const changed_fields = [_]Field{
     .{ .name = "changed", .type = "boolean", .description = "False when the pin marker was already in the requested state." },
 };
 
+const pin_item_fields = [_]Field{
+    .{ .name = "path", .type = "string" },
+    .{ .name = "pinned", .type = "boolean" },
+};
+
 const pull_fields = [_]Field{
     .{ .name = "repo", .type = "string" },
     .{ .name = "revision", .type = "string" },
@@ -277,6 +282,7 @@ const pin_args = [_]Arg{
     psk_arg,
 };
 const verify_args = pin_args;
+const pins_args = [_]Arg{ cache_arg, psk_arg };
 const dupes_args = [_]Arg{
     .{ .name = "path", .type = "path", .description = "Path relative to the mount. Repeatable. Refused together with --all." },
     .{ .name = "--all", .type = "boolean", .description = "Scan every manifest. The result is one aggregate record, not a paged file list: manifests are keyed by digest and cannot be named." },
@@ -303,7 +309,7 @@ const schema_args = [_]Arg{
     psk_arg,
 };
 
-const command_total = 12;
+const command_total = 13;
 
 fn commands() [command_total]Command {
     return .{
@@ -344,6 +350,16 @@ fn commands() [command_total]Command {
             .cardinality = "single",
             .output_fields = &changed_fields,
             .args = &pin_args,
+            .errors = &usage_failed,
+        },
+        .{
+            .name = "pins",
+            .description = "List every pin marker under the cache, sorted. Text is one relpath per line; JSON streams one object per pin and writes no record when empty. The capture a cache-loss rebuild replays through pin (docs/recovery.md section A). Needs no origin and creates no cache layout.",
+            .effects = "read_only",
+            .output_kind = "stream",
+            .stream_format = "ndjson",
+            .output_fields = &pin_item_fields,
+            .args = &pins_args,
             .errors = &usage_failed,
         },
         .{
@@ -515,7 +531,7 @@ test "schema document is clispec 0.3 and names output, errors, and effects" {
     }
     try std.testing.expect(saw_usage and saw_failed);
 
-    const names = [_][]const u8{ "mount", "status", "peers", "pin", "unpin", "verify", "dupes", "pull", "update", "config", "schema", "version" };
+    const names = [_][]const u8{ "mount", "status", "peers", "pin", "pins", "unpin", "verify", "dupes", "pull", "update", "config", "schema", "version" };
     try std.testing.expectEqual(names.len, root.get("commands").?.array.items.len);
     for (names) |name| {
         const cmd = commandNamed(parsed.value, name) orelse return error.MissingCommand;
@@ -598,7 +614,7 @@ test "schema declares --psk on every command that accepts it" {
     defer gpa.free(bytes);
     const parsed = try std.json.parseFromSlice(std.json.Value, gpa, bytes, .{});
     defer parsed.deinit();
-    for ([_][]const u8{ "mount", "status", "peers", "pin", "unpin", "verify", "dupes", "pull", "update", "config", "schema" }) |name| {
+    for ([_][]const u8{ "mount", "status", "peers", "pin", "pins", "unpin", "verify", "dupes", "pull", "update", "config", "schema" }) |name| {
         const cmd = commandNamed(parsed.value, name) orelse return error.MissingCommand;
         var saw = false;
         for (cmd.get("args").?.array.items) |arg| {

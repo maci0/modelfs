@@ -1090,6 +1090,60 @@ pub const Store = struct {
         return sys.lstatPath(p, &st) == 0;
     }
 
+    /// Every rel under cache/pin/, sorted, for `modelfs pins` and the
+    /// disaster-recovery pin capture (docs/recovery.md section A). The
+    /// walk mirrors walkData's gates: O_NOFOLLOW opendir, lstat per
+    /// entry, only regular files count, only relOk names count, and a
+    /// `.cluster` rel is skipped because pin refuses it at the CLI
+    /// boundary. A missing pin dir is an empty list. Returns null on an
+    /// allocation failure; the caller decides the refusal.
+    pub fn listPins(self: *const Store, gpa: std.mem.Allocator) ?[]const []u8 {
+        var out: std.ArrayList([]u8) = .empty;
+        errdefer {
+            for (out.items) |s| gpa.free(s);
+            out.deinit(gpa);
+        }
+        var buf: [sys.c.PATH_MAX]u8 = undefined;
+        const root_z = self.cachePinPath(&buf, "") catch return null;
+        self.walkPins(std.mem.span(root_z), "", &out, 0) catch return null;
+        std.mem.sort([]u8, out.items, {}, struct {
+            fn lessThan(_: void, a: []u8, b: []u8) bool {
+                return std.mem.order(u8, a, b) == .lt;
+            }
+        }.lessThan);
+        return out.toOwnedSlice(gpa) catch return null;
+    }
+
+    fn walkPins(self: *const Store, dir_path: []const u8, rel: []const u8, out: *std.ArrayList([]u8), depth: u32) !void {
+        if (depth >= walk_max_depth) return;
+        var z: [sys.c.PATH_MAX]u8 = undefined;
+        const dz = sys.toZ(&z, dir_path) catch return;
+        const dir = sys.opendirNoFollow(dz) orelse return;
+        defer sys.closedir(dir);
+        while (sys.readdir(dir)) |ent| {
+            const name = sys.dirName(ent);
+            if (name.len == 0 or std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
+            if (!proto.relOk(name)) continue;
+            var nrel_buf: [sys.c.PATH_MAX]u8 = undefined;
+            const nrel_z = if (rel.len == 0)
+                sys.toZ(&nrel_buf, name) catch continue
+            else
+                sys.joinZ(&nrel_buf, rel, name) catch continue;
+            const nrel = std.mem.span(nrel_z);
+            if (!proto.relOk(nrel) or proto.relIsCluster(nrel)) continue;
+            var child: [sys.c.PATH_MAX]u8 = undefined;
+            const cp = sys.joinZ(&child, dir_path, name) catch continue;
+            var st: c.struct_stat = undefined;
+            if (sys.lstatPath(cp, &st) != 0) continue;
+            if ((st.st_mode & c.S_IFMT) == c.S_IFDIR) {
+                try self.walkPins(std.mem.span(cp), nrel, out, depth + 1);
+                continue;
+            }
+            if ((st.st_mode & c.S_IFMT) != c.S_IFREG) continue;
+            try out.append(self.gpa, try self.gpa.dupe(u8, nrel));
+        }
+    }
+
     pub fn setPin(self: *const Store, rel: []const u8, on: bool) i32 {
         var buf: [sys.c.PATH_MAX]u8 = undefined;
         const p = self.cachePinPath(&buf, rel) catch return -c.ENAMETOOLONG;

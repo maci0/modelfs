@@ -236,9 +236,27 @@ first lease publish creates `.cluster` on the origin, and `--seed` only adds boo
 addresses for the ticks before a peer lease is visible.
 
 Re-apply any pins. The markers lived under `/var/cache/modelfs/pin/`, so without them the cull
-treats every previously pinned file as an ordinary LRU candidate. Before a *planned* cache wipe,
-`find /var/cache/modelfs/pin -type f` is the re-pin list; after an unplanned NVMe loss that list
-is gone with the disk.
+treats every previously pinned file as an ordinary LRU candidate. Capture the list before the
+loss with the supported export, on the spark itself:
+
+```bash
+modelfs pins --cache /var/cache/modelfs >~/modelfs-pins.txt
+```
+
+Text mode is one origin-relative path per line, sorted. Replay it after the rebuild, in order:
+
+```bash
+while IFS= read -r rel; do
+  modelfs pin "$rel" --origin /path/to/origin --cache /var/cache/modelfs
+done <~/modelfs-pins.txt
+```
+
+`pins` is read-only and origin-free (it never creates cache layout), so the capture is safe to
+take on a healthy node and after the wipe, and it needs no `--origin`. Before this command
+existed, `find /var/cache/modelfs/pin -type f` under the cache's pin dir was the only list, and
+after an unplanned NVMe loss that list was gone with the disk; the AGENTS.md `##` heading
+records when it shipped, and captures taken with `find` replay the same way once the leading
+pin-dir prefix is stripped to the origin-relative path.
 
 ### B. Files deleted or corrupted (point in time)
 
@@ -481,9 +499,11 @@ The stamp is UTC (`YYYY-MM-DDTHH:MM:SSZ`), so aging it does not depend on the NA
 DST fall-back. [`scripts/check_drill_log.sh`](../scripts/check_drill_log.sh), and
 `modelfs-drill-log.timer` every 24 h of uptime, fails when the newest drill record is missing,
 empty, unparseable, in the future, or older than 35 days (`MF_DRILL_LOG_MAX_AGE`). A record is
-a line whose first field is that stamp and whose remainder contains ` ok `; anything else in
-the file (an older backup-config capture, a note) is skipped, so a non-record last line cannot
-hide a fresh record or page forever until the file is edited. That is the alarm, rather than a
+the line `dr_restore_drill.sh` appends: the stamp, the snapshot name, ` ok `, and the measured
+fields (`snap_age_s=`, `clone_s=`, `drift=`, `sample=`, `replica=`); anything else in the file
+(an older backup-config capture, a note) is skipped, so a non-record last line cannot hide a
+fresh record or page forever until the file is edited, and a bare stamp-plus-` ok ` note cannot
+silence the alarm for 35 days without a restore having run. That is the alarm, rather than a
 grep someone might remember to run.
 
 [`scripts/test_dr_restore_drill.sh`](../scripts/test_dr_restore_drill.sh), also run by

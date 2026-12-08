@@ -1242,6 +1242,21 @@ echo "2025-11-02T09:30:00Z tank/ai@x ok snap_age_s=1 clone_s=0.1 drift=0 sample=
 expect_check "fall-back UTC stamp ages under America/Los_Angeles" 0 "drill-log OK" \
     TZ=America/Los_Angeles MF_DRILL_LOG="${TEMP}/dst-fold-drill.log" MF_DRILL_LOG_MAX_AGE="999999999"
 
+# A bare stamp-plus-" ok " note is not a drill record: anyone who can
+# append to the log (or a stray script) must not silence the monthly
+# alarm for 35 days without restoring anything. The drill record
+# carries the snapshot and its measured fields; a note without them is
+# skipped, and a file holding only notes has no record at all.
+echo "${FRESH_STAMP} snapshot checked ok" >"${TEMP}/bare-ok-drill.log"
+expect_check "a bare stamp ok note is not a drill record" 1 "no drill record" \
+    MF_DRILL_LOG="${TEMP}/bare-ok-drill.log"
+{
+    echo "${STALE_STAMP} tank/ai@old ok snap_age_s=1 clone_s=0.1 drift=0 sample=/gguf/old.gguf replica=unchecked"
+    echo "${FRESH_STAMP} note ok"
+} >"${TEMP}/bare-ok-after-stale.log"
+expect_check "a fresh bare ok note cannot hide a stale drill record" 1 "has not succeeded recently" \
+    MF_DRILL_LOG="${TEMP}/bare-ok-after-stale.log"
+
 # --- install_nas_backup.sh: dry-run writes nothing; --install lands files under dest
 INSTALLER="${SCRIPTS_DIR}/install_nas_backup.sh"
 DRY_OUT=""
@@ -2510,6 +2525,26 @@ elif ! grep -q "PLACEHOLDER" <<<"${BC_PH_OUT}"; then
     fail "backup config did not flag the un-overridden syncoid source: ${BC_PH_OUT}"
 else
     pass "backup config flags a syncoid source still at the shipped placeholder"
+fi
+
+# A chosen dataset whose value merely ends in the placeholder text
+# (tank/ai-backup, the drill replica) is not the placeholder: only the
+# exact shipped value is. Flagging a chosen value sends the operator to
+# re-edit a drop-in that was already right.
+mkdir -p "${BC_TREE}/etc/systemd/system/modelfs-drill.service.d"
+cp "${SCRIPTS_DIR}/nas/modelfs-drill.service" "${BC_TREE}/etc/systemd/system/"
+printf '%s\n' '[Service]' 'Environment=MF_DRILL_REPLICA=tank/ai-backup' \
+    >"${BC_TREE}/etc/systemd/system/modelfs-drill.service.d/override.conf"
+BC_SUFFIX_RC=0
+BC_SUFFIX_OUT="$("${BACKUP_CONFIG}" "${BC_TREE}" 2>&1)" || BC_SUFFIX_RC=$?
+if [[ "${BC_SUFFIX_RC}" -ne 0 ]]; then
+    fail "backup config with a suffix-shaped dataset: rc=${BC_SUFFIX_RC}: ${BC_SUFFIX_OUT}"
+elif grep -q "MF_DRILL_REPLICA=tank/ai-backup PLACEHOLDER" <<<"${BC_SUFFIX_OUT}"; then
+    fail "backup config flagged a chosen dataset ending in the placeholder text: ${BC_SUFFIX_OUT}"
+elif ! grep -q "MF_DRILL_REPLICA=tank/ai-backup" <<<"${BC_SUFFIX_OUT}"; then
+    fail "backup config did not report the suffix-shaped dataset: ${BC_SUFFIX_OUT}"
+else
+    pass "backup config does not flag a chosen dataset that ends in the placeholder text"
 fi
 
 BC_MISSING_RC=0

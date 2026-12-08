@@ -144,6 +144,24 @@ else
     exit 1
 fi
 
+# pins lists every pin marker sorted (the DR capture, docs/recovery.md A):
+# no origin needed, and an empty cache is an empty list, not an error.
+"${MODELFS_BIN}" pin "gguf/big.gguf" --origin "${ORIGIN_DIR}" --cache "${CACHE_DIR_1}" --psk "${PSK_FILE}"
+PINS_OUT="$("${MODELFS_BIN}" pins --cache "${CACHE_DIR_1}")"
+if [[ "${PINS_OUT}" == "gguf/big.gguf" ]]; then
+    echo "✓ pins listed the pin marker"
+else
+    echo "Error: pins listed '${PINS_OUT}', want gguf/big.gguf" >&2
+    exit 1
+fi
+PINS_JSON="$("${MODELFS_BIN}" -o json pins --cache "${CACHE_DIR_1}")"
+if [[ "${PINS_JSON}" == *'"path":"gguf/big.gguf"'* ]]; then
+    echo "✓ pins JSON streamed the pin marker"
+else
+    echo "Error: pins JSON was '${PINS_JSON}'" >&2
+    exit 1
+fi
+
 echo "=== Test Case 3: Peer Discovery Listing ==="
 # Lists leases from origin/.cluster; expired ones are marked, not served.
 mkdir -p "${ORIGIN_DIR}/.cluster"

@@ -50,6 +50,7 @@ const usage =
     \\  modelfs status [--cache PATH]
     \\  modelfs peers --origin PATH
     \\  modelfs pin <relpath> --origin PATH [--cache PATH]
+    \\  modelfs pins [--cache PATH]
     \\  modelfs unpin <relpath> --origin PATH [--cache PATH]
     \\  modelfs verify <relpath> --origin PATH [--cache PATH]
     \\  modelfs dupes <relpath>... --origin PATH
@@ -105,7 +106,7 @@ const usage =
     \\  --repo OWNER/REPO     GitHub repository to check (default maci0/modelfs)
     \\  --reload              Request live daemon image replacement without checking releases
     \\
-    \\mount/config/status/peers/pin/unpin/verify/dupes/pull/update/schema:
+    \\mount/config/status/peers/pin/pins/unpin/verify/dupes/pull/update/schema:
     \\  --log LEVEL           Journal ceiling: err, warn, info (default), or debug
     \\  -o, --output FORMAT   auto (default), text, or json. auto is a text
     \\                        table on a terminal and JSON when stdout is not
@@ -117,11 +118,15 @@ const usage =
     \\status is one document, peers is one JSON object per lease. -o text
     \\keeps the table on a pipe. pin, unpin, and pull JSON includes changed
     \\(false when the requested state was already in place, exit 0).
+    \\pins lists every pin marker under the cache (one relpath per line, or
+    \\one JSON object per pin), the capture a cache-loss rebuild replays
+    \\through `pin` (docs/recovery.md section A); it needs no origin and
+    \\never creates cache layout.
     \\dupes --all streams one aggregate JSON object: the scan is not paged,
     \\because manifests are keyed by digest and cannot be named.
     \\schema prints the clispec 0.3 document and reads no config or token.
     \\
-    \\status/peers/pin/unpin/verify/dupes/pull/update/schema take only the flags
+    \\status/peers/pin/pins/unpin/verify/dupes/pull/update/schema take only the flags
     \\shown on their Usage line plus the shared --origin/--cache/--psk/--log
     \\and -o/--output values; config takes the mount options. dupes --all scans
     \\every manifest on the origin and refuses a path list; mount-only options
@@ -284,6 +289,13 @@ fn cli(
             return 2;
         }
         return cmdPin(io, gpa, opts, parsed.rest[0], std.mem.eql(u8, parsed.cmd, "pin"));
+    }
+    if (std.mem.eql(u8, parsed.cmd, "pins")) {
+        if (parsed.rest.len != 0) {
+            diagUsage("pins takes no arguments (see 'modelfs help')\n", .{});
+            return 2;
+        }
+        return cmdPins(io, gpa, opts);
     }
     if (std.mem.eql(u8, parsed.cmd, "verify")) {
         if (parsed.rest.len != 1) {
@@ -993,9 +1005,8 @@ fn parsePercent(flag: []const u8, raw: []const u8) !u32 {
 /// the dispatched subset, and every "want ..." message renders this list, so
 /// one list keeps the refusal and its help text from drifting.
 const all_commands = [_][]const u8{
-    "mount", "status", "peers",  "pin",    "unpin",  "verify",
-    "dupes", "pull",   "update", "config", "schema", "version",
-    "help",
+    "mount", "status", "peers",  "pin",    "pins",   "unpin",   "verify",
+    "dupes", "pull",   "update", "config", "schema", "version", "help",
 };
 
 const dispatched_commands = all_commands[0 .. all_commands.len - 2];
@@ -1047,6 +1058,12 @@ fn commandList() []const u8 {
 /// and edit distance alone answers neither it nor `modelfs verif`.
 fn closestCommand(typed: []const u8) ?[]const u8 {
     if (typed.len == 0) return null;
+    // An exact command word resolves to itself before the prefix rule,
+    // which would otherwise answer `pin` with `pins` (pin is a prefix of
+    // pins and comes first in the list).
+    for (all_commands) |c| {
+        if (std.mem.eql(u8, c, typed)) return c;
+    }
     // Three characters is the shortest prefix that cannot be a word of its
     // own here, so a short word never drags the suggestion to one command.
     if (typed.len >= 3) {
@@ -3101,6 +3118,38 @@ fn cmdPin(io: std.Io, gpa: std.mem.Allocator, opts: Opts, path: []const u8, on: 
     return if (printOut(io, gpa, "{s} {s}\n", .{ if (on) "pinned" else "unpinned", rel })) 0 else 1;
 }
 
+/// List every pin marker under cache/pin/, sorted: the operator state a
+/// cache-loss rebuild must replay (docs/recovery.md section A). Read-only
+/// and origin-free by design: the capture has to survive the cache it
+/// lists, so it runs before and after the wipe, and it never creates
+/// layout the way pin does. Text is one relpath per line; JSON streams
+/// one object per pin, like peers. An absent pin dir is an empty list.
+fn cmdPins(io: std.Io, gpa: std.mem.Allocator, opts: Opts) !u8 {
+    var store = store_mod.Store.init(gpa, io, "", opts.cache, opts.piece);
+    defer store.deinit();
+    const pins = store.listPins(gpa) orelse {
+        diagFailed("pins failed: out of memory listing {s}/pin\n", .{opts.cache});
+        return 1;
+    };
+    defer {
+        for (pins) |p| gpa.free(p);
+        gpa.free(pins);
+    }
+    if (clispec.asJson(opts.output, false)) {
+        for (pins) |rel| {
+            if (!writeJson(io, gpa, .{ .path = rel, .pinned = true })) return 1;
+        }
+        return 0;
+    }
+    for (pins) |rel| {
+        if (!printOut(io, gpa, "{s}\n", .{rel})) return 1;
+    }
+    if (pins.len == 0 and opts.output == .text) {
+        return if (printOut(io, gpa, "no pins\n", .{})) 0 else 1;
+    }
+    return 0;
+}
+
 /// Quiet liveness probe using the same pid + 120s heartbeat rules as
 /// `liveDaemon` without emitting "not running" diagnostics. Fails closed
 /// (`true`) when `status.json` exists but cannot be read or parsed so
@@ -4596,6 +4645,62 @@ test "cmdPin pins through the /models prefix, refuses escapes, and unpins" {
     try std.testing.expectEqual(@as(i32, 0), sys.statPath(try sys.toZ(&zb, remaining_pin), &stbuf));
 }
 
+test "cmdPins lists every pin sorted, skips planted entries, and is origin-free" {
+    const gpa = std.testing.allocator;
+    var cb: [128]u8 = undefined;
+    const cache_d = try sys.scratchDir(&cb, "modelfs-pins");
+    defer sys.deleteTree(std.testing.io, cache_d);
+    var ob: [128]u8 = undefined;
+    const origin_d = try sys.scratchDir(&ob, "modelfs-pins-origin");
+    defer sys.deleteTree(std.testing.io, origin_d);
+
+    // Empty cache: listing an absent pin dir is an empty capture, and it
+    // creates no layout (the DR capture must be safe before first pin).
+    var zb: [224]u8 = undefined;
+    var pbuf: [224]u8 = undefined;
+    var stbuf: sys.c.struct_stat = undefined;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    captured_stdout = &out;
+    defer captured_stdout = null;
+    try std.testing.expectEqual(@as(u8, 0), try cmdPins(std.testing.io, gpa, .{ .cache = cache_d, .output = .text }));
+    try std.testing.expectEqualStrings("no pins\n", out.items);
+    out.clearRetainingCapacity();
+    const pin_dir_empty = try std.mem.print(&pbuf, "{s}/pin", .{cache_d});
+    try std.testing.expect(sys.statPath(try sys.toZ(&zb, pin_dir_empty), &stbuf) != 0);
+
+    const opts = Opts{ .origin = origin_d, .cache = cache_d };
+    try std.testing.expectEqual(@as(u8, 0), try cmdPin(std.testing.io, gpa, opts, "gguf/big.gguf", true));
+    try std.testing.expectEqual(@as(u8, 0), try cmdPin(std.testing.io, gpa, opts, "a.gguf", true));
+    try std.testing.expectEqual(@as(u8, 0), try cmdPin(std.testing.io, gpa, opts, ".clusterfoo", true));
+    out.clearRetainingCapacity();
+    try std.testing.expectEqual(@as(u8, 0), try cmdPins(std.testing.io, gpa, .{ .cache = cache_d, .output = .text }));
+    try std.testing.expectEqualStrings(".clusterfoo\na.gguf\ngguf/big.gguf\n", out.items);
+
+    // Planted entries the walk must not report: a .cluster subtree and a
+    // symlink to a real pin. A rebuilt host replaying this list through
+    // pin must re-pin operator state only.
+    const cluster_dir = try std.mem.print(&pbuf, "{s}/pin/.cluster", .{cache_d});
+    _ = sys.mkdirAll(cluster_dir, 0o755);
+    var zb2: [224]u8 = undefined;
+    const cluster_file = try std.mem.print(&pbuf, "{s}/pin/.cluster/spark1.json", .{cache_d});
+    _ = sys.writeFileOwnerOnly(try sys.toZ(&zb2, cluster_file), "");
+    var zb4: [224]u8 = undefined;
+    const link_to = try std.mem.print(&pbuf, "{s}/pin/link.gguf", .{cache_d});
+    _ = sys.c.symlink("a.gguf", try sys.toZ(&zb4, link_to));
+    out.clearRetainingCapacity();
+    try std.testing.expectEqual(@as(u8, 0), try cmdPins(std.testing.io, gpa, .{ .cache = cache_d, .output = .text }));
+    try std.testing.expectEqualStrings(".clusterfoo\na.gguf\ngguf/big.gguf\n", out.items);
+    try std.testing.expect(std.mem.find(u8, out.items, ".cluster/") == null);
+    try std.testing.expect(std.mem.find(u8, out.items, "link.gguf") == null);
+
+    // JSON streams one object per pin, like peers.
+    out.clearRetainingCapacity();
+    try std.testing.expectEqual(@as(u8, 0), try cmdPins(std.testing.io, gpa, .{ .cache = cache_d, .output = .json }));
+    try std.testing.expect(std.mem.find(u8, out.items, "\"path\":\"a.gguf\"") != null);
+    try std.testing.expect(std.mem.find(u8, out.items, "\"path\":\"gguf/big.gguf\"") != null);
+}
+
 test "resolveOriginDir failures are structured errors in JSON mode" {
     const gpa = std.testing.allocator;
     const prev = clispec.errors_as_json;
@@ -6084,7 +6189,10 @@ test "closestCommand names the word a typo was aiming at" {
     try std.testing.expectEqualStrings("peers", closestCommand("peer").?);
     try std.testing.expectEqualStrings("status", closestCommand("stat").?);
     try std.testing.expectEqualStrings("unpin", closestCommand("unpi").?);
-    try std.testing.expectEqualStrings("pin", closestCommand("pins").?);
+    // "pins" is a command now, not a typo of pin; a real command resolves
+    // to itself below, and the prefix rule would otherwise return pin.
+    try std.testing.expectEqualStrings("pins", closestCommand("pins").?);
+    try std.testing.expectEqualStrings("pin", closestCommand("pim").?);
     // A prefix too short to be a word on its own is scored like any other
     // typo, so it answers only when the edit distance is within reach.
     try std.testing.expectEqual(@as(?[]const u8, null), closestCommand("pe"));
@@ -6128,9 +6236,9 @@ test "reportUnknownCommand separates a mistyped flag, a bare --, and a word" {
     reportUnknownCommand("frobnicate");
     try std.testing.expectEqualStrings(
         \\unknown flag --hepl (see 'modelfs help')
-        \\missing command (want mount, status, peers, pin, unpin, verify, dupes, pull, update, config, schema, version, help)
-        \\unknown command "verifz" (did you mean verify? want mount, status, peers, pin, unpin, verify, dupes, pull, update, config, schema, version, help)
-        \\unknown command "frobnicate" (want mount, status, peers, pin, unpin, verify, dupes, pull, update, config, schema, version, help)
+        \\missing command (want mount, status, peers, pin, pins, unpin, verify, dupes, pull, update, config, schema, version, help)
+        \\unknown command "verifz" (did you mean verify? want mount, status, peers, pin, pins, unpin, verify, dupes, pull, update, config, schema, version, help)
+        \\unknown command "frobnicate" (want mount, status, peers, pin, pins, unpin, verify, dupes, pull, update, config, schema, version, help)
         \\
     , out.items);
 }

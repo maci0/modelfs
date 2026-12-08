@@ -136,14 +136,15 @@ for unit in "${UNITS[@]}"; do
     fi
     while IFS= read -r line; do
         [[ -n "${line}" ]] || continue
-        case "${line}" in
-            *="${PLACEHOLDERS}")
-                echo "  ${line} PLACEHOLDER: not a site value; set it with 'systemctl edit ${unit}' (docs/recovery.md section 3)"
-                ;;
-            *)
-                echo "  ${line}"
-                ;;
-        esac
+        # Exact value, not a suffix: MF_DRILL_REPLICA=tank/ai-backup ends
+        # in a placeholder-shaped suffix but is a chosen dataset, and a
+        # capture that flags it sends the operator to re-edit a value
+        # that was never a placeholder.
+        if [[ "${line#*=}" == "${PLACEHOLDERS}" ]]; then
+            echo "  ${line} PLACEHOLDER: not a site value; set it with 'systemctl edit ${unit}' (docs/recovery.md section 3)"
+        else
+            echo "  ${line}"
+        fi
     done <<<"${env_out}"
 done
 
