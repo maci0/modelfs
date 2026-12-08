@@ -331,7 +331,9 @@ score = ewma_goodput_bps / (1 + hops) / (1 + inflight)
   clock tick on an 8 MiB piece is ~8.4e15 B/s), and `Catalog.updateGoodput` drops any
   non-positive or non-finite sample, so neither can pull the EWMA toward 0 B/s or toward an
   infinitely fast path. `pathScore` itself floors a non-finite EWMA to the 1 B/s floor, so a
-  `+inf` score cannot win `pickBest` outright.
+  `+inf` score cannot win `pickBest` outright. The EWMA writers (`updateGoodput`, `finishFetch`)
+  reset a non-finite prior to the new sample instead of blending it (NaN fails `<= 1`, +inf
+  passes `> 1`, so either would otherwise poison the path permanently).
 - **hops**: 0 if the same IPv4 /24 as a local address, else 1.
 - **inflight**: pieces already assigned to that path.
 

@@ -1231,7 +1231,11 @@ pub const Catalog = struct {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
         const p = self.pathByAddr(ip, port) orelse return;
-        if (p.ewma_bps <= 1) {
+        // Finite-and->1 rather than `ewma <= 1`: a NaN prior makes `<=`
+        // false, and a +inf prior passes `> 1`, so either blend keeps the
+        // poison forever (pathScore floors it to 1 B/s for the process's
+        // life). Same gate pathScore applies to its input.
+        if (!(std.math.isFinite(p.ewma_bps) and p.ewma_bps > 1)) {
             p.ewma_bps = bps;
         } else {
             p.ewma_bps = 0.3 * bps + 0.7 * p.ewma_bps;
@@ -1257,6 +1261,34 @@ pub const Catalog = struct {
         try std.testing.expectEqual(@as(f64, 1_570_000_000.0), cat.paths.items[0].ewma_bps);
     }
 
+    test "updateGoodput resets a non-finite prior instead of blending it forever" {
+        const gpa = std.testing.allocator;
+        var cat = Catalog.init(gpa, std.testing.io, "/unused", "me", &.{}, &.{}, &.{});
+        defer cat.deinit();
+        try cat.paths.append(gpa, .{ .peer_id = "a", .ip = "10.0.0.1", .port = 1, .ewma_bps = std.math.nan(f64), .hops = 0 });
+
+        // NaN <= 1 is false, so the blend branch would keep NaN forever and
+        // pathScore would floor this path to 1 B/s for the process's life.
+        cat.updateGoodput("10.0.0.1", 1, 5e9);
+        try std.testing.expectEqual(@as(f64, 5e9), cat.paths.items[0].ewma_bps);
+
+        cat.paths.items[0].ewma_bps = std.math.inf(f64);
+        cat.finishFetch("10.0.0.1", 1, 5e9);
+        try std.testing.expectEqual(@as(f64, 5e9), cat.paths.items[0].ewma_bps);
+    }
+
+    test "inflight handles the i32 minimum delta without negating it" {
+        const gpa = std.testing.allocator;
+        var cat = Catalog.init(gpa, std.testing.io, "/unused", "me", &.{}, &.{}, &.{});
+        defer cat.deinit();
+        try cat.paths.append(gpa, .{ .peer_id = "a", .ip = "10.0.0.1", .port = 1, .ewma_bps = 1e8, .hops = 0 });
+
+        try std.testing.expectEqual(@as(u32, 2), cat.inflight("10.0.0.1", 1, 2));
+        // -minInt(i32) overflows i32; saturating subtraction floors at 0.
+        try std.testing.expectEqual(@as(u32, 0), cat.inflight("10.0.0.1", 1, std.math.minInt(i32)));
+        try std.testing.expectEqual(@as(u32, 0), cat.paths.items[0].inflight.load(.monotonic));
+    }
+
     /// Completes one successful peer piece fetch in a single `mu` window:
     /// decrements `inflight` by 1 and blends a finite positive `bps` sample
     /// into `ewma_bps` (combining `inflight(-1)` + `updateGoodput` into one
@@ -1268,7 +1300,9 @@ pub const Catalog = struct {
         const old = p.inflight.load(.monotonic);
         p.inflight.store(old -| 1, .monotonic);
         if (std.math.isFinite(bps) and bps > 0) {
-            if (p.ewma_bps <= 1) {
+            // Same finite-prior rule as updateGoodput: a NaN or +inf prior
+            // would blend forever instead of resetting to the sample.
+            if (!(std.math.isFinite(p.ewma_bps) and p.ewma_bps > 1)) {
                 p.ewma_bps = bps;
             } else {
                 p.ewma_bps = 0.3 * bps + 0.7 * p.ewma_bps;
@@ -1284,7 +1318,10 @@ pub const Catalog = struct {
             return p.inflight.fetchAdd(@intCast(delta), .monotonic) + @as(u32, @intCast(delta));
         }
         const old = p.inflight.load(.monotonic);
-        const sub: u32 = @intCast(-delta);
+        // Widen before negating: -minInt(i32) overflows i32 (panic in safe
+        // builds, wrap in ReleaseFast). delta <= 0 here, so the magnitude
+        // is -@as(i64, delta), which always fits u32.
+        const sub: u32 = @intCast(-@as(i64, delta));
         const nv = if (old > sub) old - sub else 0;
         p.inflight.store(nv, .monotonic);
         return nv;
