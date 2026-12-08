@@ -633,7 +633,7 @@ const Opts = struct {
     allow_other: bool = false,
     detach: bool = false,
     listen_port: ?u16 = null,
-    advertise: std.ArrayList(struct { ip: []const u8, port: ?u16 = null }) = .empty,
+    advertise: std.ArrayList(proto.AdvertiseAddr) = .empty,
     seed: std.ArrayList([]const u8) = .empty,
     /// Which knobs the environment filled, and which an explicit flag
     /// supplied. The value alone cannot say: a resolved origin looks the
@@ -677,16 +677,6 @@ fn knobSource(env_field: ?EnvField, from_flag: bool, flag_name: []const u8) []co
     if (from_flag) return flag_name;
     if (env_field) |f| return envName(f);
     return "default";
-}
-
-/// True when a dotted-quad host is 0.0.0.0 or 255.255.255.255: parseV4
-/// admits both (they match inet_pton) but neither is a unicast address a
-/// peer can dial. --advertise would publish them in the lease; --seed would
-/// burn a timeout on every miss. Names are left to buildSeeds.
-fn undialablePeerIp(ip: []const u8) bool {
-    var quad: [4]u8 = undefined;
-    if (!sys.parseV4(ip, &quad)) return false;
-    return !sys.isDialableHost(&quad);
 }
 
 /// "--listen [IP:]PORT": only the port is consumed (binding is always
@@ -1487,7 +1477,8 @@ fn parseArgs(gpa: std.mem.Allocator, environ: *const std.process.Environ.Map, ar
             };
             // Numeric form is gated here; a hostname that resolves to
             // 0.0.0.0 is refused in buildSeeds after DNS, same message.
-            if (undialablePeerIp(hp.ip)) {
+            var seed_quad: [4]u8 = undefined;
+            if (sys.parseV4(hp.ip, &seed_quad) and !sys.isDialablePeerIp(hp.ip)) {
                 diagUsage("--seed {s}: {s} is not a dialable peer address\n", .{ s, hp.ip });
                 return error.UndialableIp;
             }
@@ -1701,39 +1692,6 @@ fn ensureDirReal(io: std.Io, gpa: std.mem.Allocator, path: []const u8, label: []
     return abs;
 }
 
-/// Addresses published in this node's lease: explicit --advertise entries
-/// replace auto-detect (parse-defaulted ports follow --listen). Otherwise
-/// every advertised local IP, or loopback when nothing else is available.
-fn leaseAddrs(gpa: std.mem.Allocator, opts: Opts, local_ips: []const []const u8, eff_port: u16) !std.ArrayList(proto.LeaseAddr) {
-    var addrs: std.ArrayList(proto.LeaseAddr) = .empty;
-    errdefer addrs.deinit(gpa);
-    if (opts.advertise.items.len > 0) {
-        for (opts.advertise.items) |a| {
-            try addrs.append(gpa, .{ .ip = a.ip, .port = a.port orelse eff_port, .mbps = 0 });
-        }
-    } else {
-        for (local_ips) |ip| {
-            try addrs.append(gpa, .{ .ip = ip, .port = eff_port, .mbps = 0 });
-        }
-        if (addrs.items.len == 0) {
-            try addrs.append(gpa, .{ .ip = "127.0.0.1", .port = eff_port, .mbps = 0 });
-        }
-    }
-    // Canonicalize so the published lease JSON is a function of the
-    // address set, never of getifaddrs or --advertise enumeration order.
-    // Probe walks already ignore that order (addrTieLess); this keeps the
-    // document itself replayable from the NIC set.
-    std.mem.sort(proto.LeaseAddr, addrs.items, {}, struct {
-        fn lessThan(_: void, a: proto.LeaseAddr, b: proto.LeaseAddr) bool {
-            return discover.addrTieLess(a.ip, a.port, b.ip, b.port);
-        }
-    }.lessThan);
-    for (addrs.items) |a| {
-        std.log.info("advertise {s}:{d}", .{ a.ip, a.port });
-    }
-    return addrs;
-}
-
 /// Seed addresses for Catalog: "--seed HOST[:PORT]" entries. HOST is
 /// documented to work, but peer dials only accept dotted quads (inet_pton),
 /// so a name must be resolved exactly once here at mount setup, where an
@@ -1919,8 +1877,11 @@ fn cmdMount(init: std.process.Init, opts: Opts, mount: []const u8) !u8 {
 
     const eff_port: u16 = opts.listen_port orelse proto.default_port;
 
-    var addrs = try leaseAddrs(gpa, opts, local_ips, eff_port);
+    var addrs = try discover.leaseAddrs(gpa, opts.advertise.items, local_ips, eff_port);
     defer addrs.deinit(gpa);
+    for (addrs.items) |a| {
+        std.log.info("advertise {s}:{d}", .{ a.ip, a.port });
+    }
 
     var seed_list = buildSeeds(gpa, opts.seed.items) catch |err| switch (err) {
         // Already reported with the offending flag inside buildSeeds.
@@ -7264,7 +7225,7 @@ test "leaseAddrs preserves explicit default ports regardless of flag order" {
         const parsed = try parseArgs(gpa, &environ, args);
         defer freeParsed(parsed, gpa);
         const eff_port = parsed.opts.listen_port orelse proto.default_port;
-        var addrs = try leaseAddrs(gpa, parsed.opts, &.{}, eff_port);
+        var addrs = try discover.leaseAddrs(gpa, parsed.opts.advertise.items, &.{}, eff_port);
         defer addrs.deinit(gpa);
         try std.testing.expectEqual(@as(usize, 3), addrs.items.len);
         try std.testing.expectEqualStrings("127.0.0.1", addrs.items[0].ip);
@@ -7285,7 +7246,7 @@ test "leaseAddrs follows --listen and falls back to loopback" {
         try opts.advertise.append(gpa, .{ .ip = "10.0.0.1" });
         try opts.advertise.append(gpa, .{ .ip = "10.0.0.2", .port = 19090 });
         defer opts.advertise.deinit(gpa);
-        var addrs = try leaseAddrs(gpa, opts, &.{}, 19091);
+        var addrs = try discover.leaseAddrs(gpa, opts.advertise.items, &.{}, 19091);
         defer addrs.deinit(gpa);
         try std.testing.expectEqual(@as(usize, 2), addrs.items.len);
         try std.testing.expectEqual(@as(u16, 19091), addrs.items[0].port);
@@ -7299,7 +7260,7 @@ test "leaseAddrs follows --listen and falls back to loopback" {
         try opts.advertise.append(gpa, .{ .ip = "10.0.0.2", .port = 19090 });
         try opts.advertise.append(gpa, .{ .ip = "10.0.0.1" });
         defer opts.advertise.deinit(gpa);
-        var addrs = try leaseAddrs(gpa, opts, &.{}, 19091);
+        var addrs = try discover.leaseAddrs(gpa, opts.advertise.items, &.{}, 19091);
         defer addrs.deinit(gpa);
         try std.testing.expectEqual(@as(usize, 2), addrs.items.len);
         try std.testing.expectEqualStrings("10.0.0.1", addrs.items[0].ip);
@@ -7313,7 +7274,7 @@ test "leaseAddrs follows --listen and falls back to loopback" {
         try opts.advertise.append(gpa, .{ .ip = "10.0.0.9", .port = 18080 });
         defer opts.advertise.deinit(gpa);
         const local = [_][]const u8{ "192.168.1.5", "10.1.1.5" };
-        var addrs = try leaseAddrs(gpa, opts, &local, 18080);
+        var addrs = try discover.leaseAddrs(gpa, opts.advertise.items, &local, 18080);
         defer addrs.deinit(gpa);
         try std.testing.expectEqual(@as(usize, 1), addrs.items.len);
         try std.testing.expectEqualStrings("10.0.0.9", addrs.items[0].ip);
@@ -7323,7 +7284,7 @@ test "leaseAddrs follows --listen and falls back to loopback" {
     // decide the lease document.
     {
         const local = [_][]const u8{ "192.168.1.5", "10.1.1.5" };
-        var addrs = try leaseAddrs(gpa, .{}, &local, 18080);
+        var addrs = try discover.leaseAddrs(gpa, &.{}, &local, 18080);
         defer addrs.deinit(gpa);
         try std.testing.expectEqual(@as(usize, 2), addrs.items.len);
         try std.testing.expectEqualStrings("10.1.1.5", addrs.items[0].ip);
@@ -7333,7 +7294,7 @@ test "leaseAddrs follows --listen and falls back to loopback" {
     }
     // No addresses at all: loopback keeps the node visible on localhost.
     {
-        var addrs = try leaseAddrs(gpa, .{}, &.{}, 19095);
+        var addrs = try discover.leaseAddrs(gpa, &.{}, &.{}, 19095);
         defer addrs.deinit(gpa);
         try std.testing.expectEqual(@as(usize, 1), addrs.items.len);
         try std.testing.expectEqualStrings("127.0.0.1", addrs.items[0].ip);

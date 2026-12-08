@@ -84,6 +84,39 @@ fn candTieLess(a: PathCand, b: PathCand) bool {
     return addrTieLess(a.ip, a.port, b.ip, b.port);
 }
 
+/// Addresses published in this node's lease: explicit entries replace
+/// auto-detect (parse-defaulted ports follow the listen port). Otherwise
+/// every advertised local IP, or loopback when nothing else is available.
+/// Canonicalized by (ip, port) so the published lease JSON is a function of
+/// the address set, never of getifaddrs or flag enumeration order.
+pub fn leaseAddrs(
+    gpa: std.mem.Allocator,
+    explicit: []const proto.AdvertiseAddr,
+    local_ips: []const []const u8,
+    eff_port: u16,
+) !std.ArrayList(proto.LeaseAddr) {
+    var addrs: std.ArrayList(proto.LeaseAddr) = .empty;
+    errdefer addrs.deinit(gpa);
+    if (explicit.len > 0) {
+        for (explicit) |a| {
+            try addrs.append(gpa, .{ .ip = a.ip, .port = a.port orelse eff_port, .mbps = 0 });
+        }
+    } else {
+        for (local_ips) |ip| {
+            try addrs.append(gpa, .{ .ip = ip, .port = eff_port, .mbps = 0 });
+        }
+        if (addrs.items.len == 0) {
+            try addrs.append(gpa, .{ .ip = "127.0.0.1", .port = eff_port, .mbps = 0 });
+        }
+    }
+    std.mem.sort(proto.LeaseAddr, addrs.items, {}, struct {
+        fn lessThan(_: void, a: proto.LeaseAddr, b: proto.LeaseAddr) bool {
+            return addrTieLess(a.ip, a.port, b.ip, b.port);
+        }
+    }.lessThan);
+    return addrs;
+}
+
 /// Highest score among candidates that have the piece. Null if none. Score
 /// ties break by candTieLess so the winner is a function of the candidate
 /// set alone, never of the order refresh happened to read the leases in.

@@ -915,6 +915,14 @@ pub const LeaseAddr = struct {
     mbps: u32 = 0,
 };
 
+/// One --advertise entry before the effective listen port fills a
+/// missing port. discover.leaseAddrs consumes this; LeaseAddr is the
+/// resolved form published in the lease.
+pub const AdvertiseAddr = struct {
+    ip: []const u8,
+    port: ?u16 = null,
+};
+
 /// Strict base-10 unsigned integer parser: accepts 1+ ASCII digits ('0'..'9')
 /// only, rejecting leading '+'/'-', '_' separators, and whitespace that
 /// `std.fmt.parseInt` allows.

@@ -279,6 +279,16 @@ test "cluster-namespace predicate lives in proto, not discover" {
     try std.testing.expect(std.mem.find(u8, sys_src, "pub fn isDialableHost(") != null);
     try std.testing.expect(std.mem.find(u8, discover_src, "pub fn parseV4(") == null);
     try std.testing.expect(std.mem.find(u8, discover_src, "pub fn isDialableHost(") == null);
+    // Same ownership for the dotted-quad dial gate and the published-lease
+    // address list: isDialablePeerIp is the string form of sys's octet gate
+    // (main previously spelled it as undialablePeerIp), and leaseAddrs
+    // canonicalizes by discover's own addrTieLess over proto.LeaseAddr, so
+    // neither belongs in main (CLI wiring) beside its sibling gates.
+    const main_src = @embedFile("main.zig");
+    try std.testing.expect(std.mem.find(u8, sys_src, "pub fn isDialablePeerIp(") != null);
+    try std.testing.expect(std.mem.find(u8, main_src, "fn undialablePeerIp(") == null);
+    try std.testing.expect(std.mem.find(u8, discover_src, "pub fn leaseAddrs(") != null);
+    try std.testing.expect(std.mem.find(u8, main_src, "fn leaseAddrs(") == null);
 }
 
 test "timed fetch lives in httpfetch, not in a feature module" {

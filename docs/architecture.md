@@ -341,7 +341,7 @@ The origin root must be writable by uid 1000 so `.cluster` can be created.
 
 The advertised address list is every non-loopback IPv4 except 169.254, `0.0.0.0`, and
 `255.255.255.255`, sorted by ip then port (`addrTieLess` in src/discover.zig, `leaseAddrs` in
-src/main.zig) so `getifaddrs` order and `--advertise` flag order cannot change the document.
+src/discover.zig) so `getifaddrs` order and `--advertise` flag order cannot change the document.
 
 ---
 
@@ -1085,10 +1085,10 @@ PSK is reported by path, which is configuration and not the secret. Two hosts ar
   interfaces.
 * `--advertise IP[:PORT][,...]` replaces the auto-detected NIC list rather than adding to it,
   and falls back to `127.0.0.1` when no NIC qualifies. A defaulted advertise port follows
-  `--listen`; every explicit port, including `18080`, is bound as written (`leaseAddrs` in src/main.zig).
+  `--listen`; every explicit port, including `18080`, is bound as written (`leaseAddrs` in src/discover.zig).
 * `--listen`, `--advertise`, and `--seed` all refuse port 0: an ephemeral bind would still
   advertise 0 in the lease.
-* `--advertise` and `--seed` also refuse `0.0.0.0` and `255.255.255.255` (`isDialableHost` in
+* `--advertise` and `--seed` also refuse `0.0.0.0` and `255.255.255.255` (`isDialablePeerIp` in
   src/sys.zig). `parseV4` admits them because `inet_pton` does, but neither is a unicast
   address a peer can dial.
 * `--seed HOST[:PORT]` bootstraps peers while `origin/.cluster` has no live lease.

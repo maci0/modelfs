@@ -1157,6 +1157,15 @@ pub fn isDialableHost(oct: *const [4]u8) bool {
     return true;
 }
 
+/// True when `ip` is a dotted quad a peer can dial: parseV4 admits
+/// 0.0.0.0 and 255.255.255.255 but neither is unicast, so they are refused.
+/// Non-quads (host names) return false here; callers resolve names first.
+pub fn isDialablePeerIp(ip: []const u8) bool {
+    var quad: [4]u8 = undefined;
+    if (!parseV4(ip, &quad)) return false;
+    return isDialableHost(&quad);
+}
+
 fn numericIpv4Host(s: []const u8) bool {
     if (s.len == 0) return false;
     for (s) |ch| {
@@ -1626,6 +1635,15 @@ test "isDialableHost refuses unspecified and limited broadcast" {
     try std.testing.expect(isDialableHost(&.{ 169, 254, 1, 1 }));
     try std.testing.expect(!isDialableHost(&.{ 0, 0, 0, 0 }));
     try std.testing.expect(!isDialableHost(&.{ 255, 255, 255, 255 }));
+}
+
+test "isDialablePeerIp gates dotted quads by unicast" {
+    try std.testing.expect(isDialablePeerIp("10.0.0.1"));
+    try std.testing.expect(isDialablePeerIp("127.0.0.1"));
+    try std.testing.expect(!isDialablePeerIp("0.0.0.0"));
+    try std.testing.expect(!isDialablePeerIp("255.255.255.255"));
+    try std.testing.expect(!isDialablePeerIp("spark9.example"));
+    try std.testing.expect(!isDialablePeerIp("256.0.0.1"));
 }
 
 test "parseV4 validation" {
