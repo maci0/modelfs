@@ -72,6 +72,10 @@ _ZIG_AARCH64_TARBALL = re.compile(r'^ZIG_AARCH64_TARBALL_SHA256="([0-9a-f]{64})"
 # input (a contributor's MF_APT_SNAPSHOT_DATE override is local-only and
 # never shipped). Line-anchored like the Zig pin.
 _APT_INSTALLER_REL = "scripts/install_libfuse3_dev.sh"
+# FUSE_DEV_VERSION in the same installer is the package version the snapshot
+# resolves to; the apt component carries it as version/purl (what vuln
+# scanners match on) and the snapshot date as a CycloneDX property.
+_FUSE_DEV_VERSION = re.compile(r'^FUSE_DEV_VERSION="([^"]+)"$', re.MULTILINE)
 _APT_SNAPSHOT = re.compile(
     r'^APT_SNAPSHOT_DATE="\$\{MF_APT_SNAPSHOT_DATE-([0-9]{8}T[0-9]{6}Z)\}"$',
     re.MULTILINE,
@@ -209,10 +213,25 @@ def zig_aarch64_tarball_sha256(root: Path) -> str:
     return digest
 
 
+def fuse_dev_version(root: Path) -> str:
+    """The libfuse3-dev version the apt snapshot resolves to, from the installer.
+
+    check.sh already gates installer/vendored parity for this pin; the
+    inventory carries it as the apt component's version so scanners can
+    match libfuse3-dev@<version> instead of a snapshot timestamp.
+    """
+    text = (root / _APT_INSTALLER_REL).read_text(encoding="utf-8")
+    match = _FUSE_DEV_VERSION.search(text)
+    if match is None:
+        sys.exit(f"no FUSE_DEV_VERSION in {_APT_INSTALLER_REL}")
+    version: str = match.group(1)
+    return version
+
+
 def apt_snapshot_date(root: Path) -> str:
     """The pinned apt snapshot the CI libfuse3-dev install resolves against.
 
-    FUSE_DEV_VERSION names the package version; this date names the archive
+    fuse_dev_version names the package version; this date names the archive
     it resolves from, so two CI runs a month apart install the same headers.
     The MF_APT_SNAPSHOT_DATE override may empty it locally for contributors;
     the recorded default is what CI ships, so only the default is inventoried.
@@ -591,14 +610,17 @@ def _deb_components(
         )
     apt_name = "libfuse3-dev (apt noble, snapshot)"
     snapshot = apt_snapshot_date(root)
+    dev_version = fuse_dev_version(root)
+    installer = (root / _APT_INSTALLER_REL).read_bytes()
     out.append(
         {
             "type": "library",
             "name": apt_name,
-            "version": snapshot,
-            "purl": f"pkg:deb/ubuntu/libfuse3-dev@{snapshot}?arch=amd64",
-            "hashes": hashes_cdx([hashes_by_file["README.md"]]),
+            "version": dev_version,
+            "purl": f"pkg:deb/ubuntu/libfuse3-dev@{dev_version}?arch=amd64",
+            "hashes": hashes_cdx([hashlib.sha256(installer).hexdigest()]),
             "licenses": licenses_cdx(apt_name, required=True),
+            "properties": [{"name": "ubuntu:snapshot-date", "value": snapshot}],
             "scope": "excluded",
         }
     )
@@ -1027,6 +1049,19 @@ def _self_test_apt_snapshot(root: Path) -> None:
         )
         if apt_snapshot_date(fake) != "20260101T000000Z":
             sys.exit("self-test failed: apt_snapshot_date parse")
+        text.write_text(
+            'FUSE_DEV_VERSION="3.14.0-5build1"\n'
+            'APT_SNAPSHOT_DATE="${MF_APT_SNAPSHOT_DATE-20260101T000000Z}"\n',
+            encoding="utf-8",
+        )
+        if fuse_dev_version(fake) != "3.14.0-5build1":
+            sys.exit("self-test failed: fuse_dev_version parse")
+        text.write_text("FUSE_DEV_VERSION=\n", encoding="utf-8")
+        _must_exit(lambda: fuse_dev_version(fake), "no FUSE_DEV_VERSION")
+        text.write_text(
+            'APT_SNAPSHOT_DATE="${MF_APT_SNAPSHOT_DATE-20260101T000000Z}"\n',
+            encoding="utf-8",
+        )
         for bad in (
             'APT_SNAPSHOT_DATE="${MF_APT_SNAPSHOT_DATE-}"\n',
             'APT_SNAPSHOT_DATE="${MF_APT_SNAPSHOT_DATE:-20260101T000000Z}"\n',
@@ -1042,8 +1077,17 @@ def _self_test_bom_apt_pins(root: Path, by_name: dict[str, dict[str, object]]) -
     apt = by_name.get("libfuse3-dev (apt noble, snapshot)")
     if apt is None:
         sys.exit("self-test failed: BOM missing the apt snapshot component")
-    if apt.get("version") != apt_snapshot_date(root):
+    dev_version = fuse_dev_version(root)
+    if apt.get("version") != dev_version:
+        sys.exit("self-test failed: apt component version is not FUSE_DEV_VERSION")
+    if apt.get("purl") != f"pkg:deb/ubuntu/libfuse3-dev@{dev_version}?arch=amd64":
+        sys.exit("self-test failed: apt purl does not carry FUSE_DEV_VERSION")
+    props = apt.get("properties")
+    if props != [{"name": "ubuntu:snapshot-date", "value": apt_snapshot_date(root)}]:
         sys.exit("self-test failed: apt component does not carry the snapshot date")
+    installer_hash = hashlib.sha256((root / _APT_INSTALLER_REL).read_bytes()).hexdigest()
+    if apt.get("hashes") != hashes_cdx([installer_hash]):
+        sys.exit("self-test failed: apt component hash is not the installer digest")
     debdev = by_name.get("libfuse3-dev")
     deb_hashes = debdev.get("hashes") if debdev is not None else None
     want_hashes = len(_ARM64_README_FILES)
