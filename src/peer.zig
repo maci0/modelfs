@@ -1165,7 +1165,11 @@ fn hydrateRange(self: *Server, fd: c_int, file: *store_mod.Store.Cached, span: p
 /// want-sized allocation. `deadline_ms` bounds the whole send (see
 /// bodyDeadlineFor): SO_SNDTIMEO resets on every drained byte, so the
 /// per-chunk clamp to its remainder is what keeps a dribbling receiver from
-/// holding an inflight slot forever.
+/// holding an inflight slot forever. The piece-sized sendfile chunking is
+/// load-bearing for that budget: one whole-range `sendfileAll` would loop
+/// inside the kernel call with no per-chunk deadline re-check, so a
+/// receiver trickling one byte per timeout window could pin the handler
+/// past `deadline_ms` indefinitely.
 fn streamRange(self: *Server, fd: c_int, file: *store_mod.Store.Cached, span: piece.Span, file_size: u64, pre_cfd: c_int, deadline_ms: i64) void {
     var sent_complete = false;
     defer if (!sent_complete) {
@@ -1180,6 +1184,16 @@ fn streamRange(self: *Server, fd: c_int, file: *store_mod.Store.Cached, span: pi
     const want = span.len;
     const cache_ok = piece.rangeTracked(span, file_size, self.store.piece_size);
     const cfd: c_int = if (!cache_ok) -1 else if (pre_cfd >= 0) pre_cfd else self.store.openCache(file);
+    // One monotonic sample for the recency stamps below: per-chunk
+    // `monoSec` paid a clock syscall per piece (sendfile path) or per
+    // 4 MiB chunk (fallback) to re-stamp the same second -- `touch` itself
+    // already no-ops when the second is unchanged, and a transfer that
+    // crosses a second boundary stamps that boundary second at its start
+    // rather than the end, which only makes the entry look idle at most
+    // one second earlier than the per-chunk stamps did. The deadline
+    // checks (`armSndTimeout`) keep their own per-chunk samples: they
+    // enforce the total body budget, so they must not be hoisted.
+    const now_sec = sys.monoSec(self.io);
     if (cfd >= 0) {
         var done: u64 = 0;
         while (done < want) {
@@ -1187,7 +1201,7 @@ fn streamRange(self: *Server, fd: c_int, file: *store_mod.Store.Cached, span: pi
                 std.log.warn("range send budget expired for {s} at offset {d} ({d}/{d}); dropping peer transfer", .{ file.rel, start + done, done, want });
                 return;
             }
-            file.touch(sys.monoSec(self.io));
+            file.touch(now_sec);
             const take: usize = @intCast(@min(want - done, @as(u64, self.store.piece_size)));
             const sent = sys.sendfileAll(fd, cfd, start + done, take);
             if (sent != @as(isize, @intCast(take))) {
@@ -1232,7 +1246,7 @@ fn streamRange(self: *Server, fd: c_int, file: *store_mod.Store.Cached, span: pi
         }
         const take = @min(remaining, buf.len);
         const n = if (cache_ok)
-            self.store.readServedClaimed(file, buf[0..take], off, sys.monoSec(self.io), null)
+            self.store.readServedClaimed(file, buf[0..take], off, now_sec, null)
         else
             self.store.originPread(file.rel, buf[0..take], off);
         if (n < 0 or @as(u64, @intCast(n)) != take) {
