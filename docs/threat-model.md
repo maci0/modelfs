@@ -1023,7 +1023,7 @@ or plant pin markers to make junk uncullable. The precondition is local, but the
 no integrity check of its own state.
 
 Closed crash windows, which are not part of the remaining gap: size-change and same-size rewrite
-(mtime/ino) wipes now persist to the sidecar (reconcile and the shrink branch save the reset
+(mtime/ctime/ino) wipes now persist to the sidecar (reconcile and the shrink branch save the reset
 bitfield plus an optional origin-identity trailer), and unlink and rename drop cache identity
 even when the origin name is already gone (`Store.unlinkOrigin`/`Store.renameOrigin`), so a FUSE
 retry after a lost reply cannot resurrect a deleted file's bits over a same-size recreate.

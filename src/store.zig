@@ -231,6 +231,19 @@ fn unlinkOrWarn(path_z: [*:0]const u8, what: []const u8, rel: []const u8) void {
 /// into the origin tree). Trailer on `meta/*.pieces` and on origin
 /// piece-hash manifests; optional, so older sidecars and manifests still
 /// load. An unknown identity skips the check.
+///
+/// The stamp is (mtime, ctime) + ino, never mtime alone. mtime is
+/// wall-clock-derived: a writer whose clock steps backward (NTP correction,
+/// suspend-resume with a stale RTC) stamps a rewrite with an mtime at or
+/// before the previous write's, and an explicit `utimensat` can pin mtime
+/// to any value -- both read as "NFS lag" to an mtime-only comparison, so
+/// stale cached pieces kept serving the old bytes. ctime is set by the
+/// kernel on every metadata/content change and cannot be set from
+/// userspace, so a rewrite that preserves mtime (same-tick write, pinned
+/// mtime, backward clock step) still moves ctime and is detected. The
+/// pre-ctime 24-byte trailer remains decodable under the mtime-only rules
+/// (`ctime_known` false), so a mixed-version fleet degrades to the v1
+/// checks instead of refusing each other's artifacts.
 pub const OriginId = struct {
     mtime_sec: i64 = 0,
     mtime_nsec: i64 = 0,
@@ -259,74 +272,76 @@ pub const OriginId = struct {
         };
     }
 
-    /// Both sides carry a ctime stamp and the stamps differ. ctime moves
-    /// on every content or metadata change and utimensat cannot set it
-    /// back, so any move -- in either direction; a backward step is a
-    /// clock correction on the origin, still an event the recorded marks
-    /// predate -- means the object changed since the stamp was taken.
-    fn ctimeChanged(recorded: OriginId, observed: OriginId) bool {
-        if (!recorded.ctime_known or !observed.ctime_known) return false;
-        return recorded.ctime_sec != observed.ctime_sec or recorded.ctime_nsec != observed.ctime_nsec;
+    /// Lexicographic (sec, nsec) stamp order: the second field only ever
+    /// breaks a tie on the first.
+    fn stampLess(a_sec: i64, a_nsec: i64, b_sec: i64, b_nsec: i64) bool {
+        if (a_sec != b_sec) return a_sec < b_sec;
+        return a_nsec < b_nsec;
+    }
+
+    fn stampEql(a_sec: i64, a_nsec: i64, b_sec: i64, b_nsec: i64) bool {
+        return a_sec == b_sec and a_nsec == b_nsec;
     }
 
     /// True when `observed` is a different object or a strictly newer write
-    /// of the same object. An older or equal mtime on the same ino is NFS
-    /// attribute lag after our own write, not a rewrite.
+    /// of the same object. A rewrite counts when either stamp advances:
+    /// mtime can be pinned or stepped backward by a clock correction, and
+    /// ctime never moves backward for a completed change, so an older mtime
+    /// beside a newer ctime is a rewrite, not lag. NFS attribute lag still
+    /// presents both stamps older together and keeps the entry.
     fn contentChanged(recorded: OriginId, observed: OriginId) bool {
         if (!recorded.known or !observed.known) return false;
         if (recorded.ino != observed.ino) return true;
-        // A ctime move catches the preserved-mtime rewrite (cp -a,
-        // rsync -t, an NFS restore) that the mtime rules below cannot
-        // see. A chmod-only ctime bump lands here too: wiping marks for
-        // a metadata touch is the safe direction, and contentChanged
-        // already treats any newer mtime that way.
-        if (ctimeChanged(recorded, observed)) return true;
-        if (observed.mtime_sec != recorded.mtime_sec)
-            return observed.mtime_sec > recorded.mtime_sec;
-        return observed.mtime_nsec > recorded.mtime_nsec;
+        if (stampLess(recorded.mtime_sec, recorded.mtime_nsec, observed.mtime_sec, observed.mtime_nsec)) return true;
+        // ctime joins only when both sides carry a stamp (both v2; a mixed
+        // v1/v2 pair falls back to the mtime-only rule above, so a legacy
+        // manifest still matches a current entry instead of retry-looping).
+        if (recorded.ctime_known != observed.ctime_known) return false;
+        return stampLess(recorded.ctime_sec, recorded.ctime_nsec, observed.ctime_sec, observed.ctime_nsec);
     }
 
-    /// True when `observed` names the same inode with a strictly older mtime
-    /// than `recorded` (e.g. lagging NFS attribute cache or a reader stat that
-    /// raced a concurrent write on this node).
+    /// True when `observed` names the same inode with both stamps strictly
+    /// older than `recorded` (e.g. lagging NFS attribute cache or a reader
+    /// stat that raced a concurrent write on this node). Mixed stamps are
+    /// not lag: a newer ctime condemns the entry even when mtime went back.
     fn strictlyOlderSameIno(recorded: OriginId, observed: OriginId) bool {
         if (!recorded.known or !observed.known) return false;
         if (recorded.ino != observed.ino) return false;
-        // NFS attribute lag replays the same stamps; a moved ctime is a
-        // real change, not lag, even when the mtime also moved backward
-        // (a preserved-mtime rewrite sets an older mtime and a newer
-        // ctime together).
-        if (ctimeChanged(recorded, observed)) return false;
-        if (observed.mtime_sec != recorded.mtime_sec)
-            return observed.mtime_sec < recorded.mtime_sec;
-        return observed.mtime_nsec < recorded.mtime_nsec;
+        const mtime_older = stampLess(observed.mtime_sec, observed.mtime_nsec, recorded.mtime_sec, recorded.mtime_nsec);
+        // Mixed v1/v2: no comparable ctime stamp, so mtime order alone
+        // decides lag, exactly as before ctime existed.
+        if (recorded.ctime_known != observed.ctime_known) return mtime_older;
+        const ctime_older = stampLess(observed.ctime_sec, observed.ctime_nsec, recorded.ctime_sec, recorded.ctime_nsec);
+        const mtime_newer = stampLess(recorded.mtime_sec, recorded.mtime_nsec, observed.mtime_sec, observed.mtime_nsec);
+        const ctime_newer = stampLess(recorded.ctime_sec, recorded.ctime_nsec, observed.ctime_sec, observed.ctime_nsec);
+        return (mtime_older or stampEql(observed.mtime_sec, observed.mtime_nsec, recorded.mtime_sec, recorded.mtime_nsec)) and
+            (ctime_older or stampEql(observed.ctime_sec, observed.ctime_nsec, recorded.ctime_sec, recorded.ctime_nsec)) and
+            (mtime_older or ctime_older) and !mtime_newer and !ctime_newer;
     }
 
-    /// Both sides named and the same object at the same mtime. Manifest
+    /// Both sides named and the same object at the same stamps. Manifest
     /// load uses this (not contentChanged): a newer published identity
     /// is a rewrite this node has not observed yet, and must not mix
     /// those hashes into the current entry.
     pub fn eql(a: OriginId, b: OriginId) bool {
         if (!a.known or !b.known) return false;
-        if (a.ino != b.ino or a.mtime_sec != b.mtime_sec or a.mtime_nsec != b.mtime_nsec) return false;
-        // Mixed v1/v2 compares mtime+ino only: a legacy manifest must
-        // still match a current entry, or every pre-upgrade manifest
-        // retry-loops until the writer republishes.
-        if (a.ctime_known and b.ctime_known)
-            return a.ctime_sec == b.ctime_sec and a.ctime_nsec == b.ctime_nsec;
-        return true;
+        if (a.ctime_known != b.ctime_known)
+            return a.ino == b.ino and stampEql(a.mtime_sec, a.mtime_nsec, b.mtime_sec, b.mtime_nsec);
+        return a.ino == b.ino and
+            stampEql(a.mtime_sec, a.mtime_nsec, b.mtime_sec, b.mtime_nsec) and
+            stampEql(a.ctime_sec, a.ctime_nsec, b.ctime_sec, b.ctime_nsec);
     }
 
     /// True when this identity is a strictly newer write than `st`'s mtime.
     /// A piece-hash manifest sampled at `st` then predates the rewrite and
     /// must not fill `Cached.hashes` (it still names the previous object's
-    /// digests at the same file_size).
+    /// digests at the same file_size). ctime joins the check for the same
+    /// reason mtime alone is not a rewrite clock: a pinned-mtime rewrite
+    /// still advances ctime past the sampled artifact.
     fn newerThanMtime(self: OriginId, st: c.struct_stat) bool {
         if (!self.known) return false;
-        const sec = st.st_mtim.tv_sec;
-        const nsec: i64 = @intCast(st.st_mtim.tv_nsec);
-        if (self.mtime_sec != sec) return self.mtime_sec > sec;
-        return self.mtime_nsec > nsec;
+        if (stampLess(st.st_mtim.tv_sec, @as(i64, @intCast(st.st_mtim.tv_nsec)), self.mtime_sec, self.mtime_nsec)) return true;
+        return stampLess(st.st_ctim.tv_sec, @as(i64, @intCast(st.st_ctim.tv_nsec)), self.ctime_sec, self.ctime_nsec);
     }
 
     fn write(self: OriginId, out: *[encoded_len]u8) void {
@@ -4240,6 +4255,7 @@ pub const Store = struct {
         rel: [sys.c.PATH_MAX]u8,
         len: usize,
         at: i64,
+        at_nsec: i64,
     };
 
     /// Disk-only victims one data-tree walk samples. The walk costs
@@ -4313,13 +4329,16 @@ pub const Store = struct {
     }
 
     /// True when (at, len, rel) names an older cull candidate than the
-    /// sampled one: mtime ascending, then the same tie-break the single-best
-    /// scan used (shorter rel wins an mtime tie), then rel bytes. The full
+    /// sampled one: ctime ascending, then the same tie-break the single-best
+    /// scan used (shorter rel wins a ctime tie), then rel bytes. The full
     /// order keeps the victim sample a function of durable state alone;
     /// stopping at (at, len) would let readdir arrival order decide which of
-    /// several same-size same-mtime orphans the sample holds.
-    fn victimOlder(at: i64, len: usize, rel: []const u8, v: *const DiskVictim) bool {
+    /// several same-size same-ctime orphans the sample holds. ctime, not
+    /// mtime: a file whose writer's clock stepped backward carries an old
+    /// mtime on fresh bytes, and mtime order would cull it first.
+    fn victimOlder(at: i64, at_nsec: i64, len: usize, rel: []const u8, v: *const DiskVictim) bool {
         if (at != v.at) return at < v.at;
+        if (at_nsec != v.at_nsec) return at_nsec < v.at_nsec;
         if (len != v.len) return len < v.len;
         return std.mem.order(u8, rel, v.rel[0..v.len]) == .lt;
     }
@@ -4328,27 +4347,29 @@ pub const Store = struct {
     /// the youngest when full. A candidate that does not beat the current
     /// worst entry leaves the sample untouched. Shifts only the live `rel`
     /// prefix of each `DiskVictim` instead of swapping full `PATH_MAX` structs.
-    fn considerVictim(victims: *[walk_sample_cap]DiskVictim, count: *usize, nrel: []const u8, at: i64) void {
+    fn considerVictim(victims: *[walk_sample_cap]DiskVictim, count: *usize, nrel: []const u8, at: i64, at_nsec: i64) void {
         const slot = if (count.* < walk_sample_cap) blk: {
             const s = count.*;
             count.* += 1;
             break :blk s;
         } else blk: {
-            if (!victimOlder(at, nrel.len, nrel, &victims[walk_sample_cap - 1])) return;
+            if (!victimOlder(at, at_nsec, nrel.len, nrel, &victims[walk_sample_cap - 1])) return;
             break :blk walk_sample_cap - 1;
         };
         var pos: usize = slot;
-        while (pos > 0 and victimOlder(at, nrel.len, nrel, &victims[pos - 1])) : (pos -= 1) {}
+        while (pos > 0 and victimOlder(at, at_nsec, nrel.len, nrel, &victims[pos - 1])) : (pos -= 1) {}
         var i: usize = slot;
         while (i > pos) : (i -= 1) {
             const src = &victims[i - 1];
             const dst = &victims[i];
             dst.at = src.at;
+            dst.at_nsec = src.at_nsec;
             dst.len = src.len;
             @memcpy(dst.rel[0..src.len], src.rel[0..src.len]);
         }
         const v = &victims[pos];
         v.at = at;
+        v.at_nsec = at_nsec;
         v.len = nrel.len;
         @memcpy(v.rel[0..nrel.len], nrel);
     }
@@ -4408,13 +4429,13 @@ pub const Store = struct {
             // culling pays one lstat per data file per round instead of an
             // extra stat and a global-lock hash probe for every file.
             if (count.* == walk_sample_cap and
-                !victimOlder(st.st_mtim.tv_sec, nrel.len, nrel, &victims[walk_sample_cap - 1])) continue;
+                !victimOlder(st.st_ctim.tv_sec, @intCast(st.st_ctim.tv_nsec), nrel.len, nrel, &victims[walk_sample_cap - 1])) continue;
             self.mu.lockUncancelable(self.io);
             const in_mem = self.files.contains(nrel);
             self.mu.unlock(self.io);
             if (in_mem) continue;
             if (self.pinExists(nrel)) continue;
-            considerVictim(victims, count, nrel, st.st_mtim.tv_sec);
+            considerVictim(victims, count, nrel, st.st_ctim.tv_sec, @intCast(st.st_ctim.tv_nsec));
         }
     }
 
@@ -5956,10 +5977,9 @@ const fuzz_oid_corpus = [_][]const u8{
 fn refContentChanged(recorded: OriginId, observed: OriginId) bool {
     if (!recorded.known or !observed.known) return false;
     if (recorded.ino != observed.ino) return true;
-    if (recorded.ctime_known and observed.ctime_known and
-        (recorded.ctime_sec != observed.ctime_sec or recorded.ctime_nsec != observed.ctime_nsec))
+    if (recorded.ctime_known == observed.ctime_known and refCtimeLess(recorded, observed))
         return true;
-    return refStampLess(recorded, observed);
+    return refMtimeLess(recorded, observed);
 }
 
 fn refEql(a: OriginId, b: OriginId) bool {
@@ -5967,7 +5987,7 @@ fn refEql(a: OriginId, b: OriginId) bool {
     if (a.ino != b.ino) return false;
     if (std.math.order(a.mtime_sec, b.mtime_sec) != .eq) return false;
     if (a.mtime_nsec != b.mtime_nsec) return false;
-    if (a.ctime_known and b.ctime_known)
+    if (a.ctime_known == b.ctime_known)
         return a.ctime_sec == b.ctime_sec and a.ctime_nsec == b.ctime_nsec;
     return true;
 }
@@ -5987,7 +6007,7 @@ fn refNormalizedCtimeNsec(raw: *const [OriginId.encoded_len]u8) i64 {
 /// True when `a`'s (mtime_sec, mtime_nsec) pair orders strictly before `b`'s.
 /// The pair is a lexicographic stamp: the second field only ever breaks a tie
 /// on the first.
-fn refStampLess(a: OriginId, b: OriginId) bool {
+fn refMtimeLess(a: OriginId, b: OriginId) bool {
     return switch (std.math.order(a.mtime_sec, b.mtime_sec)) {
         .lt => true,
         .gt => false,
@@ -5995,28 +6015,32 @@ fn refStampLess(a: OriginId, b: OriginId) bool {
     };
 }
 
+fn refCtimeLess(a: OriginId, b: OriginId) bool {
+    return switch (std.math.order(a.ctime_sec, b.ctime_sec)) {
+        .lt => true,
+        .gt => false,
+        .eq => a.ctime_nsec < b.ctime_nsec,
+    };
+}
+
 /// Independent restatement of `OriginId.read`'s floor-carry normalization:
 /// whole seconds move out of the raw nanosecond field into the second
 /// field, saturating at the i64 end instead of wrapping.
-fn refNormalizedSec(raw: *const [OriginId.encoded_len]u8) i64 {
-    const sec = std.mem.readInt(i64, raw[0..8], .little);
-    const nsec = std.mem.readInt(i64, raw[8..16], .little);
+fn refNormalizedSec(raw: *const [OriginId.encoded_len]u8, off: usize) i64 {
+    const sec = std.mem.readInt(i64, raw[off..][0..8], .little);
+    const nsec = std.mem.readInt(i64, raw[off + 8 ..][0..8], .little);
     return sec +| @divFloor(nsec, 1_000_000_000);
 }
 
-fn refNormalizedNsec(raw: *const [OriginId.encoded_len]u8) i64 {
-    const nsec = std.mem.readInt(i64, raw[8..16], .little);
+fn refNormalizedNsec(raw: *const [OriginId.encoded_len]u8, off: usize) i64 {
+    const nsec = std.mem.readInt(i64, raw[off + 8 ..][0..8], .little);
     return nsec -| @divFloor(nsec, 1_000_000_000) *| 1_000_000_000;
 }
 
 /// True when `a`'s (mtime_sec, mtime_nsec) pair orders strictly after `b`'s.
-/// refStampLess asks the same question in the other direction.
+/// refMtimeLess asks the same question in the other direction.
 fn refStampNewer(a: OriginId, b: OriginId) bool {
-    return switch (std.math.order(a.mtime_sec, b.mtime_sec)) {
-        .gt => true,
-        .lt => false,
-        .eq => a.mtime_nsec > b.mtime_nsec,
-    };
+    return refMtimeLess(b, a) or refCtimeLess(b, a);
 }
 
 /// The identity trailer of a `meta/*.pieces` sidecar and of an `MFSM`
@@ -6045,7 +6069,7 @@ fn fuzzOriginIdOne(_: void, smith: *std.testing.Smith) anyerror!void {
     const a = OriginId.read(&raws[0]);
     const b = OriginId.read(&raws[1]);
 
-    // read names a known identity for every 24-byte input, so every
+    // read names a known identity for every 40-byte input, so every
     // downstream comparison runs on a hostile stamp rather than short
     // circuiting past the check.
     for ([_]OriginId{ a, b }) |id| {
@@ -6061,12 +6085,20 @@ fn fuzzOriginIdOne(_: void, smith: *std.testing.Smith) anyerror!void {
     // normalized twin of the raw bytes, not the raw pair. Kernel-written
     // trailers are already normalized and decode unchanged.
     try std.testing.expectEqual(
-        refNormalizedSec(&raws[0]),
+        refNormalizedSec(&raws[0], 0),
         a.mtime_sec,
     );
     try std.testing.expectEqual(
-        refNormalizedNsec(&raws[0]),
+        refNormalizedNsec(&raws[0], 0),
         a.mtime_nsec,
+    );
+    try std.testing.expectEqual(
+        refNormalizedSec(&raws[0], 24),
+        a.ctime_sec,
+    );
+    try std.testing.expectEqual(
+        refNormalizedNsec(&raws[0], 24),
+        a.ctime_nsec,
     );
     try std.testing.expectEqual(
         std.mem.readInt(u64, raws[0][16..24], .little),
@@ -6096,6 +6128,8 @@ fn fuzzOriginIdOne(_: void, smith: *std.testing.Smith) anyerror!void {
     var st_a: c.struct_stat = std.mem.zeroes(c.struct_stat);
     st_a.st_mtim.tv_sec = a.mtime_sec;
     st_a.st_mtim.tv_nsec = a.mtime_nsec;
+    st_a.st_ctim.tv_sec = a.ctime_sec;
+    st_a.st_ctim.tv_nsec = a.ctime_nsec;
     st_a.st_ino = @intCast(a.ino);
     try std.testing.expect(!a.newerThanMtime(st_a));
 
@@ -6107,6 +6141,8 @@ fn fuzzOriginIdOne(_: void, smith: *std.testing.Smith) anyerror!void {
         var s: c.struct_stat = std.mem.zeroes(c.struct_stat);
         s.st_mtim.tv_sec = b.mtime_sec;
         s.st_mtim.tv_nsec = b.mtime_nsec;
+        s.st_ctim.tv_sec = b.ctime_sec;
+        s.st_ctim.tv_nsec = b.ctime_nsec;
         s.st_ino = @intCast(b.ino);
         break :blk s;
     };
@@ -6114,8 +6150,13 @@ fn fuzzOriginIdOne(_: void, smith: *std.testing.Smith) anyerror!void {
     const b_newer_a = b.newerThanMtime(st_a);
     try std.testing.expectEqual(refStampNewer(a, b), a_newer_b);
     try std.testing.expectEqual(refStampNewer(b, a), b_newer_a);
-    if (a.mtime_sec != b.mtime_sec or a.mtime_nsec != b.mtime_nsec) {
-        try std.testing.expect(a_newer_b != b_newer_a);
+    if (!OriginId.eql(a, b)) {
+        // `newerThanMtime` is a partial order over two stamps: a pair can
+        // be newer in one stamp and older in the other (a pinned-mtime
+        // rewrite), so only the no-change direction is pinned here -- when
+        // neither stamp of `a` is newer than `b`'s, `a` is not newer.
+        if (!refStampNewer(a, b)) try std.testing.expect(!a_newer_b);
+        if (!refStampNewer(b, a)) try std.testing.expect(!b_newer_a);
     }
 
     // eql agrees with the ordering: the same object at the same stamp is
@@ -7808,18 +7849,18 @@ test "considerVictim keeps a bounded oldest-first sample" {
     for (ats, 0..) |at, i| {
         var nb: [32]u8 = undefined;
         const name = try std.mem.print(&nb, "f{d}.bin", .{i});
-        Store.considerVictim(&victims, &count, name, at);
+        Store.considerVictim(&victims, &count, name, at, 0);
     }
     try std.testing.expectEqual(Store.walk_sample_cap, count);
     for (&victims, 0..) |*v, i| {
         try std.testing.expectEqual(@as(i64, @intCast(10 + i)), v.at);
     }
     // An older candidate replaces the youngest and bubbles to the front...
-    Store.considerVictim(&victims, &count, "old.bin", 5);
+    Store.considerVictim(&victims, &count, "old.bin", 5, 0);
     try std.testing.expectEqualStrings("old.bin", victims[0].rel[0..victims[0].len]);
     try std.testing.expectEqual(@as(i64, 5), victims[0].at);
     // ...and one younger than every entry is ignored outright.
-    Store.considerVictim(&victims, &count, "young.bin", 99);
+    Store.considerVictim(&victims, &count, "young.bin", 99, 0);
     try std.testing.expectEqual(@as(i64, 16), victims[count - 1].at);
 
     // Equal mtimes fall back to rel length, then rel bytes: the sampled
@@ -7828,7 +7869,7 @@ test "considerVictim keeps a bounded oldest-first sample" {
     var tv: [Store.walk_sample_cap]Store.DiskVictim = undefined;
     var tcount: usize = 0;
     for ([_][]const u8{ "z.bin", "b.bin", "aa.bin" }) |name| {
-        Store.considerVictim(&tv, &tcount, name, 7);
+        Store.considerVictim(&tv, &tcount, name, 7, 0);
     }
     try std.testing.expectEqualStrings("b.bin", tv[0].rel[0..tv[0].len]);
     try std.testing.expectEqualStrings("z.bin", tv[1].rel[0..tv[1].len]);
@@ -7836,7 +7877,7 @@ test "considerVictim keeps a bounded oldest-first sample" {
     var tv2: [Store.walk_sample_cap]Store.DiskVictim = undefined;
     var tcount2: usize = 0;
     for ([_][]const u8{ "aa.bin", "z.bin", "b.bin" }) |name| {
-        Store.considerVictim(&tv2, &tcount2, name, 7);
+        Store.considerVictim(&tv2, &tcount2, name, 7, 0);
     }
     try std.testing.expectEqualStrings(tv[0].rel[0..tv[0].len], tv2[0].rel[0..tv2[0].len]);
     try std.testing.expectEqualStrings(tv[1].rel[0..tv[1].len], tv2[1].rel[0..tv2[1].len]);
@@ -7857,8 +7898,10 @@ test "walkData samples oldest-first disk-only files across subdirs" {
     try std.testing.expectEqual(@as(i32, 0), st.ensureLayout());
 
     // Cached files at two nesting levels plus an old pinned file the scan
-    // must skip; mtimes are stamped explicitly so ordering does not depend
-    // on write scheduling.
+    // must skip. Victim order is ctime (the only stamp a writer cannot pin
+    // backward with utimensat), so files are created oldest-first with a
+    // real gap between ctimes; stamping mtimes would order nothing: every
+    // touch sets ctime to the same instant.
     var db: [256]u8 = undefined;
     const sub = try std.mem.print(&db, "{s}/data/gguf", .{cache_d});
     try std.testing.expectEqual(@as(i32, 0), sys.mkdirAll(sub, 0o755));
@@ -7869,12 +7912,11 @@ test "walkData samples oldest-first disk-only files across subdirs" {
         .{ .rel = "new.bin", .age = 100 },
     };
     var zbuf: [sys.c.PATH_MAX]u8 = undefined;
-    const walk_now = sys.nowSec(std.testing.io);
     for (entries) |e| {
         var fb: [320]u8 = undefined;
         const fp = try std.mem.print(&fb, "{s}/data/{s}", .{ cache_d, e.rel });
         try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zbuf, fp), "cached"));
-        try std.testing.expectEqual(@as(i32, 0), sys.touchPath(std.testing.io, fp, walk_now - e.age));
+        sys.sleepMs(std.testing.io, 5);
     }
     try std.testing.expectEqual(@as(i32, 0), st.setPin("pinned.bin", true));
 
@@ -7906,25 +7948,21 @@ test "walkData keeps the oldest cap files when candidates exceed the sample" {
     try std.testing.expectEqual(@as(i32, 0), st.ensureLayout());
 
     // More disk-only candidates than walk_sample_cap: the sample must hold
-    // exactly the oldest eight in ascending mtime order. The later (younger)
+    // exactly the oldest eight in ascending ctime order. The later (younger)
     // files arrive after the sample is full and are rejected by the same
     // victimOlder predicate considerVictim applies -- the early gate that
     // skips their pin stat and map probe must not change what it would have
-    // sampled.
+    // sampled. Creation order is the ctime order (with a real gap, one
+    // write per tick): f00 is the oldest, fNN the youngest.
     var zbuf: [sys.c.PATH_MAX]u8 = undefined;
     const n: usize = Store.walk_sample_cap + 4;
-    const walk_now = sys.nowSec(std.testing.io);
     for (0..n) |i| {
         var fb: [320]u8 = undefined;
         var nb: [32]u8 = undefined;
         const name = try std.mem.print(&nb, "f{d:0>2}.bin", .{i});
         const fp = try std.mem.print(&fb, "{s}/data/{s}", .{ cache_d, name });
         try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zbuf, fp), "cached"));
-        // Descending age with index: f00 is the oldest, fNN the youngest.
-        // One wall sample for the whole set so a second boundary mid-loop
-        // cannot reorder two files whose ages differ by that second.
-        const age: i64 = @intCast(100 * (n - i));
-        try std.testing.expectEqual(@as(i32, 0), sys.touchPath(std.testing.io, fp, walk_now - age));
+        sys.sleepMs(std.testing.io, 5);
     }
 
     var rb: [sys.c.PATH_MAX]u8 = undefined;
@@ -9096,16 +9134,24 @@ test "a manifest load in flight singleflights the other hydrators" {
     f.mu.unlock(std.testing.io);
 }
 
-test "OriginId.contentChanged is newer mtime or ino, never older mtime" {
-    const a = OriginId{ .mtime_sec = 10, .mtime_nsec = 5, .ino = 1, .known = true };
-    const newer_sec = OriginId{ .mtime_sec = 11, .mtime_nsec = 0, .ino = 1, .known = true };
-    const newer_nsec = OriginId{ .mtime_sec = 10, .mtime_nsec = 6, .ino = 1, .known = true };
-    const older = OriginId{ .mtime_sec = 9, .mtime_nsec = 0, .ino = 1, .known = true };
-    const other_ino = OriginId{ .mtime_sec = 10, .mtime_nsec = 5, .ino = 2, .known = true };
+test "OriginId.contentChanged is newer mtime, newer ctime, or ino" {
+    const a = OriginId{ .mtime_sec = 10, .mtime_nsec = 5, .ctime_sec = 10, .ctime_nsec = 5, .ino = 1, .known = true };
+    const newer_sec = OriginId{ .mtime_sec = 11, .mtime_nsec = 0, .ctime_sec = 11, .ino = 1, .known = true };
+    const newer_nsec = OriginId{ .mtime_sec = 10, .mtime_nsec = 6, .ctime_sec = 10, .ctime_nsec = 6, .ino = 1, .known = true };
+    const older = OriginId{ .mtime_sec = 9, .ctime_sec = 9, .ino = 1, .known = true };
+    const other_ino = OriginId{ .mtime_sec = 10, .mtime_nsec = 5, .ctime_sec = 10, .ctime_nsec = 5, .ino = 2, .known = true };
+    // Same mtime, newer ctime: a rewrite inside one mtime tick, or with
+    // mtime pinned by utimensat. mtime alone cannot see it.
+    const ctime_only = OriginId{ .mtime_sec = 10, .mtime_nsec = 5, .ctime_sec = 10, .ctime_nsec = 6, .ino = 1, .known = true };
+    // Older mtime, newer ctime: the writer's clock stepped backward
+    // between writes. That is a rewrite, not NFS lag.
+    const clock_stepped_back = OriginId{ .mtime_sec = 9, .ctime_sec = 11, .ino = 1, .known = true };
     const unknown = OriginId{};
     try std.testing.expect(OriginId.contentChanged(a, newer_sec));
     try std.testing.expect(OriginId.contentChanged(a, newer_nsec));
     try std.testing.expect(OriginId.contentChanged(a, other_ino));
+    try std.testing.expect(OriginId.contentChanged(a, ctime_only));
+    try std.testing.expect(OriginId.contentChanged(a, clock_stepped_back));
     try std.testing.expect(!OriginId.contentChanged(a, older));
     try std.testing.expect(!OriginId.contentChanged(a, a));
     try std.testing.expect(!OriginId.contentChanged(a, unknown));
@@ -9114,21 +9160,37 @@ test "OriginId.contentChanged is newer mtime or ino, never older mtime" {
     try std.testing.expect(!OriginId.eql(a, newer_sec));
     try std.testing.expect(!OriginId.eql(a, older));
     try std.testing.expect(!OriginId.eql(a, other_ino));
+    try std.testing.expect(!OriginId.eql(a, ctime_only));
+    try std.testing.expect(!OriginId.eql(a, clock_stepped_back));
     try std.testing.expect(!OriginId.eql(a, unknown));
     try std.testing.expect(!OriginId.eql(unknown, unknown));
+    // Lag is both stamps older together; mixed stamps never read as lag.
+    try std.testing.expect(OriginId.strictlyOlderSameIno(a, older));
+    try std.testing.expect(!OriginId.strictlyOlderSameIno(a, clock_stepped_back));
+    try std.testing.expect(!OriginId.strictlyOlderSameIno(a, ctime_only));
+    try std.testing.expect(!OriginId.strictlyOlderSameIno(a, a));
 }
 
 test "OriginId.newerThanMtime is a strictly newer write than the sampled artifact" {
-    const id = OriginId{ .mtime_sec = 10, .mtime_nsec = 5, .ino = 1, .known = true };
+    const id = OriginId{ .mtime_sec = 10, .mtime_nsec = 5, .ctime_sec = 10, .ctime_nsec = 5, .ino = 1, .known = true };
     var older: c.struct_stat = undefined;
     older.st_mtim = .{ .tv_sec = 9, .tv_nsec = 0 };
+    older.st_ctim = .{ .tv_sec = 9, .tv_nsec = 0 };
     var same: c.struct_stat = undefined;
     same.st_mtim = .{ .tv_sec = 10, .tv_nsec = 5 };
+    same.st_ctim = .{ .tv_sec = 10, .tv_nsec = 5 };
     var newer: c.struct_stat = undefined;
     newer.st_mtim = .{ .tv_sec = 10, .tv_nsec = 6 };
+    newer.st_ctim = .{ .tv_sec = 10, .tv_nsec = 6 };
+    // Same mtime as the identity, earlier ctime: a pinned-mtime rewrite
+    // the sampled artifact predates.
+    var ctime_older: c.struct_stat = undefined;
+    ctime_older.st_mtim = .{ .tv_sec = 10, .tv_nsec = 5 };
+    ctime_older.st_ctim = .{ .tv_sec = 10, .tv_nsec = 4 };
     try std.testing.expect(id.newerThanMtime(older));
     try std.testing.expect(!id.newerThanMtime(same));
     try std.testing.expect(!id.newerThanMtime(newer));
+    try std.testing.expect(id.newerThanMtime(ctime_older));
     try std.testing.expect(!(OriginId{}).newerThanMtime(older));
 }
 

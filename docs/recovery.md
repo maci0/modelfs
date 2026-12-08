@@ -320,7 +320,8 @@ it does not fence clients or the old server.
 
 Order matters. Node caches may hold pieces **newer** than the restored snapshot.
 `Store.getIdentified` in `src/store.zig` treats an older mtime on the same inode as NFS
-attribute lag, not a rewrite. A rollback can therefore retain post-snapshot pieces even
+attribute lag only when ctime is also not newer; a restored snapshot whose rollback leaves
+ctime unchanged (the common case) still reads as lag. A rollback can therefore retain post-snapshot pieces even
 after a daemon restart; wipe persisted caches while every daemon is stopped.
 
 Section 3's replica is a syncoid pull on the replica host, not a stream file, so replay from

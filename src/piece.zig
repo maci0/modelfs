@@ -377,11 +377,13 @@ pub const ManifestEntry = struct {
     hash: [digest_len]u8,
 };
 
-/// Optional origin-identity trailer after the entry table: mtime_sec,
-/// mtime_nsec, ino (little-endian i64/i64/u64). Same layout as
-/// `store.OriginId`. Older manifests omit it; a same-size rewrite then
-/// has no stamp for the loader to refuse.
+/// Optional origin-identity trailer after the entry table, v1 form:
+/// mtime_sec, mtime_nsec, ino (little-endian i64/i64/u64), the layout
+/// `store.OriginId.readV1` decodes. Older manifests carry only these
+/// 24 bytes or none; they decode under the mtime-only rules.
 pub const manifest_identity_len: usize = 24;
+/// Pre-ctime trailer length (mtime_sec, mtime_nsec, ino).
+pub const manifest_identity_legacy_len: usize = 24;
 
 /// v2 identity trailer: the v1 fields plus ctime_sec/ctime_nsec appended.
 /// ctime moves on every content or metadata change and cannot be set back
@@ -454,8 +456,11 @@ pub fn manifestDecode(gpa: std.mem.Allocator, blob: []const u8) !?Manifest {
     const n = std.mem.readInt(u32, blob[16..20], .little);
     if (ps == 0) return error.BadManifest;
     // Exact length: a torn write (crash mid-publish) or a hostile blob must
-    // not decode half its entries. Two legal sizes: the entry table alone
-    // (older publishers) or the table plus a 24-byte origin-identity trailer.
+    // not decode half its entries. Three legal sizes: the entry table alone
+    // (older publishers), the table plus a legacy 24-byte trailer, or the
+    // table plus the current 40-byte ctime-bearing trailer. A legacy trailer
+    // is zero-padded to the current width in `identity` with its length
+    // recorded, so the loader decodes it under the mtime-only v1 rules.
     const body = manifestLen(n);
     const id_len = if (blob.len == body)
         0
@@ -1049,10 +1054,15 @@ test "bitfield decode rejects truncated bodies and incomplete identity trailers"
     for (0..body.len) |n| {
         try std.testing.expectError(error.BadBitfield, Bitfield.decode(gpa, buf[0..n], 4096, 40960));
     }
-    for (1..manifest_identity_len) |n| {
+    for (1..manifest_identity_legacy_len) |n| {
         try std.testing.expectError(error.BadBitfield, Bitfield.decode(gpa, buf[0 .. body.len + n], 4096, 40960));
     }
-    try std.testing.expectError(error.BadBitfield, Bitfield.decode(gpa, buf[0 .. body.len + manifest_identity_len + 1], 4096, 40960));
+    // The legacy 24-byte trailer still decodes (zero-padded); only widths
+    // between it and the current 40 are incomplete.
+    for (manifest_identity_legacy_len + 1..manifest_identity_len_v2) |n| {
+        try std.testing.expectError(error.BadBitfield, Bitfield.decode(gpa, buf[0 .. body.len + n], 4096, 40960));
+    }
+    try std.testing.expectError(error.BadBitfield, Bitfield.decode(gpa, buf[0 .. body.len + manifest_identity_len_v2 + 1], 4096, 40960));
     // A blob whose own geometry is larger than the caller's is a different
     // length class: its body (here one extra byte, the field for 17 pieces)
     // is neither the caller's body nor that body plus a full identity
@@ -1066,7 +1076,7 @@ test "bitfield decode rejects truncated bodies and incomplete identity trailers"
     std.mem.writeInt(u64, wider[8..16], 25 * 4096, .little);
     wider[body.len] = 0x01;
     try std.testing.expectError(error.BadBitfield, Bitfield.decode(gpa, wider[0 .. body.len + 1], 4096, 40960));
-    for ([_]usize{ body.len, body.len + manifest_identity_len }) |n| {
+    for ([_]usize{ body.len, body.len + manifest_identity_len_v2 }) |n| {
         var decoded = try Bitfield.decode(gpa, buf[0..n], 4096, 40960);
         defer decoded.deinit(gpa);
         try std.testing.expectEqualSlices(u8, bf.bytes, decoded.bytes);
@@ -1359,9 +1369,9 @@ fn fuzzBitfieldDecodeOne(_: void, smith: *std.testing.Smith) anyerror!void {
         // a tail that is neither empty nor a full trailer.
         const recorded_n = @min(fs / ps + @intFromBool(fs % ps != 0), std.math.maxInt(u32));
         const recorded_body = 16 + (recorded_n + 7) / 8;
-        if (blob.len != recorded_body and blob.len != recorded_body + manifest_identity_len) break :blk false;
+        if (blob.len != recorded_body and blob.len != recorded_body + manifest_identity_legacy_len and blob.len != recorded_body + manifest_identity_len_v2) break :blk false;
         const caller_body = 16 + (count(geo.fs, geo.ps) + 7) / 8;
-        break :blk blob.len == caller_body or blob.len == caller_body + manifest_identity_len;
+        break :blk blob.len == caller_body or blob.len == caller_body + manifest_identity_legacy_len or blob.len == caller_body + manifest_identity_len_v2;
     };
     if (!valid) {
         try std.testing.expectError(error.BadBitfield, Bitfield.decode(gpa, blob, geo.ps, geo.fs));
@@ -1539,7 +1549,7 @@ const seed_manifest_oob_idx = fuzzcorpus.entry(&manifestSeed(1, 8, &.{
 const seed_manifest_absent = fuzzcorpus.entry("");
 const seed_manifest_with_id = fuzzcorpus.entry(&blk: {
     const body = manifestSeed(1, 8, &.{.{ .idx = 0, .hash = @splat(0x11) }});
-    var b: [body.len + manifest_identity_len]u8 = undefined;
+    var b: [body.len + manifest_identity_len_v2]u8 = undefined;
     @memcpy(b[0..body.len], &body);
     @memset(b[body.len..], 0);
     std.mem.writeInt(i64, b[body.len..][0..8], 100, .little);
