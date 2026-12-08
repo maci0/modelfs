@@ -409,7 +409,7 @@ vendored_ver="${vendored_ver%%_arm64.deb}"
 # as a component): refuse an empty/live-archive default in the installer,
 # which would float CI headers while the SBOM still claims a pinned date.
 # shellcheck disable=SC2016 # the sed pattern names a literal ${...} in the installer line, not an expansion here
-snapshot_pin="$(sed -n 's/^APT_SNAPSHOT_DATE="\${MF_APT_SNAPSHOT_DATE:-\([^"]*\)}".*/\1/p' "${SCRIPTS_DIR}/install_libfuse3_dev.sh")"
+snapshot_pin="$(sed -n 's/^APT_SNAPSHOT_DATE="\${MF_APT_SNAPSHOT_DATE-\([^"]*\)}".*/\1/p' "${SCRIPTS_DIR}/install_libfuse3_dev.sh")"
 [[ -n "${snapshot_pin}" && "${snapshot_pin}" != *$'\n'* ]] \
     || fail "cannot read the APT_SNAPSHOT_DATE default from scripts/install_libfuse3_dev.sh; CI must pin the apt archive snapshot"
 [[ "${snapshot_pin}" =~ ^[0-9]{8}T[0-9]{6}Z$ ]] \

@@ -70,7 +70,7 @@ TOTAL_PIECES=$((FILE_SIZE_MB / PIECE_SIZE_MB))
 
 # Clobbering an existing domain would lose its disk state; refuse loudly.
 for vm in "${VMS[@]}"; do
-    if sudo virsh dominfo "${vm}" >/dev/null 2>&1; then
+    if sudo -n virsh dominfo "${vm}" >/dev/null 2>&1; then
         fail "libvirt domain '${vm}' already exists; destroy and undefine it first"
     fi
 done
@@ -86,7 +86,12 @@ EXPECTED_SHA256="d0fe84bb5f80853425fa6be28e2c106f30104c3cfe8611933f2e65c9b63f0e3
 mkdir -p "${IMG_DIR}"
 download_cloud_img() {
     echo "=== downloading Ubuntu 24.04 cloud image (cached at ${IMG}) ==="
-    curl -fL -o "${IMG}.part" "${IMG_URL}"
+    # --retry/--retry-all-errors with a bounded connect timeout: a naked
+    # curl on a flaky mirror used to hang or die on the first transient
+    # reset after minutes of setup, with no second attempt. The checksum
+    # below still verifies whatever lands.
+    curl -fL --retry 3 --retry-all-errors --retry-delay 5 --connect-timeout 30 \
+        -o "${IMG}.part" "${IMG_URL}"
     mv "${IMG}.part" "${IMG}"
 }
 if [[ ! -f "${IMG}" ]]; then
@@ -109,7 +114,7 @@ TEMP_DIR="$(mktemp -d "${SCRATCH_DIR}/vmcluster-e2e-XXXXXX")"
 DISK_DIR="$(sudo -n mktemp -d /var/lib/libvirt/images/mfs-e2e-XXXXXX)"
 # mktemp creates 0700 root; qemu runs as libvirt-qemu, so the dir must be
 # traversable (the files inside are 0644 root-owned, which qemu can read).
-sudo chmod 0755 "${DISK_DIR}"
+sudo -n chmod 0755 "${DISK_DIR}"
 SSH_KEY="${TEMP_DIR}/vmkey"
 PSK_FILE="${TEMP_DIR}/modelfs.psk"
 # Per-run random PSK: a committed, guessable string would authenticate
@@ -120,10 +125,10 @@ chmod 600 "${PSK_FILE}"
 cleanup() {
     echo "=== tearing down VMs ==="
     for vm in "${VMS[@]}"; do
-        sudo virsh destroy "${vm}" >/dev/null 2>&1 || true
-        sudo virsh undefine "${vm}" >/dev/null 2>&1 || true
+        sudo -n virsh destroy "${vm}" >/dev/null 2>&1 || true
+        sudo -n virsh undefine "${vm}" >/dev/null 2>&1 || true
     done
-    sudo rm -rf "${DISK_DIR}"
+    sudo -n rm -rf "${DISK_DIR}"
     rm -rf "${TEMP_DIR}"
 }
 trap cleanup EXIT
@@ -145,8 +150,8 @@ ssh_opts=(-i "${SSH_KEY}" -o "UserKnownHostsFile=${SSH_KNOWN_HOSTS}" -o StrictHo
 # Ensure the libvirt default NAT network exists and is up (creates it on a
 # host where libvirt was never used). DHCP starts at .128 so it cannot
 # hand out the static .10-.13 addresses the guests use.
-if ! sudo virsh net-info default >/dev/null 2>&1; then
-    sudo virsh net-define /dev/stdin >/dev/null <<'EOF'
+if ! sudo -n virsh net-info default >/dev/null 2>&1; then
+    sudo -n virsh net-define /dev/stdin >/dev/null <<'EOF'
 <network>
   <name>default</name>
   <forward mode='nat'/>
@@ -156,8 +161,8 @@ if ! sudo virsh net-info default >/dev/null 2>&1; then
   </ip>
 </network>
 EOF
-    sudo virsh net-start default >/dev/null
-    sudo virsh net-autostart default >/dev/null
+    sudo -n virsh net-start default >/dev/null
+    sudo -n virsh net-autostart default >/dev/null
 fi
 
 # --- one disk + cloud-init seed per VM ---------------------------------
@@ -172,7 +177,7 @@ make_vm() {
     local seed="${DISK_DIR}/${name}-seed.iso"
     local ud="${TEMP_DIR}/${name}-user-data"
     local nc="${TEMP_DIR}/${name}-network-config"
-    sudo qemu-img create -f qcow2 -b "${DISK_DIR}/base.img" -F qcow2 "${disk}" 6G >/dev/null
+    sudo -n qemu-img create -f qcow2 -b "${DISK_DIR}/base.img" -F qcow2 "${disk}" 6G >/dev/null
     {
         echo "#cloud-config"
         echo "hostname: ${name}"
@@ -209,8 +214,8 @@ RUNC
         echo "    nameservers:"
         echo "      addresses: [192.168.122.1]"
     } > "${nc}"
-    sudo cloud-localds -N "${nc}" "${seed}" "${ud}" >/dev/null
-    sudo virt-install --connect qemu:///system \
+    sudo -n cloud-localds -N "${nc}" "${seed}" "${ud}" >/dev/null
+    sudo -n virt-install --connect qemu:///system \
         --name "${name}" --memory 2048 --vcpus 2 --osinfo ubuntu24.04 --import \
         --disk "path=${disk},format=qcow2,bus=virtio" \
         --disk "path=${seed},device=cdrom" \
@@ -221,7 +226,7 @@ RUNC
 echo "=== creating 4 VM disks and cloud-init seeds ==="
 # The base image is the qcow2 backing file for every VM disk; a copy
 # under the pool keeps libvirt-qemu from needing access into .scratch.
-sudo cp "${IMG}" "${DISK_DIR}/base.img"
+sudo -n cp "${IMG}" "${DISK_DIR}/base.img"
 # Pin guest packages to noble archive versions, not bare names: cloud-init's
 # package_update against the live archive otherwise installs whatever
 # noble serves that day, so two runs of this harness build against
@@ -237,7 +242,7 @@ make_vm "${C3_VM}" "${C3_IP}" "52:54:00:4d:46:53" "fuse3=3.14.0-5build1 libfuse3
 
 echo "=== booting 4 VMs (KVM) ==="
 for vm in "${VMS[@]}"; do
-    sudo virsh start "${vm}" >/dev/null
+    sudo -n virsh start "${vm}" >/dev/null
 done
 
 # --- wait for SSH (bounded; cloud-init then finishes in the background) --
@@ -303,7 +308,7 @@ zig_ver="$(sed -n 's/^[[:space:]]*\.minimum_zig_version *= *"\([^"]*\)".*/\1/p' 
     done < "${tracked_list}"
     tar --null -T "${tracked_list}" -czf -
 ) | ssh "${ssh_opts[@]}" "ubuntu@${NFS_IP}" "mkdir -p /home/ubuntu/src && tar xzf - -C /home/ubuntu/src"
-zig_cmd="test -x /home/ubuntu/zig/zig || { mkdir -p /home/ubuntu/zig && curl -fSL -o /home/ubuntu/zig/zig.tar.xz https://ziglang.org/download/${zig_ver}/zig-x86_64-linux-${zig_ver}.tar.xz && echo '${ZIG_TARBALL_SHA256}  /home/ubuntu/zig/zig.tar.xz' | sha256sum -c - && tar -xJ --strip-components=1 -f /home/ubuntu/zig/zig.tar.xz -C /home/ubuntu/zig && rm /home/ubuntu/zig/zig.tar.xz; }"
+zig_cmd="test -x /home/ubuntu/zig/zig || { mkdir -p /home/ubuntu/zig && curl -fSL --retry 3 --retry-all-errors --retry-delay 5 --connect-timeout 30 -o /home/ubuntu/zig/zig.tar.xz https://ziglang.org/download/${zig_ver}/zig-x86_64-linux-${zig_ver}.tar.xz && echo '${ZIG_TARBALL_SHA256}  /home/ubuntu/zig/zig.tar.xz' | sha256sum -c - && tar -xJ --strip-components=1 -f /home/ubuntu/zig/zig.tar.xz -C /home/ubuntu/zig && rm /home/ubuntu/zig/zig.tar.xz; }"
 # shellcheck disable=SC2029 # command is built client-side by design (pinned digest/flags expand here)
 if ! ssh "${ssh_opts[@]}" "ubuntu@${NFS_IP}" "${zig_cmd}"; then
     echo "Error: could not fetch zig ${zig_ver} into the NFS VM" >&2

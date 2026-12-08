@@ -9,8 +9,11 @@ Requires=zfs-import.target
 Type=oneshot
 # diff -rq of the live tree plus a large sample hash can exceed the 90 s
 # Type=oneshot default on some systemd versions. The clone is CoW and
-# fast; the compare is not.
-TimeoutStartSec=infinity
+# fast; the compare is not. A finite 12 h bound (far past a monthly
+# compare) replaces infinity so a wedged drill fails and alarms via
+# OnFailure= instead of holding the lock/count forever. Drop-in
+# overridable for larger trees.
+TimeoutStartSec=12h
 UMask=0077
 # The rest of the sandbox is deliberately absent on this one unit: zfs
 # clone and zfs destroy need CAP_SYS_ADMIN, so NoNewPrivileges=yes and

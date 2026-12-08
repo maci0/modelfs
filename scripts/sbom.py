@@ -73,7 +73,7 @@ _ZIG_AARCH64_TARBALL = re.compile(r'^ZIG_AARCH64_TARBALL_SHA256="([0-9a-f]{64})"
 # never shipped). Line-anchored like the Zig pin.
 _APT_INSTALLER_REL = "scripts/install_libfuse3_dev.sh"
 _APT_SNAPSHOT = re.compile(
-    r'^APT_SNAPSHOT_DATE="\$\{MF_APT_SNAPSHOT_DATE:-([0-9]{8}T[0-9]{6}Z)\}"$',
+    r'^APT_SNAPSHOT_DATE="\$\{MF_APT_SNAPSHOT_DATE-([0-9]{8}T[0-9]{6}Z)\}"$',
     re.MULTILINE,
 )
 # CI installs uv at an exact version through setup-uv's `version` input
@@ -1022,16 +1022,17 @@ def _self_test_apt_snapshot(root: Path) -> None:
         scripts_dir.mkdir()
         text = scripts_dir / "install_libfuse3_dev.sh"
         text.write_text(
-            'APT_SNAPSHOT_DATE="${MF_APT_SNAPSHOT_DATE:-20260101T000000Z}"\n',
+            'APT_SNAPSHOT_DATE="${MF_APT_SNAPSHOT_DATE-20260101T000000Z}"\n',
             encoding="utf-8",
         )
         if apt_snapshot_date(fake) != "20260101T000000Z":
             sys.exit("self-test failed: apt_snapshot_date parse")
         for bad in (
-            'APT_SNAPSHOT_DATE="${MF_APT_SNAPSHOT_DATE:-}"\n',
+            'APT_SNAPSHOT_DATE="${MF_APT_SNAPSHOT_DATE-}"\n',
+            'APT_SNAPSHOT_DATE="${MF_APT_SNAPSHOT_DATE:-20260101T000000Z}"\n',
             'APT_SNAPSHOT_DATE="20260101T000000Z"\n',
-            'APT_SNAPSHOT_DATE="${MF_APT_SNAPSHOT_DATE:-20260101}"\n',
-            '  APT_SNAPSHOT_DATE="${MF_APT_SNAPSHOT_DATE:-20260101T000000Z}"\n',
+            'APT_SNAPSHOT_DATE="${MF_APT_SNAPSHOT_DATE-20260101}"\n',
+            '  APT_SNAPSHOT_DATE="${MF_APT_SNAPSHOT_DATE-20260101T000000Z}"\n',
         ):
             text.write_text(bad, encoding="utf-8")
             _must_exit(lambda: apt_snapshot_date(fake), "no pinned APT_SNAPSHOT_DATE")

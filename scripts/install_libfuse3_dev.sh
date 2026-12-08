@@ -47,11 +47,13 @@ FUSE_DEV_VERSION="3.14.0-5build1"
 # snapshot knob (it rewrites the archive URIs to snapshot.ubuntu.com as
 # of the given date during update, for this invocation only, leaving the
 # host's sources untouched); APT_SNAPSHOT_DATE is the one knob, and an
-# empty value reads the live archive for contributors. CI sets it
-# explicitly (see .github/actions/setup-gate-tooling) so the gate's
-# libfuse3 headers are a recorded input, not whatever the archive served
-# that day. Bump the date only together with FUSE_DEV_VERSION.
-APT_SNAPSHOT_DATE="${MF_APT_SNAPSHOT_DATE:-20260101T000000Z}"
+# empty value reads the live archive for contributors. The default stamp
+# is what CI runs (no workflow sets the knob), so the gate's libfuse3
+# headers are a recorded input, not whatever the archive served that day.
+# Bump the date only together with FUSE_DEV_VERSION. The `-` (not `:-`)
+# form is load-bearing: it is what lets an explicitly empty override
+# reach the live archive instead of silently taking the pinned default.
+APT_SNAPSHOT_DATE="${MF_APT_SNAPSHOT_DATE-20260101T000000Z}"
 APT_OPTS=()
 if [[ -n "${APT_SNAPSHOT_DATE}" ]]; then
     APT_OPTS=(-o "Acquire::SnapshotDate=${APT_SNAPSHOT_DATE}")

@@ -6,6 +6,13 @@ on:
   push:
     branches: [main]
   pull_request:
+  # Weekly scheduled run: pinned actions, the apt snapshot, and the
+  # setup-uv/setup-zig resolvers can all drift or deprecate between tag
+  # pushes, and a branch that is quiet for weeks would otherwise meet
+  # that breakage at release time. The schedule runs the same gate;
+  # concurrency below groups it under github.ref like any other run.
+  schedule:
+    - cron: "23 5 * * 1"
 
 # The gate only reads the repo; do not leak a write token into it.
 permissions:

@@ -1379,9 +1379,12 @@ else
         fail "installer --install put OnFailure on the drill timer (belongs on the service)"
     elif grep -q "OnFailure" "${INSTALL_DEST}/etc/systemd/system/modelfs-snap-age.timer"; then
         fail "installer --install put OnFailure on the snap-age timer (belongs on the service)"
-    elif ! grep -q "TimeoutStartSec=infinity" \
+    elif ! grep -q "^TimeoutStartSec=24h$" \
         "${INSTALL_DEST}/etc/systemd/system/syncoid-models.service"; then
-        fail "installer --install syncoid unit lost TimeoutStartSec=infinity"
+        # Finite, not infinity: a wedged pull must fail the unit and
+        # fire OnFailure= rather than hang forever (24 h is drop-in
+        # overridable for larger initial pulls).
+        fail "installer --install syncoid unit lost its finite TimeoutStartSec bound"
     elif ! grep -q "BatchMode=yes" \
         "${INSTALL_DEST}/etc/systemd/system/syncoid-models.service"; then
         fail "installer --install syncoid unit lost SSH BatchMode"

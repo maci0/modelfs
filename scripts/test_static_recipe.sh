@@ -49,6 +49,14 @@ grep -Fq 'export LC_ALL=C' "${ROOT_DIR}/scripts/install_libfuse3_dev.sh" \
     || fail "install_libfuse3_dev.sh does not pin LC_ALL=C"
 grep -Fq 'export TZ=UTC' "${ROOT_DIR}/scripts/install_libfuse3_dev.sh" \
     || fail "install_libfuse3_dev.sh does not pin TZ=UTC"
+# An explicitly empty MF_APT_SNAPSHOT_DATE must reach the live archive
+# (the documented contributor escape hatch): the unset-only form, not
+# the colon form, which substitutes the pin for an empty value and
+# reads as if the override worked. check.sh's snapshot pin reads
+# exactly this spelling, so the gate and the escape hatch stay in step.
+# shellcheck disable=SC2016 # literal installer text, not an expansion here
+grep -Fq 'APT_SNAPSHOT_DATE="${MF_APT_SNAPSHOT_DATE-' "${ROOT_DIR}/scripts/install_libfuse3_dev.sh" \
+    || fail "install_libfuse3_dev.sh empty-override form drifted; see check.sh snapshot pin"
 
 # The helper must name exactly the shipped recipe, for both targets.
 for target in x86_64-linux-musl aarch64-linux-musl; do
@@ -108,5 +116,16 @@ printf '%s\n' "${ci_shell}" | shellcheck \
     --external-sources --source-path="${ROOT_DIR}" \
     -s bash -e SC2154,SC2312 - >/dev/null \
     || fail "shellcheck reported violations in the extracted CI run steps"
+
+# The gate runs on a weekly schedule as well as on push/PR, so a pinned
+# action or snapshot that deprecates on a quiet branch fails in CI
+# instead of at tag time. Dropping the trigger would pass every other
+# pin check here while removing that coverage.
+# shellcheck disable=SC2016 # literal workflow text, not an expansion here
+grep -Eq '^[[:space:]]+schedule:' "${ROOT_DIR}/.github/workflows/ci.yml" \
+    || fail "ci.yml has no scheduled run; a quiet branch meets pin/snapshot drift only at release time"
+# shellcheck disable=SC2016 # literal workflow text, not an expansion here
+grep -Fq 'cron:' "${ROOT_DIR}/.github/workflows/ci.yml" \
+    || fail "ci.yml schedule names no cron"
 
 echo "=== static test recipe pinned ok ==="

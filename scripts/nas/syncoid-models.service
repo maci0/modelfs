@@ -15,9 +15,12 @@ Wants=network-online.target
 [Service]
 Type=oneshot
 # Initial pull and a large incremental are hours, not the 90 s some
-# systemd defaults give Type=oneshot. infinity is explicit so a Rocky
-# host whose DefaultTimeoutStartSec is still 90 s cannot kill the recv.
-TimeoutStartSec=infinity
+# systemd defaults give Type=oneshot. A generous finite bound (24 h --
+# a full day, past any plausible initial pull on these links) replaces
+# infinity so a wedged syncoid/ssh that survives ConnectTimeout still
+# fails the unit and fires OnFailure= instead of hanging forever with
+# the next daily timer queued behind it. Overridable by drop-in.
+TimeoutStartSec=24h
 # Sandbox, minus the one knob this unit genuinely needs. ProtectHome=yes
 # is deliberately absent: the SSH key lives in /root/.ssh, and setting it
 # would fail the pull closed. Everything else applies: syncoid streams
@@ -31,7 +34,7 @@ NoNewPrivileges=yes
 Environment=MF_SYNCOID_SRC=nas:tank/ai
 Environment=MF_SYNCOID_DEST=tank/ai
 # BatchMode: fail the unit on a missing host key or a password prompt
-# instead of hanging until TimeoutStartSec=infinity. ConnectTimeout
+# instead of hanging until TimeoutStartSec. ConnectTimeout
 # bounds a blackholed NAS so the daily timer can fire OnFailure.
 # --recursive matches sanoid.conf recursive = yes: a later
 # `zfs create tank/ai/gguf` is snapshotted and must also land

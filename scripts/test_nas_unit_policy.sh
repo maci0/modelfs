@@ -146,4 +146,15 @@ empty_out="$(run_case "${empty_tree}")"
 [[ "${empty_out}" == *"no nas/*.service"* ]] \
     || fail "an empty nas/ tree passed the scan clean (scan said: '${empty_out}')"
 
+# The long-running oneshots carry finite TimeoutStartSec bounds: an
+# infinity timeout lets a wedged syncoid/drill hang forever with
+# OnFailure= never firing, which is the failure the alarm exists for.
+# The bounds are generous (24 h syncoid, 12 h drill) and drop-in
+# overridable; this pins only that they stay finite and present.
+for unit in syncoid-models modelfs-drill; do
+    uline="$(grep -E '^TimeoutStartSec=' "${SCRIPTS_DIR}/nas/${unit}.service" || true)"
+    [[ -n "${uline}" ]] || fail "${unit}.service names no TimeoutStartSec bound"
+    [[ "${uline}" != *infinity* ]] || fail "${unit}.service TimeoutStartSec=infinity lets a wedged run hang without OnFailure="
+done
+
 echo "=== NAS unit policy ok ==="

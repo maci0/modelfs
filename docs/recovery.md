@@ -129,11 +129,12 @@ cannot be restored; zero monthlies among other snapshots is success until the fi
 lands. Root on the replica host can still release and destroy. A second person, or a key that
 cannot `zfs release`, is the remaining control, and is not in this repo.
 
-**Unit hardening.** `TimeoutStartSec=infinity` on the syncoid and drill services, so a host
-whose systemd still times out `Type=oneshot` at 90 s cannot kill a multi-hour recv or a
-`diff -rq` of the live tree. Syncoid's SSH uses `BatchMode=yes` and `ConnectTimeout=30`, so a
-missing host key or a blackholed NAS fails the unit (and fires `OnFailure=`) instead of hanging
-until infinity. The ZFS units (`syncoid-models`, drill, snap-age, offsite-age) all
+**Unit hardening.** Finite `TimeoutStartSec` bounds on the syncoid (24 h) and drill (12 h)
+services, so a host whose systemd still times out `Type=oneshot` at 90 s cannot kill a
+multi-hour recv or a `diff -rq` of the live tree, while a wedged process still fails the unit
+(and fires `OnFailure=`) instead of hanging forever; both are drop-in overridable for larger
+trees. Syncoid's SSH uses `BatchMode=yes` and `ConnectTimeout=30`, so a missing host key or a
+blackholed NAS fails the unit (and fires `OnFailure=`) instead of hanging until the timeout. The ZFS units (`syncoid-models`, drill, snap-age, offsite-age) all
 `Requires=zfs-import.target`, so a failed pool import does not start a oneshot that can only
 fail. `notify-admin@.service` and the read-only age and log alarms are sandboxed
 (`ProtectSystem=strict`, `ProtectHome=yes`, `PrivateTmp=yes`, `NoNewPrivileges=yes`) but keep
