@@ -17,9 +17,11 @@ Your goal is the layer above idiom: module layering and import direction, filena
 `src/` is deliberately flat. Dependencies point downward and there are no cycles:
 
 ```
-main -> fuse_fs -> peer -> store -> (piece, proto, cull, sys) -> c
+main -> (fuse_fs, hf, update, handover, clispec; and everything below)  # CLI root imports downward modules; it is not on the daemon chain
+fuse_fs -> peer -> store -> (piece, proto, cull, sys) -> c
 discover -> (proto, sys)   # sibling of store: neither imports the other
 proto -> piece             # proto reads piece's bitfield codec; they share the last group
+hf -> update               # hf calls update.fetchWithTimeout for its timed fetches
 ```
 
 `fuzzcorpus` is a leaf framing helper: modules import it only for test seed corpora (the daemon modules that carry `fuzzcorpus.entry` seeds, plus its own framing), and it imports no project module. An `@import("fuzzcorpus.zig")` for test seeds is therefore in the map; a production (non-test) import of it is not — flag it here, not as a missing-door finding.
