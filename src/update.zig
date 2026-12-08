@@ -11,6 +11,7 @@ const builtin = @import("builtin");
 const build_options = @import("build_options");
 const sys = @import("sys.zig");
 const httpfetch = @import("httpfetch.zig");
+const elf_check = @import("elf_check.zig");
 
 pub const default_repo = "maci0/modelfs";
 pub const tool_name = "modelfs";
@@ -404,7 +405,7 @@ pub fn fetchUrl(
     return out;
 }
 
-pub fn replaceVerifiedPath(dest_path: []const u8, asset_bytes: []const u8) !void {
+pub fn replaceVerifiedPath(io: std.Io, dest_path: []const u8, asset_bytes: []const u8) !void {
     var dest_z: [sys.c.PATH_MAX + 1]u8 = undefined;
     const dest_z_slice = try sys.toZ(&dest_z, dest_path);
 
@@ -417,6 +418,26 @@ pub fn replaceVerifiedPath(dest_path: []const u8, asset_bytes: []const u8) !void
         _ = sys.unlink(staged);
         return error.WriteFailed;
     }
+    // Only a hardened ELF may take the running binary's place. The
+    // SHA256SUMS check in `decide` ties the bytes to the release, but
+    // that sidecar is fetched from the same release host, so a
+    // compromised release account can publish a matching pair for a
+    // malicious binary. Requiring the build-time hardening bar
+    // (`verifyHardenedElf`: PIE, full RELRO/BIND_NOW, RW GNU_STACK, no
+    // RPATH/RUNPATH) on the staged file blocks the common weakening
+    // payloads (non-PIE, exec-stack, RPATH loader hijack) and refuses
+    // non-ELF asset bytes outright, before the rename.
+    const fd = sys.open(staged, sys.c.O_RDONLY | sys.c.O_NOFOLLOW, 0);
+    if (fd < 0) {
+        _ = sys.unlink(staged);
+        return error.UnverifiedElf;
+    }
+    defer sys.close(fd);
+    const file = std.Io.File{ .handle = fd, .flags = .{ .nonblocking = false } };
+    elf_check.verifyHardenedElf(io, file) catch {
+        _ = sys.unlink(staged);
+        return error.UnverifiedElf;
+    };
 
     if (sys.rename(staged, dest_z_slice) != 0) {
         _ = sys.unlink(staged);
@@ -427,7 +448,7 @@ pub fn replaceVerifiedPath(dest_path: []const u8, asset_bytes: []const u8) !void
 pub fn replaceExecutable(io: std.Io, gpa: std.mem.Allocator, asset_bytes: []const u8) ![]u8 {
     var exe_buf: [sys.c.PATH_MAX]u8 = undefined;
     const exe = try sys.selfExe(io, &exe_buf);
-    try replaceVerifiedPath(exe, asset_bytes);
+    try replaceVerifiedPath(io, exe, asset_bytes);
     return try gpa.dupe(u8, exe);
 }
 
@@ -799,7 +820,40 @@ test "fetch timeouts scale with the read cap" {
     try std.testing.expectEqual(@as(i64, 130_000), @divTrunc(asset.duration.raw.nanoseconds, std.time.ns_per_ms));
 }
 
+/// A minimal hardened-ELF asset (`verifyHardenedElf` must accept it):
+/// PIE dynamic, RELRO, RW GNU_STACK, BIND_NOW/DF_1_PIE, no RPATH (the
+/// fixture `elf_check`'s own tests build, spelled as header bytes here so
+/// `update` can pin its install gate without importing that test helper).
+fn hardenedAssetBytes(gpa: std.mem.Allocator) ![]u8 {
+    const elf = std.elf;
+    var phdrs: std.ArrayList(elf.Elf64.Phdr) = .empty;
+    defer phdrs.deinit(gpa);
+    try phdrs.append(gpa, .{ .type = elf.PT.GNU_RELRO, .flags = .{ .R = true }, .offset = 0, .vaddr = 0, .paddr = 0, .filesz = 0, .memsz = 0, .@"align" = 1 });
+    try phdrs.append(gpa, .{ .type = elf.PT.GNU_STACK, .flags = .{ .R = true, .W = true }, .offset = 0, .vaddr = 0, .paddr = 0, .filesz = 0, .memsz = 0, .@"align" = 16 });
+    const phoff: u64 = @sizeOf(elf.Elf64.Ehdr);
+    const total_phdrs: u16 = @intCast(phdrs.items.len + 1);
+    const dyn_off: u64 = phoff + @as(u64, total_phdrs) * @sizeOf(elf.Elf64.Phdr);
+    try phdrs.append(gpa, .{ .type = .DYNAMIC, .flags = .{ .R = true, .W = true }, .offset = dyn_off, .vaddr = dyn_off, .paddr = dyn_off, .filesz = 3 * 16, .memsz = 3 * 16, .@"align" = 8 });
+    const dyn_entries = [3][2]u64{ .{ elf.DT_FLAGS, elf.DF_BIND_NOW }, .{ elf.DT_FLAGS_1, elf.DF_1_NOW | elf.DF_1_PIE }, .{ elf.DT_NULL, 0 } };
+    const buf = try gpa.alloc(u8, @intCast(dyn_off + 3 * 16));
+    @memset(buf, 0);
+    const ehdr: elf.Elf64.Ehdr = .{ .ident = .{ .class = .@"64", .data = .@"2LSB", .version = 1, .osabi = .NONE, .abiversion = 0 }, .type = .DYN, .machine = .X86_64, .version = 1, .entry = 0, .phoff = phoff, .shoff = 0, .flags = .{ .int = 0 }, .ehsize = @sizeOf(elf.Elf64.Ehdr), .phentsize = @sizeOf(elf.Elf64.Phdr), .phnum = total_phdrs, .shentsize = 0, .shnum = 0, .shstrndx = 0 };
+    @memcpy(buf[0..@sizeOf(elf.Elf64.Ehdr)], std.mem.asBytes(&ehdr));
+    var pos: usize = @intCast(phoff);
+    for (phdrs.items) |ph| {
+        @memcpy(buf[pos..][0..@sizeOf(elf.Elf64.Phdr)], std.mem.asBytes(&ph));
+        pos += @sizeOf(elf.Elf64.Phdr);
+    }
+    for (dyn_entries) |ent| {
+        std.mem.writeInt(u64, buf[pos..][0..8], ent[0], .little);
+        std.mem.writeInt(u64, buf[pos + 8 ..][0..8], ent[1], .little);
+        pos += 16;
+    }
+    return buf;
+}
+
 test "replaceVerifiedPath atomically installs binary with 0755 permissions" {
+    const gpa = std.testing.allocator;
     var db: [128]u8 = undefined;
     const scratch = try sys.scratchDir(&db, "modelfs-replace-bin");
     defer sys.deleteTree(std.testing.io, scratch);
@@ -808,14 +862,32 @@ test "replaceVerifiedPath atomically installs binary with 0755 permissions" {
 
     try std.testing.expectEqual(@as(i32, 0), sys.writeFile(bin_path, "old_version"));
 
-    const new_bin_data = "#!/bin/sh\necho updated\n";
-    try replaceVerifiedPath(bin_path, new_bin_data);
+    const new_bin_data = try hardenedAssetBytes(gpa);
+    defer gpa.free(new_bin_data);
+    try replaceVerifiedPath(std.testing.io, bin_path, new_bin_data);
 
-    var rbuf: [64]u8 = undefined;
+    var rbuf: [512]u8 = undefined;
     const read = try sys.readFileBuf(&rbuf, bin_path);
     try std.testing.expectEqualStrings(new_bin_data, read);
 
     var st: sys.c.struct_stat = undefined;
     try std.testing.expectEqual(@as(i32, 0), sys.statPath(bin_path, &st));
     try std.testing.expectEqual(@as(sys.c.mode_t, 0o755), st.st_mode & 0o777);
+}
+
+test "replaceVerifiedPath refuses non-ELF and script asset bytes" {
+    var db: [128]u8 = undefined;
+    const scratch = try sys.scratchDir(&db, "modelfs-replace-refuse");
+    defer sys.deleteTree(std.testing.io, scratch);
+    var pb: [192]u8 = undefined;
+    const bin_path = try std.mem.printSentinel(&pb, "{s}/target_bin", .{scratch}, 0);
+
+    try std.testing.expectEqual(@as(i32, 0), sys.writeFile(bin_path, "old_version"));
+
+    try std.testing.expectError(error.UnverifiedElf, replaceVerifiedPath(std.testing.io, bin_path, "#!/bin/sh\necho updated\n"));
+    try std.testing.expectError(error.UnverifiedElf, replaceVerifiedPath(std.testing.io, bin_path, "not an elf at all"));
+
+    var rbuf: [64]u8 = undefined;
+    const read = try sys.readFileBuf(&rbuf, bin_path);
+    try std.testing.expectEqualStrings("old_version", read);
 }
