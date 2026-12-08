@@ -257,7 +257,11 @@ Marks are only trusted while they provably describe the object currently at the 
 * That identity rides as an optional trailer on `meta/*.pieces` and on published piece-hash manifests,
   so a restart still sees it. Writers emit the v2 (40-byte, mtime+ino+ctime) trailer; readers accept the
   24-byte v1 form (mtime+ino, the pre-ctime rules) and no trailer, so a mixed-version fleet degrades to
-  the v1 checks instead of refusing each other's artifacts.
+  the v1 checks instead of refusing each other's artifacts. Downgrade is not symmetric: a pre-v2 binary
+  accepts only the bare body and the 24-byte trailer, so it reads a v2 sidecar as corrupt (`BadBitfield` in
+  `Bitfield.decode`, cache treated as empty and refilled) and a v2 manifest as corrupt (`BadManifest` in
+  `manifestDecode`, peer fills unverified). A rollback across v2 artifacts must discard the local
+  `meta/*.pieces` sidecars and the published `.cluster/manifests/` entries first.
 
 ### Reads
 
@@ -677,7 +681,9 @@ body alone, the body plus the 24-byte v1 trailer, or the body plus the 40-byte v
 than the caller is loading used to pass on its own geometry and have the extra body bytes
 dropped, and `Store.loadBits` reads the trailer at the caller's body length, so the dropped
 bytes were decoded as the identity and the stale marks survived the rewrite. That length is now
-`BadBitfield`, the same answer a trailer torn mid-write gets. The same identity is an optional trailer on
+`BadBitfield`, the same answer a trailer torn mid-write gets. A pre-v2 binary refuses the v2 length the same
+way, so its `loadBits` treats the sidecar as empty and refills, and its manifest loader treats a v2 manifest
+as corrupt and leaves peer fills unverified; only the current reader accepts all three lengths. The same identity is an optional trailer on
 the origin manifest, so a rewrite cannot keep the previous object's hashes as the trust
 reference for peer fills. Hashes ride in memory and in the manifest, not in the bit bytes.
 `OriginId` reads that trailer into an `i64` second, an `i64` nanosecond, and a `u64` inode, plus —

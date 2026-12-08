@@ -353,6 +353,43 @@ for f in README.md SECURITY.md docs/threat-model.md; do
     fi
 done
 
+# Every changelog heading at or after the current release must name a tag
+# that exists, or its footer link points at a release nobody can fetch.
+# Two historical headings are exempt by their own Release notes, which say
+# no tag was ever pushed for them (0.22.0 and 0.25.0 shipped as release
+# commits only, so no assets exist and the [x.y.z] links name releases
+# that were never published): a heading whose section already carries
+# that note is known-honest and is not re-failed here. Every other heading
+# in a checkout that carries tags must have one; a copy with no tags at
+# all (a tarball export, a shallow clone) has nothing to hold the
+# headings to and skips with a note instead of failing on an absent ref
+# database.
+if git -C "${ROOT_DIR}" rev-parse --git-dir >/dev/null 2>&1; then
+    known_tags="$(git -C "${ROOT_DIR}" tag -l 'v*')"
+    if [[ -n "${known_tags}" ]]; then
+        for ver in "${versions[@]}"; do
+            changelog_ver_lt_set "${ver}" "${zon_ver}"
+            if [[ "${changelog_lt}" -eq 0 ]]; then
+                continue
+            fi
+            if grep -Fxq "v${ver}" <<<"${known_tags}"; then
+                continue
+            fi
+            section="$(awk -v heading="## [${ver}] - " '
+                index($0, heading) == 1 { found = 1; next }
+                found && /^## / { exit }
+                found { print }
+            ' "${ROOT_DIR}/CHANGELOG.md")"
+            if grep -Fq "No \`v${ver}\` tag" <<<"${section}"; then
+                continue
+            fi
+            fail "CHANGELOG.md heading [${ver}] has no v${ver} tag; tag the release, correct the heading, or record under [${ver}] that no tag exists"
+        done
+    else
+        echo "note: no v* tags in this checkout; skipping changelog/tag parity"
+    fi
+fi
+
 # A new src/*.zig is invisible to `zig build test` until root.zig imports
 # it (CONTRIBUTING.md). Discover by glob so a forgotten import fails this
 # gate instead of shipping with its tests never run. c.zig is the translate-c

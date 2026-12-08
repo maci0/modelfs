@@ -134,8 +134,15 @@ Three consequences to plan for before running it on a fleet:
 * The state blob carries only fields the running image wrote, and a field an older image
   did not write takes its default (an absent log level is `info`). A hot update from an
   older image into a newer binary is therefore supported in one step; a blob the new
-  binary cannot parse, or one naming a different mountpoint, aborts the handover with a
-  named line on stderr.
+  binary cannot parse, one carrying a knob no mount would write (a PSK under the
+  32-byte floor, a zero piece or listen port), or one naming a different mountpoint,
+  aborts the handover with a named line on stderr and leaves the old image serving.
+  The reverse move is not a hot update: `modelfs update` refuses a release at or behind
+  the running version, so rolling back means stopping the daemon, discarding any
+  v2 identity-trailer artifacts it wrote (the local `meta/*.pieces` sidecars and the
+  published `.cluster/manifests/` entries; a pre-v2 binary reads them as corrupt and
+  loses the marks and the peer-fill trust reference until republish), and remounting
+  by hand.
 * `<cache>/update.req` must be owned by the uid that runs the daemon, or by root. The
   request is what tells the daemon to exec a binary, and it carries the live session,
   the peer sockets, and the PSK, so any other local uid that can write the cache root
