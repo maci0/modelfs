@@ -2171,6 +2171,29 @@ test "status text table withholds control bytes in keys and values" {
 const update_wait_ms: u32 = 30_000;
 const update_poll_ms: u32 = 50;
 
+/// Copies the handover request token for the ack the replacement image
+/// writes once it is serving (`fuse_fs.State.update_token`). Null means the
+/// copy failed and no ack will be written, so the caller logs it like the
+/// sibling read/decode failures: a silent null here leaves the waiting CLI
+/// polling for the full `update_wait_ms` against a mount that already
+/// swapped, with no line saying why no ack came.
+fn adoptUpdateToken(st: *fuse_fs.State, token: []const u8) ?[]const u8 {
+    return st.gpa.dupe(u8, token) catch null;
+}
+
+test "adoptUpdateToken copies on success and reports allocation failure as null" {
+    const gpa = std.testing.allocator;
+    var st: fuse_fs.State = undefined;
+    st.gpa = gpa;
+    const tok = adoptUpdateToken(&st, "0123456789abcdef0123456789abcdef") orelse return error.TestUnexpectedResult;
+    defer gpa.free(tok);
+    try std.testing.expectEqualStrings("0123456789abcdef0123456789abcdef", tok);
+    var failing = std.testing.FailingAllocator.init(gpa, .{ .fail_index = 0 });
+    st.gpa = failing.allocator();
+    try std.testing.expect(adoptUpdateToken(&st, "token") == null);
+    try std.testing.expect(failing.has_induced_failure);
+}
+
 /// Publishes the update request into the cache by writing a per-pid staging
 /// file and renaming it onto update.req. Every arm that does not publish
 /// drops the stage: nothing sweeps the cache tree, so an abandoned
@@ -2774,7 +2797,11 @@ fn cmdHandover(init: std.process.Init, args: []const []const u8) !u8 {
                 defer gpa.free(req_blob);
                 if (handover.decodeReq(gpa, req_blob)) |parsed| {
                     defer parsed.deinit();
-                    st.update_token = gpa.dupe(u8, parsed.value.token) catch null;
+                    if (adoptUpdateToken(st, parsed.value.token)) |tok| {
+                        st.update_token = tok;
+                    } else {
+                        printErr("modelfs: cannot copy update token from {s} (out of memory); no ack, waiting CLI will time out\n", .{rp});
+                    }
                 } else |err| {
                     printErr("modelfs: cannot decode {s} ({t}); no update token, no ack\n", .{ rp, err });
                 }
