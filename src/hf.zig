@@ -346,8 +346,9 @@ pub fn pull(
     var auth_buf: [max_token_bytes + "Bearer ".len]u8 = undefined;
     defer std.crypto.secureZero(u8, &auth_buf);
     var auth_store: [1]std.http.Header = undefined;
-    // The privileged set, not extra_headers: a `resolve` URL redirects to a
-    // signed CDN host, and the token must not follow it there.
+    // The privileged set: `fetchWithTimeout` sends it only on the first
+    // request, because a `resolve` URL redirects to a signed CDN host and
+    // the token must not follow it there (see `fetchNoRedirectLeak`).
     const auth: []const std.http.Header = if (token) |t| blk: {
         auth_store[0] = .{ .name = "authorization", .value = try std.mem.print(&auth_buf, "Bearer {s}", .{t}) };
         break :blk auth_store[0..1];

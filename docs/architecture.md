@@ -865,7 +865,8 @@ mount can still walk them.
 `--revision` takes a branch, tag, or commit (default `main`); `--dest` sets where under the
 origin the files land (default: the repo id, and an explicit empty `--dest ""` is refused rather
 than publishing at the origin root). The token comes from `HF_TOKEN`, else
-`$HF_HOME/token`, else `$XDG_CACHE_HOME/huggingface/token`, else `~/.cache/huggingface/token`, and travels as a privileged header so it is
+`$HF_HOME/token`, else `$XDG_CACHE_HOME/huggingface/token`, else `~/.cache/huggingface/token`, and travels as a privileged header that `fetchWithTimeout`
+(src/httpfetch.zig) sends only on the first request, so it is
 dropped on the redirect to the signed CDN host. There is no token flag because argv is
 world-readable, and core dumps are disabled for the run when a token is in play.
 JSON output (`-o json`, or a pipe) is one object: `repo`, `revision`, `dest`, `pulled`,
@@ -900,7 +901,7 @@ named the same way whichever request hit it (`listingError` / `downloadError` sr
 ```mermaid
 flowchart TD
     start["modelfs pull owner/name @revision --dest"] --> token{"HF_TOKEN or the huggingface token file?"}
-    token --> "|yes|" listing["GET the revision tree; token rides a privileged header,<br/>stripped on the CDN redirect"]
+    token --> "|yes|" listing["GET the revision tree; token rides a privileged header,<br/>sent on the first request only, never on a redirect"]
     token --> "|no|" anon["anonymous GET tree"]
     listing --> parse["parseTree: files only, every path through<br/>relOk + relIsCluster against the destination"]
     anon --> parse
@@ -971,7 +972,8 @@ Two things make that possible:
 
 The only credential it takes is `GITHUB_TOKEN`, from the environment and nowhere else: there is
 no token flag and no token file, because argv is world-readable and the value rides the
-request as a privileged header (`githubBearer` src/update.zig). It is trimmed like every
+first request only as a privileged header (`githubBearer` src/update.zig,
+`fetchNoRedirectLeak` src/httpfetch.zig). It is trimmed like every
 other secret, an empty one is no token, and a value over 4096 bytes or one holding an interior
 CR or LF is refused with the name and the cap rather than dropped, so an operator who set one
 is never answered as an anonymous caller. When a token is in play, core dumps are disabled
