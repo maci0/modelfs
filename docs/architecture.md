@@ -619,7 +619,9 @@ Verification happens twice:
   fill re-hydrates from the origin instead of failing every serve of that piece.
 
 `modelfs verify <rel>` rehashes a whole file's cached pieces against the manifest and clears
-mismatched marks the same way. It takes the piece grid from the cache's own sidecar header rather
+mismatched marks the same way; a marked piece whose cached bytes cannot be read leaves its mark,
+is counted in the summary's read-failure suffix rather than the no-trusted-hashes one, and makes
+the command exit 1, because the audit did not complete. It takes the piece grid from the cache's own sidecar header rather
 than from `--piece`, because the daemon that wrote the marks chose the grid, and holds a recorded
 grid to the same rule `--piece` is held to at mount: a positive multiple of the cache filesystem
 block size. The header is eight bytes read off disk and everything downstream sizes itself from it

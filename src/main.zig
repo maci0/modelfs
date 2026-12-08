@@ -3386,6 +3386,7 @@ fn cmdVerify(io: std.Io, gpa: std.mem.Allocator, opts: Opts, path: []const u8) !
 
     var checked: u64 = 0;
     var mismatches: u64 = 0;
+    var read_failures: u64 = 0;
     const nbits = piece.count(size, piece_size);
     const now_ms = sys.monoMs(io);
     // Walk only marked pieces via word-at-a-time `Bitfield.nextSet`, stream-
@@ -3418,6 +3419,7 @@ fn cmdVerify(io: std.Io, gpa: std.mem.Allocator, opts: Opts, path: []const u8) !
         if (cfd < 0) {
             cfd = store.openCacheReadOnly(rel);
             if (cfd < 0) {
+                read_failures += 1;
                 if (!builtin.is_test) std.log.warn("verify read failed for {s} piece {d}; leaving mark", .{ rel, i });
                 break;
             }
@@ -3431,6 +3433,7 @@ fn cmdVerify(io: std.Io, gpa: std.mem.Allocator, opts: Opts, path: []const u8) !
             const n = sys.preadAll(cfd, chunk[0..take], off);
             if (n < 0 or @as(usize, @intCast(n)) != take) {
                 if (!builtin.is_test) std.log.warn("verify read failed for {s} piece {d}; leaving mark", .{ rel, i });
+                read_failures += 1;
                 read_ok = false;
                 break;
             }
@@ -3468,16 +3471,21 @@ fn cmdVerify(io: std.Io, gpa: std.mem.Allocator, opts: Opts, path: []const u8) !
         }
     }
     std.log.info("verified {s}: {d} piece(s) checked, {d} mismatch(es) cleared", .{ rel, checked, mismatches });
-    if (!printOut(io, gpa, "verified {s}: {d} piece(s) checked, {d} mismatch(es) cleared{s}\n", .{
-        rel,
-        checked,
-        mismatches,
-        // A marked file with nothing checked means no trusted hash existed
-        // (no manifest, or no origin fill this session): there was no
-        // reference to compare against, which the operator should hear.
-        if (checked == 0 and nbits > 0) " (no trusted hashes: no manifest or nothing cached)" else "",
-    })) return 1;
-    return if (mismatches == 0) 0 else 1;
+    // A marked file with nothing checked because a trusted hash existed
+    // but its cached bytes could not be read is an audit failure, not the
+    // no-reference case: name the read failure instead of claiming no
+    // hashes existed, and exit 1 below so a scripted audit cannot read
+    // the unreadable run as success. The no-hashes suffix keeps its
+    // meaning for a marked file no reference exists for at all.
+    var suffix_buf: [128]u8 = undefined;
+    const suffix: []const u8 = if (read_failures > 0)
+        std.fmt.bufPrint(&suffix_buf, " (cache read failed for {d} piece(s); marks left)", .{read_failures}) catch " (cache read failed; marks left)"
+    else if (checked == 0 and nbits > 0)
+        " (no trusted hashes: no manifest or nothing cached)"
+    else
+        "";
+    if (!printOut(io, gpa, "verified {s}: {d} piece(s) checked, {d} mismatch(es) cleared{s}\n", .{ rel, checked, mismatches, suffix })) return 1;
+    return if (mismatches == 0 and read_failures == 0) 0 else 1;
 }
 
 test "badIdLine renders refused ids through the displayName echo gate" {
@@ -5203,6 +5211,56 @@ test "cmdVerify leaves trailer-less sidecar untouched on clean verify alongside 
     var st1: sys.c.struct_stat = undefined;
     try std.testing.expectEqual(@as(i32, 0), sys.lstatPath(mp, &st1));
     try std.testing.expect(metaStatSame(st0, st1));
+}
+
+test "cmdVerify exits 1 and leaves the mark when cached bytes cannot be read" {
+    // Bug pinned: a marked piece with a trusted manifest hash whose cache
+    // data file is missing read-failed, then summarized as "0 checked, 0
+    // mismatched (no trusted hashes...)" and exited 0. Both halves lied:
+    // a hash existed, and the audit was incomplete. The run must exit 1
+    // and leave the mark (nothing was proven corrupt) so a scripted audit
+    // after a disk event cannot take the unreadable run for success.
+    const gpa = std.testing.allocator;
+    var ob: [128]u8 = undefined;
+    var cb: [128]u8 = undefined;
+    const origin_d = try sys.scratchDir(&ob, "modelfs-o-verify-readfail");
+    defer sys.deleteTree(std.testing.io, origin_d);
+    const cache_d = try sys.scratchDir(&cb, "modelfs-c-verify-readfail");
+    defer sys.deleteTree(std.testing.io, cache_d);
+
+    const grid = try cacheFsBlockSize(gpa, origin_d, cache_d);
+    var zb: [256]u8 = undefined;
+    var pbuf: [256]u8 = undefined;
+    const origin_fp = try std.mem.print(&pbuf, "{s}/m.bin", .{origin_d});
+    try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zb, origin_fp), "0123456789abcdef"));
+
+    var dp_buf: [sys.c.PATH_MAX]u8 = undefined;
+    var data_path: [*:0]u8 = undefined;
+    {
+        var store = store_mod.Store.init(gpa, std.testing.io, origin_d, cache_d, grid);
+        defer store.deinit();
+        try std.testing.expectEqual(@as(i32, 0), store.ensureLayout());
+        const f = try store.get("m.bin", 16, sys.monoSec(std.testing.io));
+        defer store.releaseFile(f);
+        var h: [piece.digest_len]u8 = undefined;
+        piece.digest("0123456789abcdef", &h);
+        try std.testing.expectEqual(@as(u32, 16), (try store.beginFill(f, 0, sys.monoSec(std.testing.io))).len);
+        try std.testing.expectEqual(@as(i32, 0), store.completeFill(f, 0, "0123456789abcdef", h, sys.monoSec(std.testing.io)));
+        store.publishManifest(f);
+        const rfd = store.openCacheReadOnly("m.bin");
+        try std.testing.expect(rfd >= 0);
+        sys.close(rfd);
+        data_path = try store.cacheDataPath(&dp_buf, "m.bin");
+    }
+    // The marked piece has a trusted hash (the published manifest) but no
+    // readable cached bytes: openCacheReadOnly fails, the mark stays, and
+    // the exit code must say the audit did not complete.
+    try std.testing.expectEqual(@as(i32, 0), sys.unlink(data_path));
+    try std.testing.expectEqual(@as(u8, 1), try cmdVerify(std.testing.io, gpa, .{
+        .origin = origin_d,
+        .cache = cache_d,
+        .piece = grid,
+    }, "m.bin"));
 }
 
 /// Whole-store duplicate telemetry: scans every piece-hash manifest under
