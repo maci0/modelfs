@@ -521,10 +521,72 @@ fn writeErrorJson(kind: []const u8, message: []const u8, hint: []const u8) void 
     std.debug.print("{s}", .{bytes});
 }
 
+/// JSON string form of arbitrary path bytes: valid UTF-8 passes through
+/// with only JSON-required escapes (via std.json), invalid bytes become
+/// \u00XX escapes so the output stays a string a strict parser accepts
+/// instead of std.json's byte-array degradation for `[]const u8`.
+fn jsonStringBytes(gpa: std.mem.Allocator, s: []const u8) ![]u8 {
+    if (std.unicode.utf8ValidateSlice(s)) {
+        return std.json.Stringify.valueAlloc(gpa, s, .{});
+    }
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    try out.append(gpa, '"');
+    const hex = "0123456789abcdef";
+    for (s) |b| {
+        switch (b) {
+            '"' => try out.appendSlice(gpa, "\\\""),
+            '\\' => try out.appendSlice(gpa, "\\\\"),
+            0x08 => try out.appendSlice(gpa, "\\b"),
+            0x0c => try out.appendSlice(gpa, "\\f"),
+            '\n' => try out.appendSlice(gpa, "\\n"),
+            '\r' => try out.appendSlice(gpa, "\\r"),
+            '\t' => try out.appendSlice(gpa, "\\t"),
+            0x00...0x07, 0x0b, 0x0e...0x1f => {
+                try out.appendSlice(gpa, "\\u00");
+                try out.append(gpa, hex[b >> 4]);
+                try out.append(gpa, hex[b & 0x0f]);
+            },
+            else => {
+                // Only reached for invalid UTF-8 input (the valid case
+                // returns above), so any byte >= 0x80 is part of a broken
+                // sequence: escape it as \u00XX so no raw invalid UTF-8
+                // reaches the wire. ASCII neighbours stay literal.
+                if (b >= 0x80) {
+                    try out.appendSlice(gpa, "\\u00");
+                    try out.append(gpa, hex[b >> 4]);
+                    try out.append(gpa, hex[b & 0x0f]);
+                } else {
+                    try out.append(gpa, b);
+                }
+            },
+        }
+    }
+    try out.append(gpa, '"');
+    return out.toOwnedSlice(gpa);
+}
+
 fn writeJson(io: std.Io, gpa: std.mem.Allocator, value: anytype) bool {
     const bytes = std.json.Stringify.valueAlloc(gpa, value, .{ .emit_null_optional_fields = false }) catch return false;
     defer gpa.free(bytes);
     if (!writeOut(io, bytes)) return false;
+    return writeOut(io, "\n");
+}
+
+/// Writes one JSON line whose string fields may carry arbitrary path
+/// bytes: the string values are emitted through jsonStringBytes instead
+/// of Stringify's byte-array form. `parts` alternates literal JSON text
+/// and string values; numbers and booleans ride in the literals.
+fn writeJsonParts(io: std.Io, gpa: std.mem.Allocator, parts: []const []const u8) bool {
+    for (parts, 0..) |part, i| {
+        if (i % 2 == 0) {
+            if (!writeOut(io, part)) return false;
+        } else {
+            const esc = jsonStringBytes(gpa, part) catch return false;
+            defer gpa.free(esc);
+            if (!writeOut(io, esc)) return false;
+        }
+    }
     return writeOut(io, "\n");
 }
 
@@ -2168,6 +2230,27 @@ fn printStatusCell(io: std.Io, gpa: std.mem.Allocator, key: []const u8, value: s
     return printOut(io, gpa, "{s:<16} {s}\n", .{ proto.displayName(key), shown });
 }
 
+test "json string bytes escape non-UTF-8 paths as strings" {
+    // Bug pinned: a legal Linux filename with a raw 0xff byte passed
+    // relOk byte-exact, but --output=json emitted Stringify's byte-array
+    // form (`[97,255,98]`) for the path field, a valid-JSON wrong type
+    // no strict consumer accepts as the path. The escaped form must
+    // parse back as a string and carry the byte as ﻿.
+    const gpa = std.testing.allocator;
+    const esc = try jsonStringBytes(gpa, "a\xffb");
+    defer gpa.free(esc);
+    try std.testing.expectEqualStrings("\"a\\u00ffb\"", esc);
+    const parsed = try std.json.parseFromSlice(std.json.Value, gpa, esc, .{});
+    defer parsed.deinit();
+    // \u00ff is code point U+00FF, so a JSON parser yields its UTF-8
+    // encoding: the byte identity is not recoverable from JSON text,
+    // but the value stays a string instead of collapsing to an array.
+    try std.testing.expectEqualStrings("a\xc3\xbfb", parsed.value.string);
+    const utf8 = try jsonStringBytes(gpa, "café");
+    defer gpa.free(utf8);
+    try std.testing.expectEqualStrings("\"café\"", utf8);
+}
+
 test "status text table withholds control bytes in keys and values" {
     // Bug pinned: the table echoed status.json keys and string values
     // verbatim, so a forged newline printed a second fake field line.
@@ -2707,15 +2790,9 @@ fn cmdPull(io: std.Io, gpa: std.mem.Allocator, environ: *const std.process.Envir
         return 1;
     };
     if (clispec.asJson(opts.output, false)) {
-        return if (writeJson(io, gpa, .{
-            .repo = repo,
-            .revision = opts.revision,
-            .dest = dest,
-            .pulled = report.pulled,
-            .bytes = report.bytes,
-            .skipped = report.skipped,
-            .changed = report.pulled != 0,
-        })) 0 else 1;
+        var tail_buf: [256]u8 = undefined;
+        const tail = std.mem.print(&tail_buf, ",\"pulled\":{d},\"bytes\":{d},\"skipped\":{d},\"changed\":{}}}", .{ report.pulled, report.bytes, report.skipped, report.pulled != 0 }) catch return 1;
+        return if (writeJsonParts(io, gpa, &.{ "{\"repo\":", repo, ",\"revision\":", opts.revision, ",\"dest\":", dest, tail })) 0 else 1;
     }
     if (!printOut(io, gpa, "pulled {d} file(s), {d} bytes; {d} already present\n", .{
         report.pulled, report.bytes, report.skipped,
@@ -2993,12 +3070,36 @@ fn cmdPeers(io: std.Io, gpa: std.mem.Allocator, opts: Opts) !u8 {
     const now = sys.nowSec(io);
     if (clispec.asJson(opts.output, false)) {
         for (rows.items) |r| {
-            if (!writeJson(io, gpa, .{
-                .id = r.id,
-                .until = r.until,
-                .live = discover.leaseLive(r.until, now),
-                .addrs = r.addrs,
-            })) return 1;
+            // id/ip come off shared storage as other nodes' JSON: a
+            // non-UTF-8 byte there must stay a string (escaped), not
+            // Stringify's byte-array form. Addrs ride as literals built
+            // from the validated numeric fields plus escaped ip strings.
+            var head_buf: [256]u8 = undefined;
+            const head = std.mem.print(&head_buf, "{{\"id\":", .{}) catch return 1;
+            var mid_buf: [256]u8 = undefined;
+            const mid = std.mem.print(&mid_buf, ",\"until\":{d},\"live\":{},\"addrs\":[", .{ r.until, discover.leaseLive(r.until, now) }) catch return 1;
+            // Build the whole line in parts: head, id, mid, then per-addr
+            // ip strings interleaved with numeric literals.
+            if (!writeOut(io, head)) return 1;
+            const id_esc = jsonStringBytes(gpa, r.id) catch return 1;
+            defer gpa.free(id_esc);
+            if (!writeOut(io, id_esc)) return 1;
+            if (!writeOut(io, mid)) return 1;
+            for (r.addrs, 0..) |a, ai| {
+                if (ai != 0) {
+                    if (!writeOut(io, ",")) return 1;
+                }
+                var abuf: [256]u8 = undefined;
+                const ahead = std.mem.print(&abuf, "{{\"ip\":", .{}) catch return 1;
+                if (!writeOut(io, ahead)) return 1;
+                const ip_esc = jsonStringBytes(gpa, a.ip) catch return 1;
+                defer gpa.free(ip_esc);
+                if (!writeOut(io, ip_esc)) return 1;
+                var atbuf: [256]u8 = undefined;
+                const atail = std.mem.print(&atbuf, ",\"port\":{d},\"mbps\":{d}}}", .{ a.port, a.mbps }) catch return 1;
+                if (!writeOut(io, atail)) return 1;
+            }
+            if (!writeOut(io, "]}\n")) return 1;
         }
         return 0;
     }
@@ -3113,7 +3214,11 @@ fn cmdPin(io: std.Io, gpa: std.mem.Allocator, opts: Opts, path: []const u8, on: 
     // forge log lines.
     std.log.info("{s} {s}", .{ if (on) "pinned" else "unpinned", rel });
     if (clispec.asJson(opts.output, false)) {
-        return if (writeJson(io, gpa, .{ .path = rel, .pinned = on, .changed = changed })) 0 else 1;
+        var pinned_buf: [128]u8 = undefined;
+        const head = std.mem.print(&pinned_buf, "{{\"path\":", .{}) catch return 1;
+        var tail_buf: [128]u8 = undefined;
+        const tail = std.mem.print(&tail_buf, ",\"pinned\":{},\"changed\":{}}}", .{ on, changed }) catch return 1;
+        return if (writeJsonParts(io, gpa, &.{ head, rel, tail })) 0 else 1;
     }
     return if (printOut(io, gpa, "{s} {s}\n", .{ if (on) "pinned" else "unpinned", rel })) 0 else 1;
 }
@@ -5484,25 +5589,16 @@ fn cmdDupes(io: std.Io, gpa: std.mem.Allocator, opts: Opts, paths: []const []con
     if (clispec.asJson(opts.output, false)) {
         // Zero records when nothing was ingested. Text keeps the sentence.
         for (files.items) |f| {
-            if (!writeJson(io, gpa, .{
-                .rel = f.rel,
-                .pieces = f.manifest.entries.len,
-                .grid = f.manifest.piece_size,
-                .bytes = f.manifest.file_size,
-            })) return 1;
+            var tbuf: [256]u8 = undefined;
+            const tail = std.mem.print(&tbuf, ",\"pieces\":{d},\"grid\":{d},\"bytes\":{d}}}", .{ f.manifest.entries.len, f.manifest.piece_size, f.manifest.file_size }) catch return 1;
+            if (!writeJsonParts(io, gpa, &.{ "{\"rel\":", f.rel, tail })) return 1;
         }
         for (files.items, 0..) |a, ai| {
             for (files.items[ai + 1 ..]) |b| {
                 const ov = piece.manifestOverlapPrepared(a.manifest, b.manifest, a.by_digest, b.by_digest);
-                if (!writeJson(io, gpa, .{
-                    .left = a.rel,
-                    .right = b.rel,
-                    .aligned = ov.aligned,
-                    .aligned_of = @min(a.manifest.entries.len, b.manifest.entries.len),
-                    .shared = ov.shared,
-                    .shifted = ov.shifted,
-                    .identical = ov.identical,
-                })) return 1;
+                var tbuf: [512]u8 = undefined;
+                const tail = std.mem.print(&tbuf, ",\"aligned\":{d},\"aligned_of\":{d},\"shared\":{d},\"shifted\":{d},\"identical\":{}}}", .{ ov.aligned, @min(a.manifest.entries.len, b.manifest.entries.len), ov.shared, ov.shifted, ov.identical }) catch return 1;
+                if (!writeJsonParts(io, gpa, &.{ "{\"left\":", a.rel, ",\"right\":", b.rel, tail })) return 1;
             }
         }
         return if (missing) 1 else 0;
