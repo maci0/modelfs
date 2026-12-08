@@ -220,6 +220,15 @@ fn cli(
             diagUsage("{s} takes no arguments (see 'modelfs help')\n", .{what});
             return 2;
         },
+        .bad_output => {
+            const raw = metaBadOutput(peeled.args);
+            if (std.mem.eql(u8, raw, "-o") or std.mem.eql(u8, raw, "--output")) {
+                diagUsage("{s} needs a value (see 'modelfs help')\n", .{raw});
+            } else {
+                diagUsage("--output must be auto, text, or json (got {s})\n", .{proto.displayName(raw)});
+            }
+            return 2;
+        },
     }
     const parsed = parseArgs(gpa, environ, peeled.args) catch |err| switch (err) {
         error.Help => return if (printOut(io, gpa, usage, .{proto.default_port})) 0 else 1,
@@ -700,21 +709,61 @@ fn isVersionTok(s: []const u8) bool {
 /// Extra arguments are refused unless they are themselves those global flags,
 /// so `modelfs version --help` shows help instead of dying as a positional
 /// error, matching the documented "every command also accepts -h/--help".
-fn classifyMeta(args: []const []const u8) enum { none, help, version, bad } {
+/// `-o`/`--output` is the other documented global ("before or after the
+/// command"), so a trailing copy is consumed here too, value validated
+/// like peelOutput's; a bad or missing value is `bad_output`, not `bad`,
+/// so the refusal names the output value instead of the meta command.
+fn classifyMeta(args: []const []const u8) enum { none, help, version, bad, bad_output } {
     if (args.len == 0) return .none;
     const first_help = isHelpTok(args[0]);
     const first_ver = isVersionTok(args[0]);
     if (!first_help and !first_ver) return .none;
     var help = first_help;
-    for (args[1..]) |a| {
+    var i: usize = 1;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
         if (isHelpTok(a)) {
             help = true;
             continue;
         }
         if (isVersionTok(a)) continue;
+        if (std.mem.eql(u8, a, "-o") or std.mem.eql(u8, a, "--output")) {
+            if (i + 1 >= args.len) return .bad_output;
+            if (clispec.parseOutput(args[i + 1]) == null) return .bad_output;
+            i += 1;
+            continue;
+        }
+        const split = splitFlag(a);
+        if (std.mem.eql(u8, split.name, "--output") or std.mem.startsWith(u8, a, "-o=")) {
+            const raw = split.value orelse a["-o=".len..];
+            if (clispec.parseOutput(raw) == null) return .bad_output;
+            continue;
+        }
         return .bad;
     }
     return if (help) .help else .version;
+}
+
+/// The offending trailing `--output` on a `bad_output` meta invocation:
+/// the raw value when one was supplied and rejected, otherwise the flag
+/// token itself when its value is missing, so cli can name either refusal.
+fn metaBadOutput(args: []const []const u8) []const u8 {
+    var i: usize = 1;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        if (std.mem.eql(u8, a, "-o") or std.mem.eql(u8, a, "--output")) {
+            if (i + 1 >= args.len) return a;
+            if (clispec.parseOutput(args[i + 1]) == null) return args[i + 1];
+            i += 1;
+            continue;
+        }
+        const split = splitFlag(a);
+        if (std.mem.eql(u8, split.name, "--output") or std.mem.startsWith(u8, a, "-o=")) {
+            const raw = split.value orelse a["-o=".len..];
+            if (clispec.parseOutput(raw) == null) return raw;
+        }
+    }
+    return "";
 }
 
 /// An exported-but-empty variable ("export MODELFS_CACHE=" left behind by a
@@ -2077,8 +2126,8 @@ fn printStatusCell(io: std.Io, gpa: std.mem.Allocator, key: []const u8, value: s
         .bool => |b| if (b) "true" else "false",
         .integer => |n| std.mem.print(&buf, "{d}", .{n}) catch return false,
         .float => |n| std.mem.print(&buf, "{d}", .{n}) catch return false,
-        .number_string => |s| s,
-        .string => |s| s,
+        .number_string => |s| proto.displayName(s),
+        .string => |s| proto.displayName(s),
         .array, .object => std.json.Stringify.valueAlloc(gpa, value, .{}) catch return false,
     };
     const owned = switch (value) {
@@ -2086,7 +2135,24 @@ fn printStatusCell(io: std.Io, gpa: std.mem.Allocator, key: []const u8, value: s
         else => false,
     };
     defer if (owned) gpa.free(shown);
-    return printOut(io, gpa, "{s:<16} {s}\n", .{ key, shown });
+    return printOut(io, gpa, "{s:<16} {s}\n", .{ proto.displayName(key), shown });
+}
+
+test "status text table withholds control bytes in keys and values" {
+    // Bug pinned: the table echoed status.json keys and string values
+    // verbatim, so a forged newline printed a second fake field line.
+    // peers text already gates its id through displayName; status is the
+    // sibling surface over the same kind of file and must gate too. The
+    // JSON passthrough is unchanged (the writer escapes controls).
+    const gpa = std.testing.allocator;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    captured_stdout = &out;
+    defer captured_stdout = null;
+    try std.testing.expect(writeStatusTable(std.testing.io, gpa, "{\"id\":\"n\\nforged\",\"pid\":1,\"stats\":{\"ok\":1}}"));
+    try std.testing.expect(std.mem.find(u8, out.items, "forged") == null);
+    try std.testing.expect(std.mem.find(u8, out.items, "<name withheld: control bytes>") != null);
+    try std.testing.expect(std.mem.find(u8, out.items, "stats.ok") != null);
 }
 
 const update_wait_ms: u32 = 30_000;
@@ -2239,7 +2305,7 @@ fn cmdUpdate(io: std.Io, gpa: std.mem.Allocator, environ: ?*const std.process.En
     var api_buf: [240]u8 = undefined;
     const api = update_mod.releaseApiUrl(&api_buf, repo) catch {
         const shown = repo[0..@min(repo.len, 80)];
-        printErr("error: want owner/repo, not a URL (got '{s}')\n", .{shown});
+        diagUsage("want owner/repo, not a URL (got '{s}')\n", .{proto.displayName(shown)});
         return 2;
     };
 
@@ -6083,6 +6149,31 @@ test "cmdUpdate rejects invalid repo format" {
     try std.testing.expect(std.mem.find(u8, err.items, "want owner/repo") != null);
 }
 
+test "cmdUpdate bad repo is a usage refusal in JSON mode" {
+    // Bug pinned: the refusal exited 2 but reported kind "failed", the
+    // hybrid no client can route on (usage exits 2, failures exit 1).
+    // A bad --repo value is an argument mistake like pull's bad repo id,
+    // so JSON mode must name kind "usage" and the echoed value must pass
+    // the displayName gate instead of forging a second stderr line.
+    const gpa = std.testing.allocator;
+    const prev = clispec.errors_as_json;
+    defer clispec.errors_as_json = prev;
+    clispec.errors_as_json = true;
+    var err: std.ArrayList(u8) = .empty;
+    defer err.deinit(gpa);
+    captured_stderr = &err;
+    defer captured_stderr = null;
+
+    const code = try cmdUpdate(std.testing.io, gpa, null, .{
+        .update_repo = "bad\nforged",
+        .update_check = true,
+    });
+    try std.testing.expectEqual(@as(u8, 2), code);
+    try std.testing.expect(std.mem.find(u8, err.items, "\"kind\":\"usage\"") != null);
+    try std.testing.expect(std.mem.find(u8, err.items, "want owner/repo") != null);
+    try std.testing.expect(std.mem.count(u8, err.items, "\n") == 1);
+}
+
 test "updateFetchHint tells the actionable refusals apart" {
     // The point of the split: a report that named every refusal the same
     // way is a report an operator cannot act on.
@@ -6223,6 +6314,23 @@ test "classifyMeta answers help/version and refuses real extras" {
     try std.testing.expectEqual(.bad, classifyMeta(&.{ "version", "junk" }));
     try std.testing.expectEqual(.none, classifyMeta(&.{"mount"}));
     try std.testing.expectEqual(.none, classifyMeta(&.{}));
+}
+
+test "classifyMeta consumes a trailing output global and names a bad one" {
+    // Bug pinned: `-o` is documented as selectable "before or after the
+    // command", but help/version are classified before parseArgs ever
+    // sees the trailing copy, so `modelfs version -o json` died as a
+    // positional error while `modelfs status -o json` worked.
+    try std.testing.expectEqual(.version, classifyMeta(&.{ "version", "-o", "json" }));
+    try std.testing.expectEqual(.version, classifyMeta(&.{ "-V", "--output=json" }));
+    try std.testing.expectEqual(.help, classifyMeta(&.{ "help", "--output", "text" }));
+    try std.testing.expectEqual(.help, classifyMeta(&.{ "version", "-o=json", "--help" }));
+    try std.testing.expectEqual(.bad_output, classifyMeta(&.{ "version", "-o", "bogus" }));
+    try std.testing.expectEqual(.bad_output, classifyMeta(&.{ "version", "--output=" }));
+    try std.testing.expectEqual(.bad_output, classifyMeta(&.{ "version", "-o" }));
+    try std.testing.expectEqual(.bad, classifyMeta(&.{ "version", "-o", "json", "junk" }));
+    try std.testing.expectEqualStrings("bogus", metaBadOutput(&.{ "version", "-o", "bogus" }));
+    try std.testing.expectEqualStrings("-o", metaBadOutput(&.{ "version", "-o" }));
 }
 
 test "usage lists exclusive dupes forms and interpolates the default port" {

@@ -251,6 +251,7 @@ const mount_args = [_]Arg{
     .{ .name = "--foreground", .short = "-f", .type = "boolean", .default = "false", .description = "Stay in the foreground. The later of --detach/--foreground wins." },
 };
 
+const config_args = mount_args[1..];
 const status_args = [_]Arg{cache_arg};
 const peers_args = [_]Arg{.{
     .name = "--origin",
@@ -383,7 +384,7 @@ fn commands() [command_total]Command {
             .effects = "read_only",
             .output_kind = "opaque",
             .media_type = "text/plain",
-            .args = &mount_args,
+            .args = config_args,
             .errors = &usage_failed,
         },
         .{
@@ -580,6 +581,27 @@ test "parseOutput accepts only the three documented modes" {
     try std.testing.expectEqual(Output.json, parseOutput("json").?);
     for ([_][]const u8{ "", "JSON", "Json", "TEXT", "Auto", "js", "json ", " json", "text\x00x", "auto\n" }) |raw| {
         try std.testing.expectEqual(@as(?Output, null), parseOutput(raw));
+    }
+}
+
+test "config schema lists no directory positional" {
+    // Bug pinned: config reused the mount argument list verbatim, so the
+    // scriptable document demanded a required `dir` that `modelfs config`
+    // itself refuses ("config takes no arguments"). A client generated
+    // from the schema would always fail; config shares mount's options
+    // minus the mountpoint.
+    const all = commands();
+    var mount: Command = undefined;
+    var config: Command = undefined;
+    for (all) |c| {
+        if (std.mem.eql(u8, c.name, "mount")) mount = c;
+        if (std.mem.eql(u8, c.name, "config")) config = c;
+    }
+    try std.testing.expectEqualStrings("dir", mount.args.?[0].name);
+    try std.testing.expectEqual(mount.args.?.len - 1, config.args.?.len);
+    try std.testing.expectEqualStrings("--origin", config.args.?[0].name);
+    for (config.args.?) |a| {
+        try std.testing.expect(!std.mem.eql(u8, a.name, "dir"));
     }
 }
 

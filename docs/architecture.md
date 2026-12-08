@@ -158,9 +158,12 @@ The commands that skip FUSE (`status`, `peers`, `pin`, `unpin`, `verify`, `dupes
 `update`, `schema`) import `store` and `discover` directly. `schema` is the exception: it
 prints the clispec 0.3 document and reads no store, config, or token. `-o` / `--output`
 selects `auto` (text on a terminal, JSON otherwise), `text`, or `json`, before or after
-the command. Usage refusals (`diagUsage` in `src/main.zig`: a missing value, a bad
+the command, including after `help`/`version`, which `classifyMeta` in `src/main.zig`
+consumes and value-checks before answering instead of dying as a positional error. The
+`config` command's schema entry lists the mount options without the mountpoint `dir`
+positional, which `config` itself refuses. Usage refusals (`diagUsage` in `src/main.zig`: a missing value, a bad
 `--piece`/`--listen`/`--seed`/`--advertise`/`--log`/`--id`, watermarks, an unknown
-`MODELFS_*`, a flag on the wrong command, `mount` without `--origin`) exit 2; in JSON
+`MODELFS_*`, a flag on the wrong command, a bad `update --repo`, `mount` without `--origin`) exit 2; in JSON
 mode that line is the last stderr object (`kind` `usage`). Failures on the scriptable
 commands (`peers`, `pin`, `unpin`, `verify`, `dupes`, `pull`, and `mount` startup before the
 daemon serves) go through `diagFailed` too, so the JSON error object is the last stderr
