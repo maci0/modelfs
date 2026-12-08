@@ -167,7 +167,12 @@ positional, which `config` itself refuses. Usage refusals (`diagUsage` in `src/m
 mode that line is the last stderr object (`kind` `usage`). Failures on the scriptable
 commands (`peers`, `pin`, `unpin`, `verify`, `dupes`, `pull`, and `mount` startup before the
 daemon serves) go through `diagFailed` too, so the JSON error object is the last stderr
-line there as well; daemon steady-state lines stay on the journal logger. A non-regular
+line there as well; `pull` uses `diagFailedHint` so its actionable refusal rides in the
+object's `hint` field (text mode folds it into the one line), and `hf.pull` logs no
+HTTP-status failure of its own. `update --check` together with `--reload` is a usage
+refusal (exit 2). The schema declares `--psk` on every command that accepts it
+(`parseArgs` accepts it unconditionally; only `mount` reads the secret). Daemon
+steady-state lines stay on the journal logger. A non-regular
 `verify` target and a missing `dupes` manifest exit 1 (`diagFailed`, kind `failed`).
 `verify`, `config`, `update`, `mount`, `version`, and `schema` keep their
 text (or, for `schema`, the JSON document) whichever way `-o` is set. They admit paths through `relOk`/`relIsCluster`

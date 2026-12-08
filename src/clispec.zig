@@ -166,6 +166,17 @@ const cache_arg = Arg{
     .default = "/var/cache/modelfs",
     .description = "Local piece cache. MODELFS_CACHE sets the same value; the flag wins.",
 };
+/// `--psk` parses on every command (parseArgs in main.zig accepts it
+/// unconditionally); only mount — and config, which reports it — reads it.
+/// Declaring it per command keeps the schema matching the binary: a client
+/// generated from the document must not be told a flag the binary accepts
+/// does not exist, which is how the e2e suites pass it to pin/peers today.
+const psk_arg = Arg{
+    .name = "--psk",
+    .type = "path",
+    .default = "/etc/modelfs.psk",
+    .description = "PSK file path, accepted on every command; only mount reads the secret. MODELFS_PSK sets the same value; the flag wins.",
+};
 
 const status_fields = [_]Field{
     .{ .name = "id", .type = "string", .description = "Node id the daemon published." },
@@ -249,17 +260,21 @@ const mount_args = [_]Arg{
 };
 
 const config_args = mount_args[1..];
-const status_args = [_]Arg{cache_arg};
-const peers_args = [_]Arg{.{
-    .name = "--origin",
-    .type = "path",
-    .required = true,
-    .description = origin_arg.description,
-}};
+const status_args = [_]Arg{ cache_arg, psk_arg };
+const peers_args = [_]Arg{
+    .{
+        .name = "--origin",
+        .type = "path",
+        .required = true,
+        .description = origin_arg.description,
+    },
+    psk_arg,
+};
 const pin_args = [_]Arg{
     .{ .name = "path", .type = "path", .required = true, .description = "Path relative to the mount. A /models/ prefix is stripped." },
     .{ .name = "--origin", .type = "path", .required = true, .description = origin_arg.description },
     cache_arg,
+    psk_arg,
 };
 const verify_args = pin_args;
 const dupes_args = [_]Arg{
@@ -267,21 +282,25 @@ const dupes_args = [_]Arg{
     .{ .name = "--all", .type = "boolean", .description = "Scan every manifest. The result is one aggregate record, not a paged file list: manifests are keyed by digest and cannot be named." },
     .{ .name = "--origin", .type = "path", .required = true, .description = origin_arg.description },
     cache_arg,
+    psk_arg,
 };
 const pull_args = [_]Arg{
     .{ .name = "repo", .type = "string", .required = true, .description = "Hugging Face owner/repo. The token is HF_TOKEN, else $HF_HOME/token, else ~/.cache/huggingface/token. There is no token flag." },
     .{ .name = "--origin", .type = "path", .required = true, .description = origin_arg.description },
     .{ .name = "--revision", .type = "string", .default = "main" },
     .{ .name = "--dest", .type = "path", .description = "Path under the origin. Default is the repo id." },
+    psk_arg,
 };
 const update_args = [_]Arg{
     cache_arg,
-    .{ .name = "--check", .type = "boolean", .description = "Print whether a release is newer without installing." },
+    psk_arg,
+    .{ .name = "--check", .type = "boolean", .description = "Print whether a release is newer without installing. Refused together with --reload." },
     .{ .name = "--repo", .type = "string", .description = "GitHub owner/name. Default maci0/modelfs." },
-    .{ .name = "--reload", .type = "boolean", .description = "Ask the live daemon to replace its image without checking releases." },
+    .{ .name = "--reload", .type = "boolean", .description = "Ask the live daemon to replace its image without checking releases. Refused together with --check." },
 };
 const schema_args = [_]Arg{
     .{ .name = "path", .type = "string", .description = "Command path. Limits commands to that name and to names that start with it." },
+    psk_arg,
 };
 
 const command_total = 12;
@@ -566,6 +585,31 @@ test "schema path filter keeps the top-level document" {
     defer parsed_prefixed.deinit();
     try std.testing.expectEqual(@as(usize, 1), parsed_prefixed.value.object.get("commands").?.array.items.len);
     try std.testing.expect(commandNamed(parsed_prefixed.value, "status") != null);
+}
+
+test "schema declares --psk on every command that accepts it" {
+    // Bug pinned: parseArgs accepts --psk unconditionally (the e2e suites
+    // pass it to pin/peers), but the schema listed it only on mount and
+    // config. A client generated from the document was told the flag does
+    // not exist on status/peers/pin/unpin/verify/dupes/pull/update/schema
+    // while the binary accepted it there: the schema must match the binary.
+    const gpa = std.testing.allocator;
+    const bytes = try schemaJson(gpa, "0.22.0", null);
+    defer gpa.free(bytes);
+    const parsed = try std.json.parseFromSlice(std.json.Value, gpa, bytes, .{});
+    defer parsed.deinit();
+    for ([_][]const u8{ "mount", "status", "peers", "pin", "unpin", "verify", "dupes", "pull", "update", "config", "schema" }) |name| {
+        const cmd = commandNamed(parsed.value, name) orelse return error.MissingCommand;
+        var saw = false;
+        for (cmd.get("args").?.array.items) |arg| {
+            if (std.mem.eql(u8, arg.object.get("name").?.string, "--psk")) saw = true;
+        }
+        try std.testing.expect(saw);
+    }
+    // version takes no arguments at all; --psk before it is consumed as a
+    // global, never declared on the command itself.
+    const ver = commandNamed(parsed.value, "version").?;
+    try std.testing.expect(ver.get("args") == null);
 }
 
 test "parseOutput accepts only the three documented modes" {

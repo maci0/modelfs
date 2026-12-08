@@ -454,6 +454,13 @@ fn diagFailed(comptime fmt: []const u8, args: anytype) void {
     diagKind("failed", "", fmt, args);
 }
 
+/// Failure with an actionable hint. Text mode stays the one human line
+/// (hint folded in by the caller when it matters there); JSON mode carries
+/// the hint in its own field so the structured error stays one object.
+fn diagFailedHint(hint: []const u8, comptime fmt: []const u8, args: anytype) void {
+    diagKind("failed", hint, fmt, args);
+}
+
 /// True when `message` survives std.json encoding as valid UTF-8 JSON.
 /// Stringify copies bytes verbatim (including invalid UTF-8 such as a raw
 /// 0xFF from argv), which strict JSON consumers reject outright; an
@@ -2297,6 +2304,10 @@ fn pullFetchHint(err: anyerror) ?[]const u8 {
 }
 
 fn cmdUpdate(io: std.Io, gpa: std.mem.Allocator, environ: ?*const std.process.Environ.Map, opts: Opts) !u8 {
+    if (opts.update_check and opts.update_reload) {
+        diagUsage("--check and --reload cannot be combined; --check only reports releases, --reload replaces the running daemon's image\n", .{});
+        return 2;
+    }
     if (opts.update_reload or (builtin.is_test and !opts.update_check and opts.update_repo == null)) {
         return cmdReload(io, gpa, opts);
     }
@@ -2627,10 +2638,26 @@ fn cmdPull(io: std.Io, gpa: std.mem.Allocator, environ: *const std.process.Envir
     defer client.deinit();
     var report: hf.Report = .{};
     hf.pull(gpa, io, &client, origin, dest, repo, opts.revision, token, &report) catch |err| {
-        printErr("modelfs: pull {s}@{s} failed ({t}) after {d} file(s); rerun to resume\n", .{
-            proto.displayName(repo), proto.displayName(opts.revision), err, report.pulled,
-        });
-        if (pullFetchHint(err)) |hint| printErr("modelfs: {s}\n", .{hint});
+        // One error, one line: JSON mode carries the hint in the object's
+        // hint field and emits no second object; text mode folds the hint
+        // into the same sentence. Two printErr calls here left a script
+        // parsing the first object as the result and a bare `error:` log
+        // line ahead of both.
+        if (pullFetchHint(err)) |hint| {
+            if (clispec.errors_as_json) {
+                diagFailedHint(hint, "modelfs: pull {s}@{s} failed ({t}) after {d} file(s); rerun to resume\n", .{
+                    proto.displayName(repo), proto.displayName(opts.revision), err, report.pulled,
+                });
+            } else {
+                diagFailed("modelfs: pull {s}@{s} failed ({t}) after {d} file(s); rerun to resume ({s})\n", .{
+                    proto.displayName(repo), proto.displayName(opts.revision), err, report.pulled, hint,
+                });
+            }
+        } else {
+            diagFailed("modelfs: pull {s}@{s} failed ({t}) after {d} file(s); rerun to resume\n", .{
+                proto.displayName(repo), proto.displayName(opts.revision), err, report.pulled,
+            });
+        }
         return 1;
     };
     if (clispec.asJson(opts.output, false)) {
@@ -6172,6 +6199,78 @@ test "cmdUpdate bad repo is a usage refusal in JSON mode" {
     try std.testing.expect(std.mem.find(u8, err.items, "\"kind\":\"usage\"") != null);
     try std.testing.expect(std.mem.find(u8, err.items, "want owner/repo") != null);
     try std.testing.expect(std.mem.count(u8, err.items, "\n") == 1);
+}
+
+test "cmdUpdate refuses --check with --reload as a usage error" {
+    // Bug pinned: --check --reload silently took the reload branch
+    // (cmdReload) and never checked releases, so a script asking to
+    // "check, then reload if newer" got a bare image swap or a
+    // not-running failure with no hint the combination was refused.
+    // The flags contradict each other; refuse like pull refuses a bad
+    // repo id: exit 2, kind usage, one stderr line.
+    const gpa = std.testing.allocator;
+    const prev = clispec.errors_as_json;
+    defer clispec.errors_as_json = prev;
+    clispec.errors_as_json = true;
+    var err: std.ArrayList(u8) = .empty;
+    defer err.deinit(gpa);
+    captured_stderr = &err;
+    defer captured_stderr = null;
+
+    const code = try cmdUpdate(std.testing.io, gpa, null, .{
+        .update_check = true,
+        .update_reload = true,
+    });
+    try std.testing.expectEqual(@as(u8, 2), code);
+    try std.testing.expect(std.mem.find(u8, err.items, "\"kind\":\"usage\"") != null);
+    try std.testing.expect(std.mem.find(u8, err.items, "--check and --reload cannot be combined") != null);
+    try std.testing.expect(std.mem.count(u8, err.items, "\n") == 1);
+}
+
+test "cmdPull failure is one structured error with the hint in its field" {
+    // Bug pinned: a listing refusal printed two printErr lines (the
+    // failure, then "modelfs: <hint>") each rendered as its own JSON
+    // error object, ahead of a bare `error:` log line from hf.zig. A
+    // script reading the first object as the result got a hint-less
+    // failure and a second object it never asked for. JSON mode must
+    // emit exactly one object, carrying the actionable sentence in
+    // `hint`; text mode folds the same sentence into the one line.
+    const gpa = std.testing.allocator;
+    var db: [128]u8 = undefined;
+    const origin_d = try sys.scratchDir(&db, "modelfs-pull-hint");
+    defer sys.deleteTree(std.testing.io, origin_d);
+    var environ = std.process.Environ.Map.init(gpa);
+    defer environ.deinit();
+
+    const prev = clispec.errors_as_json;
+    defer clispec.errors_as_json = prev;
+    clispec.errors_as_json = true;
+    var err: std.ArrayList(u8) = .empty;
+    defer err.deinit(gpa);
+    captured_stderr = &err;
+    defer captured_stderr = null;
+
+    diagFailedHint(pullFetchHint(error.ListingDenied).?, "modelfs: pull {s}@{s} failed ({t}) after {d} file(s); rerun to resume\n", .{
+        "owner/repo", "main", error.ListingDenied, @as(usize, 0),
+    });
+    try std.testing.expect(std.mem.count(u8, err.items, "\n") == 1);
+    {
+        const parsed = try std.json.parseFromSlice(std.json.Value, gpa, lastStdErrLine(err.items), .{});
+        defer parsed.deinit();
+        const body = parsed.value.object.get("error").?.object;
+        try std.testing.expectEqualStrings("failed", body.get("kind").?.string);
+        try std.testing.expect(std.mem.find(u8, body.get("message").?.string, "rerun to resume") != null);
+        try std.testing.expectEqualStrings(pullFetchHint(error.ListingDenied).?, body.get("hint").?.string);
+    }
+    // Text mode: still one line, hint folded in, no JSON.
+    err.clearRetainingCapacity();
+    clispec.errors_as_json = false;
+    diagFailed("modelfs: pull {s}@{s} failed ({t}) after {d} file(s); rerun to resume ({s})\n", .{
+        "owner/repo", "main", error.ListingDenied, @as(usize, 0), pullFetchHint(error.ListingDenied).?,
+    });
+    try std.testing.expect(std.mem.count(u8, err.items, "\n") == 1);
+    try std.testing.expect(std.mem.find(u8, err.items, "HF_TOKEN") != null);
+    try std.testing.expect(std.mem.find(u8, err.items, "{\"error\"") == null);
 }
 
 test "updateFetchHint tells the actionable refusals apart" {

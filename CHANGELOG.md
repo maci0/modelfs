@@ -11,7 +11,12 @@
 ### Performance - 2026-12-08
 - **`/data` streaming samples its recency second once per range, not once per chunk (`streamRange` in `src/peer.zig`).** Both the sendfile loop and the user-space fallback called `sys.monoSec` for every piece (8 MiB at the default grid) or every 4 MiB chunk just to re-stamp `Cached.last_access` with the same second — `Cached.touch` already no-ops when the second is unchanged. They now share one sample taken at the top of `streamRange`; a transfer crossing a second boundary stamps its start second, so the entry can read idle at most one second earlier than the per-chunk stamps did. The per-chunk `armSndTimeout` deadline checks keep their own samples: `SO_SNDTIMEO` resets on every drained byte, so they are what enforces the total body budget against a trickling receiver, and the piece-sized sendfile chunking stays for the same reason. No wire, on-disk, or serve-semantics changes.
 
-### Fixed - 2026-12-08
+### Fixed
+
+- `pull` failure in JSON mode is one structured error object whose `hint` field carries the actionable sentence (`HF_TOKEN`, rate limit, timeout); text mode folds the same sentence into the single failure line. Two `printErr` lines used to render as two error objects, and `hf.zig`'s bare status log line preceded both, so stderr's machine-readable lines were neither single nor last.
+- `update --check --reload` is refused (exit 2, kind `usage`) instead of silently taking the reload branch and never checking releases. The schema entries for `--check`/`--reload` say the pair is refused.
+- `schema` declares `--psk` on status, peers, pin, unpin, verify, dupes, pull, update, and schema, matching `parseArgs`, which accepts it on every command. Only mount reads the secret; the flag is a path, never the value.
+
 - **`modelfs peers` no longer lists leases the daemon would never dial (`cmdPeers` in `src/main.zig`).** The listing copied every parsed lease row and echoed its id and addresses through only the control-byte gate (`proto.shownOr`), so a planted lease with a valid-UTF-8 non-ASCII id (`"id":"caf\u00e9te"`, or an astral emoji) printed as a live peer in text, table, and JSON modes alike, while `Catalog.refresh` in `src/discover.zig` already skipped that same document at `validId` — the operator saw a node the cluster could not use. The row copy now applies the same gates `Catalog.refresh`/`pushPath` apply: ids failing `validId` skip the row, and addresses failing the dotted-quad/dialable/port-zero gate are dropped from the row. Lease documents that `pushPath` would accept list byte-identically to before.
 
 ### Fixed - 2026-12-08

@@ -319,7 +319,10 @@ const body_buffer_bytes: usize = 1 << 20;
 
 /// Downloads every file of `repo` at `revision` under `origin/dest`, skipping
 /// what is already there at the listed size. Returns on the first failure
-/// with `report` describing what did land, so a rerun resumes.
+/// with `report` describing what did land, so a rerun resumes. HTTP-status
+/// and short-write failures are not logged here: the caller (cmdPull)
+/// reports the one failure line, so this module stays silent on them in
+/// every output mode. Local origin failures (mkdir/open) still log.
 pub fn pull(
     gpa: std.mem.Allocator,
     io: std.Io,
@@ -368,7 +371,6 @@ pub fn pull(
         else => return error.ListingFailed,
     };
     if (listing_res.status != .ok) {
-        std.log.err("{s} listing {s}@{s} answered {d}", .{ host, repo, revision, @backingInt(listing_res.status) });
         return listingError(listing_res.status);
     }
 
@@ -458,7 +460,6 @@ fn fetchOne(
         else => return error.DownloadFailed,
     };
     if (res.status != .ok) {
-        std.log.err("{s} answered {d} for {s}", .{ host, @backingInt(res.status), entry.path });
         return downloadError(res.status);
     }
     file_writer.interface.flush() catch return error.WriteFailed;
@@ -470,7 +471,6 @@ fn fetchOne(
     if (sys.fstat(fd, &done) != 0) return error.WriteFailed;
     const wrote = sys.sizeFromStat(done.st_size) orelse return error.WriteFailed;
     if (wrote != entry.size) {
-        std.log.err("{s} sent {d} of {d} bytes for {s}", .{ host, wrote, entry.size, entry.path });
         return error.DownloadFailed;
     }
 
