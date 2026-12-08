@@ -4568,11 +4568,14 @@ test "hydratePiece fails closed when write generation keeps discarding fills" {
                 if (g == gen) break;
                 // The hydrator is parked in completeFill on the content_mu
                 // held here with the previous claim still recorded: it needs
-                // that lock to discard and claim again. A refused yield is a
-                // busy spin the deadline below still bounds.
+                // that lock to discard and claim again. Hold the unlocked
+                // window open with a real sleep, not a yield alone: under
+                // full-suite load a bare yield can re-take the exclusive lock
+                // before the parked shared lock is scheduled, and 30 s of
+                // unlock/relock churn starves it (the reported timeout).
                 file.content_mu.unlock(st.io);
                 holding_content = false;
-                std.Thread.yield() catch {};
+                sys.sleepMs(st.io, 1);
                 file.content_mu.lockUncancelable(st.io);
                 holding_content = true;
             } else {

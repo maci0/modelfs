@@ -22,6 +22,12 @@ validation, the cluster-id bound, and the secret-handling hardening recorded und
 in `src/proto.zig`, `error.PskTooShort` in `loadPsk` in `src/main.zig`) and the
 `modelfs pull`/`modelfs update` fetch deadlines (`fetchWithTimeout` in
 `src/httpfetch.zig`), both under `## [0.27.0]` in [CHANGELOG.md](CHANGELOG.md).
+Deployments on `v0.27.0` additionally predate the post-tag `main` hardening recorded
+under `## [Unreleased]` in [CHANGELOG.md](CHANGELOG.md) -- handover knob validation
+(`checkKnobs` / `error.BadKnob` in `src/handover.zig`), the `config` PSK-source
+refusal, the `modelfs update --check`/`--reload` refusal, and the widened static-ELF
+verifier (`assert_static_elf` in `scripts/lib.sh`) -- so a `v0.27.0` deployment is not
+credited with those controls until it moves to the next tag.
 
 If you build from an intermediate revision rather than a tag, pin the commit hash it
 came from, so you know exactly what you are running and can rebuild from a fixed

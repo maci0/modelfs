@@ -4,7 +4,7 @@
 |---|---|
 | Status | Living document; describes `src/` and the shipped NAS units and wrappers as of the date below |
 | Last reviewed | 2026-12-08 |
-| Covers | modelfs daemon (`mount`) and CLI as of `v0.27.0`, peer HTTP protocol, lease discovery, FUSE surface, handover IPC, Hugging Face pull, GitHub release self-update, and the shipped NAS snapshot/replica/drill/offsite plane (`scripts/nas/`, the restore and alarm wrappers) |
+| Covers | modelfs daemon (`mount`) and CLI as of `v0.27.0` plus the post-tag `main` drift recorded below, peer HTTP protocol, lease discovery, FUSE surface, handover IPC, Hugging Face pull, GitHub release self-update, and the shipped NAS snapshot/replica/drill/offsite plane (`scripts/nas/`, the restore and alarm wrappers) |
 | Security owner | Unassigned |
 | Review cadence | Unassigned; re-verify against `src/` after any protocol, auth, or listener change |
 
@@ -17,6 +17,43 @@ Every claim below cites a file and symbol. When code moves, re-verify the citati
 trusting the row. Boundaries B1 to B7 are the daemon and CLI; B8 is the shipped recovery plane
 (`scripts/nas/` and the restore and alarm wrappers), which runs on the origin host rather than
 inside the binary.
+
+**Post-`v0.27.0` drift on `main` (reviewed 2026-12-08, not yet a tagged release).** The
+controls below shipped after the `v0.27.0` tag this model last fully covered; each is recorded
+where it lands in the tables and text that follow, with the tag baseline kept distinct so a
+`v0.27.0` deployment is not credited with a control it does not have:
+
+- `config` joins `mount` in the PSK-source exclusivity refusal: `MODELFS_PSK_VALUE` combined
+  with `--psk`/`MODELFS_PSK` is refused on `config` as well as `mount` (`mountScope`,
+  `ConflictingPsk` in `parseArgs`, src/main.zig), so `config` cannot print a resolved
+  `psk_file` beside an inline value `mount` would never start with.
+- Handover state blobs must satisfy the mount-knob subset at decode (`checkKnobs`,
+  src/handover.zig): nonzero piece/listen port, id within `discover.validId`, and
+  dialable dotted-quad advertise/seed addresses with nonzero ports (`error.BadKnob`),
+  so a tampered blob fails at the memfd read instead of after layout (B4).
+- `modelfs update --check` combined with `--reload` is refused as a usage error
+  (`cmdUpdate`, src/main.zig) instead of silently taking the reload branch.
+- The `status` text table gates string keys/values through `proto.displayName`
+  (`printStatusCell`, src/main.zig), matching the peers listing, so a forged
+  `status.json` cannot inject a second field line; the JSON passthrough is unchanged.
+- `modelfs peers` skips leases whose id fails `discover.validId` and drops
+  non-dotted-quad, zero-port, or undialable addresses (`cmdPeers`, src/main.zig), so the
+  listing shows only peers the daemon would dial.
+- The timed fetch moved to a shared leaf with no URL of its own
+  (`fetchWithTimeout`, src/httpfetch.zig; called only from `src/hf.zig` and
+  `src/update.zig`, opened only from `cmdPull`/`cmdUpdate`, src/main.zig); the HF token
+  file lookup is unified (`loadToken`, src/hf.zig: `HF_TOKEN`, else `$HF_HOME/token`,
+  else an absolute `$XDG_CACHE_HOME/huggingface/token`, else `~/.cache/huggingface/token`)
+  and the hostname buffer is shared (`discover.hostname`/`copyHostnameId`,
+  src/discover.zig).
+- Build verification widened: `assert_static_elf` (scripts/lib.sh) now also requires
+  `PT_GNU_RELRO`, eager binding, no `DT_NEEDED`, and `DF_1_PIE` on the static release
+  binaries, and the gate runs a `-Dsanitize-c=full` leg over the test suite
+  (`scripts/check.sh`, `build.zig` `sanitize_c` option); a replayed FUSE create keeps its
+  cache entry (`Store.createReplayApplied`/`Store.warmupCreated`, src/store.zig,
+  src/fuse_fs.zig), guarded re-stat loops share `Store.raced_attempts_max`
+  (src/store.zig), and a poisoned EWMA prior is reset rather than blended forever
+  (`Catalog.updateGoodput`/`Catalog.finishFetch`, src/discover.zig).
 
 ---
 
@@ -129,9 +166,11 @@ no token, and no PSK: the refusal lands before the command body runs.
 `modelfs update --reload` (and the automatic handover after a self-update) locates the daemon via
 `status.json` (same pid and age gates as `status`) and
 asks that process to replace its image; the PSK travels on a sealed memfd, not argv (`cmdReload`
-src/main.zig, src/handover.zig). The replacement image enters via internal subcommand
+src/main.zig, src/handover.zig). `--check` combined with `--reload` is refused (post-`v0.27.0`
+`main`, `cmdUpdate` src/main.zig) rather than silently reloading. The replacement image enters via internal subcommand
 `_handover --state-fd <fd>` (`cmdHandover` src/main.zig), which decodes the state blob from the
-sealed memfd (`handover.decode`, capped at `max_state_bytes`), inherits the FUSE session and
+sealed memfd (`handover.decode`, capped at `max_state_bytes`; post-`v0.27.0` `main` also the
+`checkKnobs` mount-knob subset, src/handover.zig), inherits the FUSE session and
 peer listen descriptors, replays `FUSE_INIT`, writes `update.ack`, and unlinks `update.req`.
 `modelfs pull` takes a Hugging Face `owner/repo` and a ref,
 both held to a URL-safe charset with no `.`/`..` segments before being spliced into an endpoint
@@ -227,7 +266,10 @@ refuses before creating any cache directory when `--origin` and `MODELFS_ORIGIN`
 (`cmdPin`, exit 2): the relpath is relative to a mount, and a pin with no origin used to land
 under the default cache while the live mount kept culling the file. `modelfs verify` rehashes
 cache bytes against the origin manifest (`cmdVerify`);
-`.cluster` names are refused on pin, verify, and dupes (`relIsCluster`). `update.req` names the
+`.cluster` names are refused on pin, verify, and dupes (`relIsCluster`). The `status` text
+table gates string keys/values through `proto.displayName` (`printStatusCell`,
+src/main.zig; post-`v0.27.0` `main`), so a forged `status.json` cannot print a second
+fake field line; the JSON passthrough is unchanged. `update.req` names the
 replacement binary path and a handshake token (0600, O_NOFOLLOW), and anything running as the
 daemon's uid can plant one.
 
@@ -413,8 +455,10 @@ The long-lived networked image is hardened at build time: a PIE (`exe.pie`) comp
 stack, and the absence of DT_RPATH/DT_RUNPATH are pinned and checked on the linked ELF
 (`checkHardenedElf` in build.zig, run from `zig build` and `zig build test`). The static
 release binaries are checked by `assert_static_elf` (`scripts/lib.sh`, called from
-`scripts/build_static.sh`), which reads the same PT_GNU_STACK and refuses one whose flags
-carry PF_X or one that is missing. `each_lib_rpath`
+`scripts/build_static.sh`), which refuses one whose `PT_GNU_STACK` flags carry PF_X or
+one that is missing, and (post-`v0.27.0` `main`) also requires `PT_GNU_RELRO`, eager
+binding, no `DT_NEEDED`, and `DF_1_PIE`. The gate also runs a `-Dsanitize-c=full` leg
+(`scripts/check.sh`, `build.zig` `sanitize_c` option) over the test suite. `each_lib_rpath`
 is off so `-Dfuse-lib` cannot become a runtime search path, build-ids stay `none` so a uuid
 stamp cannot make two builds disagree, and non-Debug builds strip DWARF so `DW_AT_comp_dir`
 cannot leak the build path into a shipped binary.
@@ -518,8 +562,9 @@ for and cannot enforce, and R13 holds until it is taken.
 ### Secrets flow
 
 The PSK enters through a file read at startup (world-readable refused, group-readable warned) or
-`MODELFS_PSK_VALUE`, both in `loadPsk` (src/main.zig). On mount the two sources are exclusive:
-both set is refused rather than silently preferring the env value. No flag carries the secret
+`MODELFS_PSK_VALUE`, both in `loadPsk` (src/main.zig). On mount (and, post-`v0.27.0` `main`,
+`config`) the two sources are exclusive: both set is refused rather than silently preferring
+the env value (`mountScope`, src/main.zig). No flag carries the secret
 (`--psk-value` was removed), because argv would publish it to every local user through
 `/proc/<pid>/cmdline`, while the environment block is readable only by the process owner and
 root. The mount log line names origin, cache, id, piece, port, and watermarks, never the secret
@@ -673,7 +718,7 @@ loops, and authenticated requests force per-piece origin reads plus NVMe writes
 | **T** tampering with handover state | Tampering in transit across exec is mitigated: the live state blob is encoded into a sealed memfd (`sys.memfdSealed` src/sys.zig, setting `F_SEAL_SEAL \| F_SEAL_SHRINK \| F_SEAL_GROW \| F_SEAL_WRITE`) before `execve`. JSON parsing validates request structure, not authenticity. The random token correlates the CLI request with its acknowledgement; it does not authenticate a request to the daemon (`decodeReq` / `randomToken` src/handover.zig, `cmdReload` src/main.zig) |
 | **R** repudiation of updates | Handover completion logs to stdout (`updated pid {d}`) and daemon logs record handover steps and errors, but no cryptographic audit trail or signing of the replacement binary exists. `update.req` is unlinked after consumption or timeout |
 | **I** disclosure of secrets across handover | Mitigated: the cluster PSK travels exclusively on the sealed memfd descriptor, never on argv or disk (`cmdReload` src/main.zig, src/handover.zig). `readStateFd` zeroes the buffer with `secureZero` before free. The state fd is closed immediately (`sys.close` src/main.zig) so it does not sit in `/proc/<pid>/fd`. Core dumps are disabled (`disableCoreDumps`) and environment is scrubbed (`scrubPskEnv`) in `cmdHandover` |
-| **D** denial of service via signal or corrupt state | Unsolicited `SIGUSR2` before `FUSE_INIT` is ignored (`st.init_len == 0` src/fuse_fs.zig). A missing or unopenable `update.req` ignores the signal without leaving the FUSE loop (`onUsr2`). State decode enforces bounds (`max_state_bytes` 1 MiB cap, `init_max` 4096 cap, fuzz-covered `decode` in src/handover.zig) and validates watermark ordering via `cull.ordered` (src/handover.zig) to reject corrupted or disordered eviction thresholds. After the FUSE loop stops, any `execHandover` failure (including malformed request JSON or failed exec) exits the daemon, leaving the mount unserved |
+| **D** denial of service via signal or corrupt state | Unsolicited `SIGUSR2` before `FUSE_INIT` is ignored (`st.init_len == 0` src/fuse_fs.zig). A missing or unopenable `update.req` ignores the signal without leaving the FUSE loop (`onUsr2`). State decode enforces bounds (`max_state_bytes` 1 MiB cap, `init_max` 4096 cap, fuzz-covered `decode` in src/handover.zig), validates watermark ordering via `cull.ordered`, and (post-`v0.27.0` `main`) the mount-knob subset via `checkKnobs` src/handover.zig (nonzero piece/listen, `discover.validId` id, dialable dotted-quad advertise/seed with nonzero ports, `error.BadKnob`) to reject corrupted or disordered eviction thresholds. After the FUSE loop stops, any `execHandover` failure (including malformed request JSON or failed exec) exits the daemon, leaving the mount unserved |
 | **E** elevation of privilege | Handover does not elevate OS privileges (the replacement binary executes with the same UID/GID as the daemon). However, a process with the daemon's UID can plant an arbitrary executable path, taking over the live FUSE mount session fd, peer HTTP listen sockets, and acquiring the cluster PSK from the sealed memfd without ptrace |
 
 **Authentication and gating.** Handover requests require write access to the cache root, ownership of the request by the daemon's uid or root, and the ability to send `SIGUSR2` to the daemon PID. The cache root's permissions are operator-controlled: `ensureDirReal` (src/main.zig) creates it with mode 0755, subject to umask; `Store.ensureLayout` (src/store.zig) tightens only `data/`, `meta/`, and `pin/` to 0700. The request is read via `O_NOFOLLOW | O_NONBLOCK` and parsed by `decodeReq` (src/handover.zig). A random 16-byte hex token (`randomToken`) lets `cmdReload` match `update.ack` to its request. Unlinking `update.req` upon consumption or timeout removes accidental leftovers, but there is no daemon-side nonce history or authentication of a request planted by a process with the same uid.
@@ -687,7 +732,7 @@ loops, and authenticated requests force per-piece origin reads plus NVMe writes
 | Threat | State |
 |---|---|
 | **S** spoofing dependencies | Mitigated: `build.zig.zon` declares zero external package dependencies (`dependencies = .{}`). The only compiled-in external C library is libfuse3. Static release builds vendor static libfuse3 source in `.deps/libfuse3-3.16.2/` and arm64 packages in `.deps/fuse3-arm64/`, both verified against hardcoded `SHA256SUMS` at build time. Host dynamic builds link system libfuse3 (operator provenance concern) |
-| **T** tampering with compiler output | Mitigated by build hardening: PIE (`exe.pie`), PIC (`exe_mod.pic`), stack canaries (`stack_protector`), stack probes on x86/x86_64 (`stack_check`), full RELRO (`link_z_relro`), BIND_NOW, a non-executable stack (`GNU_STACK RW`), and the absence of DT_RPATH/DT_RUNPATH are pinned and checked on the linked ELF (`checkHardenedElf` in build.zig). The static release binaries get the same stack check from `assert_static_elf` (`scripts/lib.sh`) |
+| **T** tampering with compiler output | Mitigated by build hardening: PIE (`exe.pie`), PIC (`exe_mod.pic`), stack canaries (`stack_protector`), stack probes on x86/x86_64 (`stack_check`), full RELRO (`link_z_relro`), BIND_NOW, a non-executable stack (`GNU_STACK RW`), and the absence of DT_RPATH/DT_RUNPATH are pinned and checked on the linked ELF (`checkHardenedElf` in build.zig). The static release binaries get the same full set from `assert_static_elf` (`scripts/lib.sh`; on the `v0.27.0` tag that verifier checked only the stack, widened on post-tag `main`) |
 | **R** repudiation of build artifacts | Proven reproducible: `scripts/repro_check.sh` proves every shipped recipe (host glibc, both musl static targets, the `aarch64-linux-gnu` spark binary) byte-identical across differently named trees, taking the spark flags from the same `cross_aarch64_flags` helper `scripts/cross_aarch64.sh` builds with. `scripts/package_release.sh` normalizes the license archive's entry order, mtimes, and ownership, and writes the digest list in a fixed order. Build-id is frozen at `none` to prevent UUID divergence |
 | **I** disclosure of build host paths | Mitigated: non-Debug builds strip DWARF (`strip = true`), suppressing host build paths (`DW_AT_comp_dir`). `each_lib_rpath = false` prevents host search paths from leaking into DT_RPATH |
 | **D** build-time resource exhaustion | Bounded: minimal build graph and zero remote dependencies |
@@ -695,7 +740,7 @@ loops, and authenticated requests force per-piece origin reads plus NVMe writes
 
 **Provenance and dependency isolation.** Shipped binaries eliminate supply chain risk by declaring no external Zig package dependencies in `build.zig.zon`. The single required C dependency (libfuse3) is vendored and cryptographically verified against pinned SHA-256 sums prior to compilation (`build.zig`, `scripts/extract_fuse3_arm64.sh`).
 
-**Binary hardening and runtime exploit mitigations.** The executable is compiled with position-independent execution (`pie`), stack protector canaries, and stack probing (on supported x86/x86_64 architectures). The linker enforces full RELRO, immediate binding (`BIND_NOW`), non-executable stack permissions, and strips search paths (RPATH/RUNPATH). `checkHardenedElf` asserts those properties post-link, and `assert_static_elf` asserts the non-executable stack on the static release binaries, which that step never links.
+**Binary hardening and runtime exploit mitigations.** The executable is compiled with position-independent execution (`pie`), stack protector canaries, and stack probing (on supported x86/x86_64 architectures). The linker enforces full RELRO, immediate binding (`BIND_NOW`), non-executable stack permissions, and strips search paths (RPATH/RUNPATH). `checkHardenedElf` asserts those properties post-link, and `assert_static_elf` asserts the same set (on the `v0.27.0` tag only the non-executable stack; widened on post-tag `main`) on the static release binaries, which that step never links.
 
 ### B6: CLI to external model hub (Hugging Face API & CDN)
 
@@ -770,7 +815,7 @@ Controls that exist in code, grouped by what they defend.
 |---|---|---|
 | `relOk` applied at every external path boundary: FUSE handlers and readdir components, peer HTTP, and CLI pin/unpin/verify/dupes | src/proto.zig; call sites in src/peer.zig, src/fuse_fs.zig, src/main.zig | B1/B2/E traversal out of the origin and cache roots, plus log and terminal injection and display-identity spoofing via control bytes (C0, DEL, UTF-8 C1, Default_Ignorable including U+2028/U+2029, bidi and zero-width format controls, variation selectors, BOM, soft hyphen, Mongolian FVS4, shorthand format controls, tags, VS17-256, via `containsControl` src/proto.zig). FUSE `readdir` omits the same names so a planted `a\nERROR.bin` cannot split `ls` |
 | Centralized `.cluster` hide on FUSE, peer HTTP, and CLI pin/unpin/verify/dupes | `relIsCluster` src/proto.zig; `resolveRel` src/fuse_fs.zig; `handleConn` src/peer.zig; `cmdPin`/`cmdVerify`/`cmdDupes` src/main.zig | Lease-file exposure and mutation through the mount, piece-protocol hydration of lease JSON, and pin/verify/dupes of control-plane names |
-| Untrusted-name hygiene: printable gates before echoing lease names and ids to logs or terminal output | src/discover.zig, src/main.zig | Log forgery and terminal escape injection from crafted lease names |
+| Untrusted-name hygiene: printable gates before echoing lease names and ids to logs or terminal output; the `status` text table gates keys/values the same way (post-`v0.27.0` `main`), and `cmdPeers` skips leases the daemon would never dial (id failing `validId`, or non-dotted-quad / zero-port / undialable address) | `proto.displayName`/`proto.shownOr` src/proto.zig; `printStatusCell`/`cmdPeers` src/main.zig; src/discover.zig | Log forgery and terminal escape injection from crafted lease names, and a peers listing that names a live node the daemon will never dial |
 
 ### Local filesystem hardening
 
@@ -879,8 +924,9 @@ rather than ignore.
   lease would still advertise 0), and `--advertise`/`--seed` refuse `0.0.0.0` and
   `255.255.255.255` (`isDialableHost`).
 * **Secrets and environment.** `MODELFS_PSK_VALUE` is exclusive of `--psk`/`MODELFS_PSK` on
-  mount (`ConflictingPsk`); the inline PSK is capped at `proto.max_psk_bytes` like the file
-  form; empty origin/cache/psk flags and an empty mount directory are refused at parse
+  mount and config (`mountScope`, `ConflictingPsk` in `parseArgs`, src/main.zig; post-`v0.27.0`
+  `main` -- on the tag the refusal was mount-only); the inline PSK is capped at
+  `proto.max_psk_bytes` like the file form; empty origin/cache/psk flags and an empty mount
   (`refuseEmpty`); every `MODELFS_*` value is whitespace-trimmed with empty counting as unset,
   except a whitespace-only `MODELFS_PSK_VALUE` which is refused as empty; and any `MODELFS_*`
   name outside the documented set is refused as a typo (`checkKnownEnv`), so harness knobs
@@ -890,7 +936,7 @@ rather than ignore.
 
 | Control | Location | Covers |
 |---|---|---|
-| PIE, PIC, stack canaries, stack probes, full RELRO, BIND_NOW, a non-executable stack, and no DT_RPATH/DT_RUNPATH on the shipped image; DWARF stripped from every non-Debug build; build-id frozen at none | `exe.pie`, `exe_mod.pic`, `stack_protector`, `stack_check`, `link_z_relro`, `each_lib_rpath`, `build_id`, `strip`, and `checkHardenedElf` in build.zig; `assert_static_elf` in scripts/lib.sh for the static release binaries | B5: a fixed-address networked daemon, an uninstrumented ReleaseFast stack, lazy binding, an executable stack, a build-host `-L` baked into the spark image, a random build-id, and a `DW_AT_comp_dir` build-path leak in release binaries |
+| PIE, PIC, stack canaries, stack probes, full RELRO, BIND_NOW, a non-executable stack, and no DT_RPATH/DT_RUNPATH on the shipped image; DWARF stripped from every non-Debug build; build-id frozen at none; gate `-Dsanitize-c=full` leg (post-`v0.27.0` `main`) | `exe.pie`, `exe_mod.pic`, `stack_protector`, `stack_check`, `link_z_relro`, `each_lib_rpath`, `build_id`, `strip`, and `checkHardenedElf` in build.zig; `assert_static_elf` in scripts/lib.sh for the static release binaries; `sanitize_c` in build.zig via `scripts/check.sh` | B5: a fixed-address networked daemon, an uninstrumented ReleaseFast stack, lazy binding, an executable stack, a build-host `-L` baked into the spark image, a random build-id, and a `DW_AT_comp_dir` build-path leak in release binaries |
 
 ### Release and binary replacement
 
