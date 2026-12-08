@@ -2429,9 +2429,20 @@ fn internPath(st: *State, path: []const u8) !u64 {
     if (st.paths.get(path)) |ino| {
         // getPtr cannot be null here: paths and nodes are only ever written
         // together under this lock.
-        st.nodes.getPtr(ino).?.nlookup += 1;
+        const node = st.nodes.getPtr(ino).?;
+        // Saturate, never wrap: a wrapped nlookup reads as a fresh node
+        // after FORGET, and maxInt is unreachable in practice (2^64
+        // lookups of one name) so saturation only pins the count.
+        node.nlookup +|= 1;
         return ino;
     }
+    // Never mint 0 or the root: 0 is the "no record" sentinel every
+    // handler falls back from, 1 is the root fixed by the protocol. A
+    // handover blob can carry either at the counter top (next_ino ==
+    // maxInt(u64) mints maxInt, then wraps to 0), so refuse the mint
+    // instead of aliasing a second path onto the root or the sentinel.
+    // Unreachable without a crafted blob: 2^64 live lookups first.
+    if (st.next_ino == 0 or st.next_ino == root_ino or st.next_ino == std.math.maxInt(u64)) return error.OutOfInodes;
     const owned = try st.gpa.dupe(u8, path);
     errdefer st.gpa.free(owned);
     try st.nodes.ensureUnusedCapacity(st.gpa, 1);
@@ -2543,6 +2554,16 @@ fn rememberOpenForIno(st: *State, ino: fuse.fuse_ino_t, fallback: []const u8) u6
         if (st.nodes.get(ino)) |n| n.path else fallback
     else
         fallback;
+    // fh 0 is the "no record kept" sentinel every handler falls back
+    // from, so it must never be minted as a real handle: a handover blob
+    // carrying next_fh at the wrap point would otherwise alias the next
+    // open onto the sentinel (and the one after onto live handle 1).
+    // Returning 0 here is the existing no-record path, so callers need
+    // no new error arm. Unreachable without a crafted blob.
+    if (st.next_fh == 0 or st.next_fh == std.math.maxInt(u64)) {
+        std.log.warn("open handle for {s} not recorded (handle counter exhausted); requests use the inode path", .{proto.displayName(cur_path)});
+        return 0;
+    }
     const owned = st.gpa.dupe(u8, cur_path) catch {
         // No handle record: requests fall back to the inode's own path, so
         // a wrong-path answer is possible only until that fallback itself
@@ -3691,6 +3712,25 @@ test "internPath mints once, counts lookups, and forgets at zero" {
     try std.testing.expectEqual(@as(?[:0]const u8, null), pathForIno(&st, b, &buf));
     dropLookup(&st, root_ino, 1);
     try std.testing.expectEqualStrings("/", pathForIno(&st, root_ino, &buf).?);
+    // Counter-top blobs must not mint the sentinel (0), the root (1), or
+    // wrap: each refusal leaves the tables untouched instead of aliasing
+    // a second path onto a live inode number.
+    st.nodes_mu.lockUncancelable(st.io);
+    st.next_ino = std.math.maxInt(u64);
+    st.nodes_mu.unlock(st.io);
+    try std.testing.expectError(error.OutOfInodes, internPath(&st, "/never.bin"));
+    try std.testing.expect(!st.paths.contains("/never.bin"));
+    st.nodes_mu.lockUncancelable(st.io);
+    st.next_ino = root_ino;
+    st.nodes_mu.unlock(st.io);
+    try std.testing.expectError(error.OutOfInodes, internPath(&st, "/never.bin"));
+    // nlookup saturates at the top instead of wrapping to a fresh node.
+    const sat = try internPath(&st, "/gguf/a.bin");
+    st.nodes_mu.lockUncancelable(st.io);
+    st.nodes.getPtr(sat).?.nlookup = std.math.maxInt(u64);
+    st.nodes_mu.unlock(st.io);
+    try std.testing.expectEqual(sat, try internPath(&st, "/gguf/a.bin"));
+    try std.testing.expectEqual(std.math.maxInt(u64), st.nodes.get(sat).?.nlookup);
 }
 
 test "open handles resolve to their path and are released by fh" {
@@ -3714,6 +3754,16 @@ test "open handles resolve to their path and are released by fh" {
     try std.testing.expectEqualStrings("/gguf/a.bin", pathForFh(&st, second, &buf).?);
     forgetOpen(&st, second);
     forgetOpen(&st, 0);
+    // A counter-top blob must not mint fh 0 (the no-record sentinel) or
+    // wrap onto a live handle: both read as the existing no-record 0.
+    st.nodes_mu.lockUncancelable(st.io);
+    st.next_fh = 0;
+    st.nodes_mu.unlock(st.io);
+    try std.testing.expectEqual(@as(u64, 0), rememberOpen(&st, "/gguf/a.bin"));
+    st.nodes_mu.lockUncancelable(st.io);
+    st.next_fh = std.math.maxInt(u64);
+    st.nodes_mu.unlock(st.io);
+    try std.testing.expectEqual(@as(u64, 0), rememberOpen(&st, "/gguf/a.bin"));
 }
 
 test "renamedPath rewrites only paths the rename covers" {

@@ -155,6 +155,13 @@ fn utf8Knob(s: []const u8) !void {
 /// quads with a nonzero port, the same gate `buildSeeds` applies.
 fn checkKnobs(d: JsonDoc) !void {
     if (d.piece == 0 or d.listen == 0) return error.BadKnob;
+    // Counter tops: next_ino 0/1 aliases the sentinel/root and maxInt(u64)
+    // wraps the next mint onto 0; next_fh 0/maxInt mint the no-record
+    // sentinel or wrap onto live handle 1. A blob the previous image
+    // encoded never carries them (internPath/rememberOpenForIno refuse
+    // the mint first), so refuse the blob instead of each mint site.
+    if (d.next_ino <= 1 or d.next_ino == std.math.maxInt(u64)) return error.BadKnob;
+    if (d.next_fh == 0 or d.next_fh == std.math.maxInt(u64)) return error.BadKnob;
     if (d.id.len == 0 or d.id.len > sys.c.NAME_MAX - ".json.tmp".len or d.id[0] == '.') return error.BadKnob;
     for (d.id) |ch| {
         if (ch < 0x20 or ch > 0x7e or ch == '/' or ch == '"' or ch == '\\') return error.BadKnob;
@@ -965,6 +972,28 @@ test "handover decode refuses knobs no mount would encode" {
     const bs_blob = try blobFor(gpa, bad_seed, knobs.psk);
     defer gpa.free(bs_blob);
     try std.testing.expectError(error.BadKnob, decode(gpa, bs_blob));
+    // Counter tops alias the fh sentinel (0), the root inode (1), or wrap
+    // the next mint onto them; no encoded blob carries them.
+    var ino_top = parsed.value;
+    ino_top.next_ino = std.math.maxInt(u64);
+    const it_blob = try blobFor(gpa, ino_top, knobs.psk);
+    defer gpa.free(it_blob);
+    try std.testing.expectError(error.BadKnob, decode(gpa, it_blob));
+    var ino_root = parsed.value;
+    ino_root.next_ino = 1;
+    const ir_blob = try blobFor(gpa, ino_root, knobs.psk);
+    defer gpa.free(ir_blob);
+    try std.testing.expectError(error.BadKnob, decode(gpa, ir_blob));
+    var fh_zero = parsed.value;
+    fh_zero.next_fh = 0;
+    const fz_blob = try blobFor(gpa, fh_zero, knobs.psk);
+    defer gpa.free(fz_blob);
+    try std.testing.expectError(error.BadKnob, decode(gpa, fz_blob));
+    var fh_top = parsed.value;
+    fh_top.next_fh = std.math.maxInt(u64);
+    const ft_blob = try blobFor(gpa, fh_top, knobs.psk);
+    defer gpa.free(ft_blob);
+    try std.testing.expectError(error.BadKnob, decode(gpa, ft_blob));
 }
 
 fn blobFor(gpa: std.mem.Allocator, doc: JsonDoc, psk: []const u8) ![]u8 {

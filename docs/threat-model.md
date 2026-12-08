@@ -542,8 +542,9 @@ over HTTPS to fetch model file trees and weights into the origin directory (`src
     and memory is zeroed on exit (`std.crypto.secureZero`).
   - Fetch deadlines: listing and download run through `fetchWithTimeout` (`src/httpfetch.zig`, shared with
     `modelfs update`) raced against a sleep on the injected clock: 30 s for the listing
-    (`listing_timeout` src/hf.zig), then 30 s + 1 MiB/s of the listed size per file (`downloadTimeout`
-    src/hf.zig). A stall surfaces as `ListingTimeout`/`DownloadTimeout` (`pullFetchHint` src/main.zig)
+    (`listing_timeout` src/hf.zig), then 30 s + 1 MiB/s of the listed size per file capped at 7 days
+    (`downloadTimeout`/`max_download_timeout_ms` src/hf.zig), so an absurd declared size cannot
+    inflate the budget to i64 range. A stall surfaces as `ListingTimeout`/`DownloadTimeout` (`pullFetchHint` src/main.zig)
     instead of hanging the CLI indefinitely.
   - Answer classification: every non-200 from the tree listing and from each file download is
     mapped to a named error before it is reported -- 404 to `RepoNotFound`, 401/403 to

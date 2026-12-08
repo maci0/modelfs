@@ -25,9 +25,18 @@ pub const listing_timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromMillis
 /// Timeout for one file download: the 30 s listing base grants the
 /// connection and headers, then 1 MiB/s of the listed size keeps a large
 /// download from owning the CLI indefinitely while tolerating a slow link.
+/// The budget saturates at `max_download_timeout_ms`, not at i64 range:
+/// `size` is endpoint-declared (TreeItem.size), so an absurd listing
+/// (2^64-1) previously produced a ~558,000-year timeout -- effectively no
+/// timeout -- instead of merely a generous one. 7 days covers a 604 GiB
+/// file at the 1 MiB/s rate; anything larger is declared, not real.
+pub const max_download_timeout_ms: i64 = 7 * 24 * 60 * 60 * 1000;
 pub fn downloadTimeout(size: u64) std.Io.Timeout {
     const mib = @divTrunc(size, 1024 * 1024);
-    const extra = @as(i64, @intCast(@min(mib, @as(u64, @intCast(std.math.maxInt(i64) - listing_timeout_ms))))) *| 1_000;
+    // Cap the MiB count, not the milliseconds: at 1 s per MiB the MiB cap
+    // is (max - base) / 1000, so base + capped_mib * 1000 lands on the cap.
+    const extra_cap_mib: u64 = @intCast(@divTrunc(max_download_timeout_ms - listing_timeout_ms, 1_000));
+    const extra = @as(i64, @intCast(@min(mib, extra_cap_mib))) *| 1_000;
     return .{ .duration = .{ .raw = .fromMilliseconds(listing_timeout_ms +| extra), .clock = .awake } };
 }
 
@@ -319,6 +328,17 @@ pub const Report = struct {
     pub fn addBytes(self: *Report, size: u64) void {
         self.bytes +|= size;
     }
+
+    /// Saturating file counts, same reason as addBytes: a listing is
+    /// capped at 8 MiB in bytes but can still name >2^32 entries in
+    /// principle, and a plain `+=` would panic/wrap the CLI's JSON total.
+    pub fn addPulled(self: *Report) void {
+        self.pulled +|= 1;
+    }
+
+    pub fn addSkipped(self: *Report) void {
+        self.skipped +|= 1;
+    }
 };
 
 /// Streaming buffers. One request head and one body chunk at a time: a
@@ -408,12 +428,12 @@ pub fn pull(
             const regular = (st.st_mode & sys.c.S_IFMT) == sys.c.S_IFREG;
             const have = sys.sizeFromStatSaturating(st.st_size);
             if (regular and have == entry.size) {
-                report.skipped += 1;
+                report.addSkipped();
                 continue;
             }
         }
         try fetchOne(gpa, io, client, origin, rel, path, repo, revision, entry, auth, body_buf);
-        report.pulled += 1;
+        report.addPulled();
         report.addBytes(entry.size);
         std.log.info("pulled {s} ({d} bytes)", .{ rel, entry.size });
     }
@@ -1022,4 +1042,22 @@ test "download timeout scales with the listed size" {
     try std.testing.expectEqual(@as(i64, 30_000), @divTrunc(small.duration.raw.nanoseconds, std.time.ns_per_ms));
     const big = downloadTimeout(2 << 30);
     try std.testing.expectEqual(@as(i64, 30_000 + 2048 * 1_000), @divTrunc(big.duration.raw.nanoseconds, std.time.ns_per_ms));
+    // Endpoint-declared absurd size saturates at the 7-day cap, not at
+    // i64 range (~558,000 years for u64 max): a hostile listing must not
+    // turn the per-file timeout into no timeout.
+    const huge = downloadTimeout(std.math.maxInt(u64));
+    try std.testing.expectEqual(max_download_timeout_ms, @divTrunc(huge.duration.raw.nanoseconds, std.time.ns_per_ms));
+    // Exactly at the cap: base + (cap-base)/1000 MiB earns the full cap.
+    const at_cap = downloadTimeout(@as(u64, @intCast(@divTrunc(max_download_timeout_ms - listing_timeout_ms, 1000))) * 1024 * 1024);
+    try std.testing.expectEqual(max_download_timeout_ms, @divTrunc(at_cap.duration.raw.nanoseconds, std.time.ns_per_ms));
+}
+
+test "Report counts saturate instead of wrapping" {
+    var report: Report = .{ .pulled = std.math.maxInt(u32), .skipped = std.math.maxInt(u32), .bytes = std.math.maxInt(u64) };
+    report.addPulled();
+    report.addSkipped();
+    report.addBytes(1);
+    try std.testing.expectEqual(std.math.maxInt(u32), report.pulled);
+    try std.testing.expectEqual(std.math.maxInt(u32), report.skipped);
+    try std.testing.expectEqual(std.math.maxInt(u64), report.bytes);
 }
