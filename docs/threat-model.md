@@ -54,6 +54,19 @@ where it lands in the tables and text that follow, with the tag baseline kept di
   src/fuse_fs.zig), guarded re-stat loops share `Store.raced_attempts_max`
   (src/store.zig), and a poisoned EWMA prior is reset rather than blended forever
   (`Catalog.updateGoodput`/`Catalog.finishFetch`, src/discover.zig).
+- `modelfs pins` joins `pin`/`unpin` as a cache-dir entry point (`cmdPins` src/main.zig,
+  `Store.listPins`/`walkPins` src/store.zig): read-only, origin-free, creates no layout;
+  planted `.cluster`, symlink, non-regular, and non-`relOk` entries are skipped, so the DR
+  capture replays only operator pins through `pin` (entry points, B1). Non-UTF-8 pin/peer/
+  pull/dupes path fields emit as JSON strings via `jsonStringBytes`/`writeJsonParts`
+  (src/main.zig) instead of std.json's byte-array form; `pins` was included after c93d264
+  missed it.
+- The drill-log alarm now requires the measured record, not a bare note
+  (`scripts/check_drill_log.sh`): stamp, snapshot (`@`), `ok`, and
+  `snap_age_s=`/`clone_s=`/`drift=`/`sample=`/`replica=`; a forged bare stamp-plus-`ok` line
+  no longer silences it, but a full-shaped forged line still does (B8, R14). The drill and
+  syncoid units carry finite `TimeoutStartSec` (12 h / 24 h, drop-in overridable) instead of
+  `infinity`, pinned by `scripts/test_nas_unit_policy.sh` (B8/D).
 
 ---
 
@@ -148,7 +161,16 @@ document and reads no config, token, or network; its optional command-path argum
 against the command table and refused (`UnknownCommand`) when unknown. The global `-o` /
 `--output` flag (`peelOutput` src/main.zig) is accepted before or after the command and takes
 only `auto`, `text`, or `json`. It changes rendering, not authority: every output mode still
-passes the same `relOk`/`relIsCluster` gates on paths it prints.
+passes the same `relOk`/`relIsCluster` gates on paths it prints. Path/id fields that
+`relOk` admits byte-exact but JSON cannot carry raw (non-UTF-8 pin, peer id/ip, pull
+repo/revision/dest, dupes rel fields) emit through `jsonStringBytes`/`writeJsonParts`
+(src/main.zig), escaping invalid bytes as `\u00XX` so the value stays a string.
+`modelfs pins` (`cmdPins` src/main.zig, `Store.listPins` src/store.zig) lists every
+`cache/pin/` marker sorted -- text one relpath per line, JSON one object per pin --
+read-only and origin-free, creating no layout; `walkPins` mirrors `walkData`'s gates
+(O_NOFOLLOW, lstat, regular files only) and skips `.cluster`, symlink, and non-`relOk`
+planted entries, so the capture a cache-loss rebuild replays through `pin` carries
+operator state only. It takes no positional argument and needs no `--origin`.
 
 JSON mode is also an output channel of its own. When `clispec.errors_as_json` is set (explicit
 `-o json`, or `auto` with stdout off a terminal), `diagKind` (src/main.zig) writes one
@@ -264,9 +286,15 @@ This is on-disk state written by this same process, trusted structurally but not
 cryptographically. `modelfs pin`/`unpin` writes `pin/` with no daemon and no PSK check, but
 refuses before creating any cache directory when `--origin` and `MODELFS_ORIGIN` are both absent
 (`cmdPin`, exit 2): the relpath is relative to a mount, and a pin with no origin used to land
-under the default cache while the live mount kept culling the file. `modelfs verify` rehashes
+under the default cache while the live mount kept culling the file. `modelfs pins` reads the
+same markers back with no origin and no layout creation (`cmdPins`, `Store.listPins`
+src/store.zig), skipping planted `.cluster`/symlink/non-regular entries; a capture taken
+from `pins` therefore cannot plant a lease-shaped pin, but a hand-planted regular file
+under `pin/` still counts for cull shielding exactly as before (R7, abuse case 6).
+`modelfs verify` rehashes
 cache bytes against the origin manifest (`cmdVerify`);
-`.cluster` names are refused on pin, verify, and dupes (`relIsCluster`). The `status` text
+`.cluster` names are refused on pin, verify, and dupes (`relIsCluster`) and skipped by
+`pins` (`Store.walkPins` src/store.zig). The `status` text
 table gates string keys/values through `proto.displayName` (`printStatusCell`,
 src/main.zig; post-`v0.27.0` `main`), so a forged `status.json` cannot print a second
 fake field line; the JSON passthrough is unchanged. `update.req` names the
@@ -302,8 +330,10 @@ authoritative origin, so it is part of a deployment's attack surface.
   stream into `zfs recv` (`ExecStart` in `scripts/nas/syncoid-models.service`), with the dataset
   names and the SSH source interpolated into that command line.
 * **Alarms read local files.** `check_drill_log.sh` parses the newest drill record of
-  `/var/log/modelfs-drill.log` (a line whose first field is a UTC stamp and whose remainder
-  contains ` ok `; other lines are skipped); `check_offsite.sh` and `dr_restore_drill.sh --age-only` read
+  `/var/log/modelfs-drill.log` (UTC stamp, snapshot name containing `@`, `ok`, and the
+  measured fields `snap_age_s=`/`clone_s=`/`drift=`/`sample=`/`replica=` the drill stamps
+  beside it; a bare stamp-plus-`ok` note is not a record, other lines are skipped);
+  `check_offsite.sh` and `dr_restore_drill.sh --age-only` read
   `zfs list` output and that log. None checks an owner, a mode, or a signature.
 
 ### Not present
@@ -636,7 +666,8 @@ created 0700 (`cache_dir_mode`), and leftover 0755 roots are tightened on `ensur
 pinned. Sidecars, pin markers, and `status.json` are 0600 (`writeFileOwnerOnly` src/sys.zig).
 Origin create/mkdir/chmod modes arrive from the client but are masked to permission bits
 (`clientCreateMode` src/fuse_fs.zig). `.cluster` is hidden from FUSE, from peer
-`/have`/`/data`, and from `modelfs pin`/`unpin`/`verify`/`dupes` (`relIsCluster`); its
+`/have`/`/data`, and from `modelfs pin`/`unpin`/`pins`/`verify`/`dupes` (`relIsCluster`
+and `walkPins`' skip); its
 secrecy is irrelevant anyway, since leases hold no PSK.
 
 **Exhaustion controls.** A local reader forcing misses drives origin reads and cache fills,
@@ -716,7 +747,7 @@ loops, and authenticated requests force per-piece origin reads plus NVMe writes
 |---|---|
 | **S** spoofing an update request | Gated by filesystem write access, the request's owner, and signal permission: the CLI writes `<cache>/update.req.tmp.<pid>` mode 0600 and renames it onto `<cache>/update.req` (`writeFileOwnerOnlyDurable` src/sys.zig); the daemon opens it `O_NOFOLLOW \| O_NONBLOCK` and refuses a request the daemon's uid or root does not own (`handover.reqOwnerOk`, `execHandover` src/fuse_fs.zig), so a co-tenant that can write a group- or world-writable cache root is refused. The cache root is operator-controlled, not forced to 0700, and a process running with the daemon's uid can still plant a request naming an arbitrary binary |
 | **T** tampering with handover state | Tampering in transit across exec is mitigated: the live state blob is encoded into a sealed memfd (`sys.memfdSealed` src/sys.zig, setting `F_SEAL_SEAL \| F_SEAL_SHRINK \| F_SEAL_GROW \| F_SEAL_WRITE`) before `execve`. JSON parsing validates request structure, not authenticity. The random token correlates the CLI request with its acknowledgement; it does not authenticate a request to the daemon (`decodeReq` / `randomToken` src/handover.zig, `cmdReload` src/main.zig) |
-| **R** repudiation of updates | Handover completion logs to stdout (`updated pid {d}`) and daemon logs record handover steps and errors, but no cryptographic audit trail or signing of the replacement binary exists. `update.req` is unlinked after consumption or timeout |
+| **R** repudiation of updates | Handover completion logs to stdout (`updated pid {d}`) and daemon logs record handover steps and errors, including the replacement image's named no-ack failures (update-token copy, request decode/read) in `cmdHandover` src/main.zig (`adoptUpdateToken`), but no cryptographic audit trail or signing of the replacement binary exists. `update.req` is unlinked after consumption or timeout |
 | **I** disclosure of secrets across handover | Mitigated: the cluster PSK travels exclusively on the sealed memfd descriptor, never on argv or disk (`cmdReload` src/main.zig, src/handover.zig). `readStateFd` zeroes the buffer with `secureZero` before free. The state fd is closed immediately (`sys.close` src/main.zig) so it does not sit in `/proc/<pid>/fd`. Core dumps are disabled (`disableCoreDumps`) and environment is scrubbed (`scrubPskEnv`) in `cmdHandover` |
 | **D** denial of service via signal or corrupt state | Unsolicited `SIGUSR2` before `FUSE_INIT` is ignored (`st.init_len == 0` src/fuse_fs.zig). A missing or unopenable `update.req` ignores the signal without leaving the FUSE loop (`onUsr2`). State decode enforces bounds (`max_state_bytes` 1 MiB cap, `init_max` 4096 cap, fuzz-covered `decode` in src/handover.zig), validates watermark ordering via `cull.ordered`, and (post-`v0.27.0` `main`) the mount-knob subset via `checkKnobs` src/handover.zig (nonzero piece/listen, `discover.validId` id, dialable dotted-quad advertise/seed with nonzero ports, `error.BadKnob`) to reject corrupted or disordered eviction thresholds. After the FUSE loop stops, any `execHandover` failure (including malformed request JSON or failed exec) exits the daemon, leaving the mount unserved |
 | **E** elevation of privilege | Handover does not elevate OS privileges (the replacement binary executes with the same UID/GID as the daemon). However, a process with the daemon's UID can plant an arbitrary executable path, taking over the live FUSE mount session fd, peer HTTP listen sockets, and acquiring the cluster PSK from the sealed memfd without ptrace |
@@ -778,7 +809,7 @@ loops, and authenticated requests force per-piece origin reads plus NVMe writes
 | **T** tampering with what the replica receives | Partly mitigated by ZFS's own stream checksums and `BatchMode=yes` (a missing or changed host key fails rather than hangs). Not mitigated against a malicious sender: a compromised NAS can hand over datasets with any content, and the replica stores them as authoritative |
 | **R** repudiation of a backup or a drill | No record outside the host. The drill appends one line to `/var/log/modelfs-drill.log` and no other artifact; the pull leaves only the receiving pool. A repo outside these hosts cannot show a backup existed ([R14](#r14-recovery-alarms-trust-local-files-nothing-checks)) |
 | **I** disclosure of the whole origin | The pull is an SSH-encrypted stream of the entire dataset, so one key pair copies every weight. Nothing in the plane limits which datasets a destination receives beyond `--recursive`, and `MF_SYNCOID_SRC` is operator-set |
-| **D** denial of read | Bounded for the origin: sanitoids run on the NAS and the pull runs under a finite 24 h `TimeoutStartSec` (drop-in overridable), so a failed pull cannot kill the mount and a wedged pull still alarms. Unbounded for the drill: `modelfs-drill.service` clones and `diff -rq`s the newest snapshot as root on the NAS once a month, and `check_drill_log.sh` fails (so `OnFailure` fires) if the log is more than 35 days stale |
+| **D** denial of read | Bounded for the origin: sanitoids run on the NAS and the pull runs under a finite 24 h `TimeoutStartSec` (drop-in overridable), so a failed pull cannot kill the mount and a wedged pull still alarms. Bounded for the drill's run time: `modelfs-drill.service` runs under a finite 12 h `TimeoutStartSec` (drop-in overridable) while it clones and `diff -rq`s the newest snapshot as root on the NAS once a month, and `check_drill_log.sh` fails (so `OnFailure` fires) if the log is more than 35 days stale |
 | **E** elevation via the restore scripts | The `--execute` scripts run as root and destroy live data by design (`zfs recv -F`, `zfs destroy`, `cp -a`). Mitigated against accident: nothing runs without `--execute`, operands beginning with `-` are refused, a mounted destination needs `--force`, and `sharenfs` is an explicit knob. Not mitigated against a caller who already has root, who is the intended caller |
 
 
@@ -813,8 +844,8 @@ Controls that exist in code, grouped by what they defend.
 
 | Control | Location | Covers |
 |---|---|---|
-| `relOk` applied at every external path boundary: FUSE handlers and readdir components, peer HTTP, and CLI pin/unpin/verify/dupes | src/proto.zig; call sites in src/peer.zig, src/fuse_fs.zig, src/main.zig | B1/B2/E traversal out of the origin and cache roots, plus log and terminal injection and display-identity spoofing via control bytes (C0, DEL, UTF-8 C1, Default_Ignorable including U+2028/U+2029, bidi and zero-width format controls, variation selectors, BOM, soft hyphen, Mongolian FVS4, shorthand format controls, tags, VS17-256, via `containsControl` src/proto.zig). FUSE `readdir` omits the same names so a planted `a\nERROR.bin` cannot split `ls` |
-| Centralized `.cluster` hide on FUSE, peer HTTP, and CLI pin/unpin/verify/dupes | `relIsCluster` src/proto.zig; `resolveRel` src/fuse_fs.zig; `handleConn` src/peer.zig; `cmdPin`/`cmdVerify`/`cmdDupes` src/main.zig | Lease-file exposure and mutation through the mount, piece-protocol hydration of lease JSON, and pin/verify/dupes of control-plane names |
+| `relOk` applied at every external path boundary: FUSE handlers and readdir components, peer HTTP, and CLI pin/pins/unpin/verify/dupes | src/proto.zig; call sites in src/peer.zig, src/fuse_fs.zig, src/main.zig | B1/B2/E traversal out of the origin and cache roots, plus log and terminal injection and display-identity spoofing via control bytes (C0, DEL, UTF-8 C1, Default_Ignorable including U+2028/U+2029, bidi and zero-width format controls, variation selectors, BOM, soft hyphen, Mongolian FVS4, shorthand format controls, tags, VS17-256, via `containsControl` src/proto.zig). FUSE `readdir` omits the same names so a planted `a\nERROR.bin` cannot split `ls` |
+| Centralized `.cluster` hide on FUSE, peer HTTP, and CLI pin/pins/unpin/verify/dupes | `relIsCluster` src/proto.zig; `resolveRel` src/fuse_fs.zig; `handleConn` src/peer.zig; `cmdPin`/`cmdPins`/`cmdVerify`/`cmdDupes` src/main.zig; `Store.walkPins` src/store.zig | Lease-file exposure and mutation through the mount, piece-protocol hydration of lease JSON, and pin/verify/dupes of control-plane names |
 | Untrusted-name hygiene: printable gates before echoing lease names and ids to logs or terminal output; the `status` text table gates keys/values the same way (post-`v0.27.0` `main`), and `cmdPeers` skips leases the daemon would never dial (id failing `validId`, or non-dotted-quad / zero-port / undialable address) | `proto.displayName`/`proto.shownOr` src/proto.zig; `printStatusCell`/`cmdPeers` src/main.zig; src/discover.zig | Log forgery and terminal escape injection from crafted lease names, and a peers listing that names a live node the daemon will never dial |
 
 ### Local filesystem hardening
@@ -902,7 +933,7 @@ Silent no-op runs are the failure to avoid: an accepted-and-ignored flag leaves 
 believing an option took effect. `parseArgs` and the command entry points (src/main.zig) refuse
 rather than ignore.
 
-* **Scope.** Mount-only options are refused on status/peers/pin/unpin/verify/dupes/pull/update
+* **Scope.** Mount-only options are refused on status/peers/pin/pins/unpin/verify/dupes/pull/update
   (`rejectOutsideMount`, which shares the `mountScope` predicate with the `MODELFS_ID` read);
   `config` accepts them because it reports mount's own knobs. `--all` is refused outside dupes
   and `--revision`/`--dest` outside pull (`rejectOutsideCommand`).
@@ -1199,12 +1230,16 @@ until an operator takes it the pull authenticates as whoever root can become on 
 ### R14: recovery alarms trust local files nothing checks
 
 **Not prevented.** `check_drill_log.sh` decides whether the monthly restore drill succeeded by
-parsing the newest drill record of `/var/log/modelfs-drill.log` (first field a UTC stamp, and
-` ok ` later on the line; a trailing non-record, such as a leftover backup-config capture, is skipped
-and cannot be the record a fresh stamp would be); `check_offsite.sh` and
+parsing the newest drill record of `/var/log/modelfs-drill.log` (UTC stamp, snapshot name with
+`@`, `ok`, and every measured field `snap_age_s=`/`clone_s=`/`drift=`/`sample=`/`replica=`;
+a bare stamp-plus-`ok` note matches none of those checks and cannot silence the alarm, and a
+trailing non-record, such as a leftover backup-config capture, is skipped and cannot be the
+record a fresh stamp would be); `check_offsite.sh` and
 `dr_restore_drill.sh --age-only` decide the same way from `zfs list` output and that log. Neither
 checks the file's owner or mode, and nothing keeps the log off a filesystem any local uid can
-write. A uid that can append to the log silences the only evidence a drill ran; a uid that can
+write. A uid that can append a full-shaped forged record silences the only evidence a drill ran;
+the measured-fields gate raised the forgery from one bare line to copying the drill's own field
+shape, not to a credential. A uid that can
 remove it makes the daily timer fail, which pages rather than hides, so the write is the
 cheaper attack. The same is true of the restore log `dr_pool_restore.sh` appends to: it is the
 only record a pool restore happened, and it lives only on the machine that performed it.
@@ -1307,7 +1342,9 @@ holding the installed binary.
     later, when an operator runs `modelfs-pool-restore --execute` after a real pool loss and the
     attacker's datasets become the origin.
 12. **Silencing the only evidence the backups work.** A local uid on the NAS that can append to
-    `/var/log/modelfs-drill.log` writes one well-formed UTC line and keeps `check_drill_log.sh`
+    `/var/log/modelfs-drill.log` writes one full-shaped forged record (stamp, snapshot, `ok`,
+    and the measured `snap_age_s=`/`clone_s=`/`drift=`/`sample=`/`replica=` fields -- a bare
+    stamp-plus-`ok` note no longer counts) and keeps `check_drill_log.sh`
     green for 35 days while no drill, snapshot restore, or offsite check ever runs
     ([R14](#r14-recovery-alarms-trust-local-files-nothing-checks)). The alarm scripts parse that
     line and never look at the file's owner; `notify-admin@.service` fires only when the script

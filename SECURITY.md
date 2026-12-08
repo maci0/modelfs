@@ -25,9 +25,14 @@ in `src/proto.zig`, `error.PskTooShort` in `loadPsk` in `src/main.zig`) and the
 Deployments on `v0.27.0` additionally predate the post-tag `main` hardening recorded
 under `## [Unreleased]` in [CHANGELOG.md](CHANGELOG.md) -- handover knob validation
 (`checkKnobs` / `error.BadKnob` in `src/handover.zig`), the `config` PSK-source
-refusal, the `modelfs update --check`/`--reload` refusal, and the widened static-ELF
-verifier (`assert_static_elf` in `scripts/lib.sh`) -- so a `v0.27.0` deployment is not
-credited with those controls until it moves to the next tag.
+refusal, the `modelfs update --check`/`--reload` refusal, the widened static-ELF
+verifier (`assert_static_elf` in `scripts/lib.sh`), `modelfs pins` cache-dir export
+(`cmdPins` in `src/main.zig`) with non-UTF-8 JSON string escaping (`jsonStringBytes` in
+`src/main.zig`), the measured drill-record alarm (`scripts/check_drill_log.sh`), and the
+finite NAS `TimeoutStartSec` bounds (`scripts/nas/syncoid-models.service`,
+`scripts/nas/modelfs-drill.service`) -- so a `v0.27.0` deployment is not
+credited with those controls until it moves to the next tag. See
+[docs/threat-model.md](docs/threat-model.md)'s post-`v0.27.0` drift list for the full set.
 
 If you build from an intermediate revision rather than a tag, pin the commit hash it
 came from, so you know exactly what you are running and can rebuild from a fixed

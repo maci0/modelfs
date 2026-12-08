@@ -3242,7 +3242,13 @@ fn cmdPins(io: std.Io, gpa: std.mem.Allocator, opts: Opts) !u8 {
     }
     if (clispec.asJson(opts.output, false)) {
         for (pins) |rel| {
-            if (!writeJson(io, gpa, .{ .path = rel, .pinned = true })) return 1;
+            // `rel` is on-disk cache state: a planted non-UTF-8 pin name
+            // passes `relOk` byte-exact, so emit it through
+            // `jsonStringBytes` like pin/pull/peers/dupes instead of
+            // std.json's byte-array form (c93d264 missed this command).
+            var head_buf: [64]u8 = undefined;
+            const head = std.mem.print(&head_buf, "{{\"path\":", .{}) catch return 1;
+            if (!writeJsonParts(io, gpa, &.{ head, rel, ",\"pinned\":true}" })) return 1;
         }
         return 0;
     }
@@ -4804,6 +4810,16 @@ test "cmdPins lists every pin sorted, skips planted entries, and is origin-free"
     try std.testing.expectEqual(@as(u8, 0), try cmdPins(std.testing.io, gpa, .{ .cache = cache_d, .output = .json }));
     try std.testing.expect(std.mem.find(u8, out.items, "\"path\":\"a.gguf\"") != null);
     try std.testing.expect(std.mem.find(u8, out.items, "\"path\":\"gguf/big.gguf\"") != null);
+
+    // A planted non-UTF-8 pin name stays a JSON string (escaped), not
+    // std.json's byte-array form: relOk admits raw 0xff byte-exact.
+    var zb5: [224]u8 = undefined;
+    const raw_pin = try std.mem.print(&pbuf, "{s}/pin/a\xffb.gguf", .{cache_d});
+    _ = sys.writeFileOwnerOnly(try sys.toZ(&zb5, raw_pin), "");
+    out.clearRetainingCapacity();
+    try std.testing.expectEqual(@as(u8, 0), try cmdPins(std.testing.io, gpa, .{ .cache = cache_d, .output = .json }));
+    try std.testing.expect(std.mem.find(u8, out.items, "\"path\":\"a\\u00ffb.gguf\"") != null);
+    try std.testing.expect(std.mem.find(u8, out.items, "[97,255,98]") == null);
 }
 
 test "resolveOriginDir failures are structured errors in JSON mode" {
