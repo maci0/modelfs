@@ -692,9 +692,12 @@ fn takeValue(args: []const []const u8, flag: []const u8, i: *usize, inline_val: 
 
 /// Empty --origin/--cache/--psk would otherwise surface later as a confusing
 /// "not reachable" or open-failed path. Same named missing-value refusal as
-/// a flag with no argument at all.
+/// a flag with no argument at all. Surrounding whitespace is not trimmed:
+/// it is part of the argv value as typed, and a whitespace-only path is as
+/// unusable as an empty one, so it takes the same refusal instead of
+/// reaching `config` (or a later realpath) as a usable path.
 fn refuseEmpty(flag: []const u8, value: []const u8) !void {
-    if (value.len == 0) {
+    if (std.mem.trim(u8, value, " \t\r\n").len == 0) {
         diagUsage("{s} needs a value (see 'modelfs help')\n", .{flag});
         return error.MissingValue;
     }
@@ -1461,8 +1464,11 @@ fn parseArgs(gpa: std.mem.Allocator, environ: *const std.process.Environ.Map, ar
     // (or MODELFS_PSK) won, matching the documented "explicit flag wins"
     // for every other pair. status/peers/pin/unpin never load the secret, so a
     // shell-wide inline value must not fail those commands the way the
-    // e2e suites pass --psk to them.
-    if (std.mem.eql(u8, cmd, "mount") and opts.psk_value != null and psk_file_set) {
+    // e2e suites pass --psk to them. `config` shares mount's scope (it
+    // reports exactly the knobs a mount would run with), so it refuses the
+    // same pair: accepting it there would print a resolved psk_file beside
+    // a set psk_value that mount would never start with.
+    if (mountScope(cmd) and opts.psk_value != null and psk_file_set) {
         diagUsage("MODELFS_PSK_VALUE cannot be combined with --psk or MODELFS_PSK; pick one\n", .{});
         return error.ConflictingPsk;
     }
@@ -6611,6 +6617,9 @@ test "MODELFS_PSK and MODELFS_PSK_VALUE conflict on mount" {
     try environ.put("MODELFS_PSK", "/env/psk");
     try environ.put("MODELFS_PSK_VALUE", "env-secret");
     try std.testing.expectError(error.ConflictingPsk, parseArgs(gpa, &environ, &.{"mount"}));
+    // config shares mount's scope: it reports the knobs a mount would run
+    // with, so it refuses the same pair instead of printing both sources.
+    try std.testing.expectError(error.ConflictingPsk, parseArgs(gpa, &environ, &.{"config"}));
     // Either source alone still applies.
     _ = environ.orderedRemove("MODELFS_PSK_VALUE");
     {
@@ -6618,6 +6627,27 @@ test "MODELFS_PSK and MODELFS_PSK_VALUE conflict on mount" {
         defer freeParsed(parsed, gpa);
         try std.testing.expectEqualStrings("/env/psk", parsed.opts.psk_file);
         try std.testing.expect(parsed.opts.psk_value == null);
+    }
+}
+
+test "parseArgs refuses whitespace-only path flags on every command" {
+    const gpa = std.testing.allocator;
+    var environ = std.process.Environ.Map.init(gpa);
+    defer environ.deinit();
+    // A whitespace-only --cache/--origin/--psk is as unusable as an empty
+    // one; env values trim to unset, but an explicit flag keeps its refusal
+    // instead of reaching config or a later realpath as a usable path.
+    try std.testing.expectError(error.MissingValue, parseArgs(gpa, &environ, &.{ "config", "--cache", "  " }));
+    try std.testing.expectError(error.MissingValue, parseArgs(gpa, &environ, &.{ "config", "--origin", " \t\r\n" }));
+    try std.testing.expectError(error.MissingValue, parseArgs(gpa, &environ, &.{ "status", "--psk", " " }));
+    try std.testing.expectError(error.MissingValue, parseArgs(gpa, &environ, &.{ "mount", "--cache=" }));
+    // Surrounding whitespace on a real value is not trimmed either: it
+    // stays part of the path as typed, so the refusal above is the only
+    // whitespace gate, and a real path still parses.
+    {
+        const parsed = try parseArgs(gpa, &environ, &.{ "config", "--cache", "/real/cache" });
+        defer freeParsed(parsed, gpa);
+        try std.testing.expectEqualStrings("/real/cache", parsed.opts.cache);
     }
 }
 

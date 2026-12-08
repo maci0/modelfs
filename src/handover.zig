@@ -138,6 +138,31 @@ fn utf8Knob(s: []const u8) !void {
     if (!std.unicode.utf8ValidateSlice(s)) return error.NonUtf8Knob;
 }
 
+/// The mount-knob subset every blob must satisfy at decode, mirrored from
+/// what `cmdMount`/`parseArgs` refuse before a daemon ever encodes one:
+/// a piece of zero reaches the cache geometry check only after layout, a
+/// listen port of zero publishes an undialable lease, and an id failing
+/// `discover.validId` partitions its node out of discovery while the
+/// handover itself reports success. `discover` is not imported for one
+/// predicate (its lease walk is not handover's business); the accept set
+/// is restated here and pinned by the encode/decode tests beside the
+/// knob values below. Advertise/seed addresses must be dialable dotted
+/// quads with a nonzero port, the same gate `buildSeeds` applies.
+fn checkKnobs(d: JsonDoc) !void {
+    if (d.piece == 0 or d.listen == 0) return error.BadKnob;
+    if (d.id.len == 0 or d.id.len > sys.c.NAME_MAX - ".json.tmp".len or d.id[0] == '.') return error.BadKnob;
+    for (d.id) |ch| {
+        if (ch < 0x20 or ch > 0x7e or ch == '/' or ch == '"' or ch == '\\') return error.BadKnob;
+    }
+    for ([_][]const proto.LeaseAddr{ d.advertise, d.seeds }) |addrs| {
+        for (addrs) |a| {
+            if (a.port == 0) return error.BadKnob;
+            var quad: [4]u8 = undefined;
+            if (!sys.parseV4(a.ip, &quad) or !sys.isDialableHost(&quad)) return error.BadKnob;
+        }
+    }
+}
+
 fn hexInit(gpa: std.mem.Allocator, init: []const u8) ![]u8 {
     if (init.len > init_max) return error.InitTooLarge;
     const out = try gpa.alloc(u8, init.len * 2);
@@ -214,6 +239,7 @@ pub fn decode(gpa: std.mem.Allocator, blob: []const u8) !Owned {
     }
     if (d.init.len % 2 != 0 or d.init.len / 2 > init_max) return error.BadInit;
     if (!cull.ordered(.{ .brun = d.brun, .bcull = d.bcull, .bstop = d.bstop })) return error.BadWatermarks;
+    try checkKnobs(d);
 
     var arena = std.heap.ArenaAllocator.init(gpa);
     errdefer arena.deinit();
@@ -520,7 +546,7 @@ test "handover JSON escapes control bytes so odd argv paths still round-trip" {
     const knobs = Knobs{
         .origin = "/nas/mo\"dels",
         .cache = "/var/cache/m\todelfs",
-        .id = "spa\rk1",
+        .id = "spark1",
         .mount = "/mo\nmodels",
         .piece = 4096,
         .listen = 1,
@@ -827,6 +853,65 @@ test "handover encode and decode refuse PSK with line breaks" {
     defer gpa.free(tampered);
     tampered[tampered.len - 1] = '\n';
     try std.testing.expectError(error.BadPsk, decode(gpa, tampered));
+}
+
+test "handover decode refuses knobs no mount would encode" {
+    const gpa = std.testing.allocator;
+    const knobs = Knobs{
+        .origin = "/o",
+        .cache = "/c",
+        .id = "n",
+        .mount = "/m",
+        .piece = 4096,
+        .listen = 1,
+        .water = .{},
+        .direct_io = true,
+        .allow_other = false,
+        .fuse_fd = 3,
+        .listen_fds = &.{3},
+        .advertise = &.{},
+        .seeds = &.{},
+        .psk = "secret",
+    };
+    const good = try encode(gpa, knobs);
+    defer gpa.free(good);
+    // A zero piece, a zero listen port, and an id discovery would skip are
+    // all refused at decode, so a tampered or future-buggy blob fails at
+    // the memfd read instead of after layout on an unusable mount.
+    const base_json = good[magic.len..std.mem.findScalarPos(u8, good, magic.len, '\n').?];
+    var parsed = try std.json.parseFromSlice(JsonDoc, gpa, base_json, .{});
+    defer parsed.deinit();
+
+    var zero_piece = parsed.value;
+    zero_piece.piece = 0;
+    const zp_blob = try blobFor(gpa, zero_piece, knobs.psk);
+    defer gpa.free(zp_blob);
+    try std.testing.expectError(error.BadKnob, decode(gpa, zp_blob));
+
+    var zero_listen = parsed.value;
+    zero_listen.listen = 0;
+    const zl_blob = try blobFor(gpa, zero_listen, knobs.psk);
+    defer gpa.free(zl_blob);
+    try std.testing.expectError(error.BadKnob, decode(gpa, zl_blob));
+
+    var bad_id = parsed.value;
+    bad_id.id = ".hidden";
+    const bi_blob = try blobFor(gpa, bad_id, knobs.psk);
+    defer gpa.free(bi_blob);
+    try std.testing.expectError(error.BadKnob, decode(gpa, bi_blob));
+
+    var bad_seed = parsed.value;
+    const bad_seed_addr = [_]proto.LeaseAddr{.{ .ip = "0.0.0.0", .port = 18080, .mbps = 0 }};
+    bad_seed.seeds = &bad_seed_addr;
+    const bs_blob = try blobFor(gpa, bad_seed, knobs.psk);
+    defer gpa.free(bs_blob);
+    try std.testing.expectError(error.BadKnob, decode(gpa, bs_blob));
+}
+
+fn blobFor(gpa: std.mem.Allocator, doc: JsonDoc, psk: []const u8) ![]u8 {
+    const json = try std.json.Stringify.valueAlloc(gpa, doc, .{});
+    defer gpa.free(json);
+    return try std.mem.concat(gpa, u8, &.{ magic, json, "\n", psk });
 }
 
 const seed_handover_ok = fuzzcorpus.entry(

@@ -901,6 +901,10 @@ The replacement preserves the daemon's effective log level rather than re-readin
 startup environment or the update command's `--log`. State from older images without a
 log-level field retains the previous handover default of `info`. Both encoding and decoding
 require watermarks to satisfy `100 >= brun > bcull > bstop >= 0`, matching startup validation.
+Decoding also refuses (`checkKnobs` in `src/handover.zig`) a zero piece or listen port, an id
+failing `discover.validId`, and advertise/seed addresses that are not dialable dotted quads with
+a nonzero port — the mount-knob subset no accepted mount encodes — so a tampered blob fails at
+the memfd read instead of after layout.
 Filesystem paths retain their exact bytes: the JSON codec writes valid UTF-8 as strings and
 non-UTF-8 paths as byte arrays, and accepts both on decode. This covers origin/cache/mount,
 cached inode and open-handle paths, and the replacement binary path in `update.req`.
@@ -996,8 +1000,11 @@ empty or whitespace-only value counts as unset.
 Both PSK sources trim the same way (`loadPsk`), with one deliberate exception: a whitespace-only
 `MODELFS_PSK_VALUE` is refused as empty rather than falling through to the PSK file, matching
 the file form, so an EnvironmentFile newline cannot start a node that then 401s every peer.
-`MODELFS_PSK_VALUE` also cannot be combined with `--psk` or `MODELFS_PSK` on mount, which would
-otherwise silently prefer the inline secret.
+`MODELFS_PSK_VALUE` also cannot be combined with `--psk` or `MODELFS_PSK` on mount (and on
+`config`, which shares mount's scope), which would otherwise silently prefer the inline secret.
+Flag-carried paths are not trimmed: a whitespace-only `--origin`/`--cache`/`--psk` takes the
+same missing-value refusal as an empty one (`refuseEmpty` in `src/main.zig`), while a real
+flag value keeps its spelling exactly as typed.
 
 ### Required values
 
