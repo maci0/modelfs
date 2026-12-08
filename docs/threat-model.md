@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Status | Living document; describes `src/` and the shipped NAS units and wrappers as of the date below |
-| Last reviewed | 2026-12-07 |
+| Last reviewed | 2026-12-08 |
 | Covers | modelfs daemon (`mount`) and CLI as of `v0.27.0`, peer HTTP protocol, lease discovery, FUSE surface, handover IPC, Hugging Face pull, GitHub release self-update, and the shipped NAS snapshot/replica/drill/offsite plane (`scripts/nas/`, the restore and alarm wrappers) |
 | Security owner | Unassigned |
 | Review cadence | Unassigned; re-verify against `src/` after any protocol, auth, or listener change |
@@ -26,7 +26,7 @@ inside the binary.
 |---|---|---|---|
 | [R1](#r1-plaintext-transport-with-inline-credentials) | Plaintext peer transport: the PSK rides every request and weights ride in the clear | network to peer server | **No mitigation** |
 | [R2](#r2-peer-served-piece-integrity-mitigated) | A hostile peer's crafted pieces poisoning every cache in the fleet | peer to peer | Mitigated: blake3 verify before admit and before serve |
-| [R3](#r3-static-shared-psk-no-rotation-or-revocation) | One static PSK for the whole cluster, no identity, rotation, or revocation | secrets to code | Operational only |
+| [R3](#r3-static-shared-psk-no-rotation-or-revocation) | One static PSK for the whole cluster, no identity, rotation, or revocation; a 32-byte floor (`proto.min_psk_bytes` src/proto.zig) refuses guessable secrets at load but does not add identity or rotation | secrets to code | Operational only |
 | [R4](#r4-trivial-peer-service-saturation) | 16 handler slots, held from before auth: 16 slow sockets stall all peer fills | network to peer server | Partially bounded |
 | [R5](#r5-lease-poisoning-enables-psk-capture) | Lease poisoning (or a hijacked `--seed HOST`) redirects fetches and captures the PSK | node to origin / DNS at mount | **No mitigation** |
 | [R6](#r6-authenticated-amplification-and-cache-littering) | Authenticated amplification: any PSK holder drives NFS reads and NVMe writes on any node | peer to peer | Bounded only by cull watermarks |
@@ -206,7 +206,7 @@ or inject terminal escapes. Origin-write precondition, CLI-triggered (B3).
 
 | Source | Code | Accepted |
 |---|---|---|
-| PSK file (`--psk`, default `/etc/modelfs.psk`) or `MODELFS_PSK_VALUE` | `loadPsk` src/main.zig | Up to 4096 bytes after surrounding-whitespace trim. Files may contain at most 4098 raw bytes, allowing a maximum-length secret with LF or CRLF. A whitespace-only value is empty and refused; interior CR/LF is refused |
+| PSK file (`--psk`/`MODELFS_PSK`, default `/etc/modelfs.psk`) or `MODELFS_PSK_VALUE` | `loadPsk` src/main.zig | Up to 4096 bytes after surrounding-whitespace trim (`proto.max_psk_bytes` src/proto.zig) and at least 32 bytes (`proto.min_psk_bytes` src/proto.zig, `error.PskTooShort`): the peer port answers bearer guesses at line rate with no lockout, so a shorter secret is refused as guessable. Files may contain at most 4098 raw bytes, allowing a maximum-length secret with LF or CRLF. A whitespace-only value is empty and refused; interior CR/LF is refused |
 | Hugging Face token: `HF_TOKEN`, else `$HF_HOME/token`, else `~/.cache/huggingface/token` | `loadToken` src/hf.zig | Up to 4096 bytes after trimming for `HF_TOKEN`; files are capped at 4096 raw bytes, including whitespace. Whitespace-only counts as unset. No flag carries it, and `cmdPull` disables core dumps for the run when one is loaded |
 | `MODELFS_ORIGIN/CACHE/PSK/PSK_VALUE/ID/LOG` | src/main.zig | Same values as their flags; an explicit flag wins. Whitespace-trimmed (`envValue`), empty counts as unset, except a whitespace-only `MODELFS_PSK_VALUE` which is refused as empty. Any other `MODELFS_*` name is refused as a typo (`checkKnownEnv` over the `env_knobs` table) |
 | `GITHUB_TOKEN` (outbound, `modelfs update` only) | `githubBearer` src/update.zig | Trimmed of surrounding whitespace; empty counts as unset and no bearer is sent. Interior CR or LF is refused (`TokenNotHeaderSafe`) and a value over 4096 bytes (`max_token_bytes`) is refused (`TokenTooLarge`), both as errors rather than as no token: an oversized token used to fall through to the anonymous rate limit, which `updateFetchHint` then described as the endpoint being unreachable. No flag or file carries it, and `--reload` reads nothing because it makes no request. `updateFetchHint` names the 401/403 an API answers a bad or rate-limited token with |
@@ -447,6 +447,11 @@ over HTTPS to fetch model file trees and weights into the origin directory (`src
     header and is stripped by `std.http.Client` on cross-host redirects to CDNs. The token is bounded to
     4096 bytes (`max_token_bytes`), core dumps are disabled during execution (`disableCoreDumps` `src/main.zig`),
     and memory is zeroed on exit (`std.crypto.secureZero`).
+  - Fetch deadlines: listing and download run through `fetchWithTimeout` (`src/update.zig`, shared with
+    `modelfs update`) raced against a sleep on the injected clock: 30 s for the listing
+    (`listing_timeout` src/hf.zig), then 30 s + 1 MiB/s of the listed size per file (`downloadTimeout`
+    src/hf.zig). A stall surfaces as `ListingTimeout`/`DownloadTimeout` (`pullFetchHint` src/main.zig)
+    instead of hanging the CLI indefinitely.
   - Answer classification: every non-200 from the tree listing and from each file download is
     mapped to a named error before it is reported -- 404 to `RepoNotFound`, 401/403 to
     `ListingDenied`/`DownloadDenied`, 429 to `ListingRateLimited`/`DownloadRateLimited`, and
@@ -495,7 +500,7 @@ data this project exists to serve.
 * **Pull.** `syncoid-models.service` on the replica host runs
   `syncoid --recursive --no-privilege-elevation --sshoption=BatchMode=yes --sshoption=ConnectTimeout=30 ${MF_SYNCOID_SRC} ${MF_SYNCOID_DEST}` as root, authenticating to the NAS with an SSH identity under `/root/.ssh`. The pull is `zfs send | zfs recv`: ZFS verifies its own stream framing, and every dataset on the origin lands on the replica with the sender's ownership, so a compromised NAS can plant datasets the replica then holds and can later be asked to restore (R13).
 * **Snapshot policy.** `sanoid.conf` is installed at `/etc/sanoid/sanoid.conf` and edited on the host; the repository ships retention settings, not the site's dataset name. Snapshot creation and pruning are root on the NAS, and the shipped drop-ins under `scripts/nas/drop-ins/` only add `OnFailure=` and `TZ=UTC`.
-* **Drill.** `modelfs-drill.service` clones the newest snapshot `readonly=on`, `sharenfs=off`, `sharesmb=off`, diffs it against the live tree excluding `.cluster` and `.zfs`, hashes one size-stable file in both, appends a UTC line to `/var/log/modelfs-drill.log`, and destroys the clone on exit (`dr_restore_drill.sh`). It runs as root and is deliberately the least sandboxed unit (`UMask=0077`, `PrivateTmp=yes`, no `ProtectSystem` or `NoNewPrivileges`, because `zfs clone` and `zfs destroy` need `CAP_SYS_ADMIN`).
+* **Drill.** `modelfs-drill.service` clones the newest snapshot `readonly=on`, `sharenfs=off`, `sharesmb=off`, diffs it against the live tree excluding `.cluster` and `.zfs`, hashes one size-stable file in both, appends a UTC line to `/var/log/modelfs-drill.log`, and destroys the clone on exit (`dr_restore_drill.sh`). A full drill holds `flock -n ${SCRATCH_DIR}/drill.lock` (`dr_restore_drill.sh`) so a timer-plus-manual overlap cannot race the fixed clone dataset/mountpoint; a duplicate run is a clean alarm naming the lock, while `--age-only` (read-only) stays unlocked. It runs as root and is deliberately the least sandboxed unit (`UMask=0077`, `PrivateTmp=yes`, no `ProtectSystem` or `NoNewPrivileges`, because `zfs clone` and `zfs destroy` need `CAP_SYS_ADMIN`).
 * **Restore.** `dr_pool_restore.sh --execute` runs `zfs recv -Fs` or a `syncoid --force-delete` pull onto the destination and then sets export properties, with `sharenfs` defaulting to `rw=192.168.0.77:192.168.0.211:192.168.0.212,sync,root_squash,no_subtree_check`. A second `--local-from` skips `zfs recv -F` when that snapshot name is already on the destination, so a rerun cannot roll back snapshots taken after the first recv; `dr_point_restore.sh --execute` clones one snapshot and copies the named `--copy` paths back into the live export. Both refuse to write anything without `--execute`, and `dr_pool_restore.sh` refuses an operand beginning with `-` before it reaches `zfs` or syncoid's option parser and a mounted destination without `--force`; `dr_point_restore.sh` requires at least one `--copy`, refuses an absolute or `..`-escaping path, and refuses a clone dataset or mountpoint that already exists.
 * **Alarms.** The three age checks (`check_drill_log.sh`, `check_offsite.sh`, `dr_restore_drill.sh --age-only`) run under `ProtectSystem=strict`, `ProtectHome=yes`, `PrivateTmp=yes`, `NoNewPrivileges=yes`, and read only a log file, `zfs list` output, and the host clock. `notify-admin@.service` records a failure as one `logger` line.
 
@@ -533,7 +538,12 @@ and the `auto_unmount` helper cannot inherit it, and `secureZero`s the in-memory
 
 Empty PSKs are refused before binding (both sources trim surrounding whitespace first, so a
 whitespace-only `MODELFS_PSK_VALUE` is empty rather than a token that 401s every peer), as are
-secrets containing interior CR/LF, which would corrupt the request head (`dupeHeaderSafePsk`).
+secrets shorter than 32 bytes (`proto.min_psk_bytes` src/proto.zig; both sources in `loadPsk`
+src/main.zig refuse with `error.PskTooShort`): the peer port answers bearer guesses at line
+rate with no lockout, so a short secret was online-brute-forceable. The documented
+`openssl rand -hex 32` secret (64 chars) clears the floor. Interior CR/LF is also refused,
+which would corrupt the request head (`dupeHeaderSafePsk`). The floor is inherited across
+handover, not re-asked: the replacement image takes the running daemon's already-gated secret.
 
 Rotation means regenerating the file on every node simultaneously. There is no versioning,
 overlap window, or revocation.
@@ -695,7 +705,7 @@ loops, and authenticated requests force per-piece origin reads plus NVMe writes
 | **T** tampering with origin tree via malicious listing or redirect | Mitigated: listing paths must pass `relOk` and `relIsCluster` both individually and joined under `--dest`, blocking path traversal and `.cluster` overwrites; downloads stream to `.part` files opened `O_NOFOLLOW` and atomically rename on complete (`parseTree`/`fetchOne` src/hf.zig) |
 | **R** repudiation of downloaded files | The CLI logs pulled and skipped file counts to stdout; no cryptographic commit signature verification is performed beyond TLS transport integrity |
 | **I** disclosure of Hugging Face access token | Mitigated: token is sent as a privileged header to `huggingface.co` and stripped on cross-host CDN redirects; core dumps disabled during pull when token is present; token buffer wiped with `secureZero` on exit (src/hf.zig, src/main.zig). The weights the pull writes are owner-only: `.part` and finished weights land 0600 via `stagePartial`, though 0755 destination directories still list their names and pre-existing origin files keep their published mode ([R10](#r10-pulled-origin-artifacts-land-owner-only-mitigated)) |
-| **D** denial of service via huge listing or stall | Mitigated: JSON listing is capped at 8 MiB (`max_listing_bytes`) via fixed-size writer; aborted/stalled downloads leave `.part` files without corrupting existing destination files; streaming uses 1 MiB chunk buffers |
+| **D** denial of service via huge listing or stall | Mitigated: JSON listing is capped at 8 MiB (`max_listing_bytes`) via fixed-size writer; every fetch runs under `fetchWithTimeout` src/update.zig (used here) with a 30 s listing budget (`listing_timeout` src/hf.zig) and a per-file budget sized from the listed size (`downloadTimeout` src/hf.zig: 30 s + 1 MiB/s), surfacing as `ListingTimeout`/`DownloadTimeout`; aborted/stalled downloads leave `.part` files without corrupting existing destination files; streaming uses 1 MiB buffers (`body_buffer_bytes` src/hf.zig) |
 | **E** elevation of privilege on origin filesystem | Mitigated: paths cannot escape `--dest` or write into `.cluster` (`relOk`, `relIsCluster`); created files land 0600 (`stagePartial` fchmod) and cannot carry setuid/setgid bits |
 
 **Input containment and validation.** Model IDs and revisions are validated against strict character sets and bounded lengths before URL construction (`repoOk`, `revisionOk` src/hf.zig). Repository tree listings are parsed by `parseTree` (src/hf.zig), which refuses any entry that violates `relOk` or names `.cluster`, ensuring upstream JSON cannot escape destination directories or plant discovery leases.
@@ -712,7 +722,7 @@ loops, and authenticated requests force per-piece origin reads plus NVMe writes
 | **T** tampering with the installed image | Mitigated against transport and truncation: the digest must match the sidecar line for that exact asset name, a short or oversized body is `BodyTooLarge` rather than a partial install, and the staged file is renamed atomically. Not mitigated against a malicious publisher |
 | **R** repudiation of what was installed | Partial. The command prints `Installed {tag} to {path}` and the handover prints `updated pid {d}`, both on the operator's stdout. Nothing records the installed digest, so there is no way afterwards to prove which bytes a node runs |
 | **I** disclosure of `GITHUB_TOKEN` | Mitigated for transmission: privileged header, stripped on cross-host redirect, and only ever sent to a `trustedGithubUrl` host. Mitigated for local memory: `cmdUpdate` (`src/main.zig`) disables core dumps when a token is in play (refusing to fetch if that fails) and wipes the bearer buffer with `secureZero` on exit, matching `cmdMount` and `cmdPull` |
-| **D** denial of service via a hostile release | Bounded: 1 MiB JSON, 64 KiB sidecar, 100 MiB asset, and a pure `decide` that returns before any write. A truncated or lying release yields an error, not a broken install. `decide` returns `.current` on equal versions and `.ahead` on a running build the tag does not exceed, and in both cases nothing is downloaded |
+| **D** denial of service via a hostile release | Bounded: 1 MiB JSON, 64 KiB sidecar, 100 MiB asset, and a pure `decide` that returns before any write. Every fetch runs under `fetchWithTimeout` src/update.zig with a budget sized from its cap (`assetFetchTimeout` src/update.zig: 30 s + 1 MiB/s), surfacing as `FetchTimeout` (`updateFetchHint` src/main.zig), so a stalled host cannot hang the CLI forever. A truncated or lying release yields an error, not a broken install. `decide` returns `.current` on equal versions and `.ahead` on a running build the tag does not exceed, and in both cases nothing is downloaded |
 | **E** elevation through the replacement | Not mitigated beyond the filesystem. The bytes land at mode 0755 over whatever `/proc/self/exe` names, and the same run then drives the B4 handover, so a replaced binary executes inside the live daemon ([R12](#r12-self-update-replaces-the-installed-binary-and-triggers-handover)) |
 
 ### B8: replica host to NAS, and local uid to the NAS alarm plane
@@ -739,7 +749,7 @@ Controls that exist in code, grouped by what they defend.
 |---|---|---|
 | Bearer PSK required on every request including `/ping` and non-GET: 401 without a valid token, 405 with `Allow: GET` only after auth | `handleConn` src/peer.zig | Raises the B2 entry bar to PSK possession. A 401 still shows a listener is present, but not that GET is the only verb |
 | Timing-safe token comparison (SHA-256 then constant-time eql) | src/proto.zig | Timing oracle on the auth check |
-| Empty-PSK refusal at startup, plus refusal of secrets containing CR/LF that would corrupt the request head | `loadPsk` and the header-safety gate, src/main.zig | Accidental unauthenticated service; self-inflicted auth drift where every fetch 401s |
+| Empty-PSK refusal at startup, the 32-byte floor (`proto.min_psk_bytes` src/proto.zig, `error.PskTooShort` in `loadPsk` src/main.zig, both sources), plus refusal of secrets containing CR/LF that would corrupt the request head | `loadPsk` and the header-safety gate, src/main.zig | Accidental unauthenticated service; online brute force of a short shared secret at line rate with no lockout; self-inflicted auth drift where every fetch 401s |
 | PSK file mode gate: world-readable refuses to start, group bits warn | `loadPsk` src/main.zig | Local PSK theft by any uid. Group-readable is detection only |
 | Mount zeros `RLIMIT_CORE`, X-fills `MODELFS_PSK_VALUE` in the environment in place so the `auto_unmount` helper cannot inherit it, and `secureZero`s the in-memory copy on teardown | `disableCoreDumps` / `scrubPskEnv` src/main.zig, called from `cmdMount` | Closes [R8](#r8-crash-time-psk-spill-mitigated). A `setrlimit` failure refuses to start. Residual: the secret still lives in process memory for the mount's lifetime |
 | Duplicate-bind refusal: listeners use SO_REUSEADDR only, never SO_REUSEPORT | src/peer.zig, with a regression test | B2/S: a co-tenant daemon (usually with a different PSK) silently splitting connections with the real one |
@@ -768,7 +778,7 @@ Controls that exist in code, grouped by what they defend.
 |---|---|---|
 | Client-supplied FUSE create/mkdir/chmod modes masked to permission bits, stripping setuid, setgid, and sticky before any origin create or attribute change | `clientCreateMode` src/fuse_fs.zig, applied at `mf_create`, `mf_mkdir`, `mf_chmod` | B1/E: planting daemon-owned special-bit executables through the mount, or granting special bits to existing daemon-owned files post-create |
 | O_NOFOLLOW on origin and cache data-plane opens, status.json, lease reads, and staged writes | src/sys.zig, src/discover.zig, src/store.zig, src/fuse_fs.zig, src/main.zig | Local attackers redirecting privileged reads or writes: a planted `status.json` or `.cluster` lease name fails closed instead of serving its target |
-| O_NOFOLLOW on FUSE chmod, readdir, and statfs, with no lstat-then-follow window (`statOrigin` is still lstat; `mf_open` rejects `S_IFLNK`) | `sys.chmod` / `sys.opendirNoFollow` / `sys.statfsNoFollow`; `mf_chmod`/`mf_readdir` src/fuse_fs.zig; `originStatfs` src/store.zig | B1/E: a planted origin symlink steering the daemon's chmod (setuid included), listing a client-local directory through the mount, or leaking the host root's size and free space via `df` |
+| O_NOFOLLOW on FUSE chmod, readdir, and statfs, with no lstat-then-follow window (`statOrigin` is still lstat; `mf_open` rejects `S_IFLNK`); the `fchmodat(AT_EMPTY_PATH)` fallback is taken on `EOPNOTSUPP` (musl) as well as `ENOSYS`/`EINVAL` (`chmodFallbackErrno` src/sys.zig), so chmod works pre-6.6 on both libcs instead of failing on musl | `sys.chmod` / `sys.opendirNoFollow` / `sys.statfsNoFollow`; `mf_chmod`/`mf_readdir` src/fuse_fs.zig; `originStatfs` src/store.zig | B1/E: a planted origin symlink steering the daemon's chmod (setuid included), listing a client-local directory through the mount, or leaking the host root's size and free space via `df` |
 | Cache data 0600, cache dirs 0700, sidecars and pins 0600, `status.json` 0600, pulled origin weights 0600 (`.part` opened 0600 and fchmoded on the fd, so umask and a leftover 0644 part cannot widen it), with leftover looser modes tightened on the next open or publish | `cache_data_mode` / `cache_dir_mode` / `openCache` / `ensureLayout` / `tightenCacheDir` / `setPin` src/store.zig; `writeFileOwnerOnly` src/sys.zig; `pull_file_mode` / `stagePartial` src/hf.zig (via `openPartial` in `fetchOne`) | B1/I: a local uid blocked by origin modes and FUSE `default_permissions` cannot read cached weights, list which nested paths are cached or pinned, read piece bitfields or pin markers, or read operational state. B6/I: another local uid reading a pull in flight or a finished pulled weight (R10); pull destination dirs stay 0755 and pre-existing origin files are skipped without re-moding |
 | Disk-cull walk samples cache entries with lstat and skips non-regular files, with a depth cap on nesting; leading-dot `relOk` names are sampled | `walkData` src/store.zig | B1/E: planted symlinks in a writable cache tree steering fallocate punches outside `data/`. B1/D: hidden cache files filling the filesystem past the watermarks after a restart |
 | Cull punch refuses to hole a piece with bytes in flight: the `xfer` counter is held across peer `/data` hydration and send and across FUSE warm cache reads, and entries are punchable only when recency-idle and transfer-free | `punchPiece` / `xfer` src/store.zig (`readCache` holds `xfer` for the warm-read path) | B1/D and the R2/R7 residual: closes the punch-versus-in-flight-read race that would serve hole zeros behind set bits |
@@ -786,7 +796,9 @@ propagated, and a detected at-rest mismatch self-heals. This closes
 * Peer fills are verified before admit and refused outright without a trusted reference
   (`expectedHash` src/store.zig, `hydratePiece` src/fuse_fs.zig).
 * Cached bytes are verified before every `/data` serve, with self-heal on mismatch
-  (`verifyRange` src/peer.zig, `Store.healPiece` src/store.zig).
+  (`verifyRange` src/peer.zig via `Store.verifyExpect`/`Store.healPieceIfGen` src/store.zig: the
+  heal clears the mark only when the entry is still at the verified `(writes, heal_gen)`
+  generation and geometry, so a concurrent same-size rewrite + refill is never falsely evicted).
 * Manifests are published on the origin at close and loaded lazily as the trust reference
   (`Store.publishManifest`).
 * `modelfs verify <rel>` audits at rest (`cmdVerify` src/main.zig).
@@ -887,7 +899,7 @@ rather than ignore.
 | `--repo` held to `owner/name` (no `://`, no second slash, no `.`/`..` side, 100 bytes per side) before the API URL is built | `validRepo` / `repoPartOk` / `releaseApiUrl` src/update.zig | B7: a URL pasted into the flag is refused rather than fetched, and the repo cannot inject path or query syntax into the endpoint |
 | Every remote URL, including both `browser_download_url` values taken from the release JSON and the page URL printed by `--check`, must be `https` with no userinfo or whitespace and a host in `github.com`, `*.github.com`, `*.githubusercontent.com` | `trustedGithubUrl` / `hostTrusted` src/update.zig, applied in `decide` and before each `fetchUrl` in `cmdUpdate` | B7/S: `github.com.evil.com`, `evil@github.com`, `http://api.github.com`, and a release document redirecting assets to an attacker's host are all refused before a byte is fetched |
 | SHA-256 of the asset must equal the sidecar line naming that exact asset, with the `  ` or ` *` separator `sha256sum` writes; a sidecar with no such line is refused | `parseChecksum` / `checksumMatches` / `decide` src/update.zig | B7/T: transport corruption, truncation, and an asset swapped for a different file from the same release. Not publisher identity (R11) |
-| Per-request byte caps with `WriteFailed` past the cap reported as `BodyTooLarge`, and `.current`/`.ahead` short-circuit before any download | `max_json_bytes`, `max_sums_bytes`, `max_asset_bytes` in `fetchUrl`; `decide` src/update.zig | B7/D: a hostile or broken release cannot drive unbounded allocation or force a 100 MiB download to compare versions |
+| Per-request byte caps with `WriteFailed` past the cap reported as `BodyTooLarge`, fetch deadlines (`fetchWithTimeout`/`assetFetchTimeout` src/update.zig: 30 s base + 1 MiB/s of cap, `FetchTimeout` on expiry), and `.current`/`.ahead` short-circuit before any download | `max_json_bytes`, `max_sums_bytes`, `max_asset_bytes` in `fetchUrl`; `decide` src/update.zig | B7/D: a hostile or broken release cannot drive unbounded allocation, hang the CLI on a stalled host, or force a 100 MiB download to compare versions |
 | Staged write beside the destination with `O_NOFOLLOW | O_NONBLOCK` at mode 0755, renamed onto `/proc/self/exe`'s target, staging file unlinked on both failure arms | `replaceVerifiedPath` src/update.zig, `sys.writeFileExec` src/sys.zig | B7/T: a failed write leaves the installed binary intact, and a planted symlink at the staging name fails closed instead of receiving the bytes |
 | `GITHUB_TOKEN` is environment-only and trimmed; empty counts as unset, interior CR/LF and a value past `max_token_bytes` are refused, and it is sent as a privileged header to trusted hosts only | `githubBearer` src/update.zig, `fetchUrl` `privileged_headers`, `cmdUpdate` `src/main.zig` | B7/I: the token stays off argv and out of a redirected third-party request; core dumps are disabled while it is in memory and the bearer buffer is wiped on exit |
 | The handover gate is unchanged by a self-update: a live daemon still refuses a request it does not own and still requires `SIGUSR2` | `handover.reqOwnerOk` src/handover.zig, `onUsr2` / `execHandover` src/fuse_fs.zig | B4: replacing the on-disk binary does not let a different local uid drive the exec; the run that replaced it is the one that asks |
@@ -952,8 +964,9 @@ A peer fill with no trusted digest is not attempted; the piece hydrates from the
 Fetched bytes that fail verification are discarded unmarked and refilled from the origin
 (`hydratePiece` src/fuse_fs.zig, `fill_err_verify`). Cached bytes are re-verified before every
 `/data` serve (`verifyRange` src/peer.zig, `serve_verify_fail`), and a
-mismatch both refuses the serve **and** heals the piece (`Store.healPiece` clears the mark so
-the next fill re-hydrates from the origin instead of failing forever). `modelfs verify <rel>`
+mismatch both refuses the serve **and** heals the piece (`Store.healPieceIfGen` src/store.zig
+clears the mark only at the verified generation, so the next fill re-hydrates from the origin
+instead of failing forever). `modelfs verify <rel>`
 rehashes a whole file's cached pieces against the manifest and clears mismatched marks the same
 way (`cmdVerify` src/main.zig).
 
@@ -977,8 +990,10 @@ Residuals:
 ### R3: static shared PSK, no rotation or revocation
 
 **Operational only.** One credential authenticates every node forever (`loadPsk` src/main.zig):
-no expiry, no identity. Node compromise equals cluster compromise, and the departure of a node
-requires cluster-wide key regeneration by hand.
+no expiry, no identity. The 32-byte floor (`proto.min_psk_bytes` src/proto.zig) stops a
+guessable secret from being the weak point, but does not change the sharing: node compromise
+equals cluster compromise, and the departure of a node requires cluster-wide key regeneration
+by hand.
 
 ### R4: trivial peer-service saturation
 
@@ -1023,10 +1038,16 @@ or plant pin markers to make junk uncullable. The precondition is local, but the
 no integrity check of its own state.
 
 Closed crash windows, which are not part of the remaining gap: size-change and same-size rewrite
-(mtime/ctime/ino) wipes now persist to the sidecar (reconcile and the shrink branch save the reset
+(mtime/ctime/ino, with `st_ctim` in the v2 `OriginId` trailer src/store.zig:
+a preserved-mtime rewrite via `cp -a`/`rsync -t` moves ctime, which
+`utimensat` cannot set back, so the marks wipe) wipes now persist to the
+sidecar (reconcile and the shrink branch save the reset
 bitfield plus an optional origin-identity trailer), and unlink and rename drop cache identity
 even when the origin name is already gone (`Store.unlinkOrigin`/`Store.renameOrigin`), so a FUSE
 retry after a lost reply cannot resurrect a deleted file's bits over a same-size recreate.
+A replayed FUSE `truncate` likewise converges as a no-op instead of re-wiping
+(`Store.applyTruncate` src/store.zig records the applied `OriginId`/size/generations;
+`truncateWithClose` src/fuse_fs.zig no longer reports a close failure after the truncate landed).
 
 ### R8: crash-time PSK spill (mitigated)
 

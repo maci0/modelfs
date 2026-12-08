@@ -17,7 +17,11 @@ as the next `v<version>` tag per the release procedure in
 remedy for a deployment is to move to the current tag; every release before
 `v0.14.1`, `v0.1.0` included, predates the peer request-line and `Content-Length`
 validation, the cluster-id bound, and the secret-handling hardening recorded under
-`## [0.15.0]` and `## [0.14.1]` in [CHANGELOG.md](CHANGELOG.md).
+`## [0.15.0]` and `## [0.14.1]` in [CHANGELOG.md](CHANGELOG.md). Deployments on
+`v0.14.1`–`v0.26.x` additionally predate the 32-byte PSK floor (`proto.min_psk_bytes`
+in `src/proto.zig`, `error.PskTooShort` in `loadPsk` in `src/main.zig`) and the
+`modelfs pull`/`modelfs update` fetch deadlines (`fetchWithTimeout` in
+`src/update.zig`), both under `## [0.27.0]` in [CHANGELOG.md](CHANGELOG.md).
 
 If you build from an intermediate revision rather than a tag, pin the commit hash it
 came from, so you know exactly what you are running and can rebuild from a fixed
