@@ -57,6 +57,9 @@ jobs:
           # artifacts and the publish job never runs, which is exactly
           # the re-run the draft-reconcile branch below exists to finish.
           overwrite: true
+          # The publish job consumes these within the hour; the 90-day
+          # default would keep three binaries per tag run for no reader.
+          retention-days: 1
 
   # The sparks' documented deploy ABI: aarch64 glibc 2.39 (Ubuntu 24.04
   # libfuse3, vendored arm64 .debs) as built by scripts/cross_aarch64.sh.
@@ -77,6 +80,8 @@ jobs:
           path: .scratch/release/bin/modelfs
           if-no-files-found: error
           overwrite: true
+          # Same one-day bound as the musl uploads above.
+          retention-days: 1
 
   release:
     needs: [build, sparks]

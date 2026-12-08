@@ -58,6 +58,13 @@ jobs:
           name: gate-timings-x86_64
           path: .scratch/gate-timings.txt
           if-no-files-found: ignore
+          # A re-run of failed jobs re-uploads under this name; without
+          # overwrite the v7 action errors on the existing artifact
+          # (the same re-run trap release.yml's rel-* uploads guard).
+          # Retention bounds the weekly schedule's accumulation; the
+          # default (90 days) would keep a timing file per run.
+          overwrite: true
+          retention-days: 7
 
   # The same gate natively on aarch64: GitHub's arm64 runners run every test
   # the x86_64 job runs, so aarch64-only breakage (a signed/unsigned shift, a
@@ -78,6 +85,9 @@ jobs:
           name: gate-timings-aarch64
           path: .scratch/gate-timings.txt
           if-no-files-found: ignore
+          # Same re-run and retention treatment as the x86_64 upload.
+          overwrite: true
+          retention-days: 7
 
   # The sparks deploy as aarch64: README documents the cross-build against the
   # vendored arm64 libfuse3, but nothing else here exercises that target, so a

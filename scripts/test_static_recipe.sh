@@ -128,4 +128,25 @@ grep -Eq '^[[:space:]]+schedule:' "${ROOT_DIR}/.github/workflows/ci.yml" \
 grep -Fq 'cron:' "${ROOT_DIR}/.github/workflows/ci.yml" \
     || fail "ci.yml schedule names no cron"
 
+# Every upload-artifact step must be re-run-safe and retention-bounded:
+# a re-run re-uploads under the same name (v7 refuses a duplicate without
+# overwrite, which would fail the timing upload after the gate itself
+# passed), and an unset retention-days leaves the 90-day default keeping
+# a timing file per weekly scheduled run. release.yml's rel-* uploads
+# already carry overwrite; the gate-timing uploads did not.
+for wf in ".github/workflows/ci.yml" ".github/workflows/release.yml"; do
+    uploads="$(grep -c 'uses: actions/upload-artifact@' "${ROOT_DIR}/${wf}" || true)"
+    [[ "${uploads}" -gt 0 ]] || fail "${wf} has no upload-artifact step to pin"
+    overwrites="$(grep -c '^ *overwrite: true$' "${ROOT_DIR}/${wf}" || true)"
+    [[ "${overwrites}" -eq "${uploads}" ]] \
+        || fail "${wf} has ${uploads} upload-artifact steps but ${overwrites} overwrite:true lines; a re-run would fail on the duplicate artifact name"
+    retentions="$(grep -c '^ *retention-days:' "${ROOT_DIR}/${wf}" || true)"
+    [[ "${retentions}" -eq "${uploads}" ]] \
+        || fail "${wf} has ${uploads} upload-artifact steps but ${retentions} retention-days lines; the 90-day default accumulates unreviewed artifacts"
+done
+grep -Fq 'name: gate-timings-x86_64' "${ROOT_DIR}/.github/workflows/ci.yml" \
+    || fail "ci.yml lost the x86_64 gate-timings upload"
+grep -Fq 'name: gate-timings-aarch64' "${ROOT_DIR}/.github/workflows/ci.yml" \
+    || fail "ci.yml lost the aarch64 gate-timings upload"
+
 echo "=== static test recipe pinned ok ==="
