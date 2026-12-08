@@ -186,6 +186,7 @@ make_vm() {
         if [[ "${name}" == "${NFS_VM}" ]]; then
             cat <<'RUNC'
 runcmd:
+  - echo "Acquire::SnapshotDate \"20260101T000000Z\";" > /etc/apt/apt.conf.d/99-modelfs-snapshot
   - mkdir -p /export/ai
   - chown ubuntu:ubuntu /export/ai
   - printf '/export/ai 192.168.122.0/24(rw,sync,no_subtree_check,no_root_squash)\n' > /etc/exports
@@ -221,10 +222,18 @@ echo "=== creating 4 VM disks and cloud-init seeds ==="
 # The base image is the qcow2 backing file for every VM disk; a copy
 # under the pool keeps libvirt-qemu from needing access into .scratch.
 sudo cp "${IMG}" "${DISK_DIR}/base.img"
-make_vm "${NFS_VM}" "${NFS_IP}" "52:54:00:4d:46:50" "nfs-kernel-server libfuse3-dev curl xz-utils"
-make_vm "${C1_VM}" "${C1_IP}" "52:54:00:4d:46:51" "fuse3 libfuse3-3 nfs-common curl"
-make_vm "${C2_VM}" "${C2_IP}" "52:54:00:4d:46:52" "fuse3 libfuse3-3 nfs-common curl"
-make_vm "${C3_VM}" "${C3_IP}" "52:54:00:4d:46:53" "fuse3 libfuse3-3 nfs-common curl"
+# Pin guest packages to noble archive versions, not bare names: cloud-init's
+# package_update against the live archive otherwise installs whatever
+# noble serves that day, so two runs of this harness build against
+# different libfuse3/nfs bytes under the same script. Versions are the
+# noble candidates at APT_SNAPSHOT_DATE (runcmd below), same date and
+# libfuse3-dev version scripts/install_libfuse3_dev.sh pins for CI -- the
+# in-VM build must compile against the headers the vendored arm64 .debs
+# carry for the spark ABI. Bump together with FUSE_DEV_VERSION there.
+make_vm "${NFS_VM}" "${NFS_IP}" "52:54:00:4d:46:50" "nfs-kernel-server=1:4.6.4-2ubuntu2.1 libfuse3-dev=3.14.0-5build1 curl=8.5.0-2ubuntu10.10 xz-utils=5.4.5-0ubuntu4.1"
+make_vm "${C1_VM}" "${C1_IP}" "52:54:00:4d:46:51" "fuse3=3.14.0-5build1 libfuse3-3=3.14.0-5build1 nfs-common=1:4.6.4-2ubuntu2.1 curl=8.5.0-2ubuntu10.10"
+make_vm "${C2_VM}" "${C2_IP}" "52:54:00:4d:46:52" "fuse3=3.14.0-5build1 libfuse3-3=3.14.0-5build1 nfs-common=1:4.6.4-2ubuntu2.1 curl=8.5.0-2ubuntu10.10"
+make_vm "${C3_VM}" "${C3_IP}" "52:54:00:4d:46:53" "fuse3=3.14.0-5build1 libfuse3-3=3.14.0-5build1 nfs-common=1:4.6.4-2ubuntu2.1 curl=8.5.0-2ubuntu10.10"
 
 echo "=== booting 4 VMs (KVM) ==="
 for vm in "${VMS[@]}"; do
@@ -272,7 +281,9 @@ echo "=== building modelfs inside the NFS VM (matches Ubuntu 24.04 fuse3) ==="
 # Build inside the VM against noble's libfuse3-dev instead: the e2e then
 # exercises the same binary configuration the production sparks run.
 # Copy exactly the tracked sources (git ls-files, same recipe as
-# repro_check.sh) so .zig-cache / host objects cannot ride along, fetch
+# repro_check.sh; the tracked-file check below fails the run if any
+# tracked file is missing on disk, so a partial tree cannot ship to
+# the guest) so .zig-cache / host objects cannot ride along, fetch
 # zig at minimum_zig_version (sha256-verified), ReleaseFast.
 zig_ver="$(sed -n 's/^[[:space:]]*\.minimum_zig_version *= *"\([^"]*\)".*/\1/p' "${ROOT_DIR}/build.zig.zon")"
 [[ -n "${zig_ver}" ]] || fail "cannot read minimum_zig_version from build.zig.zon"
@@ -281,7 +292,16 @@ zig_ver="$(sed -n 's/^[[:space:]]*\.minimum_zig_version *= *"\([^"]*\)".*/\1/p' 
 # sha256sum -c instead of running an unverified compiler.
 (
     cd "${ROOT_DIR}"
-    git ls-files -z | tar --null --ignore-failed-read -T - -czf -
+    # NUL-delimited list via a file under SCRATCH_DIR: a command
+    # substitution would strip the NULs and the guard loop (and
+    # tar --null) would see one mangled name.
+    tracked_list="$(mktemp "${SCRATCH_DIR}/vmcluster-tracked-XXXXXX")"
+    trap 'rm -f "${tracked_list}"' EXIT
+    git ls-files -z > "${tracked_list}" || fail "git ls-files failed before VM copy"
+    while IFS= read -r -d '' f; do
+        [[ -f "${f}" ]] || fail "tracked file missing before VM copy: ${f}"
+    done < "${tracked_list}"
+    tar --null -T "${tracked_list}" -czf -
 ) | ssh "${ssh_opts[@]}" "ubuntu@${NFS_IP}" "mkdir -p /home/ubuntu/src && tar xzf - -C /home/ubuntu/src"
 zig_cmd="test -x /home/ubuntu/zig/zig || { mkdir -p /home/ubuntu/zig && curl -fSL -o /home/ubuntu/zig/zig.tar.xz https://ziglang.org/download/${zig_ver}/zig-x86_64-linux-${zig_ver}.tar.xz && echo '${ZIG_TARBALL_SHA256}  /home/ubuntu/zig/zig.tar.xz' | sha256sum -c - && tar -xJ --strip-components=1 -f /home/ubuntu/zig/zig.tar.xz -C /home/ubuntu/zig && rm /home/ubuntu/zig/zig.tar.xz; }"
 # shellcheck disable=SC2029 # command is built client-side by design (pinned digest/flags expand here)

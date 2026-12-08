@@ -137,7 +137,11 @@ job, `release.yml`, and CONTRIBUTING's manual recipe, and pinned by
 `scripts/test_static_recipe.sh`. The host build's system `libfuse3-dev` pin
 (`FUSE_DEV_VERSION` in `scripts/install_libfuse3_dev.sh`, with `Acquire::SnapshotDate` pinning
 the apt archive itself) must name the same build as the vendored arm64 `.deb`s;
-`scripts/check.sh` gates that parity.
+`scripts/check.sh` gates that parity. The VM-cluster harness
+(`run_vm_cluster_e2e.sh`) pins its guests' cloud-init packages the same way:
+explicit noble versions in `make_vm` against the same snapshot date
+(`Acquire::SnapshotDate` written by the NFS guest's `runcmd`), so a guest
+build never compiles against whatever the live archive serves that day.
 
 One libfuse struct is still reached by hand: `fuse_file_info` carries bitfields, so
 translate-c renders it opaque and `fuse_fs.zig` reads its head by offset (`flags` at 0, the
