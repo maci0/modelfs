@@ -133,6 +133,29 @@ pub const State = struct {
         self.init_len.store(msg.len, .release);
     }
 
+    test "setInitRequest stores the request and refuses empty or oversized ones" {
+        var st: State = undefined;
+        st.init(std.testing.allocator, std.testing.io, "/nonexistent-origin", "/nonexistent-cache", 16, .{}, "me", &.{}, &.{}, &.{}, "", true);
+        defer st.deinit();
+        try std.testing.expectEqual(@as(usize, 0), st.init_len.load(.acquire));
+        try std.testing.expectError(error.BadInitRequest, st.setInitRequest(""));
+        var big: [handover.init_max + 1]u8 = @splat(0x61);
+        try std.testing.expectError(error.BadInitRequest, st.setInitRequest(&big));
+        try std.testing.expectEqual(@as(usize, 0), st.init_len.load(.acquire));
+        try st.setInitRequest("INITPAYLOAD");
+        try std.testing.expectEqual(@as(usize, 11), st.init_len.load(.acquire));
+        try std.testing.expectEqualStrings("INITPAYLOAD", st.init_raw[0..11]);
+        // A second install replaces wholesale; a shorter replay must not
+        // leave a tail of the first request readable past init_len.
+        try st.setInitRequest("NEW");
+        try std.testing.expectEqual(@as(usize, 3), st.init_len.load(.acquire));
+        try std.testing.expectEqualStrings("NEW", st.init_raw[0..3]);
+        // Exactly init_max fits.
+        var exact: [handover.init_max]u8 = @splat(0x62);
+        try st.setInitRequest(&exact);
+        try std.testing.expectEqual(@as(usize, handover.init_max), st.init_len.load(.acquire));
+    }
+
     fn spawnWorkers(self: *State) void {
         // Reserve before spawning: an append failure after a spawn used to
         // detach that worker beyond the workers-list joins, letting it run
@@ -1514,7 +1537,7 @@ fn mf_read(path: [*c]const u8, buf: [*c]u8, size: usize, off: fuse.off_t, _: ?*f
     // Hold xfer from the bit sample through the cache pread: recency
     // stamping alone cannot cover a straddling read whose next piece
     // hydrates past recency_secs, or a FUSE worker descheduled between
-    // rangeFilled and readCache. punchPiece and copyIntoCache both refuse
+    // rangeFilled and readCache. punchPiece and copyIntoCache both refuse (WriteFailed from the fixed writer)
     // the cache fd while this is nonzero.
     const xfer_ep = st.store.beginXferEpoch(file);
     defer st.store.endXferEpoch(file, xfer_ep);
@@ -4343,8 +4366,18 @@ test "tick line fits its buffer at every counter's widest value" {
         @field(stats, name) = std.math.maxInt(T);
     }
     var buf: [1536]u8 = undefined;
-    const line = try formatStatsTick(stats, std.math.minInt(i32), std.math.maxInt(u64), &buf);
+    const line = formatStatsTick(stats, std.math.minInt(i32), std.math.maxInt(u64), &buf) catch {
+        return error.TestUnexpectedResult;
+    };
     try std.testing.expect(std.mem.endsWith(u8, line, " cache_free_pct=-2147483648 inflight=18446744073709551615"));
+    // A buffer one byte shorter than the widest line must refuse
+    // (WriteFailed) rather than truncate, because logStatsTick drops the
+    // whole heartbeat on that error. Pin the exact widest length so a
+    // widening format string fails here, not silently in production.
+    try std.testing.expect(line.len < buf.len);
+    var tight_buf: [1536]u8 = undefined;
+    const tight = tight_buf[0 .. line.len - 1];
+    try std.testing.expectError(error.WriteFailed, formatStatsTick(stats, std.math.minInt(i32), std.math.maxInt(u64), tight));
 }
 
 test "open-side failure counters reach the tick line and stay quiet on success" {

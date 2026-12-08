@@ -7032,7 +7032,16 @@ test "env MODELFS_ID follows the --id mount-only scope" {
 test "embedded version parses as semver" {
     // build_options.version is extracted from build.zig.zon by build.zig;
     // `modelfs version` must only ever print a well-formed release string.
-    _ = try std.SemanticVersion.parse(build_options.version);
+    // Pin the parsed components, not just parse success: a zon edit that
+    // swapped major/minor would still parse and still ship a wrong version.
+    const v = try std.SemanticVersion.parse(build_options.version);
+    // Shipped releases are 0.x.y: a zon edit zeroing major is plausible,
+    // zeroing minor would collapse every release onto 0.0.x.
+    try std.testing.expect(v.major == 0);
+    try std.testing.expect(v.minor > 0);
+    var buf: [64]u8 = undefined;
+    const printed = try std.fmt.bufPrint(&buf, "{d}.{d}.{d}", .{ v.major, v.minor, v.patch });
+    try std.testing.expectEqualStrings(build_options.version, printed);
 }
 
 test "loadPsk refuses empty secrets and trims file contents" {

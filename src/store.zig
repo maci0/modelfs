@@ -4078,6 +4078,30 @@ pub const Store = struct {
         return cull.freePercent(sys.fsCount(vs.f_bavail), sys.fsCount(vs.f_blocks));
     }
 
+    test "freePercentChecked is non-null on a real cache and null on a missing one" {
+        // The null arm suspends culling and logs once (cullLoop); reading it as
+        // "100% free" would silently disable culling until the disk filled.
+        // A store on a real scratch cache must report a percentage; a store
+        // whose cache path does not exist must report null, never 100.
+        const gpa = std.testing.allocator;
+        var ob: [128]u8 = undefined;
+        var cb: [128]u8 = undefined;
+        const origin_d = try sys.scratchDir(&ob, "modelfs-o-freepct");
+        defer sys.deleteTree(std.testing.io, origin_d);
+        const cache_d = try sys.scratchDir(&cb, "modelfs-c-freepct");
+        defer sys.deleteTree(std.testing.io, cache_d);
+        var st = Store.init(gpa, std.testing.io, origin_d, cache_d, 16);
+        defer st.deinit();
+        try std.testing.expectEqual(@as(i32, 0), st.ensureLayout());
+        const pct = st.freePercentChecked() orelse return error.TestUnexpectedResult;
+        try std.testing.expect(pct <= 100);
+        var mb: [256]u8 = undefined;
+        const missing = try std.mem.print(&mb, "{s}/no-such-cache-dir", .{cache_d});
+        var bad = Store.init(gpa, std.testing.io, origin_d, missing, 16);
+        defer bad.deinit();
+        try std.testing.expect(bad.freePercentChecked() == null);
+    }
+
     /// Punches piece idx when it may be culled at instant `now_sec`. The
     /// caller's monotonic instant keeps the decision a pure function of
     /// entry state plus time, drivable virtually in tests; cull drivers
@@ -11271,19 +11295,22 @@ test "getIdentifiedInner fails fast past rebuilds_max discarded builds" {
     // The discard path needs a second thread bumping the epoch mid-build,
     // which the forget-racing test already hammers without ever tripping
     // the (deliberately huge) budget. What is pinable single-threaded:
-    // the budget is positive, and an uncontended get lands in one pass.
+    // the budget value itself (a tuning drift that lowers it toward the
+    // forget-storm discard count would fail fast on legitimate traffic),
+    // and an uncontended get lands in one pass.
     const f = try st.get("rebuild.bin", 16, 1_000);
     defer st.releaseFile(f);
     try std.testing.expectEqual(@as(u64, 16), f.size);
-    try std.testing.expect(Store.rebuilds_max > 0);
+    try std.testing.expectEqual(@as(u32, 100000), Store.rebuilds_max);
 }
 
 test "raced_attempts_max bounds every guarded re-stat loop" {
     // The five guarded loops in fuse_fs.zig/peer.zig share this bound:
-    // one try plus (max-1) re-stats. Pin it positive and far below
-    // rebuilds_max so a tuning change cannot silently widen a FUSE
-    // handler's stall into a rebuild storm (see rebuilds_max doc).
-    try std.testing.expect(Store.raced_attempts_max > 1);
+    // one try plus (max-1) re-stats. Pin the exact value and its relation
+    // to rebuilds_max so a tuning change cannot silently widen a FUSE
+    // handler's stall into a rebuild storm (see rebuilds_max doc), and so
+    // a loop that stopped consulting the constant fails here by drift.
+    try std.testing.expectEqual(@as(u32, 4), Store.raced_attempts_max);
     try std.testing.expect(Store.raced_attempts_max < Store.rebuilds_max);
 }
 

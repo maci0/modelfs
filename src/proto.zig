@@ -321,6 +321,20 @@ test "displayName echoes printable names and withholds the rest" {
     try std.testing.expectEqualStrings("<name withheld: control bytes>", displayName("spark1\u{e0100}"));
 }
 
+test "shownOr returns the input or the caller's withheld label" {
+    // shownOr is the one echo gate callers share; displayName only ever
+    // passes one fixed label, so a drift in shownOr's withheld arm (returning
+    // the tainted string) would hide behind displayName's tests if they
+    // only checked the label text without the alias. Pin both arms and the
+    // pointer alias.
+    const clean = "node1.json";
+    try std.testing.expect(shownOr(clean, "<addr withheld>").ptr == clean.ptr);
+    try std.testing.expectEqualStrings("node1.json", shownOr(clean, "<addr withheld>"));
+    try std.testing.expectEqualStrings("<addr withheld>", shownOr("a\nb", "<addr withheld>"));
+    try std.testing.expectEqualStrings("<id withheld>", shownOr("x\ty", "<id withheld>"));
+    try std.testing.expectEqualStrings("", shownOr("", "<addr withheld>"));
+}
+
 fn containsControlBytes(s: []const u8) bool {
     var i: usize = 0;
     while (i < s.len) : (i += 1) {

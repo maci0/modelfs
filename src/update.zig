@@ -501,6 +501,22 @@ test "releaseAssetName maps architecture and abi to correct asset" {
     try std.testing.expect(releaseAssetName(.riscv64, .gnu) == null);
 }
 
+test "thisAssetName names the running target's release asset" {
+    // thisAssetName is the only path from `modelfs update` to the asset it
+    // downloads and replaces the binary with. A target mapping drift (e.g.
+    // aarch64/gnu returning the musl asset) would install the wrong binary
+    // and pass every checksum check, since SHA256SUMS names that asset too.
+    const expected = releaseAssetName(@import("builtin").target.cpu.arch, @import("builtin").target.abi);
+    try std.testing.expectEqual(expected, thisAssetName());
+    // On the supported Linux targets the name must exist and be trusted.
+    if (expected) |name| {
+        try std.testing.expect(std.mem.startsWith(u8, name, "modelfs-"));
+        var url_buf: [256]u8 = undefined;
+        const url = try std.fmt.bufPrint(&url_buf, "https://github.com/maci0/modelfs/releases/download/v0.0.0/{s}", .{name});
+        try std.testing.expect(trustedGithubUrl(url));
+    }
+}
+
 test "validRepo validates owner/name syntax" {
     try std.testing.expect(validRepo("maci0/modelfs"));
     try std.testing.expect(validRepo("foo-bar/baz_qux"));

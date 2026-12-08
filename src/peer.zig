@@ -428,6 +428,25 @@ test "checkRangeReply rejects full-u64 inclusive range without saturating" {
         error.LengthMismatch,
         checkRangeReply(head, 0, std.math.maxInt(u64)),
     );
+    // Neighbours that must not be rejected by the same arm: a one-byte
+    // range at the top of u64 (end-start+1 does not overflow) and the
+    // largest span whose length still fits a u64 Content-Length.
+    const top_head =
+        "HTTP/1.1 206 Partial Content\r\n" ++
+        "Content-Range: bytes 18446744073709551615-18446744073709551615/*\r\n" ++
+        "Content-Length: 1\r\n\r\n";
+    try std.testing.expectEqual(@as(u64, 1), try checkRangeReply(top_head, std.math.maxInt(u64), std.math.maxInt(u64)));
+    const max_head =
+        "HTTP/1.1 206 Partial Content\r\n" ++
+        "Content-Range: bytes 0-18446744073709551614/*\r\n" ++
+        "Content-Length: 18446744073709551615\r\n\r\n";
+    try std.testing.expectEqual(std.math.maxInt(u64), try checkRangeReply(max_head, 0, std.math.maxInt(u64) - 1));
+    // A length that disagrees by one on an ordinary range still mismatches.
+    const short_head =
+        "HTTP/1.1 206 Partial Content\r\n" ++
+        "Content-Range: bytes 0-15/*\r\n" ++
+        "Content-Length: 15\r\n\r\n";
+    try std.testing.expectError(error.LengthMismatch, checkRangeReply(short_head, 0, 15));
 }
 
 /// SO_RCVBUF/SO_SNDBUF for every peer socket. The server accept path and the

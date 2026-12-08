@@ -550,6 +550,36 @@ pub fn digestEql(a: *const [digest_len]u8, b: *const [digest_len]u8) bool {
     return @reduce(.And, va == vb);
 }
 
+test "digestOrder is lexicographic over the full 32 bytes" {
+    const zero: [digest_len]u8 = @splat(0);
+    const one_end: [digest_len]u8 = blk: {
+        var d: [digest_len]u8 = @splat(0);
+        d[digest_len - 1] = 1;
+        break :blk d;
+    };
+    const one_mid: [digest_len]u8 = blk: {
+        var d: [digest_len]u8 = @splat(0);
+        d[16] = 1;
+        break :blk d;
+    };
+    const ff: [digest_len]u8 = @splat(0xff);
+    try std.testing.expectEqual(std.math.Order.eq, digestOrder(&zero, &zero));
+    try std.testing.expectEqual(std.math.Order.lt, digestOrder(&zero, &one_end));
+    try std.testing.expectEqual(std.math.Order.gt, digestOrder(&one_end, &zero));
+    try std.testing.expectEqual(std.math.Order.lt, digestOrder(&zero, &one_mid));
+    try std.testing.expectEqual(std.math.Order.gt, digestOrder(&one_mid, &one_end));
+    try std.testing.expectEqual(std.math.Order.lt, digestOrder(&one_mid, &ff));
+    // First differing byte decides, not the last: 0x01 at byte 0 beats 0xff at byte 31.
+    const head: [digest_len]u8 = blk: {
+        var d: [digest_len]u8 = @splat(0xff);
+        d[0] = 1;
+        break :blk d;
+    };
+    try std.testing.expectEqual(std.math.Order.lt, digestOrder(&head, &ff));
+    try std.testing.expect(digestEql(&zero, &zero));
+    try std.testing.expect(!digestEql(&zero, &one_end));
+}
+
 /// Digest ordering for the shared-content merge.
 fn digestLess(_: void, x: ManifestEntry, y: ManifestEntry) bool {
     return switch (digestOrder(&x.hash, &y.hash)) {

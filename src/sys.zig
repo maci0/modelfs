@@ -1403,7 +1403,80 @@ test "kernelReleaseOk enforces the documented 3.17 floor" {
     try std.testing.expect(!kernelReleaseOk(".17"));
 }
 
+test "appendExt appends suffixes and refuses truncation" {
+    var buf: [64]u8 = @splat(0xaa);
+    const sidecar = try appendExt(&buf, "model.gguf", ".pieces");
+    try std.testing.expectEqualStrings("model.gguf.pieces", std.mem.span(sidecar));
+    var exact: [10]u8 = @splat(0xaa);
+    const fit = try appendExt(&exact, "ab", ".pieces");
+    try std.testing.expectEqualStrings("ab.pieces", std.mem.span(fit));
+    try std.testing.expectEqual(@as(u8, 0), exact[9]);
+    var short: [9]u8 = @splat(0xaa);
+    try std.testing.expectError(error.NameTooLong, appendExt(&short, "ab", ".pieces"));
+    for (short) |byte| try std.testing.expectEqual(@as(u8, 0xaa), byte);
+    var tiny: [8]u8 = @splat(0xaa);
+    const empty = try appendExt(&tiny, "", "");
+    try std.testing.expectEqualStrings("", std.mem.span(empty));
+    try std.testing.expectEqual(@as(u8, 0), tiny[0]);
+    const only_ext = try appendExt(&tiny, "", ".json");
+    try std.testing.expectEqualStrings(".json", std.mem.span(only_ext));
+    var trunc: [11]u8 = @splat(0xaa);
+    try std.testing.expectError(error.NameTooLong, appendExt(&trunc, "model.gguf", ".pieces"));
+    for (trunc) |byte| try std.testing.expectEqual(@as(u8, 0xaa), byte);
+}
+
+test "isListening distinguishes a listener, a fresh socket, and a bad fd" {
+    const lfd = socket(c.AF_INET, c.SOCK_STREAM, 0);
+    if (lfd < 0) return error.SkipZigTest;
+    defer close(lfd);
+    try std.testing.expectEqual(false, try isListening(lfd));
+    var addr = std.mem.zeroes(c.struct_sockaddr_in);
+    addr.sin_family = c.AF_INET;
+    addr.sin_port = 0;
+    addr.sin_addr.s_addr = std.mem.nativeToBig(u32, 0x7F000001);
+    if (bind(lfd, &addr) != 0) return error.SkipZigTest;
+    if (listen(lfd, 1) != 0) return error.SkipZigTest;
+    try std.testing.expectEqual(true, try isListening(lfd));
+    var path_buf: [128]u8 = undefined;
+    var z_buf: [128]u8 = undefined;
+    const p = try std.mem.print(&path_buf, ".zig-cache/tmp/islistening-{d}-{d}.tmp", .{ nowSecRaw(), pidSelf() });
+    const z = try toZ(&z_buf, p);
+    const file_fd = open(z, c.O_WRONLY | c.O_CREAT | c.O_TRUNC, 0o644);
+    try std.testing.expect(file_fd >= 0);
+    defer close(file_fd);
+    defer _ = c.unlink(z);
+    try std.testing.expectError(error.BadFd, isListening(file_fd));
+    try std.testing.expectError(error.BadFd, isListening(-1));
+}
+
+test "statfsPath reports a real filesystem and refuses a missing path" {
+    var db: [128]u8 = undefined;
+    const scratch = try scratchDir(&db, "modelfs-statfs");
+    defer deleteTree(std.testing.io, scratch);
+    var zb: [256]u8 = undefined;
+    var vs: c.struct_statfs = undefined;
+    try std.testing.expectEqual(@as(i32, 0), statfsPath(try toZ(&zb, scratch), &vs));
+    try std.testing.expect(fsCount(vs.f_blocks) > 0);
+    try std.testing.expect(fsCount(vs.f_bavail) <= fsCount(vs.f_blocks));
+    var mb: [512]u8 = undefined;
+    const missing = try std.mem.print(&mb, "{s}/no-such-dir", .{scratch});
+    var mz: [512]u8 = undefined;
+    const rc = statfsPath(try toZ(&mz, missing), &vs);
+    try std.testing.expect(rc != 0);
+    try std.testing.expectEqual(@as(i32, -c.ENOENT), rc);
+}
+
 test "requireKernelFloor passes on a current kernel" {
+    // A bare `try` passed even if the gate degraded to "always ok": pin the
+    // precondition the gate reads, so a kernelReleaseOk regression that
+    // accepts 3.16 (below the memfd/F_ADD_SEALS floor) cannot hide behind
+    // this test passing. The negative arm is kernelReleaseOk's own test;
+    // here the live kernel must satisfy the floor it enforces.
+    var uts: std.os.linux.utsname = undefined;
+    _ = std.os.linux.uname(&uts);
+    const rel = std.mem.sliceTo(&uts.release, 0);
+    try std.testing.expect(kernelReleaseOk(rel));
+    try std.testing.expect(!kernelReleaseOk("3.16.0"));
     try requireKernelFloor();
 }
 
@@ -1451,11 +1524,31 @@ test "monoSec never goes backwards" {
     // are pinned — an m1 near 0 would mean monoSec read CLOCK_REALTIME
     // with a reset epoch or never advanced at all.
     const m0 = monoSec(io);
+    const b0 = bootSec(io);
+    const ms0 = monoMs(io);
+    const ns0 = monoNs(io);
     sleepMs(io, 5);
     const m1 = monoSec(io);
+    const b1 = bootSec(io);
+    const ms1 = monoMs(io);
+    const ns1 = monoNs(io);
     try std.testing.expect(m0 > 0);
     try std.testing.expect(m1 >= m0);
     try std.testing.expect(m1 < m0 + 60);
+    // The sibling clock doors share the injected clock but name different
+    // clocks: monoMs/monoNs must agree with monoSec to the second, and
+    // bootSec (suspend-inclusive) must not lag the awake clock by more
+    // than a second. A swap of .awake/.boot or a seconds/ms mix-up in any
+    // one door previously passed because only monoSec was sampled.
+    try std.testing.expect(b0 > 0);
+    try std.testing.expect(b1 >= b0);
+    try std.testing.expect(@abs(b1 - m1) <= 1);
+    try std.testing.expect(@abs(ms1 - m1 * 1000) < 2000);
+    try std.testing.expect(ns1 >= ns0);
+    try std.testing.expect(@abs(ns1 - ns0 - (ms1 - ms0) * std.time.ns_per_ms) < 500 * std.time.ns_per_ms);
+    const now0 = nowSec(io);
+    try std.testing.expect(now0 > 1_600_000_000);
+    try std.testing.expect(@abs(now0 - nowSecRaw()) < 120);
 }
 
 test "parentOf" {

@@ -213,6 +213,49 @@ test "fetchWithTimeout with no deadline fetches directly" {
     try std.testing.expectError(error.ConnectionRefused, res);
 }
 
+/// A loopback server that accepts and then says nothing: the fetch hangs
+/// in its head read until the deadline race cancels it. Holds the socket
+/// in short sleeps so the thread always exits promptly after join.
+fn serveSilentHead(server: *std.Io.net.Server, io: std.Io) void {
+    const stream = server.accept(io) catch return;
+    defer stream.close(io);
+    var held: u32 = 0;
+    while (held < 200) : (held += 1) {
+        std.Io.sleep(io, .fromMilliseconds(10), .awake) catch return;
+    }
+}
+
+test "fetchWithTimeout reports Timeout when the deadline wins" {
+    // The deadline arm was previously untested: only the `.none` direct
+    // arm had a test, so a regression that dropped the race (or returned
+    // the canceled fetch's error instead of Timeout) passed silently.
+    // A silent loopback server makes the sleep win deterministically;
+    // without the race the fetch would hang ~2s until the server closes
+    // and surface a connection error, never Timeout.
+    const io = std.testing.io;
+    const listen_addr = std.Io.net.IpAddress{ .ip4 = .loopback(0) };
+    var server = try listen_addr.listen(io, .{ .reuse_address = true });
+    defer server.deinit(io);
+    const port = switch (server.socket.address) {
+        .ip4 => |a4| a4.port,
+        else => unreachable,
+    };
+    try std.testing.expect(port > 0);
+    const thread = try std.Thread.spawn(.{}, serveSilentHead, .{ &server, io });
+    defer thread.join();
+
+    var client: std.http.Client = .{ .allocator = std.testing.allocator, .io = io };
+    defer client.deinit();
+    var url_buf: [128]u8 = undefined;
+    const url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/hang", .{port});
+    var head_buf: [1024]u8 = undefined;
+    const timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(150), .clock = .awake } };
+    try std.testing.expectError(error.Timeout, fetchWithTimeout(io, &client, .{
+        .location = .{ .url = url },
+        .redirect_buffer = &head_buf,
+    }, timeout));
+}
+
 /// One loopback redirector's view of a request head: whether the bearer
 /// token rode it. Written by the server thread, read after the fetch
 /// returns (the join orders the read).
