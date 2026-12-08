@@ -464,5 +464,31 @@ assert_static_elf() {
         echo "static ELF without DF_1_PIE (not a PIE): ${bin}" >&2
         return 1
     fi
-    return 0
+    return 0 # checked
+}
+
+# Whole monotonic seconds from /proc/uptime (CLOCK_BOOTTIME: advances
+# across suspend, immune to NTP steps and admin clock sets). Harness
+# deadlines are durations, not wall instants: bash SECONDS and date +%s
+# both track the wall clock, so a backward step during a poll loop
+# pushes the deadline past its budget (the loop then hangs until an
+# outer timeout) and a forward step fails it at once. The dr_* scripts
+# already read /proc/uptime for RTO the same way.
+mono_now_s() {
+    local up
+    # shellcheck disable=SC2312 # /proc/uptime always yields a value; an awk/cut failure surfaces as an empty sample below
+    up="$(awk '{print $1}' /proc/uptime | cut -d. -f1)" || true
+    printf '%s\n' "${up:-0}"
+}
+
+mono_deadline_s() {
+    local now
+    now="$(mono_now_s)"
+    printf '%s\n' $(( now + $1 ))
+}
+
+mono_deadline_passed() {
+    local now
+    now="$(mono_now_s)"
+    (( now >= $1 ))
 }

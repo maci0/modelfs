@@ -831,7 +831,9 @@ advancing across a suspend) so an NTP step or admin clock set cannot flip the ve
 host that slept cannot leave a wedged daemon's artifact reading fresh. A leftover from the
 previous boot (`boot_s` ahead of now, that clock having reset) is stale even when pid reuse
 keeps the pid check green. Artifacts from builds before `boot_s` age on `mono_s`
-(CLOCK_MONOTONIC), and older ones on wall-clock `now_s`.
+(CLOCK_MONOTONIC), and older ones on wall-clock `now_s`; the wall arm takes the
+same symmetric gap for a future stamp, so a leftover stamped ahead of the host
+clock (restored VM, corrected RTC) retires instead of saturating to age 0.
 
 | Group | Fields |
 |---|---|

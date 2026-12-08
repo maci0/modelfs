@@ -2049,8 +2049,11 @@ const max_status_age_secs: i64 = 120;
 /// overflow the subtraction in safe builds. A monotonic stamp ahead of now is
 /// a previous-boot leftover or a hostile future stamp: both clocks reset on
 /// reboot, and `now -| stamp` would read as age 0, so the gap is taken the
-/// other way. Wall-clock `now_s` still treats a backward step as fresh (NTP
-/// noise on older artifacts).
+/// other way. The wall-clock fallback takes the same symmetric gap: a
+/// future `now_s` (a VM restored with its RTC ahead, then corrected back,
+/// leaving a leftover whose pid was reused) must not saturate to age 0 and
+/// serve forever. A small future gap inside the freshness window still
+/// serves, exactly as the monotonic arms do.
 fn statusAgeSecs(io: std.Io, doc: StatusLiveness) ?i64 {
     if (doc.boot_s) |stamp| {
         const now = sys.bootSec(io);
@@ -2060,7 +2063,10 @@ fn statusAgeSecs(io: std.Io, doc: StatusLiveness) ?i64 {
         const now = sys.monoSec(io);
         return if (stamp > now) stamp -| now else now -| stamp;
     }
-    if (doc.now_s) |stamp| return sys.nowSec(io) -| stamp;
+    if (doc.now_s) |stamp| {
+        const now = sys.nowSec(io);
+        return if (stamp > now) stamp -| now else now -| stamp;
+    }
     return null;
 }
 
@@ -4039,6 +4045,21 @@ test "status age prefers the suspend-inclusive stamp" {
     try std.testing.expect(statusAgeSecs(io, legacy).? >= 7200);
 }
 
+test "status age takes a future wall stamp by its gap, not as fresh" {
+    // A now_s-only leftover stamped ahead of this host's clock (VM
+    // restored with RTC ahead, then corrected back; pid since reused)
+    // saturated to age 0 under `now -| stamp`, serving forever. The wall
+    // arm now mirrors the monotonic arms: gap is the age.
+    const io = std.testing.io;
+    const now = sys.nowSec(io);
+    const future: StatusLiveness = .{ .pid = 1, .now_s = now + 3600 };
+    try std.testing.expect(statusAgeSecs(io, future).? >= 3599);
+    // Inside the freshness window the same gap still serves.
+    const near: StatusLiveness = .{ .pid = 1, .now_s = now + 5 };
+    const near_age = statusAgeSecs(io, near).?;
+    try std.testing.expect(near_age <= 5);
+}
+
 test "cmdStatus retires a crashed daemon's status.json as not running" {
     const gpa = std.testing.allocator;
     var cb: [128]u8 = undefined;
@@ -4444,7 +4465,10 @@ fn fuzzStatusLivenessOne(_: void, smith: *std.testing.Smith) anyerror!void {
         try std.testing.expectEqual(want, age.?);
         try std.testing.expect(age.? >= 0);
     } else if (live.now_s) |stamp| {
-        try std.testing.expectEqual(sys.nowSec(std.testing.io) -| stamp, age.?);
+        const now = sys.nowSec(std.testing.io);
+        const want = if (stamp > now) stamp -| now else now -| stamp;
+        try std.testing.expectEqual(want, age.?);
+        try std.testing.expect(age.? >= 0);
     } else {
         try std.testing.expect(age == null);
     }

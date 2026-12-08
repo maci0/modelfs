@@ -118,7 +118,7 @@ echo "=== Step 3: Waiting for cluster peer lease publication ==="
 # a loaded host and leaves the peers listing below half-empty. Bounded, so a
 # daemon that died on startup fails loudly here rather than as a refused
 # connection in the verifier.
-LEASE_DEADLINE=$((SECONDS + 30))
+LEASE_DEADLINE="$(mono_deadline_s 30)"
 while :; do
     leases=0
     for lease in "${ORIGIN_DIR}"/.cluster/*.json; do
@@ -127,7 +127,8 @@ while :; do
     if [[ "${leases}" -ge "${NUM_NODES}" ]]; then
         break
     fi
-    if ((SECONDS >= LEASE_DEADLINE)); then
+    # shellcheck disable=SC2310 # mono_deadline_passed is a probe; its status is the answer
+    if mono_deadline_passed "${LEASE_DEADLINE}"; then
         echo "Error: only ${leases}/${NUM_NODES} peer leases published after 30s" >&2
         exit 1
     fi
@@ -159,7 +160,7 @@ echo "✓ All ${NUM_NODES} mounts served ${TEST_FILE} matching origin"
 # fills_peer rides status.json, rewritten each discovery tick (10s). Poll
 # so a just-finished read is visible; 0 after that window means spark_2
 # filled only from origin and P2P never ran.
-PEER_FILL_DEADLINE=$((SECONDS + 15))
+PEER_FILL_DEADLINE="$(mono_deadline_s 15)"
 while :; do
     STATUS_OUT="$("${MODELFS_BIN}" status --cache "${TEMP_DIR}/node_2_cache" 2>/dev/null)" && STATUS_RC=0 || STATUS_RC=$?
     FILLS=0
@@ -170,7 +171,8 @@ while :; do
         echo "✓ Node spark_2 filled ${FILLS} piece(s) from peers"
         break
     fi
-    if ((SECONDS >= PEER_FILL_DEADLINE)); then
+    # shellcheck disable=SC2310 # mono_deadline_passed is a probe; its status is the answer
+    if mono_deadline_passed "${PEER_FILL_DEADLINE}"; then
         echo "Error: node spark_2 reported no peer fills; piece exchange did not happen" >&2
         exit 1
     fi

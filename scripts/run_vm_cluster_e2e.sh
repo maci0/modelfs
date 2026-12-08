@@ -252,10 +252,11 @@ done
 for vm in "${VMS[@]}"; do
     ssh-keyscan -T 5 -t ed25519,rsa,ecdsa "${VM_IP[$vm]}" >> "${SSH_KNOWN_HOSTS}" 2>/dev/null || true
 done
-SSH_READY_DEADLINE=$((SECONDS + 180))
+SSH_READY_DEADLINE="$(mono_deadline_s 180)"
 for vm in "${VMS[@]}"; do
     while ! ssh "${ssh_opts[@]}" "ubuntu@${VM_IP[$vm]}" true 2>/dev/null; do
-        if ((SECONDS >= SSH_READY_DEADLINE)); then
+        # shellcheck disable=SC2310 # mono_deadline_passed is a probe; its status is the answer
+        if mono_deadline_passed "${SSH_READY_DEADLINE}"; then
             echo "Error: ${vm} never became reachable over SSH" >&2
             exit 1
         fi
@@ -376,13 +377,14 @@ for vm in "${C1_VM}" "${C2_VM}" "${C3_VM}"; do
 done
 
 echo "=== waiting for 3 cluster leases on the NFS origin ==="
-LEASE_DEADLINE=$((SECONDS + 45))
+LEASE_DEADLINE="$(mono_deadline_s 45)"
 while :; do
     leases="$(ssh "${ssh_opts[@]}" "ubuntu@${NFS_IP}" "ls /export/ai/.cluster/*.json 2>/dev/null | wc -l")"
     if [[ "${leases}" -ge 3 ]]; then
         break
     fi
-    if ((SECONDS >= LEASE_DEADLINE)); then
+    # shellcheck disable=SC2310 # mono_deadline_passed is a probe; its status is the answer
+    if mono_deadline_passed "${LEASE_DEADLINE}"; then
         echo "Error: only ${leases}/3 peer leases published; dumping client state" >&2
         for vm in "${C1_VM}" "${C2_VM}" "${C3_VM}"; do
             ip="${VM_IP[$vm]}"
@@ -419,13 +421,14 @@ fi
 echo "✓ client 1 served big.gguf matching origin"
 
 echo "=== waiting for the piece-hash manifest on the origin ==="
-MANIFEST_DEADLINE=$((SECONDS + 30))
+MANIFEST_DEADLINE="$(mono_deadline_s 30)"
 while :; do
     manifests="$(ssh "${ssh_opts[@]}" "ubuntu@${NFS_IP}" "ls /export/ai/.cluster/manifests/ 2>/dev/null | wc -l")"
     if [[ "${manifests}" -ge 1 ]]; then
         break
     fi
-    if ((SECONDS >= MANIFEST_DEADLINE)); then
+    # shellcheck disable=SC2310 # mono_deadline_passed is a probe; its status is the answer
+    if mono_deadline_passed "${MANIFEST_DEADLINE}"; then
         echo "Error: no piece-hash manifest published after 30s" >&2
         exit 1
     fi
@@ -444,7 +447,7 @@ for vm in "${C2_VM}" "${C3_VM}"; do
 done
 
 echo "=== verifying peer piece exchange over the network ==="
-PEER_FILL_DEADLINE=$((SECONDS + 20))
+PEER_FILL_DEADLINE="$(mono_deadline_s 20)"
 while :; do
     STATUS_OUT="$(ssh "${ssh_opts[@]}" "ubuntu@${C2_IP}" "/home/ubuntu/modelfs status --cache /home/ubuntu/cache 2>/dev/null || true")"
     FILLS_PEER="$(python3 -c 'import json,sys; print(int(json.load(sys.stdin)["stats"]["fills_peer"]))' <<<"${STATUS_OUT}" 2>/dev/null || echo 0)"
@@ -452,7 +455,8 @@ while :; do
         echo "✓ client 2 filled ${FILLS_PEER} piece(s) from peers (not origin)"
         break
     fi
-    if ((SECONDS >= PEER_FILL_DEADLINE)); then
+    # shellcheck disable=SC2310 # mono_deadline_passed is a probe; its status is the answer
+    if mono_deadline_passed "${PEER_FILL_DEADLINE}"; then
         echo "Error: client 2 reported no peer fills; dumping cluster state" >&2
         for vm in "${C1_VM}" "${C2_VM}" "${C3_VM}"; do
             ip="${VM_IP[$vm]}"
