@@ -2800,6 +2800,27 @@ fn cmdPull(io: std.Io, gpa: std.mem.Allocator, environ: *const std.process.Envir
     return 0;
 }
 
+/// Re-applies cmdMount's dependent-path gate to a handover blob, on
+/// realpathed spellings: the outgoing daemon resolved origin/cache/mount
+/// at start, but a symlink repoint (or an origin replaced by a file)
+/// between the two images can make the carried spellings overlap the
+/// mount or stop naming directories. Serving through its own mount
+/// wedges the handler threads; a cache on the origin writes node-local
+/// layout onto the shared store. refused_overlap_names names which pair
+/// overlapped, or null when the three paths are disjoint directories.
+fn refused_overlap_names(io: std.Io, gpa: std.mem.Allocator, origin: []const u8, cache: []const u8, mount: []const u8) ?[]const u8 {
+    const r_origin = ensureDirReal(io, gpa, origin, "origin") catch return "origin";
+    defer gpa.free(r_origin);
+    const r_cache = ensureDirReal(io, gpa, cache, "cache") catch return "cache";
+    defer gpa.free(r_cache);
+    const r_mount = ensureDirReal(io, gpa, mount, "mountpoint") catch return "mountpoint";
+    defer gpa.free(r_mount);
+    if (pathsOverlap(r_origin, r_mount)) return "mountpoint/origin";
+    if (pathsOverlap(r_cache, r_mount)) return "mountpoint/cache";
+    if (pathsOverlap(r_origin, r_cache)) return "origin/cache";
+    return null;
+}
+
 fn cmdHandover(init: std.process.Init, args: []const []const u8) !u8 {
     const gpa = init.gpa;
     const handoff = handover.parseHandoffArgs(args) catch {
@@ -2830,6 +2851,15 @@ fn cmdHandover(init: std.process.Init, args: []const []const u8) !u8 {
         return 1;
     };
     scrubPskEnv();
+
+    // The carried spellings were gated at the outgoing mount; re-gate on
+    // current realpaths so a repointed symlink cannot put the replacement
+    // serving (or filling) through its own mount. ensureLayout below
+    // would only name a bare errno for a replaced cache/origin.
+    if (refused_overlap_names(init.io, gpa, owned.origin, owned.cache, owned.mount)) |pair| {
+        printErr("modelfs: handover state {s} now overlap; refusing to serve\n", .{pair});
+        return 1;
+    }
 
     const local_ips = discover.localIpv4(gpa) catch @as([][]const u8, &.{});
     defer {
@@ -3717,6 +3747,35 @@ fn fuzzFlagValuesOne(_: void, smith: *std.testing.Smith) anyerror!void {
 
 test "fuzz cli flag value parsers fail loudly without wrapping or panicking" {
     try std.testing.fuzz({}, fuzzFlagValuesOne, .{ .corpus = &fuzz_argv_corpus });
+}
+
+test "handover overlap gate refuses paths that now overlap the mount" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    // Real directories on disk: the gate realpaths, so spellings alone
+    // cannot stand in. A cache created under the mountpoint after the
+    // outgoing mount accepted disjoint paths must be refused.
+    var base = std.testing.tmpDir(.{ .iterate = true });
+    defer base.cleanup();
+    try base.dir.createDirPath(io, "origin");
+    try base.dir.createDirPath(io, "mount/cache");
+    try base.dir.createDirPath(io, "cache");
+    // Paths relative to the tmp dir root: join the sub_path spelling
+    // under the cache parent the way cleanup does, then realpath.
+    const cwd_real = try sys.realpathAlloc(io, gpa, ".");
+    defer gpa.free(cwd_real);
+    const tmp_root = try std.fs.path.join(gpa, &.{ cwd_real, ".zig-cache", "tmp", &base.sub_path });
+    defer gpa.free(tmp_root);
+    const origin = try std.fs.path.join(gpa, &.{ tmp_root, "origin" });
+    defer gpa.free(origin);
+    const mount = try std.fs.path.join(gpa, &.{ tmp_root, "mount" });
+    defer gpa.free(mount);
+    const cache_in_mount = try std.fs.path.join(gpa, &.{ mount, "cache" });
+    defer gpa.free(cache_in_mount);
+    const cache = try std.fs.path.join(gpa, &.{ tmp_root, "cache" });
+    defer gpa.free(cache);
+    try std.testing.expectEqualStrings("mountpoint/cache", refused_overlap_names(io, gpa, origin, cache_in_mount, mount).?);
+    try std.testing.expect(refused_overlap_names(io, gpa, origin, cache, mount) == null);
 }
 
 test "pathsOverlap matches equality and whole-component containment" {

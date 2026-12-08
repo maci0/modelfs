@@ -269,7 +269,7 @@ def make_origin_and_psk(temp_dir: str) -> tuple[str, str, dict[str, str]]:
     origin_dir = Path(temp_dir) / "origin"
     psk_file = Path(temp_dir) / "modelfs.psk"
     origin_dir.mkdir(parents=True, exist_ok=True)
-    psk = secrets.token_hex(16)
+    psk = secrets.token_hex(32)
     # UTF-8 named: this file is the daemon's --psk input, read back byte-exact
     # by the verifier and trimmed to " \t\r\n" on both sides.
     with psk_file.open("w", encoding="utf-8") as f:

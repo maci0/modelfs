@@ -935,7 +935,12 @@ require watermarks to satisfy `100 >= brun > bcull > bstop >= 0`, matching start
 Decoding also refuses (`checkKnobs` in `src/handover.zig`) a zero piece or listen port, an id
 failing `discover.validId`, and advertise/seed addresses that are not dialable dotted quads with
 a nonzero port — the mount-knob subset no accepted mount encodes — so a tampered blob fails at
-the memfd read instead of after layout.
+the memfd read instead of after layout. Decoding (and encoding) also refuse a PSK outside `proto.min_psk_bytes`..`proto.max_psk_bytes`
+(`error.PskTooShort` / `error.BadPsk` in `src/handover.zig`), mirroring `loadPsk`, so a blob
+carrying a brute-forceable secret cannot become the live bearer after an update. The replacement
+image re-applies the mount dependent-path gate (`refused_overlap_names` in `src/main.zig`) on
+current realpaths before serving: a symlink repointed between images cannot put the new daemon
+serving or filling through its own mount.
 Filesystem paths retain their exact bytes: the JSON codec writes valid UTF-8 as strings and
 non-UTF-8 paths as byte arrays, and accepts both on decode. This covers origin/cache/mount,
 cached inode and open-handle paths, and the replacement binary path in `update.req`.

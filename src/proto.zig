@@ -461,7 +461,9 @@ pub const max_psk_bytes: usize = 4096;
 /// documented `openssl rand -hex 32` secret (64 chars) clears it twice
 /// over. Enforced in `loadPsk` (src/main.zig), the one boundary where an
 /// operator-supplied secret enters; the handover image inherits the
-/// running daemon's already-gated secret instead of re-asking.
+/// running daemon's already-gated secret instead of re-asking, and
+/// `handover.decode` re-checks this floor so a tampered blob carrying a
+/// shorter secret is refused at the memfd read.
 pub const min_psk_bytes: usize = 32;
 
 /// Default TCP port of the peer HTTP protocol; every --advertise/--seed

@@ -638,7 +638,11 @@ src/main.zig refuse with `error.PskTooShort`): the peer port answers bearer gues
 rate with no lockout, so a short secret was online-brute-forceable. The documented
 `openssl rand -hex 32` secret (64 chars) clears the floor. Interior CR/LF is also refused,
 which would corrupt the request head (`dupeHeaderSafePsk`). The floor is inherited across
-handover, not re-asked: the replacement image takes the running daemon's already-gated secret.
+handover, not re-asked: the replacement image takes the running daemon's already-gated secret,
+and `handover.decode` re-checks `proto.min_psk_bytes` (`error.PskTooShort`, `src/handover.zig`)
+so a tampered blob carrying a shorter secret is refused at the memfd read. The replacement also
+re-applies the mount overlap gate on current realpaths (`refused_overlap_names`, `src/main.zig`)
+before serving.
 
 Rotation means regenerating the file on every node simultaneously. There is no versioning,
 overlap window, or revocation.

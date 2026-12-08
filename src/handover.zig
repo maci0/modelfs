@@ -80,6 +80,11 @@ pub const Knobs = struct {
 pub const NodeSnap = struct { ino: u64, path: []const u8, nlookup: u64 };
 pub const OpenSnap = struct { fh: u64, path: []const u8 };
 
+/// The previous daemon's PSK, already length-gated by `loadPsk` when that
+/// daemon started. `encode`/`decode` re-check the floor
+/// (`proto.min_psk_bytes`) so a blob carrying a shorter secret is refused
+/// at the memfd read instead of serving a brute-forceable bearer after a
+/// routine update.
 pub const Owned = struct {
     origin: []u8,
     cache: []u8,
@@ -178,6 +183,7 @@ fn hexInit(gpa: std.mem.Allocator, init: []const u8) ![]u8 {
 /// never appears in exec argv. Caller frees the returned blob with `gpa`.
 pub fn encode(gpa: std.mem.Allocator, k: Knobs) ![]u8 {
     if (!cull.ordered(k.water)) return error.BadWatermarks;
+    if (k.psk.len < proto.min_psk_bytes or k.psk.len > proto.max_psk_bytes) return error.BadPsk;
     const init_hex = try hexInit(gpa, k.init);
     defer gpa.free(init_hex);
     try utf8Knob(k.id);
@@ -233,6 +239,7 @@ pub fn decode(gpa: std.mem.Allocator, blob: []const u8) !Owned {
     defer parsed.deinit();
     const d = parsed.value;
     if (d.psk_len != psk_bytes.len) return error.PskLen;
+    if (d.psk_len < proto.min_psk_bytes) return error.PskTooShort;
     if (d.psk_len > proto.max_psk_bytes) return error.PskTooLarge;
     for (psk_bytes) |ch| {
         if (ch == '\r' or ch == '\n') return error.BadPsk;
@@ -390,7 +397,7 @@ pub fn parseHandoffArgs(args: []const []const u8) !Handoff {
 
 test "handover encode/decode round-trips knobs and keeps the PSK off argv" {
     const gpa = std.testing.allocator;
-    const psk = "cluster-secret-do-not-leak";
+    const psk = "cluster-secret-do-not-leak-0123456789abcdef";
     const knobs = Knobs{
         .origin = "/nas/models",
         .cache = "/var/cache/modelfs",
@@ -523,7 +530,7 @@ test "handover decode owns arena blocks allocated for snapshot paths" {
         .listen_fds = &.{3},
         .advertise = &.{},
         .seeds = &.{},
-        .psk = "secret",
+        .psk = "secret-secret-secret-secret-0123456789ab",
         .nodes = &nodes,
         .opens = &opens,
     };
@@ -557,7 +564,7 @@ test "handover JSON escapes control bytes so odd argv paths still round-trip" {
         .listen_fds = &.{3},
         .advertise = &.{},
         .seeds = &.{},
-        .psk = "secret",
+        .psk = "secret-secret-secret-secret-0123456789ab",
     };
     const blob = try encode(gpa, knobs);
     defer gpa.free(blob);
@@ -627,7 +634,7 @@ test "handover decode refuses a truncated or mismatched PSK trailer" {
         .listen_fds = &.{3},
         .advertise = &.{},
         .seeds = &.{},
-        .psk = "secret",
+        .psk = "secret-secret-secret-secret-0123456789ab",
     };
     const blob = try encode(gpa, knobs);
     defer gpa.free(blob);
@@ -783,7 +790,7 @@ test "handover encode and decode validate watermark percentages and ordering" {
         .listen_fds = &.{3},
         .advertise = &.{},
         .seeds = &.{},
-        .psk = "secret",
+        .psk = "secret-secret-secret-secret-0123456789ab",
     };
     const blob = try encode(gpa, knobs);
     defer gpa.free(blob);
@@ -846,13 +853,65 @@ test "handover encode and decode refuse PSK with line breaks" {
         .psk = "secret\nbreak",
     };
     try std.testing.expectError(error.BadPsk, encode(gpa, knobs));
-    knobs.psk = "secret";
+    knobs.psk = "secret-secret-secret-secret-0123456789ab";
     const blob = try encode(gpa, knobs);
     defer gpa.free(blob);
     var tampered = try gpa.dupe(u8, blob);
     defer gpa.free(tampered);
     tampered[tampered.len - 1] = '\n';
     try std.testing.expectError(error.BadPsk, decode(gpa, tampered));
+}
+
+test "handover decode refuses a PSK below the mount floor" {
+    const gpa = std.testing.allocator;
+    // `loadPsk` refuses a secret under `proto.min_psk_bytes` at mount; a
+    // blob carrying a shorter one (tampered memfd, or an encoder that
+    // skipped the gate) must not become the live bearer after update.
+    const short_psk = "short-secret";
+    const short_blob = try blobFor(gpa, .{
+        .origin = "/o",
+        .cache = "/c",
+        .id = "n1",
+        .mount = "/m",
+        .piece = 4096,
+        .listen = 18080,
+        .brun = 10,
+        .bcull = 7,
+        .bstop = 3,
+        .direct_io = false,
+        .allow_other = false,
+        .fuse_fd = 3,
+        .listen_fds = &.{},
+        .advertise = &.{},
+        .seeds = &.{},
+        .psk_len = short_psk.len,
+    }, short_psk);
+    defer gpa.free(short_blob);
+    try std.testing.expectError(error.PskTooShort, decode(gpa, short_blob));
+
+    var knobs = Knobs{
+        .origin = "/o",
+        .cache = "/c",
+        .id = "n1",
+        .mount = "/m",
+        .piece = 4096,
+        .listen = 18080,
+        .water = .{},
+        .direct_io = false,
+        .allow_other = false,
+        .fuse_fd = 3,
+        .listen_fds = &.{},
+        .advertise = &.{},
+        .seeds = &.{},
+        .psk = short_psk,
+    };
+    try std.testing.expectError(error.BadPsk, encode(gpa, knobs));
+    knobs.psk = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx";
+    const at_floor = try encode(gpa, knobs);
+    defer gpa.free(at_floor);
+    var got = try decode(gpa, at_floor);
+    defer got.deinit();
+    try std.testing.expectEqual(proto.min_psk_bytes, got.psk.len);
 }
 
 test "handover decode refuses knobs no mount would encode" {
@@ -871,7 +930,7 @@ test "handover decode refuses knobs no mount would encode" {
         .listen_fds = &.{3},
         .advertise = &.{},
         .seeds = &.{},
-        .psk = "secret",
+        .psk = "secret-secret-secret-secret-0123456789ab",
     };
     const good = try encode(gpa, knobs);
     defer gpa.free(good);
@@ -915,7 +974,7 @@ fn blobFor(gpa: std.mem.Allocator, doc: JsonDoc, psk: []const u8) ![]u8 {
 }
 
 const seed_handover_ok = fuzzcorpus.entry(
-    "MFHO1\n{\"origin\":\"/o\",\"cache\":\"/c\",\"id\":\"n1\",\"mount\":\"/m\",\"piece\":4096,\"listen\":18080,\"brun\":10,\"bcull\":7,\"bstop\":3,\"direct_io\":false,\"allow_other\":false,\"fuse_fd\":3,\"listen_fds\":[4],\"advertise\":[],\"seeds\":[],\"init\":\"\",\"nodes\":[],\"opens\":[],\"next_ino\":2,\"next_fh\":1,\"psk_len\":6}\nsecret",
+    "MFHO1\n{\"origin\":\"/o\",\"cache\":\"/c\",\"id\":\"n1\",\"mount\":\"/m\",\"piece\":4096,\"listen\":18080,\"brun\":10,\"bcull\":7,\"bstop\":3,\"direct_io\":false,\"allow_other\":false,\"fuse_fd\":3,\"listen_fds\":[4],\"advertise\":[],\"seeds\":[],\"init\":\"\",\"nodes\":[],\"opens\":[],\"next_ino\":2,\"next_fh\":1,\"psk_len\":40}\nsecret-secret-secret-secret-0123456789ab",
 );
 const seed_handover_bad_magic = fuzzcorpus.entry("BAD1\n{}");
 const seed_handover_truncated = fuzzcorpus.entry("MFHO1\n{\"origin\":\"/o\"");
@@ -933,7 +992,7 @@ const seed_handover_psk_huge = fuzzcorpus.entry(
 );
 const seed_handover_bad_json = fuzzcorpus.entry("MFHO1\n{not json\n");
 const seed_handover_nodes = fuzzcorpus.entry(
-    "MFHO1\n{\"origin\":\"/o\",\"cache\":\"/c\",\"id\":\"n1\",\"mount\":\"/m\",\"piece\":4096,\"listen\":1,\"brun\":10,\"bcull\":7,\"bstop\":3,\"direct_io\":true,\"allow_other\":false,\"fuse_fd\":3,\"listen_fds\":[3],\"advertise\":[{\"ip\":\"127.0.0.1\",\"port\":18080}],\"seeds\":[],\"init\":\"0102\",\"nodes\":[{\"ino\":5,\"path\":\"/a.bin\",\"nlookup\":1}],\"opens\":[{\"fh\":10,\"path\":\"/a.bin\"}],\"next_ino\":6,\"next_fh\":11,\"psk_len\":4}\npsk1",
+    "MFHO1\n{\"origin\":\"/o\",\"cache\":\"/c\",\"id\":\"n1\",\"mount\":\"/m\",\"piece\":4096,\"listen\":1,\"brun\":10,\"bcull\":7,\"bstop\":3,\"direct_io\":true,\"allow_other\":false,\"fuse_fd\":3,\"listen_fds\":[3],\"advertise\":[{\"ip\":\"127.0.0.1\",\"port\":18080}],\"seeds\":[],\"init\":\"0102\",\"nodes\":[{\"ino\":5,\"path\":\"/a.bin\",\"nlookup\":1}],\"opens\":[{\"fh\":10,\"path\":\"/a.bin\"}],\"next_ino\":6,\"next_fh\":11,\"psk_len\":40}\nsecret-secret-secret-secret-0123456789ab",
 );
 const seed_handover_req = fuzzcorpus.entry("{\"bin\":\"/usr/bin/modelfs\",\"token\":\"0123456789abcdef\"}\n");
 const seed_handover_ack = fuzzcorpus.entry("{\"token\":\"0123456789abcdef\"}\n");
@@ -965,6 +1024,7 @@ fn fuzzHandoverDecodeOne(_: void, smith: *std.testing.Smith) anyerror!void {
         defer mut_owned.deinit();
 
         try std.testing.expect(mut_owned.psk.len <= proto.max_psk_bytes);
+        try std.testing.expect(mut_owned.psk.len >= proto.min_psk_bytes);
         try std.testing.expect(mut_owned.init.len <= init_max);
 
         // Determinism: decoding again yields identical values

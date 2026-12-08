@@ -3893,7 +3893,7 @@ test "handover snapshot bytes do not carry hash-map iteration order" {
         .listen_fds = &.{},
         .advertise = &.{},
         .seeds = &.{},
-        .psk = &.{},
+        .psk = "secret-secret-secret-secret-0123456789ab",
         .nodes = node_snaps,
         .opens = open_snaps,
         .next_ino = st.next_ino,
