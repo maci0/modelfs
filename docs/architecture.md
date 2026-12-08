@@ -1087,12 +1087,14 @@ PSK is reported by path, which is configuration and not the secret. Two hosts ar
   interfaces.
 * `--advertise IP[:PORT][,...]` replaces the auto-detected NIC list rather than adding to it,
   and falls back to `127.0.0.1` when no NIC qualifies. A defaulted advertise port follows
-  `--listen`; every explicit port, including `18080`, is bound as written (`leaseAddrs` in src/discover.zig).
+  `--listen`; every explicit port, including `18080`, is published as written
+  (`leaseAddrs` in src/discover.zig) and bound on every unique advertised port
+  (`bindAll` in src/peer.zig).
 * `--listen`, `--advertise`, and `--seed` all refuse port 0: an ephemeral bind would still
   advertise 0 in the lease.
-* `--advertise` and `--seed` also refuse `0.0.0.0` and `255.255.255.255` (`isDialablePeerIp` in
-  src/sys.zig). `parseV4` admits them because `inet_pton` does, but neither is a unicast
-  address a peer can dial.
+* `--advertise` and `--seed` also refuse `0.0.0.0` and `255.255.255.255`
+  (`isDialableHost`/`isDialablePeerIp` in src/sys.zig). `parseV4` admits them because
+  `inet_pton` does, but neither is a unicast address a peer can dial.
 * `--seed HOST[:PORT]` bootstraps peers while `origin/.cluster` has no live lease.
 * A cache or mountpoint path that exists as a regular file is refused as "not a directory"
   (`ensureDirReal` in src/main.zig), the same class of gate `resolveOriginDir` applies to

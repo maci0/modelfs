@@ -6228,7 +6228,7 @@ fn refStampNewer(a: OriginId, b: OriginId) bool {
 }
 
 /// The identity trailer of a `meta/*.pieces` sidecar and of an `MFSM`
-/// manifest is shared storage that reaches trust decisions: `read` turns 24
+/// manifest is shared storage that reaches trust decisions: `read` turns 40
 /// raw bytes off those artifacts into the stamp `eql`, `contentChanged`, and
 /// `newerThanMtime` compare against the origin's own stat. The manifest
 /// harness fuzzes those bytes but stops before they are interpreted, so

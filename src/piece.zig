@@ -406,8 +406,8 @@ pub const manifest_identity_len_v2: usize = 40;
 /// A decoded piece-hash manifest from shared storage (untrusted input, like
 /// lease JSON): the grid its hashes index against, the file size those
 /// pieces belong to, and the entries in strictly ascending idx order.
-/// `identity` is the optional origin mtime/ino trailer; null when the blob
-/// predates that field. `entries` is owned by the caller (gpa.free). The
+/// `identity` is the optional origin mtime/ino(/ctime) trailer; null when
+/// the blob predates that field. `entries` is owned by the caller (gpa.free). The
 /// blob is NOT owned.
 pub const Manifest = struct {
     piece_size: u32,
@@ -422,7 +422,8 @@ pub const Manifest = struct {
 const manifest_magic = "MFSM";
 
 /// Serialized length of a manifest with n entries, without the identity
-/// trailer. A published blob is this or this plus `manifest_identity_len`.
+/// trailer. A published blob is this, this plus `manifest_identity_len`
+/// (v1), or this plus `manifest_identity_len_v2` (v2).
 pub fn manifestLen(n: usize) usize {
     return 4 + 4 + 8 + 4 + n * (4 + digest_len);
 }
