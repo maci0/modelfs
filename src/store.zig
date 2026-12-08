@@ -1047,6 +1047,33 @@ pub const Store = struct {
         return rc;
     }
 
+    /// True when `rel`'s live entry already records the empty file named by
+    /// `origin_id` as the create `mf_create` just applied, with no write,
+    /// refill, or reconcile since: exactly the state one create leaves, so
+    /// a FUSE replay of that create converges without the second
+    /// detach-and-distrust. A distinct second create after bytes landed
+    /// finds a moved identity or generation and answers false, keeping
+    /// the truncate-and-distrust it always had. Caller holds no lock.
+    pub fn createReplayApplied(self: *Store, rel: []const u8, origin_id: OriginId) bool {
+        if (!origin_id.known) return false;
+        const file = self.lookupRef(rel) orelse return false;
+        defer self.releaseFile(file);
+        if (file.dead.load(.acquire)) return false;
+        self.lockContent(file);
+        defer self.unlockContent(file);
+        file.mu.lockUncancelable(self.io);
+        defer file.mu.unlock(self.io);
+        if (file.dead.load(.acquire)) return false;
+        return file.truncate_applied and
+            file.truncate_applied_id.eql(origin_id) and
+            file.truncate_applied_size == 0 and
+            file.size == 0 and
+            file.writes == file.truncate_applied_writes and
+            file.write_seq == file.truncate_applied_write_seq and
+            file.bits_gen == file.truncate_applied_bits_gen and
+            file.origin_id.eql(origin_id);
+    }
+
     pub fn pinExists(self: *const Store, rel: []const u8) bool {
         var buf: [sys.c.PATH_MAX]u8 = undefined;
         const p = self.cachePinPath(&buf, rel) catch return false;
@@ -3585,7 +3612,30 @@ pub const Store = struct {
 
         const res = try self.getIdentifiedInner(rel, osize, oid, now_sec, epoch, false);
         switch (res) {
-            .entry => |f| self.releaseFile(f),
+            .entry => |f| {
+                defer self.releaseFile(f);
+                // Record the just-created origin identity the way
+                // `applyTruncate` records its wipe, so a FUSE replay of
+                // this create (lost reply) can be told from a distinct
+                // second create: the replay finds the identical identity
+                // at size 0 with generations untouched, while any write in
+                // between moved the identity and/or a generation.
+                if (osize == 0 and !f.dead.load(.acquire)) {
+                    f.mu.lockUncancelable(self.io);
+                    defer f.mu.unlock(self.io);
+                    if (!f.dead.load(.acquire) and f.size == 0) {
+                        recordWriteOriginIdLocked(f, oid);
+                        if (f.origin_id.eql(oid)) {
+                            f.truncate_applied = true;
+                            f.truncate_applied_id = oid;
+                            f.truncate_applied_size = 0;
+                            f.truncate_applied_writes = f.writes;
+                            f.truncate_applied_write_seq = f.write_seq;
+                            f.truncate_applied_bits_gen = f.bits_gen;
+                        }
+                    }
+                }
+            },
             .raced_purge, .raced_live => {},
         }
     }

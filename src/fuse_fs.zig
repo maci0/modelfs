@@ -342,6 +342,96 @@ test "mf_create honors O_EXCL at the origin and keeps the legacy truncate" {
     try std.testing.expectEqual(@as(u64, 0), @as(u64, @intCast(sb.st_size)));
 }
 
+test "mf_create replayed without intervening bytes keeps the one-create entry" {
+    // FUSE can replay a create whose reply was lost. The replay must end
+    // where the first create did: same live cache entry, same generations,
+    // instead of a second detach-and-distrust that unlinks data/meta again.
+    // A distinct create after bytes landed is not a replay -- it still
+    // truncates the origin and replaces the entry, exactly as one
+    // non-exclusive create always did.
+    const gpa = std.testing.allocator;
+    var ob: [128]u8 = undefined;
+    var cb: [128]u8 = undefined;
+    const origin_d = try sys.scratchDir(&ob, "modelfs-o-create-twice");
+    defer sys.deleteTree(std.testing.io, origin_d);
+    const cache_d = try sys.scratchDir(&cb, "modelfs-c-create-twice");
+    defer sys.deleteTree(std.testing.io, cache_d);
+
+    var st: State = undefined;
+    st.init(gpa, std.testing.io, origin_d, cache_d, 16, .{}, "me", &.{}, &.{}, &.{}, "", true);
+    st.mountpoint = "/models";
+    defer st.deinit();
+    try std.testing.expectEqual(@as(i32, 0), st.store.ensureLayout());
+
+    const prev_log_level = std.testing.log_level;
+    std.testing.log_level = .err;
+    defer std.testing.log_level = prev_log_level;
+
+    tls_state = &st;
+    defer tls_state = null;
+
+    var rel_buf: [64:0]u8 = undefined;
+    const rel = try std.mem.printSentinel(&rel_buf, "/twice.bin", .{}, 0);
+    var fi_buf: [64]u8 align(8) = undefined;
+    const fi: ?*fuse.fuse_file_info = @ptrCast(&fi_buf);
+    @memset(&fi_buf, 0);
+    std.mem.writeInt(i32, fi_buf[0..4], sys.c.O_CREAT | sys.c.O_WRONLY, .little);
+
+    try std.testing.expectEqual(@as(c_int, 0), mf_create(rel.ptr, 0o644, fi));
+    const first = st.store.lookupRef("twice.bin") orelse return error.NoEntry;
+    defer st.store.releaseFile(first);
+    first.mu.lockUncancelable(std.testing.io);
+    const writes_once = first.writes;
+    const seq_once = first.write_seq;
+    const bits_gen_once = first.bits_gen;
+    first.mu.unlock(std.testing.io);
+
+    // The replay: same empty origin file, nothing written in between.
+    try std.testing.expectEqual(@as(c_int, 0), mf_create(rel.ptr, 0o644, fi));
+    const second = st.store.lookupRef("twice.bin") orelse return error.NoEntry;
+    defer st.store.releaseFile(second);
+    try std.testing.expectEqual(first, second);
+    second.mu.lockUncancelable(std.testing.io);
+    try std.testing.expectEqual(writes_once, second.writes);
+    try std.testing.expectEqual(seq_once, second.write_seq);
+    try std.testing.expectEqual(bits_gen_once, second.bits_gen);
+    try std.testing.expectEqual(@as(u64, 0), second.size);
+    second.mu.unlock(std.testing.io);
+
+    // A write through the cache moves write_seq, so the next create is a
+    // distinct create even where origin stamps cannot tell: it truncates
+    // and replaces the entry instead of keeping it.
+    {
+        const base = st.store.snapshotWriteBase("twice.bin");
+        defer if (base.file) |bf| st.store.releaseFile(bf);
+        const payload = "keep";
+        st.store.applyWriteThrough(base, "twice.bin", payload.len, payload.len, 0, payload, .{}, sys.monoSec(st.io));
+        try std.testing.expectEqual(@as(c_int, 0), mf_create(rel.ptr, 0o644, fi));
+        const replaced = st.store.lookupRef("twice.bin") orelse return error.NoEntry;
+        defer st.store.releaseFile(replaced);
+        try std.testing.expect(replaced != first);
+        try std.testing.expectEqual(@as(u64, 0), replaced.size);
+    }
+
+    // A distinct create still truncates: bytes landed on the origin since
+    // the first create do not survive it, and the live entry answers at
+    // size 0 either way. (The origin write goes around the mount, as
+    // another node's would; on a coarse-stamp filesystem the identity may
+    // not have moved enough to tell, so assert the truncated state, not
+    // which entry object serves it.)
+    var zb: [256]u8 = undefined;
+    var pb: [256]u8 = undefined;
+    const zp = try sys.toZ(&zb, try std.mem.print(&pb, "{s}/twice.bin", .{origin_d}));
+    try std.testing.expectEqual(@as(i32, 0), sys.writeFile(zp, "keep"));
+    try std.testing.expectEqual(@as(c_int, 0), mf_create(rel.ptr, 0o644, fi));
+    var sb: sys.c.struct_stat = undefined;
+    try std.testing.expectEqual(@as(i32, 0), sys.statPath(zp, &sb));
+    try std.testing.expectEqual(@as(u64, 0), @as(u64, @intCast(sb.st_size)));
+    const third = st.store.lookupRef("twice.bin") orelse return error.NoEntry;
+    defer st.store.releaseFile(third);
+    try std.testing.expectEqual(@as(u64, 0), third.size);
+}
+
 test "mf_statfs answers the origin filesystem in statvfs shape" {
     // The reply is hand-mapped from struct statfs onto libfuse's statvfs, so
     // every field is checked against the kernel's own statfs of the same
@@ -1057,7 +1147,23 @@ fn mf_create(path: [*c]const u8, mode: fuse.mode_t, fi: ?*fuse.fuse_file_info) c
         st.store.noteOriginIo(rel, rc, "create");
         return rc;
     }
+    // FUSE replay of a create whose reply was lost: the open above already
+    // re-truncated (a no-op on the still-empty file), and the fd's identity
+    // still names the empty file the first create left with generations
+    // untouched, so this second execution must end where the first did --
+    // keep the live entry instead of detaching it and unlinking its
+    // data/meta a second time. Any bytes written in between moved the
+    // identity or a generation, and the replay check answers false.
+    var fst: sys.c.struct_stat = undefined;
+    const replay = !excl and sys.fstat(fd, &fst) == 0 and
+        (fst.st_mode & sys.c.S_IFMT) == sys.c.S_IFREG and
+        sys.sizeFromStat(fst.st_size) == 0 and
+        st.store.createReplayApplied(rel, store_mod.OriginId.fromStat(fst));
     const cr = sys.closeWrite(fd);
+    if (replay) {
+        if (cr != 0) return cr;
+        return 0;
+    }
     // O_TRUNC replaced the origin bytes at this path. Detach any pre-existing
     // live entry and unlink data/ + meta/ (preserving pin/) so a closeWrite
     // error or warmup failure can never leave a stale pre-create file.size in

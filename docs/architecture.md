@@ -220,6 +220,16 @@ Marks are only trusted while they provably describe the object currently at the 
 * `create` (`O_TRUNC`, or `O_EXCL` which fails EEXIST and leaves the origin untouched) and
   `truncate` with no live cache entry drop persisted marks through
   `Store.distrust`, for the same replay reason.
+* A create replay against the entry its first create warmed converges the same
+  way: `Store.warmupCreated` records that entry's origin identity and generations
+  as the applied create, and `mf_create`'s replay check (`Store.createReplayApplied`)
+  answers success without the second detach-and-distrust when the opened fd still
+  names the identical empty file with generations untouched. Bytes written in
+  between move the identity or a generation, so a distinct create still truncates
+  and distrusts as before. (On a filesystem whose stamps an empty-file truncate
+  does not move, the check can also answer for a distinct same-tick create; the
+  entry it keeps is size 0 with no marks, and the open already truncated the
+  origin, so the state still matches one create.)
 * A truncate replay against a live entry converges in `Store.applyTruncate`: the
   entry records the origin identity, size, and generations (`writes`,
   `write_seq`, `bits_gen`) of the wipe it applied, and a second call naming the
