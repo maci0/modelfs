@@ -1435,10 +1435,16 @@ test "joinZ uses the exact byte capacity for non-ASCII paths" {
 
 test "monoSec never goes backwards" {
     const io = std.testing.io;
+    // A real sleep: the wall-clock floor is loose (scheduling may add
+    // time, never remove it), so only monotonicity and a sane ceiling
+    // are pinned — an m1 near 0 would mean monoSec read CLOCK_REALTIME
+    // with a reset epoch or never advanced at all.
     const m0 = monoSec(io);
     sleepMs(io, 5);
     const m1 = monoSec(io);
+    try std.testing.expect(m0 > 0);
     try std.testing.expect(m1 >= m0);
+    try std.testing.expect(m1 < m0 + 60);
 }
 
 test "parentOf" {

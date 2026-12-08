@@ -483,6 +483,8 @@ test "sameRelease compares tags accurately" {
     try std.testing.expect(!sameRelease("0.18.0", "v0.18.1"));
     try std.testing.expect(!sameRelease("0.18.1", "v0.18.10"));
     try std.testing.expect(!sameRelease("0.18.0", "v0.19.0"));
+    // Exactly one leading `v` comes off: a doubled prefix is a different tag.
+    try std.testing.expect(!sameRelease("0.18.0", "vv0.18.0"));
 }
 
 test "runningIsNewer orders versions, not just compares them" {
@@ -520,6 +522,13 @@ test "validRepo validates owner/name syntax" {
     try std.testing.expect(!validRepo("maci0/"));
     try std.testing.expect(!validRepo("./modelfs"));
     try std.testing.expect(!validRepo("maci0/.."));
+    // The 100-byte part cap is inclusive: 100 passes, 101 on either side fails.
+    var part100: [100]u8 = @splat('a');
+    try std.testing.expect(validRepo("maci0/" ++ &part100));
+    try std.testing.expect(validRepo(&part100 ++ "/modelfs"));
+    var part101: [101]u8 = @splat('a');
+    try std.testing.expect(!validRepo("maci0/" ++ &part101));
+    try std.testing.expect(!validRepo(&part101 ++ "/modelfs"));
 }
 
 test "releaseApiUrl formats endpoint" {
@@ -537,6 +546,17 @@ test "trustedGithubUrl validates host and scheme" {
     try std.testing.expect(!trustedGithubUrl("https://github.com.attacker.com/fake"));
     try std.testing.expect(!trustedGithubUrl("https://evil@github.com/fake"));
     try std.testing.expect(!trustedGithubUrl("ftp://github.com/file"));
+    // Scheme and host compare case-insensitively; an explicit numeric port
+    // is stripped before the host check. A non-numeric or empty port, a
+    // backslash or space in the authority's tail, and an empty host all
+    // fail closed rather than falling through to the host match.
+    try std.testing.expect(trustedGithubUrl("HTTPS://GitHub.COM/maci0/modelfs"));
+    try std.testing.expect(trustedGithubUrl("https://github.com:443/maci0/modelfs"));
+    try std.testing.expect(!trustedGithubUrl("https://github.com:abc/maci0/modelfs"));
+    try std.testing.expect(!trustedGithubUrl("https://github.com:/maci0/modelfs"));
+    try std.testing.expect(!trustedGithubUrl("https://github.com\\evil/maci0/modelfs"));
+    try std.testing.expect(!trustedGithubUrl("https://github.com /maci0/modelfs"));
+    try std.testing.expect(!trustedGithubUrl("https:///maci0/modelfs"));
 }
 
 test "parseChecksum extracts expected checksum line" {
@@ -556,6 +576,16 @@ test "parseChecksum extracts expected checksum line" {
         parseChecksum(sample, "modelfs-x86_64-linux-musl").?,
     );
     try std.testing.expect(parseChecksum(sample, "nonexistent") == null);
+    // Boundary, not just valid data: CRLF endings trim, a line whose hex
+    // field is short or non-hex never matches (even for the named asset),
+    // and a trailing suffix on the file name is a different asset.
+    try std.testing.expectEqualStrings(
+        "6fbba5989fb5c29547732d963a69cfd60fa43137ed79658eceeb45b925b97c94",
+        parseChecksum("6fbba5989fb5c29547732d963a69cfd60fa43137ed79658eceeb45b925b97c94  modelfs-aarch64-linux-gnu\r\n", "modelfs-aarch64-linux-gnu").?,
+    );
+    try std.testing.expect(parseChecksum("abc  modelfs-aarch64-linux-gnu\n", "modelfs-aarch64-linux-gnu") == null);
+    try std.testing.expect(parseChecksum("zzba5989fb5c29547732d963a69cfd60fa43137ed79658eceeb45b925b97c94  modelfs-aarch64-linux-gnu\n", "modelfs-aarch64-linux-gnu") == null);
+    try std.testing.expect(parseChecksum(sample, "modelfs-aarch64-linux-gnu.bak") == null);
 }
 
 test "checksumMatches checks sha256 bytes" {
@@ -566,7 +596,12 @@ test "checksumMatches checks sha256 bytes" {
     try std.testing.expect(checksumMatches(data, expected));
     try std.testing.expect(checksumMatches(data, expected_upper));
     try std.testing.expect(!checksumMatches("wrong", expected));
+    // Length gate is exact: 63 and 65 hex chars never match, and a
+    // 64-char non-hex tail must not match by prefix.
+    try std.testing.expect(!checksumMatches(data, expected[0..63]));
+    try std.testing.expect(!checksumMatches(data, expected ++ "0"));
     try std.testing.expect(!checksumMatches(data, "short"));
+    try std.testing.expect(!checksumMatches(data, expected[0..63] ++ "g"));
 }
 
 test "decide evaluates release inputs correctly" {
@@ -630,6 +665,41 @@ test "decide evaluates release inputs correctly" {
         .asset_bytes = data,
         .sums_bytes = sums,
     }));
+    // The two sides of the sums gate and the asset-bytes gate: trusted
+    // asset URL but no sums URL, and trusted both URLs but no bytes yet.
+    // Each missing piece must keep its own verdict, not collapse into
+    // replaced or missing_asset.
+    try std.testing.expectEqual(Verdict.missing_checksums, decide(.{
+        .running = "0.18.0",
+        .tag = "v0.19.0",
+        .asset_name = "modelfs-x86_64-linux-musl",
+        .asset_url = "https://github.com/maci0/modelfs/releases/download/v0.19.0/modelfs-x86_64-linux-musl",
+    }));
+    try std.testing.expectEqual(Verdict.untrusted_url, decide(.{
+        .running = "0.18.0",
+        .tag = "v0.19.0",
+        .asset_name = "modelfs-x86_64-linux-musl",
+        .asset_url = "https://github.com/maci0/modelfs/releases/download/v0.19.0/modelfs-x86_64-linux-musl",
+        .sums_url = "http://github.com/maci0/modelfs/releases/download/v0.19.0/SHA256SUMS",
+        .asset_bytes = data,
+        .sums_bytes = sums,
+    }));
+    try std.testing.expectEqual(Verdict.missing_asset, decide(.{
+        .running = "0.18.0",
+        .tag = "v0.19.0",
+        .asset_name = "modelfs-x86_64-linux-musl",
+        .asset_url = "https://github.com/maci0/modelfs/releases/download/v0.19.0/modelfs-x86_64-linux-musl",
+        .sums_url = "https://github.com/maci0/modelfs/releases/download/v0.19.0/SHA256SUMS",
+        .sums_bytes = sums,
+    }));
+    try std.testing.expectEqual(Verdict.missing_checksums, decide(.{
+        .running = "0.18.0",
+        .tag = "v0.19.0",
+        .asset_name = "modelfs-x86_64-linux-musl",
+        .asset_url = "https://github.com/maci0/modelfs/releases/download/v0.19.0/modelfs-x86_64-linux-musl",
+        .sums_url = "https://github.com/maci0/modelfs/releases/download/v0.19.0/SHA256SUMS",
+        .asset_bytes = data,
+    }));
 }
 
 test "decide refuses to downgrade a build ahead of the published release" {
@@ -681,6 +751,16 @@ test "formatAhead says the release is behind, not that the build is current" {
     try std.testing.expectEqualStrings(
         "modelfs 0.19.0 is current (latest release: v0.19.0)",
         try formatCurrent(&buf, tool_name, "0.19.0", "v0.19.0"),
+    );
+    // Argument order is the whole contract here: tag first, running second
+    // for the new-release line, and tag before path for the installed line.
+    try std.testing.expectEqualStrings(
+        "New release: v0.19.0 (running 0.18.0)",
+        try formatNewRelease(&buf, "v0.19.0", "0.18.0"),
+    );
+    try std.testing.expectEqualStrings(
+        "Installed v0.19.0 to /usr/local/bin/modelfs",
+        try formatInstalled(&buf, "v0.19.0", "/usr/local/bin/modelfs"),
     );
 }
 

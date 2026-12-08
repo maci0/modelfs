@@ -2242,9 +2242,18 @@ test "bodyDeadlineFor survives a want_len past the i64 MiB range" {
     // (a panic under the safety build, a silent wrap to a negative budget in
     // ReleaseFast, which armRcvTimeout/armSndTimeout would then read as
     // already expired).
+    // Pin the exact budget delta, not merely `> 0`: a wrap in the MiB
+    // multiply or the base add would land on a small positive deadline
+    // that still passes `> 0` yet expires a /data serve of a huge sparse
+    // file immediately. Delta is the MiB count times the per-MiB budget,
+    // plus at most one call's clock drift.
+    const empty_before_ms = bodyDeadlineFor(io, 0);
     const huge = std.math.maxInt(u64);
     const deadline_ms = bodyDeadlineFor(io, huge);
-    try std.testing.expect(deadline_ms > 0);
+    const huge_mibs: i64 = @intCast(huge / (1024 * 1024));
+    const grew_huge_ms = deadline_ms - empty_before_ms;
+    try std.testing.expect(grew_huge_ms >= huge_mibs * body_deadline_per_mib_ms);
+    try std.testing.expect(grew_huge_ms < huge_mibs * body_deadline_per_mib_ms + 1_000);
 
     // The ordinary path is unchanged: an 8 MiB piece gets the base plus 8s
     // of budget over the same base the empty case gets. monoMs advances
@@ -2272,8 +2281,13 @@ test "rangeBps" {
     // 16 MiB in 160 us is 100 GB/s: inside the cap, so a real fabric-speed
     // sample still updates the EWMA.
     const fabric = rangeBps(16 * 1024 * 1024, 160_000);
-    try std.testing.expect(fabric > 0 and fabric <= max_sample_bps);
     try std.testing.expectEqual(@as(f64, 16 * 1024 * 1024) / 0.00016, fabric);
+    try std.testing.expect(fabric <= max_sample_bps);
+    // Just past the cap the sample is refused outright (0), not clamped
+    // to max_sample_bps: a clamped value would still pull the EWMA toward
+    // an unreal rate. Zero bytes is likewise no sample at any elapsed.
+    try std.testing.expectEqual(@as(f64, 0), rangeBps(16 * 1024 * 1024, 1_000));
+    try std.testing.expectEqual(@as(f64, 0), rangeBps(0, 8_000_000));
 }
 
 test "groupPathsByPeerId orders ties by ip and port, never by arrival order" {
