@@ -131,6 +131,14 @@ disallow_any_decorated = true
 # re.Match group, a URLError.reason. The findings it raises are the ones
 # the three flags above cannot see, and this tree passes it.
 disallow_any_expr = true
+# --strict already carries strict_equality; spell it here so a later
+# --strict reshape cannot drop non-overlapping equality checks silently
+# (same reason as the unused-ignore/redundant-cast codes listed below).
+# The tree already passes it.
+strict_equality = true
+# A name rebound to a different type in one scope is a latent bug, not a
+# shape change: the later definition must not silently win. The tree passes.
+disallow_redefinition = true
 strict_equality_for_none = true
 # bytes accepts only bytes, not str-like objects: the py314 semantics pulled
 # forward so a bytes/str mixup cannot hide behind implicit coercions.

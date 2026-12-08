@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Fixed - 2026-12-08
+- **The Python type gate closes its last two silent holes (`pyproject.toml`, `scripts/sbom.py`).** mypy now spells `strict_equality` and `disallow_redefinition` explicitly: the first was carried only inside `--strict`, so a reshape of that bundle could drop non-overlapping equality checks without a diff here, and the second was off, letting a name rebound to a different type in one scope silently win. Both pass on the tree as-is. The sole `# type: ignore[arg-type]` in `scripts/sbom.py` (the `len()` over a `dict[str, object]` lookup) is deleted; the self-test narrows through the existing `_array` guard instead, so the tree carries no mypy ignore at all and `warn_unused_ignores` has nothing to miss. No script behavior changes.
+
 ### Performance - 2026-12-08
 - **`/data` streaming samples its recency second once per range, not once per chunk (`streamRange` in `src/peer.zig`).** Both the sendfile loop and the user-space fallback called `sys.monoSec` for every piece (8 MiB at the default grid) or every 4 MiB chunk just to re-stamp `Cached.last_access` with the same second — `Cached.touch` already no-ops when the second is unchanged. They now share one sample taken at the top of `streamRange`; a transfer crossing a second boundary stamps its start second, so the entry can read idle at most one second earlier than the per-chunk stamps did. The per-chunk `armSndTimeout` deadline checks keep their own samples: `SO_SNDTIMEO` resets on every drained byte, so they are what enforces the total body budget against a trickling receiver, and the piece-sized sendfile chunking stays for the same reason. No wire, on-disk, or serve-semantics changes.
 

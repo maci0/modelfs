@@ -1046,7 +1046,10 @@ def _self_test_bom_apt_pins(root: Path, by_name: dict[str, dict[str, object]]) -
     debdev = by_name.get("libfuse3-dev")
     deb_hashes = debdev.get("hashes") if debdev is not None else None
     want_hashes = len(_ARM64_README_FILES)
-    if deb_hashes is None or len(deb_hashes) < want_hashes:  # type: ignore[arg-type]
+    # The hashes value is a list[object] by construction (see
+    # _deb_components); _array narrows it the same way _table/_array narrow
+    # the lock parse, so no ignore is needed to call len().
+    if deb_hashes is None or len(_array(deb_hashes, "libfuse3-dev hashes")) < want_hashes:
         sys.exit("self-test failed: libfuse3-dev deb missing README/NOTICE digests")
 
 
