@@ -91,7 +91,7 @@ New code goes in the module that already owns that concern.
 | `handover.zig` | Sealed-memfd knobs+PSK codec and `update` request/ack for `modelfs update` |
 | `httpfetch.zig` | Timed HTTP fetch (`fetchWithTimeout`) shared by `hf` and `update`; imports no project module |
 | `hf.zig` | Hugging Face pulls: id and ref validation, listing/download endpoints, and the download loop for `modelfs pull` |
-| `clispec.zig` | CLI output-mode and `modelfs schema` clispec 0.3 document (no config, token, or network) |
+| `clispec.zig` | CLI output-mode and `modelfs schema` clispec 0.4 document (no config, token, or network) |
 | `update.zig` | Self-update from GitHub Releases: release check, asset selection, SHA256SUMS verification, and binary replacement |
 | `main.zig` | CLI and mount wiring into `State.init` / `State.deinit`; mount-time `disableCoreDumps` / `scrubPskEnv` |
 | `determinism.zig` | Test-only source guards: the wall clock and sleep are read only through `sys.zig`, and entropy only through `io.randomSecure` |
@@ -161,7 +161,7 @@ at mount and handover startup against the documented 3.17 floor.
 
 The commands that skip FUSE (`status`, `peers`, `pin`, `pins`, `unpin`, `verify`, `dupes`, `pull`,
 `update`, `schema`) import `store` and `discover` directly. `schema` is the exception: it
-prints the clispec 0.3 document and reads no store, config, or token. `-o` / `--output`
+prints the clispec 0.4 document and reads no store, config, or token. `-o` / `--output`
 selects `auto` (text on a terminal, JSON otherwise), `text`, or `json`, before or after
 the command, including after `help`/`version`, which `classifyMeta` in `src/main.zig`
 consumes and value-checks before answering instead of dying as a positional error. The

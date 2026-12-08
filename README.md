@@ -77,7 +77,7 @@ modelfs dupes gguf/a.gguf gguf/b.gguf --origin .. # how much do two files share?
 modelfs dupes --all --origin ...                  # whole-store duplicate scan, one aggregate
 modelfs pull unsloth/Qwen3-8B-GGUF --origin ...   # download a Hugging Face revision onto the origin
 modelfs update                                    # swap the running binary without unmounting
-modelfs schema                                    # clispec 0.3 document; reads no config or token
+modelfs schema                                    # clispec 0.4 document; reads no config or token
 ```
 
 `modelfs update` replaces a live mount's process image: the kernel connection and the peer

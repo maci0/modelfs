@@ -1,4 +1,4 @@
-//! clispec 0.3 document for `modelfs schema`, plus the output-mode decision
+//! clispec 0.4 document for `modelfs schema`, plus the output-mode decision
 //! the CLI shares. Schema rendering reads no config, token, or network.
 const std = @import("std");
 const builtin = @import("builtin");
@@ -103,7 +103,7 @@ const ErrKind = struct {
 };
 
 const Doc = struct {
-    clispec: []const u8 = "0.3",
+    clispec: []const u8 = "0.4",
     name: []const u8 = "modelfs",
     version: []const u8,
     description: []const u8,
@@ -421,7 +421,7 @@ fn commands() [command_total]Command {
         },
         .{
             .name = "schema",
-            .description = "Print this clispec 0.3 document on stdout and exit 0. No config file, token, or network is read. A command path limits commands to that name and to names that start with it. -o does not change the document.",
+            .description = "Print this clispec 0.4 document on stdout and exit 0. No config file, token, or network is read. A command path limits commands to that name and to names that start with it. -o does not change the document.",
             .effects = "read_only",
             .output_kind = "opaque",
             .media_type = "application/json",
@@ -488,7 +488,7 @@ fn commandNamed(parsed: std.json.Value, name: []const u8) ?std.json.ObjectMap {
     return null;
 }
 
-test "schema document is clispec 0.3 and names output, errors, and effects" {
+test "schema document is clispec 0.4 and names output, errors, and effects" {
     const gpa = std.testing.allocator;
     const bytes = try schemaJson(gpa, "0.22.0", null);
     defer gpa.free(bytes);
@@ -497,7 +497,7 @@ test "schema document is clispec 0.3 and names output, errors, and effects" {
     const parsed = try std.json.parseFromSlice(std.json.Value, gpa, bytes, .{});
     defer parsed.deinit();
     const root = parsed.value.object;
-    try std.testing.expectEqualStrings("0.3", root.get("clispec").?.string);
+    try std.testing.expectEqualStrings("0.4", root.get("clispec").?.string);
     try std.testing.expectEqualStrings("modelfs", root.get("name").?.string);
     try std.testing.expectEqualStrings("0.22.0", root.get("version").?.string);
     try std.testing.expectEqualStrings("text", root.get("output").?.object.get("tty").?.string);
@@ -589,7 +589,7 @@ test "schema path filter keeps the top-level document" {
     defer gpa.free(bytes);
     const parsed = try std.json.parseFromSlice(std.json.Value, gpa, bytes, .{});
     defer parsed.deinit();
-    try std.testing.expectEqualStrings("0.3", parsed.value.object.get("clispec").?.string);
+    try std.testing.expectEqualStrings("0.4", parsed.value.object.get("clispec").?.string);
     try std.testing.expectEqual(@as(usize, 1), parsed.value.object.get("commands").?.array.items.len);
     try std.testing.expectEqualStrings("status", commandNamed(parsed.value, "status").?.get("name").?.string);
     try std.testing.expectError(error.UnknownCommand, schemaJson(gpa, "0.22.0", "nope"));

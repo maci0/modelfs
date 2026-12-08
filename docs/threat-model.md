@@ -156,7 +156,7 @@ the NFS export.
 Dispatch and `parseArgs`, src/main.zig. Accepts paths, addresses, sizes, watermarks, id, the log
 ceiling (`--log`), and the PSK **file path**, never the secret: `--psk-value` is gone.
 
-`modelfs schema` (src/clispec.zig, `cmdSchema` src/main.zig) prints the static clispec 0.3
+`modelfs schema` (src/clispec.zig, `cmdSchema` src/main.zig) prints the static clispec 0.4
 document and reads no config, token, or network; its optional command-path argument is matched
 against the command table and refused (`UnknownCommand`) when unknown. The global `-o` /
 `--output` flag (`peelOutput` src/main.zig) is accepted before or after the command and takes

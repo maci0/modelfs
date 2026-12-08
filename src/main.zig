@@ -124,7 +124,7 @@ const usage =
     \\never creates cache layout.
     \\dupes --all streams one aggregate JSON object: the scan is not paged,
     \\because manifests are keyed by digest and cannot be named.
-    \\schema prints the clispec 0.3 document and reads no config or token.
+    \\schema prints the clispec 0.4 document and reads no config or token.
     \\
     \\status/peers/pin/pins/unpin/verify/dupes/pull/update/schema take only the flags
     \\shown on their Usage line plus the shared --origin/--cache/--psk/--log
@@ -7315,7 +7315,7 @@ test "cli schema is the clispec document and ignores the token" {
         const parsed = try std.json.parseFromSlice(std.json.Value, gpa, out.items, .{});
         defer parsed.deinit();
         const root = parsed.value.object;
-        try std.testing.expectEqualStrings("0.3", root.get("clispec").?.string);
+        try std.testing.expectEqualStrings("0.4", root.get("clispec").?.string);
         try std.testing.expectEqualStrings("modelfs", root.get("name").?.string);
         try std.testing.expectEqualStrings(build_options.version, root.get("version").?.string);
         try std.testing.expectEqualStrings("text", root.get("output").?.object.get("tty").?.string);
@@ -7350,7 +7350,7 @@ test "cli schema is the clispec document and ignores the token" {
     {
         const parsed = try std.json.parseFromSlice(std.json.Value, gpa, out.items, .{});
         defer parsed.deinit();
-        try std.testing.expectEqualStrings("0.3", parsed.value.object.get("clispec").?.string);
+        try std.testing.expectEqualStrings("0.4", parsed.value.object.get("clispec").?.string);
         try std.testing.expectEqual(@as(usize, 1), parsed.value.object.get("commands").?.array.items.len);
         try std.testing.expectEqualStrings("status", parsed.value.object.get("commands").?.array.items[0].object.get("name").?.string);
     }

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed - 2026-12-08
+- **The `modelfs schema` document is now clispec 0.4 (`Doc.clispec`/`schemaJson` in `src/clispec.zig`).** The document gained the `pins` command and `--psk` declarations on `status`/`peers`/`pin`/`unpin`/`verify`/`dupes`/`pull`/`update`/`schema` (entries above said they matched the binary, but the version field still read `0.3`), and lost `config`'s required `dir` positional, which `modelfs config` itself refused. A consumer pinning or diffing on the `clispec` field now sees a new minor instead of silently different content under `0.3`; every consumer accepting 0.3 content with the additions still works, and the `config` correction only removes an entry no generated client could ever have run successfully. The two schema tests and the `cmdSchema` test in `src/main.zig` pin `0.4`, and `README.md`, `docs/architecture.md`, and `docs/threat-model.md` name the new version. No daemon, peer-wire, or on-disk behavior changes.
+- **`0.26.0` notes corrected: a version-only re-tag of `0.25.0`.** The `0.26.0` entry credited that release with the Zig 0.17.1 upgrade, cache-concurrency fixes, and Ruff 0.17.6 pin, all of which shipped in `0.25.0`; the actual `0.25.0`→`0.26.0` diff touches only the version declarations with no `src/` change. The entry now says so, so an operator choosing between the two tags is not told `0.26.0` carries fixes it does not add.
+
 ### Fixed - 2026-12-08
 - **The apt libfuse3-dev SBOM component now carries the package version scanners match on (`fuse_dev_version`/`_deb_components` in `scripts/sbom.py`).** The CI apt component put the snapshot timestamp (`20260101T000000Z`) in `version` and in the purl `pkg:deb/ubuntu/libfuse3-dev@<timestamp>`, so a vulnerability scanner matching `libfuse3-dev@3.14.0-5build1` against advisory data could never see the component the gate actually installs, and its only hash was an unrelated vendored README digest. It now carries `FUSE_DEV_VERSION` from `install_libfuse3_dev.sh` as version and purl version, the snapshot date as an `ubuntu:snapshot-date` CycloneDX property, and the installer file's sha256 as its hash; the self-test pins all three. `sbom.cdx.json` is regenerated; no build, daemon, CLI, or wire behavior changes.
 
@@ -163,7 +167,7 @@
 ## [0.26.0] - 2026-12-04
 
 ### Release - 2026-12-04
-- This release carries forward the Zig 0.17.1 upgrade and cache concurrency fixes from main, along with the merged Ruff 0.17.6 update.
+- Version-only re-tag of the `v0.25.0` tree: the diff from `v0.25.0` changes only the version declarations (`build.zig.zon`, the current-tag sentences in `README.md`/`SECURITY.md`/`docs/threat-model.md`, `sbom.cdx.json`'s metadata version, and this heading), with no `src/` or `build.zig` change. The Zig 0.17.1 upgrade, cache-concurrency fixes, and Ruff 0.17.6 pin this note previously credited to `0.26.0` shipped in `0.25.0` (see below); nothing new is in the `0.26.0` binaries beyond the version string a build from this tree prints.
 
 ## [0.25.0] - 2026-12-03
 
