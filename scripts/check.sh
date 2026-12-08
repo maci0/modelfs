@@ -61,30 +61,34 @@ fail() {
     exit 1
 }
 
-# Per-step wall times, printed as each step starts and kept in
+# Per-step elapsed times, printed as each step starts and kept in
 # .scratch/gate-timings.txt (one `STEP<TAB>SECONDS<TAB>ok|failed` line
 # per step): a gate that prints no times cannot show which step grew,
 # and a run that fails mid-gate leaves no trace of the step that ate
-# the minutes. SECONDS is bash's whole-second counter, coarse but
-# enough to name the minute-eaters. The last step's line is written by
+# the minutes. Elapsed is a duration, so it reads the monotonic clock
+# (mono_now_s from lib.sh, CLOCK_BOOTTIME via /proc/uptime): bash
+# SECONDS tracks the wall clock, so a backward NTP step during a step
+# recorded a negative duration and a forward step credited a step with
+# time it never took. Whole monotonic seconds are coarse but enough
+# to name the minute-eaters. The last step's line is written by
 # the pass summary below rather than the next gate_step call, and the
 # EXIT trap records a failing step under its own name.
 GATE_TIMINGS_FILE="${SCRATCH_DIR}/gate-timings.txt"
-GATE_STEP_START=${SECONDS}
+GATE_STEP_START="$(mono_now_s)"
 GATE_STEP_NAME=""
 GATE_STEPS_OK=0
 gate_step() {
-    local elapsed=$((SECONDS - GATE_STEP_START))
+    local elapsed=$(( $(mono_now_s) - GATE_STEP_START ))
     if [[ -n "${GATE_STEP_NAME}" ]]; then
         printf '%s\t%s\tok\n' "${GATE_STEP_NAME}" "${elapsed}" >>"${GATE_TIMINGS_FILE}"
         GATE_STEPS_OK=$((GATE_STEPS_OK + 1))
     fi
     GATE_STEP_NAME="$1"
-    GATE_STEP_START=${SECONDS}
+    GATE_STEP_START="$(mono_now_s)"
     echo "=== $1 ==="
 }
 gate_fail() {
-    local elapsed=$((SECONDS - GATE_STEP_START))
+    local elapsed=$(( $(mono_now_s) - GATE_STEP_START ))
     [[ -n "${GATE_STEP_NAME}" ]] || return 0
     printf '%s\t%s\tfailed\n' "${GATE_STEP_NAME}" "${elapsed}" >>"${GATE_TIMINGS_FILE}"
     echo "=== step failed: ${GATE_STEP_NAME} (${elapsed}s); timings in ${GATE_TIMINGS_FILE} ===" >&2
@@ -805,7 +809,8 @@ zig build test -Doptimize=safe -Dsanitize-c=full || fail "sanitize-c test failed
 
 # Close the last step's timing here: there is no next gate_step to
 # flush it, and the EXIT trap must not record a passed run as failed.
-printf '%s\t%s\tok\n' "${GATE_STEP_NAME}" "$((SECONDS - GATE_STEP_START))" >>"${GATE_TIMINGS_FILE}"
+# shellcheck disable=SC2312 # mono_now_s falls back to 0 on an unreadable /proc/uptime (see lib.sh)
+printf '%s\t%s\tok\n' "${GATE_STEP_NAME}" "$(( $(mono_now_s) - GATE_STEP_START ))" >>"${GATE_TIMINGS_FILE}"
 GATE_STEPS_OK=$((GATE_STEPS_OK + 1))
 GATE_STEP_NAME=""
 echo "=== All static analysis checks passed ==="

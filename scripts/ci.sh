@@ -27,10 +27,10 @@ require_zig
 CI_JOBS_PASSED=0
 CI_JOBS_SKIPPED=""
 CI_JOBS_TIMED=""
-CI_JOB_START=${SECONDS}
+CI_JOB_START="$(mono_now_s)"
 ci_done() {
-    local elapsed=$((SECONDS - CI_JOB_START))
-    CI_JOB_START=${SECONDS}
+    local elapsed=$(( $(mono_now_s) - CI_JOB_START ))
+    CI_JOB_START="$(mono_now_s)"
     CI_JOBS_TIMED="${CI_JOBS_TIMED} ${CI_CURRENT_JOB}=${elapsed}s"
     CI_JOBS_PASSED=$((CI_JOBS_PASSED + 1))
 }

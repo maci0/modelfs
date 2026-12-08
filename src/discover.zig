@@ -1034,7 +1034,7 @@ pub const Catalog = struct {
         var dbuf: [sys.c.PATH_MAX]u8 = undefined;
         const dirz = self.clusterDir(&dbuf) catch return;
         const cutoff = self.sweepCutoff(dirz) orelse return;
-        self.sweepDir(dirz, cutoff, .leases);
+        self.sweepDir(dirz, cutoff.sec, cutoff.nsec, .leases);
 
         // The manifests dir is swept too, not just the cluster dir. A
         // manifest publish stages as `<hex>.tmp.<pid>.<seq>` and renames it,
@@ -1044,7 +1044,7 @@ pub const Catalog = struct {
         // this the dir grows by one file per (model, crashing node) forever.
         var mbuf: [sys.c.PATH_MAX]u8 = undefined;
         const mdirz = sys.joinZ(&mbuf, std.mem.span(dirz), proto.manifests_dir_leaf) catch return;
-        self.sweepDir(mdirz, cutoff, .staging);
+        self.sweepDir(mdirz, cutoff.sec, cutoff.nsec, .staging);
     }
 
     /// Which names one sweep round will consider.
@@ -1085,7 +1085,7 @@ pub const Catalog = struct {
         return tail.len > 1;
     }
 
-    fn sweepDir(self: *Catalog, dirz: [*:0]const u8, cutoff: i64, kind: SweepKind) void {
+    fn sweepDir(self: *Catalog, dirz: [*:0]const u8, cutoff_sec: i64, cutoff_nsec: i64, kind: SweepKind) void {
         // Same O_NOFOLLOW directory open as walkLeases: following a planted
         // `.cluster` symlink would unlink names under the target.
         const dir = sys.opendirNoFollow(dirz) orelse return;
@@ -1132,7 +1132,13 @@ pub const Catalog = struct {
             const fp = sys.joinZ(&fbuf, std.mem.span(dirz), name) catch continue;
             var st: c.struct_stat = undefined;
             if (sys.lstatPath(fp, &st) != 0) continue;
-            if (st.st_mtim.tv_sec > cutoff) continue;
+            // Full (sec, nsec) order, matching OriginId.stampLess: a
+            // whole-second cutoff swept a stamp up to 1 s younger than
+            // sweep_min_age_secs whenever the cutoff second carried a
+            // sub-second part (own lease at T+0.9, candidate at
+            // T-300+0.95 read as older than the T-300+0.9 cutoff).
+            if (st.st_mtim.tv_sec > cutoff_sec) continue;
+            if (st.st_mtim.tv_sec == cutoff_sec and @as(i64, @intCast(st.st_mtim.tv_nsec)) > cutoff_nsec) continue;
             // Every node runs this sweep each discovery tick, so a stale
             // claim usually has several removers racing: losing the race is
             // ENOENT between our stat above and the unlink, and that is the
@@ -1161,14 +1167,14 @@ pub const Catalog = struct {
     /// missing: its mtime is the only clock on this shared filesystem we
     /// can compare mtimes against, and a wall-clock fallback would let a
     /// skewed NAS clock or a reboot clock step unlink live peers instead.
-    fn sweepCutoff(self: *const Catalog, dirz: [*:0]const u8) ?i64 {
+    fn sweepCutoff(self: *const Catalog, dirz: [*:0]const u8) ?struct { sec: i64, nsec: i64 } {
         var ibuf: [sys.c.PATH_MAX]u8 = undefined;
         const ipath = sys.joinZ(&ibuf, std.mem.span(dirz), self.self_id) catch return null;
         var ebuf: [sys.c.PATH_MAX]u8 = undefined;
         const zown = sys.appendExt(&ebuf, ipath, ".json") catch return null;
         var ost: c.struct_stat = undefined;
         if (sys.lstatPath(zown, &ost) != 0) return null;
-        return ost.st_mtim.tv_sec -| sweep_min_age_secs;
+        return .{ .sec = ost.st_mtim.tv_sec -| sweep_min_age_secs, .nsec = @intCast(ost.st_mtim.tv_nsec) };
     }
 
     pub fn snapshot(self: *Catalog, gpa: std.mem.Allocator) ![]Path {
@@ -1995,6 +2001,42 @@ test "sweepLeases ages origin mtimes against our own lease, not CLOCK_REALTIME" 
 
     try std.testing.expect(!sweepExists(&zbuf, old_fp));
     try std.testing.expect(sweepExists(&zbuf, new_fp));
+    try std.testing.expect(sweepExists(&zbuf, me_fp));
+}
+
+test "sweepLeases compares the full mtime instant at the cutoff second" {
+    // Own lease at (T, 0.9s) puts the cutoff at (T-300, 0.9s). A peer stamped
+    // in that same second but after the cutoff instant is younger than
+    // sweep_min_age_secs and must survive; one stamped before it in the
+    // same second must go. A whole-second comparison swept both.
+    const gpa = std.testing.allocator;
+    var ob: [192]u8 = undefined;
+    const origin_d = try sys.scratchDir(&ob, "modelfs-disc-sweep-nsec");
+    defer sys.deleteTree(std.testing.io, origin_d);
+    var cbuf: [224]u8 = undefined;
+    const cluster_d = try std.mem.print(&cbuf, "{s}/.cluster", .{origin_d});
+    try std.testing.expectEqual(@as(i32, 0), sys.mkdirAll(cluster_d, 0o755));
+
+    var zbuf: [192]u8 = undefined;
+    var me_buf: [192]u8 = undefined;
+    const me_fp = try sweepWriteLease(&zbuf, &me_buf, cluster_d, "me.json", sweep_lease_json);
+    var late_buf: [192]u8 = undefined;
+    const late_fp = try sweepWriteLease(&zbuf, &late_buf, cluster_d, "late.json", sweep_lease_json);
+    var early_buf: [192]u8 = undefined;
+    const early_fp = try sweepWriteLease(&zbuf, &early_buf, cluster_d, "early.json", sweep_lease_json);
+
+    const own_sec: i64 = 1_700_000_300;
+    const cutoff_sec = own_sec - Catalog.sweep_min_age_secs;
+    try std.testing.expectEqual(@as(i32, 0), sys.touchPathNs(std.testing.io, me_fp, own_sec, 900_000_000));
+    try std.testing.expectEqual(@as(i32, 0), sys.touchPathNs(std.testing.io, late_fp, cutoff_sec, 950_000_000));
+    try std.testing.expectEqual(@as(i32, 0), sys.touchPathNs(std.testing.io, early_fp, cutoff_sec, 800_000_000));
+
+    var cat = Catalog.init(gpa, std.testing.io, origin_d, "me", &.{}, &.{}, &.{});
+    defer cat.deinit();
+    cat.sweepLeases();
+
+    try std.testing.expect(sweepExists(&zbuf, late_fp));
+    try std.testing.expect(!sweepExists(&zbuf, early_fp));
     try std.testing.expect(sweepExists(&zbuf, me_fp));
 }
 

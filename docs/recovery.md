@@ -220,10 +220,10 @@ These four are alarms, not log noise:
 | Drill log missing, empty, or stale | 35 days | `modelfs-check-drill-log` (installed by `scripts/install_nas_backup.sh`) |
 | Offsite newest snapshot stale, unmounted, or empty | 8 days, weekly rotation plus slack | `modelfs-check-offsite` (installed by `scripts/install_nas_backup.sh`) |
 
-Before risky bulk work (`rm -rf` of an old model, big re-download with overwrite, moving datasets), take a named snapshot; it is the pre-run safety net POSIX does not give you:
+Before risky bulk work (`rm -rf` of an old model, big re-download with overwrite, moving datasets), take a named snapshot; it is the pre-run safety net POSIX does not give you. The name is a UTC instant at second resolution: a host-local date repeated across a fall-back, vanished in a different zone, and refused a second snapshot taken the same local day.
 
 ```bash
-zfs snapshot -r tank/ai@pre-cleanup-$(date +%Y%m%d)
+zfs snapshot -r tank/ai@pre-cleanup-$(date -u +%Y%m%dT%H%M%SZ)
 ```
 
 ## 4. Restore procedures

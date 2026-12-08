@@ -186,9 +186,17 @@ pub fn pidAlive(pid: i64) bool {
 /// like utimensat's flags = 0 did. Caller owns a write-eligible file;
 /// anything else surfaces as -EACCES-flavored -EIO.
 pub fn touchPath(io: std.Io, path: []const u8, sec: i64) i32 {
+    return touchPathNs(io, path, sec, 0);
+}
+
+/// Sets atime/mtime to (`sec`, `nsec`). The sub-second field lets the
+/// lease-sweep tests place a stamp inside the cutoff second itself,
+/// where a whole-second stamp cannot tell "at the cutoff" from "past
+/// it"; production sweep comparisons use the full (sec, nsec) pair.
+pub fn touchPathNs(io: std.Io, path: []const u8, sec: i64, nsec: i64) i32 {
     const f = std.Io.Dir.cwd().openFile(io, path, .{}) catch return -c.EIO;
     defer f.close(io);
-    const ts: std.Io.Timestamp = .{ .nanoseconds = @as(i96, sec) * std.time.ns_per_s };
+    const ts: std.Io.Timestamp = .{ .nanoseconds = @as(i96, sec) * std.time.ns_per_s + @as(i96, nsec) };
     const set: std.Io.File.SetTimestampsOptions = .{
         .access_timestamp = .{ .new = ts },
         .modify_timestamp = .{ .new = ts },

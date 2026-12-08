@@ -182,7 +182,7 @@ expect_fuse_helper fusermount
 expect_fuse_helper fusermount3
 
 # check.sh's per-step timing: gate_step must stamp each finished step
-# with its wall seconds and record a failing step under its own name,
+# with its elapsed (monotonic) seconds and record a failing step under its own name,
 # so a slow or failing step is attributable from .scratch/gate-timings.txt
 # rather than inferred from the last "====" line. The block is lifted
 # out of check.sh by marker range, the same way test_nas_unit_policy.sh
@@ -196,7 +196,8 @@ timing_rc=0
 timing_out="$(
     GATE_TIMINGS_FILE="${timing_file}" bash -c '
         set -euo pipefail
-        GATE_STEP_START=0
+        source "$2"
+        GATE_STEP_START="$(mono_now_s)"
         GATE_STEP_NAME=""
         GATE_STEPS_OK=0
         source "$1"
@@ -204,7 +205,7 @@ timing_out="$(
         sleep 1
         gate_step "second step"
         gate_fail
-    ' _ "${case_tree}/timing.sh" 2>&1
+    ' _ "${case_tree}/timing.sh" "${SCRIPTS_DIR}/lib.sh" 2>&1
 )" || timing_rc=$?
 [[ "${timing_rc}" -eq 0 ]] || fail "the gate timing block exited ${timing_rc}: ${timing_out}"
 first_line="$(sed -n '1p' "${timing_file}")"
@@ -217,6 +218,14 @@ second_line="$(sed -n '2p' "${timing_file}")"
 [[ "${second_line}" == "second step"*"failed" ]] \
     || fail "gate_fail did not record the second step as failed (got: ${second_line})"
 rm -rf "${case_tree}"
+
+# Gate and CI elapsed times are durations, so they must read the monotonic
+# clock (mono_now_s), never bash SECONDS (wall clock): a backward NTP step
+# recorded negative step times. Pin check.sh and ci.sh off SECONDS in code
+# (comments naming the trap are allowed).
+seconds_elapsed="$(grep -nE '\$\{SECONDS\}|\$\(\(SECONDS|SECONDS[[:space:]]*-' "${SCRIPTS_DIR}/check.sh" "${SCRIPTS_DIR}/ci.sh" | grep -vE ':[0-9]+:[[:space:]]*#' || true)"
+[[ -z "${seconds_elapsed}" ]] \
+    || fail "gate/ci elapsed time reads wall-clock SECONDS instead of mono_now_s: ${seconds_elapsed//$'\n'/, }"
 
 # Every other check block in check.sh must also open with gate_step: a
 # bare === banner names a step nobody times, so its seconds fold into

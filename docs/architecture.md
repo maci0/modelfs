@@ -331,7 +331,8 @@ in `Catalog.publish`, so a retrying tick cannot keep it alive by refreshing its 
 
 Every node also sweeps the directory each tick, unlinking lease files older than 300 s and
 abandoned `<id>.json.tmp` files from crashed publishes, never its own lease. Age is measured
-against **this node's own lease mtime on the origin** (the NAS clock): comparing NAS mtimes to
+against **this node's own lease mtime on the origin** (the NAS clock), compared as a full
+`(sec, nsec)` instant (`sweepCutoff`/`sweepDir` in src/discover.zig): comparing NAS mtimes to
 the spark's `CLOCK_REALTIME` would unlink live peers whenever the NAS ran minutes behind.
 If the own lease cannot be statted, cleanup skips the tick rather than using the node's clock.
 Stale names are collected and then unlinked in filename order (`sweepLeases` in
