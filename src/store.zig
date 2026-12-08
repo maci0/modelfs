@@ -414,7 +414,7 @@ pub const OriginId = struct {
 
 pub const Store = struct {
     /// Idle window a file must exceed before a cached piece may be punched:
-    /// cullOne picks candidates this stale, and punchPiece revalidates under
+    /// cullBatch picks candidates this stale, and punchPiece revalidates under
     /// the file lock so a read/fill/transfer inside the window is never culled.
     const recency_secs: i64 = 10;
 
@@ -1767,7 +1767,7 @@ pub const Store = struct {
     /// releaseFile it. References are taken under store.mu so an entry cannot
     /// be evicted between lookup and refcount bump. A newly built entry is
     /// born stamped with `now_sec` (the caller's monotonic instant, as in
-    /// punchPiece/cullOne/reapIdle): recency decisions stay pure functions of
+    /// punchPiece/cullBatch/reapIdle): recency decisions stay pure functions of
     /// state plus caller-supplied instants, so simulation drives them without
     /// touching the wall clock.
     pub fn get(self: *Store, rel: []const u8, file_size: u64, now_sec: i64) !*Cached {
@@ -2019,7 +2019,7 @@ pub const Store = struct {
         // Phase 1 is memory-only under store.mu: pin idle unreferenced
         // entries. pinExists (a stat) and the bitfield scan used to run
         // here, holding the same global lock every get() takes behind
-        // O(files) disk I/O -- the same split cullOne already made.
+        // O(files) disk I/O -- the same split cullBatch already made.
         {
             self.mu.lockUncancelable(self.io);
             defer self.mu.unlock(self.io);
@@ -2045,7 +2045,7 @@ pub const Store = struct {
         // Hash-map iteration order must not decide which equally idle
         // empty entries are unlinked first (a crash mid-reap would otherwise
         // leave a different remainder from the same set). Same total order
-        // cullOne already uses for equal-recency files.
+        // cullBatch already uses for equal-recency files.
         std.mem.sort(*Cached, cands.items, {}, struct {
             fn lessThan(_: void, a: *Cached, b: *Cached) bool {
                 return std.mem.order(u8, a.rel, b.rel) == .lt;
@@ -3970,7 +3970,7 @@ pub const Store = struct {
         defer self.unlockContent(file);
         file.mu.lockUncancelable(self.io);
         defer file.mu.unlock(self.io);
-        // Revalidate recency under the file lock: cullOne picked this file on
+        // Revalidate recency under the file lock: cullBatch picked this file on
         // a >=10s idle sample, but a read, fill, or peer transfer may have
         // started since (its stamp lands under this same lock). Punching a
         // piece mid-transfer would serve hole zeros and the peer would mark
@@ -4029,7 +4029,7 @@ pub const Store = struct {
             _ = self.saveBits(file, false);
             return false;
         }
-        // Counted, not logged: sustained culling evicts one piece per round,
+        // Counted, not logged: sustained culling evicts up to 16 pieces per round,
         // and a per-piece info line floods the journal; the total lands in
         // status.json and the discovery tick's summary instead.
         if (file.filling.count() == 0 and file.bits.lastSet() == null)
@@ -4189,7 +4189,7 @@ pub const Store = struct {
         return fd;
     }
 
-    /// In-memory LRU sample size. cullOne only punches one piece per round,
+    /// In-memory LRU sample size. cullBatch punches at most 16 pieces per round,
     /// so collecting every idle file allocated and sorted O(files) and pinned
     /// them all until the punch finished. 32 oldest is large enough that a
     /// handful of pinned or empty entries cannot hide a punchable victim,

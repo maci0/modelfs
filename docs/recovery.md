@@ -319,9 +319,12 @@ it cannot return and accept writes. The restore script sets `sharenfs` before it
 it does not fence clients or the old server.
 
 Order matters. Node caches may hold pieces **newer** than the restored snapshot.
-`Store.getIdentified` in `src/store.zig` treats an older mtime on the same inode as NFS
-attribute lag only when ctime is also not newer; a restored snapshot whose rollback leaves
-ctime unchanged (the common case) still reads as lag. A rollback can therefore retain post-snapshot pieces even
+`OriginId.contentChanged` in `src/store.zig` treats an observed identity as a rewrite when the
+inode differs or either stamp (mtime, or ctime on a v2 pair) is strictly newer; `strictlyOlderSameIno`
+keeps an entry only when both stamps are older-or-equal with at least one strictly older. A restored
+snapshot whose rollback leaves the inode and both stamps unchanged therefore reads as the same object,
+not lag, and a rollback that moves either stamp backward beside a newer ctime reads as a rewrite.
+A rollback can therefore retain post-snapshot pieces even
 after a daemon restart; wipe persisted caches while every daemon is stopped.
 
 Section 3's replica is a syncoid pull on the replica host, not a stream file, so replay from

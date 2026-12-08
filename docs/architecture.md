@@ -241,8 +241,9 @@ Marks are only trusted while they provably describe the object currently at the 
   so a restart cannot reload the old marks.
 * A same-size rewrite is the same wipe (`Store.getIdentified` / `OriginId`), detected by a newer
   origin mtime, a different inode, or a moved origin ctime. Size-only reconciliation used to keep the previous
-  object's pieces. An older mtime on the same inode is NFS attribute lag, not a rewrite — unless the
-  ctime also moved, which is a preserved-mtime rewrite (`cp -a`, `rsync -t`, an NFS restore): utimensat
+  object's pieces. An older stamp on the same inode is NFS attribute lag, not a rewrite, only when both
+  stamps are older or equal and at least one is strictly older (`strictlyOlderSameIno`); an older
+  mtime beside a newer ctime is a preserved-mtime rewrite (`cp -a`, `rsync -t`, an NFS restore): utimensat
   can set mtime back but never ctime, so the ctime stamp catches what mtime ordering cannot.
 * That identity rides as an optional trailer on `meta/*.pieces` and on published piece-hash manifests,
   so a restart still sees it. Writers emit the v2 (40-byte, mtime+ino+ctime) trailer; readers accept the
@@ -546,8 +547,8 @@ allocating and pinning the whole map to punch one piece; equal-recency ties brea
 A cache data path that does not fit `PATH_MAX` (or a failed `disk_ops` claim in
 `punchDiskBatch`) warns once per round that bytes stay cached instead of reading as
 "nothing punchable" while `cullLoop` still reports a culling phase.
-When the live sample has nothing punchable, `cullOneOnDisk` samples cache `data/` by mtime
-(including after a restart, when nothing is in memory yet) and punches orphans; pins are still
+When the live sample has nothing punchable, `cullDiskBatch` samples cache `data/` by
+ctime (including after a restart, when nothing is in memory yet) and punches orphans; pins are still
 skipped, but that path has no 10 s recency window. Unclaimed data files with no matching
 sidecar are punched as a whole KEEP_SIZE extent.
 
@@ -566,13 +567,13 @@ flowchart TD
     hard --> sample
     sample --> skip["skip: pin, < 10 s idle, filling, or xfer in flight"]
     sample --> empty{"nothing punchable in the sample?"}
-    empty --> |yes| disk["cullOneOnDisk: sample data/ by mtime, punch orphan pieces or whole files"]
+    empty --> |yes| disk["cullDiskBatch: sample data/ by ctime, punch orphan pieces or whole files"]
     empty --> |no| punch["punchPiece: clear bit, durably save sidecar, then PUNCH_HOLE"]
 ```
 
 `cull.phase` in src/cull.zig starts culling at or below `--bcull` and stops at or above
 `--brun`; between them it keeps the previous phase. `cullLoop` in src/fuse_fs.zig calls
-`Store.cullBatch` punches up to 16 pieces per round in batched durable sidecar `fsync`s
+`Store.cullBatch`, which punches up to 16 pieces per round in batched durable sidecar `fsync`s
 (`Store.punchPieces`/`Store.punchDiskBatch`, coalescing contiguous runs into single
 `fallocate(PUNCH_HOLE)` calls), stopping early when nothing can be culled. At or
 below `--bstop`, the wait between rounds drops from 1 s to 500 ms.

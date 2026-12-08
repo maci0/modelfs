@@ -4301,7 +4301,7 @@ test "serveData counts as access for cull recency" {
     }
 
     // Regression: serving a cached range over sendfile left last_access
-    // ancient, so cullOne could punch a piece mid-stream and ship hole zeros
+    // ancient, so cullBatch could punch a piece mid-stream and ship hole zeros
     // that the fetching peer then marked filled.
     const body = try fetchRange(gpa, std.testing.io, "secret", "127.0.0.1", port, "rec.bin", 0, 31);
     defer gpa.free(body);

@@ -1925,9 +1925,9 @@ fn cullLoop(st: *State) void {
     var last_reap = sys.monoSec(st.io);
     while (st.running.load(.acquire)) {
         // One monotonic instant per round: the reap gate, reapIdle's cutoff,
-        // its reschedule stamp, and every cullOne recency decision below run
+        // its reschedule stamp, and every cullBatch recency decision below run
         // on this sample instead of four reads drifting across the round.
-        // punchPiece/cullOne/reapIdle take the instant in precisely so their
+        // punchPiece/cullBatch/reapIdle take the instant in precisely so their
         // decisions stay pure functions of state plus one clock sample
         // (see store.zig), which only holds if the driver samples once.
         const now = sys.monoSec(st.io);
