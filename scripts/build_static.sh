@@ -75,7 +75,8 @@ fail() {
 
 require_zig
 
-flags=(-Dtarget="${target}" -Doptimize=fast -Dfuse-static)
+build_static_flags "${target}"
+flags=("${STATIC_BUILD_FLAGS[@]}")
 if [[ -n "${prefix}" ]]; then
     flags+=(--prefix "${prefix}")
     bin="${prefix}/bin/modelfs"

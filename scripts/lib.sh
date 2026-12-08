@@ -112,19 +112,32 @@ cross_aarch64_flags() {
     )
 }
 
-# The shipped musl static test recipe's -D flags, as the global array
-# STATIC_TEST_FLAGS, set by static_test_flags <target>: the same set the
-# static-linux CI job, release.yml, and scripts/ci.sh test with before
-# scripts/build_static.sh compiles the shipped binary. An array rather than
-# printed lines so callers splice it directly and a failed subshell cannot
-# be masked by a process substitution. scripts/build_static.sh wraps the
-# same flags with identity checks (target, native machine) on its own line;
-# keep the two in step here.
+# The shipped musl static recipe's -D flags, as the global arrays
+# STATIC_TEST_FLAGS / STATIC_BUILD_FLAGS, set by static_test_flags /
+# build_static_flags <target>: the same set the static-linux CI job,
+# release.yml, and scripts/ci.sh test with, and scripts/build_static.sh
+# ships. The two helpers set the identical flags (one recipe, tested then
+# built), kept as two names so call sites read as test vs release build;
+# an array rather than printed lines so callers splice it directly and a
+# failed subshell cannot be masked by a process substitution.
+# scripts/build_static.sh wraps the flags with identity checks (target,
+# native machine) on its own line.
 # shellcheck disable=SC2034 # read by the scripts that source this file
 STATIC_TEST_FLAGS=()
 static_test_flags() {
     # shellcheck disable=SC2034 # read by the callers of this function
     STATIC_TEST_FLAGS=(
+        "-Dtarget=${1}"
+        "-Doptimize=fast"
+        "-Dfuse-static"
+    )
+}
+
+# shellcheck disable=SC2034 # read by the scripts that source this file
+STATIC_BUILD_FLAGS=()
+build_static_flags() {
+    # shellcheck disable=SC2034 # read by the callers of this function
+    STATIC_BUILD_FLAGS=(
         "-Dtarget=${1}"
         "-Doptimize=fast"
         "-Dfuse-static"

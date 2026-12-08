@@ -51,14 +51,22 @@ rm -rf "${BUILD_A}" "${BUILD_B}"
 mkdir -p "${BUILD_A}" "${BUILD_B}"
 
 # Copy exactly what git tracks: local uncommitted edits ride along (the check
-# tests current state), but build outputs and crash dumps cannot. A file still
-# in the index but deleted from the worktree is skipped with a warning instead
-# of failing the copy. The vendored libfuse3 static source ships tracked, so
-# the -Dfuse-static recipe works from these copies.
+# tests current state), but build outputs and crash dumps cannot. A tracked
+# file deleted from the worktree fails the copy instead of being silently
+# skipped (the run_vm_cluster_e2e.sh guard): a partial tree could still
+# build and compare equal while proving nothing about the shipped recipe.
+# The vendored libfuse3 static source ships tracked, so the -Dfuse-static
+# recipe works from these copies.
+tracked_list="$(mktemp "${SCRATCH_DIR}/repro-tracked-XXXXXX")"
+trap 'rm -f "${tracked_list}"; cleanup' EXIT
 (
     cd "${ROOT_DIR}"
-    git ls-files -z | tar --null --ignore-failed-read -T - -cf - | tar -xf - -C "${BUILD_A}"
-    git ls-files -z | tar --null --ignore-failed-read -T - -cf - | tar -xf - -C "${BUILD_B}"
+    git ls-files -z > "${tracked_list}" || fail "git ls-files failed before repro copy"
+    while IFS= read -r -d '' f; do
+        [[ -f "${f}" ]] || fail "tracked file missing before repro copy: ${f}"
+    done < "${tracked_list}"
+    tar --null -T "${tracked_list}" -cf - | tar -xf - -C "${BUILD_A}"
+    tar --null -T "${tracked_list}" -cf - | tar -xf - -C "${BUILD_B}"
 )
 
 # One build leg: $1 tree root, $2 cache tag (every leg gets its own cache

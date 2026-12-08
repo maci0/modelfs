@@ -233,11 +233,12 @@ pub fn build(b: *std.Build) void {
 
     // -Dsanitize-c=full wires Zig's undefined-behavior sanitizer (the
     // -fsanitize-c=full of std.zig.SanitizeC; Zig has no address sanitizer)
-    // into the test and executable modules. Off by default so a release
-    // build cannot ship instrumented; the gate's sanitizer leg passes it
-    // explicitly with -Doptimize=safe, where findings trap instead of
-    // scrolling past. Injectable, never suppressed wholesale: a failing
-    // leg fails the gate.
+    // into the test module only: a shipped binary must never carry the
+    // instrumentation, so exe_mod pins .off regardless of this option and
+    // the same flag can never silently instrument a release recipe. The
+    // gate's sanitizer leg passes it explicitly with -Doptimize=safe,
+    // where findings trap instead of scrolling past. Injectable, never
+    // suppressed wholesale: a failing leg fails the gate.
     const sanitize_c = b.option(std.zig.SanitizeC, "sanitize-c", "C/Zig undefined-behavior sanitizer for test builds (off|trap|full)");
 
     const fail_step = struct {
@@ -397,7 +398,9 @@ pub fn build(b: *std.Build) void {
     // then depends on the linker rewriting text instead of the image being
     // born position-independent.
     exe_mod.stack_protector = true;
-    exe_mod.sanitize_c = sanitize_c;
+    // Pinned off: -Dsanitize-c instruments the test module only, so no
+    // shipped binary carries UBSan runtime or traps.
+    exe_mod.sanitize_c = .off;
     exe_mod.pic = true;
     if (stack_check_supported) {
         exe_mod.stack_check = true;

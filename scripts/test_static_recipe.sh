@@ -58,19 +58,23 @@ grep -Fq 'export TZ=UTC' "${ROOT_DIR}/scripts/install_libfuse3_dev.sh" \
 grep -Fq 'APT_SNAPSHOT_DATE="${MF_APT_SNAPSHOT_DATE-' "${ROOT_DIR}/scripts/install_libfuse3_dev.sh" \
     || fail "install_libfuse3_dev.sh empty-override form drifted; see check.sh snapshot pin"
 
-# The helper must name exactly the shipped recipe, for both targets.
+# The helpers must name exactly the shipped recipe, for both targets, and
+# the shipped-binary helper must equal the test helper (one recipe).
 for target in x86_64-linux-musl aarch64-linux-musl; do
     static_test_flags "${target}"
+    build_static_flags "${target}"
     want=(-Dtarget="${target}" -Doptimize=fast -Dfuse-static)
     got="${STATIC_TEST_FLAGS[*]}"
     [[ "${got}" == "${want[*]}" ]] \
         || fail "static_test_flags ${target} = ${got}, want ${want[*]}"
+    got_build="${STATIC_BUILD_FLAGS[*]}"
+    [[ "${got_build}" == "${want[*]}" ]] \
+        || fail "build_static_flags ${target} = ${got_build}, want ${want[*]}"
 done
 
 # No build caller may inline the recipe: a copy can drift from the helper
-# while still looking like the shipped flags. build_static.sh builds the
-# binary (not the test) through its own flags line, gated by the pin checks
-# there; it is allowed exactly that build line and no test invocation.
+# while still looking like the shipped flags. build_static.sh consumes
+# build_static_flags from lib.sh like every other caller.
 if grep -n "zig build test -Dtarget=" \
     "${ROOT_DIR}/scripts/ci.sh" "${ROOT_DIR}/scripts/build_static.sh" \
     "${ROOT_DIR}/scripts/repro_check.sh" \
@@ -81,6 +85,12 @@ fi
 # shellcheck disable=SC2016 # the pattern is literal text in the callers, not an expansion
 grep -q 'static_test_flags "${static_target}"' "${ROOT_DIR}/scripts/ci.sh" \
     || fail "scripts/ci.sh does not consume static_test_flags from lib.sh"
+# shellcheck disable=SC2016 # the pattern is literal text in the caller, not an expansion
+grep -q 'build_static_flags "${target}"' "${ROOT_DIR}/scripts/build_static.sh" \
+    || fail "scripts/build_static.sh does not consume build_static_flags from lib.sh"
+if grep -n -- '-Doptimize=fast -Dfuse-static' "${ROOT_DIR}/scripts/build_static.sh"; then
+    fail "build_static.sh inlines the static flags past build_static_flags in lib.sh"
+fi
 
 # The workflows run the helper through a sourced lib.sh step, so shellcheck
 # on the extracted run steps has a real caller behind every flag. The
