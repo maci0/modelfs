@@ -140,7 +140,8 @@ the apt archive itself) must name the same build as the vendored arm64 `.deb`s;
 `scripts/check.sh` gates that parity. The VM-cluster harness
 (`run_vm_cluster_e2e.sh`) pins its guests' cloud-init packages the same way:
 explicit noble versions in `make_vm` against the same snapshot date
-(`Acquire::SnapshotDate` written by the NFS guest's `runcmd`), so a guest
+(`Acquire::SnapshotDate` written by `write_files` in the cloud-config, so
+it lands before the package phase on every guest), so a guest
 build never compiles against whatever the live archive serves that day.
 
 One libfuse struct is still reached by hand: `fuse_file_info` carries bitfields, so

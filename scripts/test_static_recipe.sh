@@ -58,6 +58,31 @@ grep -Fq 'export TZ=UTC' "${ROOT_DIR}/scripts/install_libfuse3_dev.sh" \
 grep -Fq 'APT_SNAPSHOT_DATE="${MF_APT_SNAPSHOT_DATE-' "${ROOT_DIR}/scripts/install_libfuse3_dev.sh" \
     || fail "install_libfuse3_dev.sh empty-override form drifted; see check.sh snapshot pin"
 
+# The VM harness must pin its guests before packages install, on every
+# guest: write_files lands before cloud-init's package phase, whereas a
+# runcmd conf arrived after packages (and only on the NFS guest), so the
+# pinned versions floated against the live archive while looking pinned.
+vm_harness="${ROOT_DIR}/scripts/run_vm_cluster_e2e.sh"
+# shellcheck disable=SC2016 # literal harness text, not an expansion here
+grep -Fq 'write_files:' "${vm_harness}" \
+    || fail "run_vm_cluster_e2e.sh does not pin the apt snapshot via write_files"
+# shellcheck disable=SC2016 # literal harness text, not an expansion here
+grep -Fq '99-modelfs-snapshot' "${vm_harness}" \
+    || fail "run_vm_cluster_e2e.sh write_files does not write the apt snapshot conf"
+# The stamp in the harness must be the installer's pinned default, not a
+# second copy that can drift to a different archive. The runcmd block
+# (NFS export only) must not carry the snapshot conf: it runs after apt.
+vm_snapshot="$(grep -F 'Acquire::SnapshotDate' "${vm_harness}" | sed -n 's/.*Acquire::SnapshotDate \\"\([^"]*\)\\".*/\1/p' | head -n 1)"
+# shellcheck disable=SC2016 # the sed pattern names a literal ${...} in the installer line, not an expansion here
+installer_snapshot="$(sed -n 's/^APT_SNAPSHOT_DATE="\${MF_APT_SNAPSHOT_DATE-\([^"]*\)}".*/\1/p' "${ROOT_DIR}/scripts/install_libfuse3_dev.sh")"
+[[ -n "${vm_snapshot}" && -n "${installer_snapshot}" ]] \
+    || fail "cannot read apt snapshot stamps from run_vm_cluster_e2e.sh / install_libfuse3_dev.sh"
+[[ "${vm_snapshot}" == "${installer_snapshot}" ]] \
+    || fail "run_vm_cluster_e2e.sh pins apt snapshot ${vm_snapshot} != installer ${installer_snapshot}"
+if sed -n '/^runcmd:/,/^RUNC$/p' "${vm_harness}" | grep -Fq 'Acquire::SnapshotDate'; then
+    fail "run_vm_cluster_e2e.sh writes the apt snapshot conf from runcmd, after packages install"
+fi
+
 # The helpers must name exactly the shipped recipe, for both targets, and
 # the shipped-binary helper must equal the test helper (one recipe).
 for target in x86_64-linux-musl aarch64-linux-musl; do

@@ -185,13 +185,24 @@ make_vm() {
         echo "  - default"
         echo "ssh_authorized_keys:"
         echo "  - ${PUBKEY}"
+        # Pin the apt archive before packages install: runcmd runs after
+        # cloud-init's package phase, so a snapshot conf written there
+        # arrived too late (and only on the NFS guest) and every guest
+        # floated package_update against the live archive while the
+        # pinned versions below only looked pinned. write_files lands
+        # before apt runs on every guest alike; same date
+        # install_libfuse3_dev.sh pins for CI.
+        echo "write_files:"
+        echo "  - path: /etc/apt/apt.conf.d/99-modelfs-snapshot"
+        echo "    permissions: '0644'"
+        echo "    content: |"
+        echo "      Acquire::SnapshotDate \"20260101T000000Z\";"
         echo "package_update: true"
         echo "packages:"
         for p in ${packages}; do echo "  - ${p}"; done
         if [[ "${name}" == "${NFS_VM}" ]]; then
             cat <<'RUNC'
 runcmd:
-  - echo "Acquire::SnapshotDate \"20260101T000000Z\";" > /etc/apt/apt.conf.d/99-modelfs-snapshot
   - mkdir -p /export/ai
   - chown ubuntu:ubuntu /export/ai
   - printf '/export/ai 192.168.122.0/24(rw,sync,no_subtree_check,no_root_squash)\n' > /etc/exports
@@ -231,10 +242,11 @@ sudo -n cp "${IMG}" "${DISK_DIR}/base.img"
 # package_update against the live archive otherwise installs whatever
 # noble serves that day, so two runs of this harness build against
 # different libfuse3/nfs bytes under the same script. Versions are the
-# noble candidates at APT_SNAPSHOT_DATE (runcmd below), same date and
-# libfuse3-dev version scripts/install_libfuse3_dev.sh pins for CI -- the
-# in-VM build must compile against the headers the vendored arm64 .debs
-# carry for the spark ABI. Bump together with FUSE_DEV_VERSION there.
+# noble candidates at APT_SNAPSHOT_DATE, pinned for every guest by the
+# write_files apt conf in make_vm (the same date and libfuse3-dev version
+# scripts/install_libfuse3_dev.sh pins for CI -- the in-VM build must
+# compile against the headers the vendored arm64 .debs carry for the
+# spark ABI). Bump together with FUSE_DEV_VERSION there.
 make_vm "${NFS_VM}" "${NFS_IP}" "52:54:00:4d:46:50" "nfs-kernel-server=1:4.6.4-2ubuntu2.1 libfuse3-dev=3.14.0-5build1 curl=8.5.0-2ubuntu10.10 xz-utils=5.4.5-0ubuntu4.1"
 make_vm "${C1_VM}" "${C1_IP}" "52:54:00:4d:46:51" "fuse3=3.14.0-5build1 libfuse3-3=3.14.0-5build1 nfs-common=1:4.6.4-2ubuntu2.1 curl=8.5.0-2ubuntu10.10"
 make_vm "${C2_VM}" "${C2_IP}" "52:54:00:4d:46:52" "fuse3=3.14.0-5build1 libfuse3-3=3.14.0-5build1 nfs-common=1:4.6.4-2ubuntu2.1 curl=8.5.0-2ubuntu10.10"
