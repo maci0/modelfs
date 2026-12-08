@@ -579,21 +579,31 @@ pub const Catalog = struct {
     /// Uses `probe_cond.waitTimeout` through the injected `Io` so concurrent
     /// `fillFromPeers` waiters wake immediately on `probeRelease` without
     /// sleep polling while honoring the bounded singleflight wait ceiling.
+    /// The condition is broadcast-only (`probeRelease`), so one wait can
+    /// wake after the owner already released and returned; the loop
+    /// re-checks membership (and the deadline) each wake, which also keeps
+    /// a spurious wake from ending the wait early. Callers still bound the
+    /// total by `probe_wait_max_ms` in `fillFromPeers` (`src/peer.zig`).
     pub fn probeWait(self: *Catalog, rel: []const u8, timeout_ms: i64) void {
         if (timeout_ms <= 0) return;
         self.have_mu.lockUncancelable(self.io);
         defer self.have_mu.unlock(self.io);
-        var in_flight = false;
-        for (self.probe_inflight.items) |e| {
-            if (std.mem.eql(u8, e.rel, rel)) {
-                in_flight = true;
-                break;
+        var remain_ms = timeout_ms;
+        while (remain_ms > 0) {
+            var in_flight = false;
+            for (self.probe_inflight.items) |e| {
+                if (std.mem.eql(u8, e.rel, rel)) {
+                    in_flight = true;
+                    break;
+                }
             }
+            if (!in_flight) return;
+            const start_ms = sys.monoMs(self.io);
+            self.probe_cond.waitTimeout(self.io, &self.have_mu, .{
+                .duration = .{ .raw = .fromMilliseconds(remain_ms), .clock = .awake },
+            }) catch {};
+            remain_ms -|= sys.monoMs(self.io) -| start_ms;
         }
-        if (!in_flight) return;
-        self.probe_cond.waitTimeout(self.io, &self.have_mu, .{
-            .duration = .{ .raw = .fromMilliseconds(timeout_ms), .clock = .awake },
-        }) catch {};
     }
 
     /// IPv4 dotted-quad cap (INET_ADDRSTRLEN minus the NUL). pushPath only
@@ -3037,4 +3047,26 @@ test "probeWait wakes immediately on probeRelease and finishFetch combines infli
     cat.probeRelease("m.gguf");
     waiter.join();
     try std.testing.expect(sys.monoMs(std.testing.io) - t0 < 2_000);
+
+    // A broadcast wakes every waiter, including one parked for a different
+    // rel: probeWait re-checks membership after each wake and keeps
+    // waiting for its own claim (releasing it only at the deadline). The
+    // other rel's release before the waiter's deadline must not end it.
+    try std.testing.expectEqual(Catalog.ProbeClaim.claimed, cat.probeTryClaim("wait.gguf"));
+    try std.testing.expectEqual(Catalog.ProbeClaim.claimed, cat.probeTryClaim("other.gguf"));
+    const t1 = sys.monoMs(std.testing.io);
+    const waiter2 = try std.Thread.spawn(.{}, struct {
+        fn run(c_ptr: *Catalog) void {
+            c_ptr.probeWait("wait.gguf", 300);
+        }
+    }.run, .{&cat});
+    sys.sleepMs(std.testing.io, 15);
+    cat.probeRelease("other.gguf");
+    waiter2.join();
+    const waited_ms = sys.monoMs(std.testing.io) - t1;
+    // Deadline honoured despite the early broadcast: not the instant
+    // return the single-shot wait gave, and not past its own timeout.
+    try std.testing.expect(waited_ms >= 250);
+    try std.testing.expect(waited_ms < 2_000);
+    cat.probeRelease("wait.gguf");
 }

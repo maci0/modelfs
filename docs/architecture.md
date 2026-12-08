@@ -358,7 +358,9 @@ Concurrent fills of the same file (a large FUSE read covering many pieces, or a 
 under several workers) share one probe walk (`Catalog.probeTryClaim` in src/discover.zig, taken
 in `fillFromPeers`): without it each worker would `/have` every peer at once and saturate the
 16 inflight slots. Waiters park on `Catalog.probe_cond` (`Catalog.probeWait`) until
-`Catalog.probeRelease` wakes them and retry the have cache; cap overflow probes without
+`Catalog.probeRelease` wakes them and retry the have cache; the condition is broadcast-only, so
+each waiter re-checks its own rel against the remaining deadline on every wake (another rel's
+release does not end its wait early); cap overflow probes without
 joining, so a many-file cold start cannot stall behind a slot that will never name that rel.
 
 The wait is bounded by `probe_wait_max_ms`: one walk costs up to `dial_timeout_ms` per
@@ -501,6 +503,9 @@ ship hole zeros the fetching peer cannot tell from real data.
 
 Each round samples the 32 oldest idle live entries (`considerIdle` in src/store.zig) instead of
 allocating and pinning the whole map to punch one piece; equal-recency ties break by rel bytes.
+A cache data path that does not fit `PATH_MAX` (or a failed `disk_ops` claim in
+`punchDiskBatch`) warns once per round that bytes stay cached instead of reading as
+"nothing punchable" while `cullLoop` still reports a culling phase.
 When the live sample has nothing punchable, `cullOneOnDisk` samples cache `data/` by mtime
 (including after a restart, when nothing is in memory yet) and punches orphans; pins are still
 skipped, but that path has no 10 s recency window. Unclaimed data files with no matching

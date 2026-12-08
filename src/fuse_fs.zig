@@ -2450,9 +2450,17 @@ fn rememberOpenForIno(st: *State, ino: fuse.fuse_ino_t, fallback: []const u8) u6
         if (st.nodes.get(ino)) |n| n.path else fallback
     else
         fallback;
-    const owned = st.gpa.dupe(u8, cur_path) catch return 0;
+    const owned = st.gpa.dupe(u8, cur_path) catch {
+        // No handle record: requests fall back to the inode's own path, so
+        // a wrong-path answer is possible only until that fallback itself
+        // resolves (rename between the two); say so instead of a bare fh 0
+        // that reads exactly like the handled ino==0/fallback cases.
+        std.log.warn("open handle for {s} not recorded (out of memory); requests use the inode path", .{proto.displayName(cur_path)});
+        return 0;
+    };
     const fh = st.next_fh;
     st.opens.put(st.gpa, fh, owned) catch {
+        std.log.warn("open handle for {s} not recorded (out of memory); requests use the inode path", .{proto.displayName(cur_path)});
         st.gpa.free(owned);
         return 0;
     };

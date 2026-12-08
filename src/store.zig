@@ -4249,7 +4249,15 @@ pub const Store = struct {
 
     fn cullOneOnDisk(self: *Store, now_sec: i64) bool {
         var data: [sys.c.PATH_MAX]u8 = undefined;
-        const root = sys.joinZ(&data, self.cache, "data") catch return false;
+        const root = sys.joinZ(&data, self.cache, "data") catch {
+            // A cache path that does not fit PATH_MAX leaves disk culling
+            // with no victims every round while cullLoop still reports a
+            // culling phase; name it once per round instead of the silent
+            // return that read as "nothing punchable" beside the
+            // punchDiskBatch warn for the same rel-level failure.
+            std.log.warn("disk cull skipped; cache data path for {s} does not fit; bytes stay cached", .{proto.displayName(self.cache)});
+            return false;
+        };
         var victims: [walk_sample_cap]DiskVictim = undefined;
         var count: usize = 0;
         self.walkData(std.mem.span(root), "", &victims, &count, 0);
@@ -4275,7 +4283,10 @@ pub const Store = struct {
 
     fn cullDiskBatch(self: *Store, now_sec: i64, max_punches: u32) u32 {
         var data: [sys.c.PATH_MAX]u8 = undefined;
-        const root = sys.joinZ(&data, self.cache, "data") catch return 0;
+        const root = sys.joinZ(&data, self.cache, "data") catch {
+            std.log.warn("disk cull skipped; cache data path for {s} does not fit; bytes stay cached", .{proto.displayName(self.cache)});
+            return 0;
+        };
         var victims: [walk_sample_cap]DiskVictim = undefined;
         var count: usize = 0;
         self.walkData(std.mem.span(root), "", &victims, &count, 0);
@@ -4512,7 +4523,16 @@ pub const Store = struct {
             if (self.files.contains(rel)) return 0;
             if (self.purgeEpochLocked(rel) != epoch0) return 0;
             if (self.disk_ops.contains(rel)) return 0;
-            self.disk_ops.put(self.gpa, rel, {}) catch return 0;
+            self.disk_ops.put(self.gpa, rel, {}) catch {
+                // The claim is what keeps a concurrent getIdentified/forget
+                // from inserting or purging this rel while the durable
+                // sidecar rewrite and punch run below; without it this
+                // victim is simply not culled this round, same end state
+                // as the contains() refusals above, but the reason (OOM,
+                // not a lost race) must be visible beside them.
+                std.log.warn("disk punch skipped for {s}; cannot claim disk-op ownership; bytes stay cached", .{proto.displayName(rel)});
+                return 0;
+            };
         }
         var mutated = false;
         defer {
@@ -9653,6 +9673,31 @@ test "cullBatch punches an unclaimed disk orphan once without spinning" {
     const punched = st.cullBatch(10_000, 16);
     try std.testing.expectEqual(@as(u32, 1), punched);
     try std.testing.expectEqual(@as(u64, 1), st.stats.pieces_culled.load(.monotonic));
+}
+
+test "cullBatch punches nothing when the cache data path does not fit" {
+    const gpa = std.testing.allocator;
+    var ob: [128]u8 = undefined;
+    var cb: [128]u8 = undefined;
+    const origin_d = try sys.scratchDir(&ob, "modelfs-o-cull-long");
+    defer sys.deleteTree(std.testing.io, origin_d);
+    const cache_d = try sys.scratchDir(&cb, "modelfs-c-cull-long");
+    defer sys.deleteTree(std.testing.io, cache_d);
+
+    // A cache root so long that cache+"/data" cannot fit PATH_MAX: both
+    // disk-cull entry points refuse (0/false) instead of dereferencing a
+    // truncated root, and the warn names the cache. The return values are
+    // the contract cullLoop sees; the journal line is pinned by the
+    // punchDiskBatch sibling warns, not captured here.
+    var long_buf: [sys.c.PATH_MAX + 64]u8 = undefined;
+    @memset(&long_buf, 'x');
+    const long_cache = long_buf[0 .. sys.c.PATH_MAX - 2];
+    var st = Store.init(gpa, std.testing.io, origin_d, long_cache, 4096);
+    defer st.deinit();
+
+    try std.testing.expectEqual(@as(u32, 0), st.cullBatch(10_000, 16));
+    try std.testing.expect(!st.cullOneOnDisk(10_000));
+    try std.testing.expectEqual(@as(u64, 0), st.stats.pieces_culled.load(.monotonic));
 }
 
 test "cullBatch punches multiple pieces across memory and disk victims in one round" {
