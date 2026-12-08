@@ -159,4 +159,26 @@ grep -Fq 'name: gate-timings-x86_64' "${ROOT_DIR}/.github/workflows/ci.yml" \
 grep -Fq 'name: gate-timings-aarch64' "${ROOT_DIR}/.github/workflows/ci.yml" \
     || fail "ci.yml lost the aarch64 gate-timings upload"
 
+# The gate-timings upload runs with if: always() so a failed or cancelled
+# check job still leaves its per-step file as an artifact. With
+# if-no-files-found: ignore, a job that died before check.sh created
+# .scratch/gate-timings.txt (checkout, toolchain, or setup failure)
+# uploaded nothing and reported success, hiding that no timing was kept
+# at all. Both check legs must error on a missing file, like
+# release.yml's artifact uploads do.
+for timings_name in gate-timings-x86_64 gate-timings-aarch64; do
+    # shellcheck disable=SC2016 # literal workflow text, not an expansion here
+    grep -Fq "name: ${timings_name}" "${ROOT_DIR}/.github/workflows/ci.yml" \
+        || fail "ci.yml has no ${timings_name} upload step"
+done
+# shellcheck disable=SC2016 # literal workflow text, not an expansion here
+if grep -Eq '^[[:space:]]+if-no-files-found: ignore' "${ROOT_DIR}/.github/workflows/ci.yml"; then
+    fail "ci.yml gate-timings upload ignores a missing timings file; a job that died before check.sh wrote it would upload nothing successfully (use error, as release.yml does)"
+fi
+# Anchored to the value lines: the comment above the first upload also
+# spells the key, and must not inflate the count.
+timings_error_count="$(grep -cE '^[[:space:]]+if-no-files-found: error' "${ROOT_DIR}/.github/workflows/ci.yml" || true)"
+[[ "${timings_error_count}" -eq 2 ]] \
+    || fail "ci.yml must carry exactly two gate-timings uploads with if-no-files-found: error (found ${timings_error_count}); a dropped or ignore-spelled upload loses the silent-skip guard"
+
 echo "=== static test recipe pinned ok ==="

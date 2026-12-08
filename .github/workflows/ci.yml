@@ -51,13 +51,17 @@ jobs:
       # .scratch/gate-timings.txt; upload it (pass or fail) so a step
       # that grew is attributable from the run's artifacts instead of
       # only from the job's log tail. Same SHA pin release.yml reads.
+      # if-no-files-found: error, like release.yml's uploads: ignore
+      # would let a run that died before check.sh created the timings
+      # file (checkout, toolchain or setup failure) report a green
+      # upload with no artifact, hiding that no gate time was kept.
       - name: Upload gate timings
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: gate-timings-x86_64
           path: .scratch/gate-timings.txt
-          if-no-files-found: ignore
+          if-no-files-found: error
           # A re-run of failed jobs re-uploads under this name; without
           # overwrite the v7 action errors on the existing artifact
           # (the same re-run trap release.yml's rel-* uploads guard).
@@ -78,13 +82,16 @@ jobs:
       - uses: ./.github/actions/setup-gate-tooling
       - name: Static analysis gate
         run: ./scripts/check.sh
+      # error, not ignore, for the same reason as the x86_64 leg: a
+      # failure before check.sh wrote the timings file must not upload
+      # nothing successfully.
       - name: Upload gate timings
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: gate-timings-aarch64
           path: .scratch/gate-timings.txt
-          if-no-files-found: ignore
+          if-no-files-found: error
           # Same re-run and retention treatment as the x86_64 upload.
           overwrite: true
           retention-days: 7

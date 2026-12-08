@@ -70,6 +70,13 @@ expect_zig_version "" 1
 # require_python prefers the pinned .venv over a stale distro python3 on
 # PATH: a correct `uv sync --frozen` must not fail the e2e harnesses while
 # check.sh passes. The venv interpreter is the pin; PATH order is setup.
+# Fail loudly when the venv interpreter is absent instead of skipping
+# this case: check.sh already refuses to run without the pinned .venv,
+# so a missing interpreter here means the gate was reached through a
+# path that never installed it, and a silent skip would report a pass
+# for a require_python preference nobody exercised.
+[[ -x "${ROOT_DIR}/.venv/bin/python3" ]] \
+    || fail "pinned .venv python3 not found at ${ROOT_DIR}/.venv/bin/python3; install it with: uv sync --frozen (see CONTRIBUTING.md); the require_python venv-preference case did not run"
 if [[ -x "${ROOT_DIR}/.venv/bin/python3" ]]; then
     shim_dir="${SCRATCH_DIR}/py-shim-test"
     mkdir -p "${shim_dir}"
