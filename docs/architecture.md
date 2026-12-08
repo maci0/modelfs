@@ -208,9 +208,14 @@ Marks are only trusted while they provably describe the object currently at the 
 * A cold `Store.get` whose sidecar geometry does not match the origin size persists that wipe,
   so a restart cannot reload the old marks.
 * A same-size rewrite is the same wipe (`Store.getIdentified` / `OriginId`), detected by a newer
-  origin mtime or a different inode. Size-only reconciliation used to keep the previous
-  object's pieces. An older mtime on the same inode is NFS attribute lag, not a rewrite.
-* That identity rides as an optional trailer on `meta/*.pieces`, so a restart still sees it.
+  origin mtime, a different inode, or a moved origin ctime. Size-only reconciliation used to keep the previous
+  object's pieces. An older mtime on the same inode is NFS attribute lag, not a rewrite — unless the
+  ctime also moved, which is a preserved-mtime rewrite (`cp -a`, `rsync -t`, an NFS restore): utimensat
+  can set mtime back but never ctime, so the ctime stamp catches what mtime ordering cannot.
+* That identity rides as an optional trailer on `meta/*.pieces` and on published piece-hash manifests,
+  so a restart still sees it. Writers emit the v2 (40-byte, mtime+ino+ctime) trailer; readers accept the
+  24-byte v1 form (mtime+ino, the pre-ctime rules) and no trailer, so a mixed-version fleet degrades to
+  the v1 checks instead of refusing each other's artifacts.
 
 ### Reads
 
@@ -581,7 +586,7 @@ conservative:
 * A transient load failure (an NFS negative cache hiding the writer's just-published manifest)
   is retried after `manifest_retry_ms` against the caller's monotonic instant, rather than
   disabling peer fills for the entry's lifetime.
-* A manifest whose grid, size, or origin identity (mtime/ino trailer) disagrees with the
+* A manifest whose grid, size, or origin identity (mtime/ino/ctime trailer) disagrees with the
   reader's is ignored: origin fills, no peer verification.
 * A load that races a wipe (`writes` bumped by a size change, same-size rewrite, or distrust
   while the origin read is off `file.mu`) is dropped rather than merged.
@@ -604,21 +609,22 @@ the cost of never serving unverified bytes (threat-model.md, former gap R2).
 ### Digest lifetime
 
 Digests survive a punch (they are the expectation a refill must meet) and are dropped together
-with the marks on size change, same-size rewrite (mtime/ino), distrust, and forget
+with the marks on size change, same-size rewrite (mtime/ino/ctime), distrust, and forget
 (`Store.clearHashes`).
 
 The sidecar bitfield prefix is unchanged; an optional origin-identity trailer follows the bits
 so a restart can still detect a same-size rewrite. `Bitfield.decode` accepts a blob only when
-both the geometry it records and the geometry the caller asks for name one of two lengths: the
-body alone, or the body plus exactly one identity trailer. A recorded file covering more pieces
+both the geometry it records and the geometry the caller asks for name one of three lengths: the
+body alone, the body plus the 24-byte v1 trailer, or the body plus the 40-byte v2 trailer. A recorded file covering more pieces
 than the caller is loading used to pass on its own geometry and have the extra body bytes
 dropped, and `Store.loadBits` reads the trailer at the caller's body length, so the dropped
 bytes were decoded as the identity and the stale marks survived the rewrite. That length is now
 `BadBitfield`, the same answer a trailer torn mid-write gets. The same identity is an optional trailer on
 the origin manifest, so a rewrite cannot keep the previous object's hashes as the trust
 reference for peer fills. Hashes ride in memory and in the manifest, not in the bit bytes.
-`OriginId` reads that trailer into an `i64` second, an `i64` nanosecond, and a `u64` inode, and
-`eql`, `contentChanged`, and `newerThanMtime` order those three fields; a fuzz harness drives
+`OriginId` reads that trailer into an `i64` second, an `i64` nanosecond, and a `u64` inode, plus —
+in the v2 form — a second `(second, nanosecond)` pair for `st_ctim`, and
+`eql`, `contentChanged`, and `newerThanMtime` order those fields; a fuzz harness drives
 the decode, the write/read pair, and the three predicates over raw trailer bytes from
 independent operands, so a corrupt stamp cannot reorder a load the codecs accept. A trailer
 read floor-carries an out-of-range nanosecond field into the second field on decode

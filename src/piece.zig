@@ -330,7 +330,7 @@ pub const Bitfield = struct {
         const fs = std.mem.readInt(u64, blob[8..16], .little);
         if (ps == 0) return error.BadBitfield;
         const body_len = 16 + bytesLen(count(fs, ps));
-        if (blob.len != body_len and blob.len != body_len + manifest_identity_len)
+        if (blob.len != body_len and blob.len != body_len + manifest_identity_len and blob.len != body_len + manifest_identity_len_v2)
             return error.BadBitfield;
         const n = count(file_size, piece_size);
         var bf = try init(gpa, n);
@@ -344,7 +344,7 @@ pub const Bitfield = struct {
         // shape: a caller that reads the trailer at 16 + bf.bytes.len (the
         // sidecar loader) would otherwise decode bit bytes as an identity
         // and keep the field.
-        if (blob.len != 16 + bf.bytes.len and blob.len != 16 + bf.bytes.len + manifest_identity_len) {
+        if (blob.len != 16 + bf.bytes.len and blob.len != 16 + bf.bytes.len + manifest_identity_len and blob.len != 16 + bf.bytes.len + manifest_identity_len_v2) {
             bf.deinit(gpa);
             return error.BadBitfield;
         }
@@ -383,6 +383,15 @@ pub const ManifestEntry = struct {
 /// has no stamp for the loader to refuse.
 pub const manifest_identity_len: usize = 24;
 
+/// v2 identity trailer: the v1 fields plus ctime_sec/ctime_nsec appended.
+/// ctime moves on every content or metadata change and cannot be set back
+/// by utimensat, so it catches a same-size rewrite whose mtime was
+/// preserved (cp -a, rsync -t, an NFS restore) -- bytes the mtime-only
+/// identity provably missed. Publishers write v2; decoders accept v1 (no
+/// ctime stamp) and v2, so a mixed-version fleet degrades to the v1 rules
+/// instead of refusing each other's manifests.
+pub const manifest_identity_len_v2: usize = 40;
+
 /// A decoded piece-hash manifest from shared storage (untrusted input, like
 /// lease JSON): the grid its hashes index against, the file size those
 /// pieces belong to, and the entries in strictly ascending idx order.
@@ -393,7 +402,10 @@ pub const Manifest = struct {
     piece_size: u32,
     file_size: u64,
     entries: []ManifestEntry,
-    identity: ?[manifest_identity_len]u8 = null,
+    /// Identity trailer bytes (`identity_len` of them; 24 is v1 without
+    /// ctime, 40 is v2). Null when the blob predates the field.
+    identity: ?[manifest_identity_len_v2]u8 = null,
+    identity_len: usize = 0,
 };
 
 const manifest_magic = "MFSM";
@@ -445,10 +457,12 @@ pub fn manifestDecode(gpa: std.mem.Allocator, blob: []const u8) !?Manifest {
     // not decode half its entries. Two legal sizes: the entry table alone
     // (older publishers) or the table plus a 24-byte origin-identity trailer.
     const body = manifestLen(n);
-    const has_id = if (blob.len == body)
-        false
+    const id_len = if (blob.len == body)
+        0
     else if (blob.len == body + manifest_identity_len)
-        true
+        manifest_identity_len
+    else if (blob.len == body + manifest_identity_len_v2)
+        manifest_identity_len_v2
     else
         return error.BadManifest;
     const entries = try gpa.alloc(ManifestEntry, n);
@@ -470,11 +484,12 @@ pub fn manifestDecode(gpa: std.mem.Allocator, blob: []const u8) !?Manifest {
         if (e.idx >= max_idx) return error.BadManifest;
         prev = e.idx;
     }
-    const identity: ?[manifest_identity_len]u8 = if (has_id)
-        blob[body..][0..manifest_identity_len].*
-    else
-        null;
-    return .{ .piece_size = ps, .file_size = fs, .entries = entries, .identity = identity };
+    const identity: ?[manifest_identity_len_v2]u8 = if (id_len > 0) blk: {
+        var buf: [manifest_identity_len_v2]u8 = @splat(0);
+        @memcpy(buf[0..id_len], blob[body..][0..id_len]);
+        break :blk buf;
+    } else null;
+    return .{ .piece_size = ps, .file_size = fs, .entries = entries, .identity = identity, .identity_len = id_len };
 }
 
 /// Deterministic origin manifest name for a rel: lowercase hex of
@@ -840,7 +855,10 @@ test "manifest identity trailer round trips; other extras are corrupt" {
     @memcpy(full[body.len..][0..manifest_identity_len], &id);
     var m = (try manifestDecode(gpa, full[0 .. body.len + manifest_identity_len])).?;
     defer gpa.free(m.entries);
-    try std.testing.expectEqualSlices(u8, &id, &m.identity.?);
+    // v1 input decodes into the widened buffer zero-padded, length recorded.
+    try std.testing.expectEqual(manifest_identity_len, m.identity_len);
+    try std.testing.expectEqualSlices(u8, &id, m.identity.?[0..manifest_identity_len]);
+    try std.testing.expectEqualSlices(u8, &[16]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }, m.identity.?[manifest_identity_len..]);
     try std.testing.expectEqual(@as(u32, 0), m.entries[0].idx);
     // 23 or 25 extra bytes are neither a body nor a body-plus-trailer.
     try std.testing.expectError(error.BadManifest, manifestDecode(gpa, full[0 .. body.len + 23]));
@@ -848,6 +866,20 @@ test "manifest identity trailer round trips; other extras are corrupt" {
     @memcpy(too[0 .. body.len + manifest_identity_len], full[0 .. body.len + manifest_identity_len]);
     too[body.len + manifest_identity_len] = 0;
     try std.testing.expectError(error.BadManifest, manifestDecode(gpa, too[0 .. body.len + manifest_identity_len + 1]));
+    // v2 trailer (40 bytes, ctime pair appended) round trips at its length.
+    var id2: [manifest_identity_len_v2]u8 = @splat(0);
+    @memcpy(id2[0..manifest_identity_len], &id);
+    std.mem.writeInt(i64, id2[24..32], 101, .little);
+    std.mem.writeInt(i64, id2[32..40], 9, .little);
+    var full2: [256]u8 = undefined;
+    @memcpy(full2[0..body.len], body);
+    @memcpy(full2[body.len..][0..manifest_identity_len_v2], &id2);
+    var m2 = (try manifestDecode(gpa, full2[0 .. body.len + manifest_identity_len_v2])).?;
+    defer gpa.free(m2.entries);
+    try std.testing.expectEqual(manifest_identity_len_v2, m2.identity_len);
+    try std.testing.expectEqualSlices(u8, &id2, &m2.identity.?);
+    // 39 bytes is neither v1, v2, nor bare body.
+    try std.testing.expectError(error.BadManifest, manifestDecode(gpa, full2[0 .. body.len + manifest_identity_len_v2 - 1]));
 }
 
 test "manifest decode rejects corrupt and non-manifest blobs" {
@@ -1550,8 +1582,9 @@ fn fuzzManifestDecodeOne(_: void, smith: *std.testing.Smith) anyerror!void {
     const body = manifestLen(m.?.entries.len);
     if (m.?.identity == null) {
         try std.testing.expectEqual(body, blob.len);
+        try std.testing.expectEqual(@as(usize, 0), m.?.identity_len);
     } else {
-        try std.testing.expectEqual(body + manifest_identity_len, blob.len);
+        try std.testing.expectEqual(body + m.?.identity_len, blob.len);
     }
     var prev: ?u32 = null;
     for (m.?.entries) |e| {
@@ -1565,7 +1598,7 @@ fn fuzzManifestDecodeOne(_: void, smith: *std.testing.Smith) anyerror!void {
     var out_buf: [160]u8 = undefined;
     const enc = try manifestEncode(m.?.piece_size, m.?.file_size, m.?.entries, out_buf[0..body]);
     if (m.?.identity) |id| {
-        @memcpy(out_buf[body..][0..manifest_identity_len], &id);
+        @memcpy(out_buf[body..][0..m.?.identity_len], id[0..m.?.identity_len]);
         try std.testing.expectEqualSlices(u8, blob, out_buf[0..blob.len]);
     } else {
         try std.testing.expectEqualSlices(u8, blob, enc);

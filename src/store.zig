@@ -235,17 +235,38 @@ pub const OriginId = struct {
     mtime_sec: i64 = 0,
     mtime_nsec: i64 = 0,
     ino: u64 = 0,
+    ctime_sec: i64 = 0,
+    ctime_nsec: i64 = 0,
     known: bool = false,
+    /// False for a v1 (24-byte) trailer or an unknown identity: no ctime
+    /// stamp was recorded, so the predicates fall back to the mtime-only
+    /// rules exactly as before ctime existed.
+    ctime_known: bool = false,
 
-    const encoded_len: usize = piece.manifest_identity_len;
+    /// Writers emit the v2 layout; readers accept v1 at the trailer sites.
+    const encoded_len: usize = piece.manifest_identity_len_v2;
+    const encoded_len_v1: usize = piece.manifest_identity_len;
 
     pub fn fromStat(st: c.struct_stat) OriginId {
         return .{
             .mtime_sec = st.st_mtim.tv_sec,
             .mtime_nsec = @intCast(st.st_mtim.tv_nsec),
             .ino = @intCast(st.st_ino),
+            .ctime_sec = st.st_ctim.tv_sec,
+            .ctime_nsec = @intCast(st.st_ctim.tv_nsec),
             .known = true,
+            .ctime_known = true,
         };
+    }
+
+    /// Both sides carry a ctime stamp and the stamps differ. ctime moves
+    /// on every content or metadata change and utimensat cannot set it
+    /// back, so any move -- in either direction; a backward step is a
+    /// clock correction on the origin, still an event the recorded marks
+    /// predate -- means the object changed since the stamp was taken.
+    fn ctimeChanged(recorded: OriginId, observed: OriginId) bool {
+        if (!recorded.ctime_known or !observed.ctime_known) return false;
+        return recorded.ctime_sec != observed.ctime_sec or recorded.ctime_nsec != observed.ctime_nsec;
     }
 
     /// True when `observed` is a different object or a strictly newer write
@@ -254,6 +275,12 @@ pub const OriginId = struct {
     fn contentChanged(recorded: OriginId, observed: OriginId) bool {
         if (!recorded.known or !observed.known) return false;
         if (recorded.ino != observed.ino) return true;
+        // A ctime move catches the preserved-mtime rewrite (cp -a,
+        // rsync -t, an NFS restore) that the mtime rules below cannot
+        // see. A chmod-only ctime bump lands here too: wiping marks for
+        // a metadata touch is the safe direction, and contentChanged
+        // already treats any newer mtime that way.
+        if (ctimeChanged(recorded, observed)) return true;
         if (observed.mtime_sec != recorded.mtime_sec)
             return observed.mtime_sec > recorded.mtime_sec;
         return observed.mtime_nsec > recorded.mtime_nsec;
@@ -265,6 +292,11 @@ pub const OriginId = struct {
     fn strictlyOlderSameIno(recorded: OriginId, observed: OriginId) bool {
         if (!recorded.known or !observed.known) return false;
         if (recorded.ino != observed.ino) return false;
+        // NFS attribute lag replays the same stamps; a moved ctime is a
+        // real change, not lag, even when the mtime also moved backward
+        // (a preserved-mtime rewrite sets an older mtime and a newer
+        // ctime together).
+        if (ctimeChanged(recorded, observed)) return false;
         if (observed.mtime_sec != recorded.mtime_sec)
             return observed.mtime_sec < recorded.mtime_sec;
         return observed.mtime_nsec < recorded.mtime_nsec;
@@ -276,7 +308,13 @@ pub const OriginId = struct {
     /// those hashes into the current entry.
     pub fn eql(a: OriginId, b: OriginId) bool {
         if (!a.known or !b.known) return false;
-        return a.ino == b.ino and a.mtime_sec == b.mtime_sec and a.mtime_nsec == b.mtime_nsec;
+        if (a.ino != b.ino or a.mtime_sec != b.mtime_sec or a.mtime_nsec != b.mtime_nsec) return false;
+        // Mixed v1/v2 compares mtime+ino only: a legacy manifest must
+        // still match a current entry, or every pre-upgrade manifest
+        // retry-loops until the writer republishes.
+        if (a.ctime_known and b.ctime_known)
+            return a.ctime_sec == b.ctime_sec and a.ctime_nsec == b.ctime_nsec;
+        return true;
     }
 
     /// True when this identity is a strictly newer write than `st`'s mtime.
@@ -295,29 +333,67 @@ pub const OriginId = struct {
         std.mem.writeInt(i64, out[0..8], self.mtime_sec, .little);
         std.mem.writeInt(i64, out[8..16], self.mtime_nsec, .little);
         std.mem.writeInt(u64, out[16..24], self.ino, .little);
+        std.mem.writeInt(i64, out[24..32], self.ctime_sec, .little);
+        std.mem.writeInt(i64, out[32..40], self.ctime_nsec, .little);
     }
 
-    /// Decodes a trailer off shared storage. The kernel only ever writes a
-    /// normalized stamp (`0 <= mtime_nsec < 1_000_000_000`), and the
-    /// predicates above order `(mtime_sec, mtime_nsec)` lexicographically,
-    /// so an out-of-range nanosecond field from a planted trailer would
-    /// alias a different instant (100 s + 2 s of nanoseconds reading below
-    /// the kernel's 101 s stamp). Floor-carry whole seconds into the second
-    /// field so the decoded stamp names the same instant the bytes meant;
+    /// Floor-carry normalization for one (sec, nsec) stamp off shared
+    /// storage. The kernel only ever writes `0 <= nsec < 1_000_000_000`,
+    /// and the predicates order `(sec, nsec)` lexicographically, so an
+    /// out-of-range nanosecond field from a planted trailer would alias
+    /// a different instant (100 s + 2 s of nanoseconds reading below the
+    /// kernel's 101 s stamp). Carry whole seconds into the second field;
     /// a carry past the i64 end saturates at the last representable stamp
     /// instead of wrapping into the opposite century. Kernel-written
     /// trailers are already normalized and pass through unchanged.
-    fn read(blob: *const [encoded_len]u8) OriginId {
-        const sec = std.mem.readInt(i64, blob[0..8], .little);
-        const nsec = std.mem.readInt(i64, blob[8..16], .little);
+    fn normalizeStamp(sec: i64, nsec: i64) struct { sec: i64, nsec: i64 } {
         const carry = @divFloor(nsec, 1_000_000_000);
         const rem = nsec -| carry *| 1_000_000_000;
+        return .{ .sec = sec +| carry, .nsec = rem };
+    }
+
+    /// Decodes a v2 (40-byte) trailer: mtime, ino, ctime.
+    fn read(blob: *const [encoded_len]u8) OriginId {
+        const m = normalizeStamp(
+            std.mem.readInt(i64, blob[0..8], .little),
+            std.mem.readInt(i64, blob[8..16], .little),
+        );
+        const cs = normalizeStamp(
+            std.mem.readInt(i64, blob[24..32], .little),
+            std.mem.readInt(i64, blob[32..40], .little),
+        );
         return .{
-            .mtime_sec = sec +| carry,
-            .mtime_nsec = rem,
+            .mtime_sec = m.sec,
+            .mtime_nsec = m.nsec,
+            .ino = std.mem.readInt(u64, blob[16..24], .little),
+            .ctime_sec = cs.sec,
+            .ctime_nsec = cs.nsec,
+            .known = true,
+            .ctime_known = true,
+        };
+    }
+
+    /// Decodes a legacy v1 (24-byte) trailer: mtime and ino only, so
+    /// `ctime_known` stays false and the mtime-only rules apply.
+    fn readV1(blob: *const [encoded_len_v1]u8) OriginId {
+        const m = normalizeStamp(
+            std.mem.readInt(i64, blob[0..8], .little),
+            std.mem.readInt(i64, blob[8..16], .little),
+        );
+        return .{
+            .mtime_sec = m.sec,
+            .mtime_nsec = m.nsec,
             .ino = std.mem.readInt(u64, blob[16..24], .little),
             .known = true,
         };
+    }
+
+    /// Decodes either trailer length (manifest `identity_len` 24 or 40,
+    /// sidecar trailing bytes). Any other length is an unknown identity.
+    fn readSized(blob: []const u8) OriginId {
+        if (blob.len == encoded_len) return read(blob[0..encoded_len]);
+        if (blob.len == encoded_len_v1) return readV1(blob[0..encoded_len_v1]);
+        return .{};
     }
 };
 
@@ -1283,11 +1359,14 @@ pub const Store = struct {
                 std.mem.readInt(u64, blob[8..16], .little) != file_size);
         if (stale) return .{ .bits = bits, .discarded = true, .id = .{} };
         // Optional identity trailer after the bit bytes. Older sidecars omit
-        // it; a rewrite then has no stamp to compare until the next save.
+        // it (or carry the 24-byte v1 form); a rewrite then has no ctime
+        // stamp to compare until the next save.
         var id = OriginId{};
         const trailer_off = 16 + bits.bytes.len;
-        if (blob.len >= trailer_off + OriginId.encoded_len) {
-            id = OriginId.read(blob[trailer_off..][0..OriginId.encoded_len]);
+        if (blob.len >= trailer_off + OriginId.encoded_len_v1) {
+            // Exact trailer length only: Bitfield.decode already refused a
+            // sidecar whose trailer is neither absent, v1, nor v2.
+            id = OriginId.readSized(blob[trailer_off..]);
             if (OriginId.contentChanged(id, origin_id)) {
                 @memset(bits.bytes, 0);
                 return .{ .bits = bits, .discarded = true, .id = id };
@@ -2503,8 +2582,8 @@ pub const Store = struct {
                 // A same-size rewrite leaves the previous object's manifest at
                 // this path's hex name. Identity mismatch retries like a
                 // missing file: the writer publishes the new identity at close.
-                if (mf.identity) |raw_id| {
-                    const mid = OriginId.read(&raw_id);
+                if (mf.identity) |raw_any| {
+                    const mid = OriginId.readSized(raw_any[0..mf.identity_len]);
                     if (file.origin_id.known and !OriginId.eql(mid, file.origin_id)) {
                         file.manifest_retry_at = now_ms +| self.manifest_retry_ms;
                         return file.hashes.get(idx);
@@ -5811,7 +5890,7 @@ test "sidecarPieceSize reads the cache meta header and ignores a missing sidecar
 /// The trailer carries the three numeric fields only (`known` is a property
 /// of the reader, not of the bytes), so the seed helper takes them directly.
 fn oidSeed(sec: i64, nsec: i64, ino: u64) [OriginId.encoded_len]u8 {
-    var b: [OriginId.encoded_len]u8 = undefined;
+    var b: [OriginId.encoded_len]u8 = @splat(0);
     const id: OriginId = .{ .mtime_sec = sec, .mtime_nsec = nsec, .ino = ino, .known = true };
     id.write(&b);
     return b;
@@ -5857,6 +5936,9 @@ const fuzz_oid_corpus = [_][]const u8{
 fn refContentChanged(recorded: OriginId, observed: OriginId) bool {
     if (!recorded.known or !observed.known) return false;
     if (recorded.ino != observed.ino) return true;
+    if (recorded.ctime_known and observed.ctime_known and
+        (recorded.ctime_sec != observed.ctime_sec or recorded.ctime_nsec != observed.ctime_nsec))
+        return true;
     return refStampLess(recorded, observed);
 }
 
@@ -5864,7 +5946,22 @@ fn refEql(a: OriginId, b: OriginId) bool {
     if (!a.known or !b.known) return false;
     if (a.ino != b.ino) return false;
     if (std.math.order(a.mtime_sec, b.mtime_sec) != .eq) return false;
-    return a.mtime_nsec == b.mtime_nsec;
+    if (a.mtime_nsec != b.mtime_nsec) return false;
+    if (a.ctime_known and b.ctime_known)
+        return a.ctime_sec == b.ctime_sec and a.ctime_nsec == b.ctime_nsec;
+    return true;
+}
+
+/// Independent restatement of the ctime-pair normalization in `read`.
+fn refNormalizedCtimeSec(raw: *const [OriginId.encoded_len]u8) i64 {
+    const sec = std.mem.readInt(i64, raw[24..32], .little);
+    const nsec = std.mem.readInt(i64, raw[32..40], .little);
+    return sec +| @divFloor(nsec, 1_000_000_000);
+}
+
+fn refNormalizedCtimeNsec(raw: *const [OriginId.encoded_len]u8) i64 {
+    const nsec = std.mem.readInt(i64, raw[32..40], .little);
+    return nsec -| @divFloor(nsec, 1_000_000_000) *| 1_000_000_000;
 }
 
 /// True when `a`'s (mtime_sec, mtime_nsec) pair orders strictly before `b`'s.
@@ -5955,6 +6052,9 @@ fn fuzzOriginIdOne(_: void, smith: *std.testing.Smith) anyerror!void {
         std.mem.readInt(u64, raws[0][16..24], .little),
         a.ino,
     );
+    try std.testing.expectEqual(refNormalizedCtimeSec(&raws[0]), a.ctime_sec);
+    try std.testing.expectEqual(refNormalizedCtimeNsec(&raws[0]), a.ctime_nsec);
+    try std.testing.expect(a.ctime_known);
 
     for ([_][2]OriginId{ .{ a, b }, .{ b, a } }) |pair| {
         const recorded = pair[0];
@@ -9037,6 +9137,80 @@ test "same-size rewrite with newer mtime wipes cache marks and hashes" {
     try std.testing.expect(st.expectedHash(f, 0, 0) != null);
 
     const f2 = try st.getIdentified("rw.bin", 16, id2, t0);
+    defer st.releaseFile(f2);
+    try std.testing.expectEqual(f, f2);
+    st.releaseFile(f);
+    try std.testing.expect(!st.hasPiece(f2, 0, t0));
+    try std.testing.expect(st.expectedHash(f2, 0, 0) == null);
+}
+
+test "OriginId ctime move detects a preserved-mtime rewrite; v1 falls back" {
+    const a = OriginId{ .mtime_sec = 100, .mtime_nsec = 0, .ino = 7, .ctime_sec = 100, .ctime_nsec = 0, .known = true, .ctime_known = true };
+    // Same ino, mtime preserved exactly, ctime advanced: cp -a / rsync -t.
+    const preserved = OriginId{ .mtime_sec = 100, .mtime_nsec = 0, .ino = 7, .ctime_sec = 101, .ctime_nsec = 0, .known = true, .ctime_known = true };
+    // Mtime set back, ctime advanced: the restore shape.
+    const restored = OriginId{ .mtime_sec = 90, .mtime_nsec = 0, .ino = 7, .ctime_sec = 101, .ctime_nsec = 0, .known = true, .ctime_known = true };
+    // Identical stamps: unchanged, and identical is not lag either.
+    try std.testing.expect(OriginId.contentChanged(a, preserved));
+    try std.testing.expect(OriginId.contentChanged(a, restored));
+    try std.testing.expect(!OriginId.strictlyOlderSameIno(a, restored));
+    try std.testing.expect(!OriginId.contentChanged(a, a));
+    try std.testing.expect(!OriginId.eql(a, preserved));
+    try std.testing.expect(OriginId.eql(a, a));
+    // Lag with ctime intact: older mtime, same ctime -- still lag.
+    const lag = OriginId{ .mtime_sec = 90, .mtime_nsec = 0, .ino = 7, .ctime_sec = 100, .ctime_nsec = 0, .known = true, .ctime_known = true };
+    try std.testing.expect(!OriginId.contentChanged(a, lag));
+    try std.testing.expect(OriginId.strictlyOlderSameIno(a, lag));
+    // v1 identity (no ctime stamp) against a v2 one: mtime rules only, so a
+    // preserved-mtime rewrite is invisible -- the pre-ctime limitation,
+    // kept deliberately for mixed-version fleets.
+    const v1 = OriginId{ .mtime_sec = 100, .mtime_nsec = 0, .ino = 7, .known = true };
+    try std.testing.expect(!OriginId.contentChanged(v1, preserved));
+    try std.testing.expect(!OriginId.contentChanged(a, v1));
+    // eql across versions compares mtime+ino, so a legacy manifest still
+    // matches a current entry (no retry loop against pre-upgrade writers).
+    try std.testing.expect(OriginId.eql(v1, a));
+    try std.testing.expect(OriginId.eql(a, v1));
+    // read/write round trip carries ctime; readSized splits v1 from v2.
+    var raw: [OriginId.encoded_len]u8 = undefined;
+    a.write(&raw);
+    const back = OriginId.read(&raw);
+    try std.testing.expectEqual(@as(i64, 100), back.ctime_sec);
+    try std.testing.expectEqual(@as(i64, 0), back.ctime_nsec);
+    try std.testing.expect(back.ctime_known);
+    try std.testing.expect(OriginId.eql(a, back));
+    const v1_back = OriginId.readSized(raw[0..OriginId.encoded_len_v1]);
+    try std.testing.expect(!v1_back.ctime_known);
+    try std.testing.expectEqual(@as(i64, 100), v1_back.mtime_sec);
+    try std.testing.expectEqual(@as(u64, 7), v1_back.ino);
+}
+
+test "preserved-mtime same-size rewrite wipes cache marks via ctime" {
+    const gpa = std.testing.allocator;
+    var ob: [128]u8 = undefined;
+    var cb: [128]u8 = undefined;
+    const origin_d = try sys.scratchDir(&ob, "modelfs-o-id-ctime");
+    defer sys.deleteTree(std.testing.io, origin_d);
+    const cache_d = try sys.scratchDir(&cb, "modelfs-c-id-ctime");
+    defer sys.deleteTree(std.testing.io, cache_d);
+
+    var st = Store.init(gpa, std.testing.io, origin_d, cache_d, 16);
+    defer st.deinit();
+    try std.testing.expectEqual(@as(i32, 0), st.ensureLayout());
+
+    const t0: i64 = 1_000;
+    const id1 = OriginId{ .mtime_sec = 100, .mtime_nsec = 0, .ino = 7, .ctime_sec = 100, .ctime_nsec = 0, .known = true, .ctime_known = true };
+    // Rewrite landed with the original mtime restored (cp -a): only the
+    // ctime stamp moved.
+    const id2 = OriginId{ .mtime_sec = 100, .mtime_nsec = 0, .ino = 7, .ctime_sec = 101, .ctime_nsec = 0, .known = true, .ctime_known = true };
+    const f = try st.getIdentified("ctime.bin", 16, id1, t0);
+    var h: [piece.digest_len]u8 = undefined;
+    piece.digest("0123456789abcdef", &h);
+    try std.testing.expectEqual(@as(u32, 16), (try st.beginFill(f, 0, t0)).len);
+    try std.testing.expectEqual(@as(i32, 0), st.completeFill(f, 0, "0123456789abcdef", h, t0));
+    try std.testing.expect(st.hasPiece(f, 0, t0));
+
+    const f2 = try st.getIdentified("ctime.bin", 16, id2, t0);
     defer st.releaseFile(f2);
     try std.testing.expectEqual(f, f2);
     st.releaseFile(f);
