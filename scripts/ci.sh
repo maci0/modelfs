@@ -26,14 +26,21 @@ require_zig
 
 CI_JOBS_PASSED=0
 CI_JOBS_SKIPPED=""
+CI_JOBS_TIMED=""
+CI_JOB_START=${SECONDS}
 ci_done() {
+    local elapsed=$((SECONDS - CI_JOB_START))
+    CI_JOB_START=${SECONDS}
+    CI_JOBS_TIMED="${CI_JOBS_TIMED} ${CI_CURRENT_JOB}=${elapsed}s"
     CI_JOBS_PASSED=$((CI_JOBS_PASSED + 1))
 }
 
+CI_CURRENT_JOB=check
 echo "=== CI job: check ==="
 "${SCRIPTS_DIR}/check.sh"
 ci_done
 
+CI_CURRENT_JOB=cross-aarch64
 echo "=== CI job: cross-aarch64 ==="
 CROSS_PREFIX="${SCRATCH_DIR}/cross-aarch64"
 rm -rf "${CROSS_PREFIX}"
@@ -41,6 +48,7 @@ mkdir -p "${SCRATCH_DIR}"
 "${SCRIPTS_DIR}/cross_aarch64.sh" --prefix "${CROSS_PREFIX}"
 ci_done
 
+CI_CURRENT_JOB=static-linux
 echo "=== CI job: static-linux (this host) ==="
 host_arch="$(uname -m)"
 case "${host_arch}" in
@@ -64,11 +72,13 @@ else
     ci_done
 fi
 
+CI_CURRENT_JOB=reproducibility
 echo "=== CI job: reproducibility ==="
 "${SCRIPTS_DIR}/repro_check.sh"
 ci_done
 
 echo "=== All CI jobs passed locally: ${CI_JOBS_PASSED} passed, skipped:${CI_JOBS_SKIPPED:- none} ==="
+echo "ci jobs:${CI_JOBS_TIMED}"
 if [[ -n "${CI_JOBS_SKIPPED}" ]]; then
     echo "SKIPPED (not passed): ${CI_JOBS_SKIPPED} -- a green ci.sh on this host is not a green CI run"
 fi

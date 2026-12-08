@@ -388,7 +388,7 @@ gate_step "vendored fuse3 hashes"
 # filenames are the vendored ones. A bump of one without the other leaves
 # the native gate compiling against headers no reviewed binary shipped,
 # which is exactly the drift the pin exists to prevent.
-echo "=== libfuse3-dev pin parity ==="
+gate_step "libfuse3-dev pin parity"
 installer_pin="$(sed -n 's/^FUSE_DEV_VERSION="\([^"]*\)".*/\1/p' "${SCRIPTS_DIR}/install_libfuse3_dev.sh")"
 [[ -n "${installer_pin}" && "${installer_pin}" != *$'\n'* ]] \
     || fail "cannot read FUSE_DEV_VERSION from scripts/install_libfuse3_dev.sh"
@@ -729,7 +729,7 @@ gate_step "vendored libfuse3 extract"
 gate_step "release packaging rerun"
 "${SCRIPTS_DIR}/test_package_release.sh" || fail "release packaging rerun tests failed"
 
-echo "=== static test recipe ==="
+gate_step "static test recipe"
 "${SCRIPTS_DIR}/test_static_recipe.sh" || fail "static test recipe pin tests failed"
 
 # The NAS unit policy above has no linter behind it, so it needs a suite

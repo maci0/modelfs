@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### CI - 2026-12-08
+- **Gate timings now cover every timed block and survive a CI run (`scripts/check.sh`, `scripts/test_scripts_help.sh`, `scripts/ci.sh`, `.github/workflows/ci.yml`).** Two `check.sh` blocks (the libfuse3-dev pin parity and the static test recipe pin) opened with a bare `===` banner instead of `gate_step`, so their seconds folded into the neighbouring step's line and the timings file under-reported them while claiming one line per step; both now open with `gate_step`, and the gate-timing pin in `test_scripts_help.sh` also fails on any remaining bare `===` step banner in `check.sh`. `ci.sh` now prints each host-runnable job's elapsed seconds in its summary (`ci jobs: check=… cross-aarch64=…`), so a local pre-push run names its slowest leg, and both CI `check` jobs upload `.scratch/gate-timings.txt` as a `gate-timings-<arch>` artifact (`if: always()`, same pinned `actions/upload-artifact` as `release.yml`), so a step that grew is attributable from a failed or cancelled run's artifacts instead of only from the job log. No check is skipped, reordered, or weakened; no daemon, CLI, or wire behavior changes.
+
 ## [0.27.0] - 2026-12-07
 
 ### Refactor - 2026-12-07

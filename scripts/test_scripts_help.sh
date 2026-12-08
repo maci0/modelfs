@@ -192,6 +192,18 @@ second_line="$(sed -n '2p' "${timing_file}")"
     || fail "gate_fail did not record the second step as failed (got: ${second_line})"
 rm -rf "${case_tree}"
 
+# Every other check block in check.sh must also open with gate_step: a
+# bare === banner names a step nobody times, so its seconds fold into
+# whichever neighbour gate_step closes next and the timings file
+# under-reports it while claiming one line per step. gate_step's own
+# banner and the final pass summary are the only === echoes allowed.
+# shellcheck disable=SC2016 # the $1 in the last filter is literal gate_step banner text, not an expansion here
+untimed_banners="$(grep -nE '^[[:space:]]*echo "=== ' "${SCRIPTS_DIR}/check.sh" \
+    | grep -vE 'echo "=== (step failed:|All static analysis checks passed)' \
+    | grep -vF 'echo "=== $1 ==="' || true)"
+[[ -z "${untimed_banners}" ]] \
+    || fail "check.sh has step banners gate_step does not time (their seconds fold into a neighbour step): ${untimed_banners//$'\n'/, }"
+
 # Every top-level scripts/*.sh and scripts/*.py is a contributor command
 # and must answer --help. Discovered by glob so a new script is covered the
 # moment it lands instead of needing its name added to a list that can be

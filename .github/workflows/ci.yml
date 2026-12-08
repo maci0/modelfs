@@ -40,6 +40,17 @@ jobs:
       # shellcheck is preinstalled on ubuntu-24.04 runners.
       - name: Static analysis gate
         run: ./scripts/check.sh
+      # check.sh keeps one wall-seconds line per step in
+      # .scratch/gate-timings.txt; upload it (pass or fail) so a step
+      # that grew is attributable from the run's artifacts instead of
+      # only from the job's log tail. Same SHA pin release.yml reads.
+      - name: Upload gate timings
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: gate-timings-x86_64
+          path: .scratch/gate-timings.txt
+          if-no-files-found: ignore
 
   # The same gate natively on aarch64: GitHub's arm64 runners run every test
   # the x86_64 job runs, so aarch64-only breakage (a signed/unsigned shift, a
@@ -53,6 +64,13 @@ jobs:
       - uses: ./.github/actions/setup-gate-tooling
       - name: Static analysis gate
         run: ./scripts/check.sh
+      - name: Upload gate timings
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: gate-timings-aarch64
+          path: .scratch/gate-timings.txt
+          if-no-files-found: ignore
 
   # The sparks deploy as aarch64: README documents the cross-build against the
   # vendored arm64 libfuse3, but nothing else here exercises that target, so a
