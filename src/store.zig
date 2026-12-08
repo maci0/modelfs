@@ -1032,6 +1032,17 @@ pub const Store = struct {
     }
 
     pub fn ensureLayout(self: *const Store) i32 {
+        // The cache root holds status.json (0600) and the handover names
+        // update.req/update.ack. A 0755 root lets any local uid search it:
+        // plant a symlink at status.json.tmp.<pid> or update.req staging and
+        // the daemon's O_NOFOLLOW write/rename races them, and read the
+        // ack/req names. The daemon's uid owns the root, so 0700 costs
+        // nothing; status readers already run as that uid or root.
+        {
+            var rbuf: [sys.c.PATH_MAX]u8 = undefined;
+            const rp = sys.joinZ(&rbuf, self.cache, "") catch return -sys.c.ENAMETOOLONG;
+            tightenCacheDir(rp);
+        }
         var buf: [sys.c.PATH_MAX]u8 = undefined;
         for ([_][]const u8{ "data", "meta", "pin" }) |sub| {
             const p = self.cacheSubPath(&buf, sub, "") catch return -sys.c.ENAMETOOLONG;
@@ -8683,6 +8694,19 @@ test "openCache creates owner-only data files and tightens leftovers" {
     var dst: c.struct_stat = undefined;
     try std.testing.expectEqual(@as(i32, 0), sys.statPath(data_dir, &dst));
     try std.testing.expectEqual(@as(c.mode_t, 0o700), dst.st_mode & 0o777);
+
+    // The cache root itself is owner-only too: it holds status.json and
+    // the handover names, and a world-searchable root lets any local uid
+    // plant a symlink at those names. A leftover 0755 root (pre-0700
+    // daemon, or operator-created) is tightened the same way.
+    {
+        var rb: [sys.c.PATH_MAX]u8 = undefined;
+        const rootp = sys.joinZ(&rb, cache_d, "") catch return error.TestUnexpectedResult;
+        try std.testing.expectEqual(@as(i32, 0), c.chmod(rootp, 0o755));
+        try std.testing.expectEqual(@as(i32, 0), st.ensureLayout());
+        try std.testing.expectEqual(@as(i32, 0), sys.statPath(rootp, &dst));
+        try std.testing.expectEqual(@as(c.mode_t, 0o700), dst.st_mode & 0o777);
+    }
 
     // Leftover 0755 `data/`/`meta/`/`pin/` (pre-0700 daemon) stay world-
     // listable until ensureLayout fchmods them: mkdirAll treats EEXIST as

@@ -29,7 +29,7 @@ daemon does once it is running.
 | `192.168.0.100:/export/ai` | ZFS NFS export; `.cluster/` holds leases (`<id>.json`) and piece-hash manifests (`manifests/<hex>`, see [Piece integrity](#piece-integrity-blake3-level-1)) |
 | `/net/192.168.0.100/models` | NFS origin on sparks, **no `fsc`** |
 | `/models` | FUSE (sparks). Empty local dir, uid 1000 |
-| `/var/cache/modelfs` | pieces (`data/` 0600 files under 0700 dirs, leftover 0755 dirs tightened at layout; `meta/*.pieces` and `pin/` 0600; `status.json` 0600) |
+| `/var/cache/modelfs` | pieces (cache root 0700, tightened at layout; `data/` 0600 files under 0700 dirs, leftover 0755 dirs tightened at layout; `meta/*.pieces` and `pin/` 0600; `status.json` 0600) |
 | `:18080` | peer HTTP, bound on all interfaces; non-loopback IPv4 advertised in the lease (127.0.0.1 if none) |
 
 Desktop: mount NFS at `/ai` with `fsc` as in [operations.md](operations.md). Do not run
@@ -923,7 +923,7 @@ flowchart TD
     parse --> have{"lstat: regular file already at the listed size?"}
     have --> "|yes|" skip["skip; a rerun resumes here"]
     have --> "|no|" get["GET resolve URL into name.part (O_NOFOLLOW, O_TRUNC)"]
-    get --> size{"bytes landed == listed size?"}
+    get --> size{"bytes landed == listed size<br/>and == listed lfs.oid sha256?"}
     size --> "|yes|" rename["rename part onto the real name"]
     size --> "|no|" refuse["refuse the file; rerun refetches it"]
 ```

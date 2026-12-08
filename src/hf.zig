@@ -172,7 +172,7 @@ fn fileUrl(gpa: std.mem.Allocator, repo: []const u8, revision: []const u8, path:
     return w.toOwnedSlice(gpa);
 }
 
-pub const Entry = struct { path: []const u8, size: u64 };
+pub const Entry = struct { path: []const u8, size: u64, sha256: ?[64]u8 = null };
 
 /// The failure one non-200 answer from this host becomes. 401 and 403 are a
 /// credential the API would not take, 404 is a repo or file it does not
@@ -218,7 +218,21 @@ const TreeItem = struct {
     type: []const u8 = "",
     path: []const u8 = "",
     size: u64 = 0,
+    lfs: ?struct { oid: []const u8 = "" } = null,
 };
+
+/// The endpoint's LFS object id, gated to 64 hex chars; anything else
+/// is treated as untracked rather than compared against as text.
+fn listedSha256(item: TreeItem) ?[64]u8 {
+    const oid = (item.lfs orelse return null).oid;
+    if (oid.len != 64) return null;
+    var out: [64]u8 = undefined;
+    for (oid, 0..) |c, i| {
+        if (!std.ascii.isHex(c)) return null;
+        out[i] = std.ascii.toLower(c);
+    }
+    return out;
+}
 
 /// Files in the listing, directories dropped. Every path is endpoint input:
 /// one that would escape the destination, name the cluster control dir, or
@@ -238,7 +252,7 @@ fn parseTree(gpa: std.mem.Allocator, json: []const u8, dest: []const u8) !Listin
         var rel_buf: [sys.c.PATH_MAX]u8 = undefined;
         const rel = joinRel(&rel_buf, dest, item.path) catch return error.BadEntryPath;
         if (!proto.relOk(rel) or proto.relIsCluster(rel)) return error.BadEntryPath;
-        try list.append(a, .{ .path = try a.dupe(u8, item.path), .size = item.size });
+        try list.append(a, .{ .path = try a.dupe(u8, item.path), .size = item.size, .sha256 = listedSha256(item) });
     }
     return .{ .entries = try list.toOwnedSlice(a), .arena = arena };
 }
@@ -493,6 +507,25 @@ fn fetchOne(
         return downloadError(res.status);
     }
     file_writer.interface.flush() catch return error.WriteFailed;
+    // The endpoint's `lfs.oid` is the content hash HF itself tracks, so
+    // a body whose size matches but whose bytes differ (compromised
+    // mirror/CDN, truncated-then-padded transfer) is refused before
+    // the rename instead of serving wrong weights as the real name.
+    if (entry.sha256) |want| {
+        var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+        var off: u64 = 0;
+        while (off < entry.size) {
+            const take: usize = @intCast(@min(@as(u64, body_buf.len), entry.size - off));
+            const n = sys.preadAll(fd, body_buf[0..take], off);
+            if (n != @as(isize, @intCast(take))) return error.DownloadFailed;
+            hasher.update(body_buf[0..take]);
+            off += take;
+        }
+        var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+        hasher.final(&digest);
+        const got = std.fmt.bytesToHex(digest, .lower);
+        if (!std.mem.eql(u8, &got, &want)) return error.DownloadFailed;
+    }
     // A 200 whose body stopped short (or ran long) must not take the real
     // name: the skip check above compares listed size, so the next run
     // would count the mismatched file as already there -- or serve a
@@ -663,6 +696,23 @@ test "parseTree keeps files, drops directories, and refuses an escaping path" {
         try std.testing.expectEqual(@as(usize, 1), ok.entries.len);
     }
     try std.testing.expectError(error.BadListing, parseTree(gpa, "{not json", "d"));
+}
+
+test "parseTree carries a well-formed LFS oid and drops a malformed one" {
+    const gpa = std.testing.allocator;
+    const oid = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    var buf: [256]u8 = undefined;
+    const doc = try std.fmt.bufPrint(&buf, "[{{\"type\":\"file\",\"path\":\"m.bin\",\"size\":3,\"lfs\":{{\"oid\":\"{s}\",\"size\":3}}}}]", .{oid});
+    var listing = try parseTree(gpa, doc, "");
+    defer listing.deinit();
+    try std.testing.expectEqual(@as(usize, 1), listing.entries.len);
+    try std.testing.expectEqualStrings(oid, &(listing.entries[0].sha256 orelse return error.TestUnexpectedResult));
+    var bad = try parseTree(gpa, "[{\"type\":\"file\",\"path\":\"m.bin\",\"size\":3,\"lfs\":{\"oid\":\"zz\",\"size\":3}}]", "");
+    defer bad.deinit();
+    try std.testing.expect(bad.entries[0].sha256 == null);
+    var plain = try parseTree(gpa, "[{\"type\":\"file\",\"path\":\"m.bin\",\"size\":3}]", "");
+    defer plain.deinit();
+    try std.testing.expect(plain.entries[0].sha256 == null);
 }
 
 test "Report.addBytes saturates instead of wrapping endpoint sizes" {
