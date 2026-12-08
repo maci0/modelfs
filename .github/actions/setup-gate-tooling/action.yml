@@ -59,6 +59,6 @@ runs:
           .python-version
 
     - name: Install pinned Python tooling
-      # check.sh invokes ruff/mypy by name from the activated venv.
+      # check.sh invokes ruff/ty by name from the activated venv.
       run: uv sync --frozen
       shell: bash

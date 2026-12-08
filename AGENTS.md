@@ -17,7 +17,7 @@ edit to `docs/architecture.md` when shipped behavior moves.
 | `src/c.h`, `src/c.zig` | Sole C-header door (libfuse3 + libc types). `build.zig` translates `src/c.h` once, or `src/c_musl.h` for musl (which includes `src/c.h` after its guard define). Change the maintained headers or `build.zig`, never the generated bindings; `src/c.zig` is a maintained re-export. Import via `c.zig` / `sys.zig`, never `@cImport` |
 | `scripts/` | Gates and harnesses. `lib.sh` defines `ROOT_DIR`/`SCRATCH_DIR`/`SCRIPTS_DIR`; shell scripts source it before using those variables; a script reading none of the three is exempt only when `check.sh` names it in `no_lib_sh`. `SCRIPTS_DIR` is the on-disk name; leave the spelling alone: every suite that sources `lib.sh` reads it |
 | `docs/` | `README.md` indexes them. `architecture.md` is shipped behavior. `review-guides/` holds the per-subject review prompts, each with its own applicability gate |
-| `.github/` | Workflows plus the composite action in `.github/actions/` (the gate toolchain both check jobs share) and `dependabot.yml`, which proposes action-pin bumps and, via the `uv` ecosystem, ruff/mypy bumps in PRs. `scripts/sbom.py` reads the SHA pins out of both directories: an unpinned `uses:` fails generation, a bumped pin fails `--check` until the generated `sbom.cdx.json` (repo root) is regenerated with `scripts/sbom.py --write`; never hand-edit `sbom.cdx.json` |
+| `.github/` | Workflows plus the composite action in `.github/actions/` (the gate toolchain both check jobs share) and `dependabot.yml`, which proposes action-pin bumps and, via the `uv` ecosystem, ruff/ty bumps in PRs. `scripts/sbom.py` reads the SHA pins out of both directories: an unpinned `uses:` fails generation, a bumped pin fails `--check` until the generated `sbom.cdx.json` (repo root) is regenerated with `scripts/sbom.py --write`; never hand-edit `sbom.cdx.json` |
 | `.deps/fuse3-arm64/` | Vendored arm64 libfuse3 `.deb` files, `SHA256SUMS`, NOTICE, and copyright. `build.zig`, `scripts/extract_fuse3_arm64.sh`, and `check.sh` verify the digests; extract writes under `.scratch/fuse3-arm64/`. Pinned input, not a place to patch: a fix goes in `build.zig`, `src/c.h`, or a version bump, and an edit here fails the digest checks |
 | `.deps/libfuse3-3.16.2/` | Vendored libfuse3 3.16.2 source for the static single-file release builds (`-Dfuse-static` compiles it in; `scripts/build_static.sh` drives it, `.github/workflows/release.yml` publishes the artifacts). `build.zig` and `check.sh` verify its `SHA256SUMS` too, including that the sums list every file present. Pinned input, not a place to patch: same rule as `.deps/fuse3-arm64/` |
 
@@ -61,11 +61,11 @@ It runs:
 - one check per review guide under `docs/review-guides/`: each names its own
   applicability gate, so a prompt for another tree skips instead of reviewing
   code it does not own
-- `ruff check`, `ruff format --check`, `mypy`, `scripts/sbom.py --self-test`,
+- `ruff check`, `ruff format --check`, `ty`, `scripts/sbom.py --self-test`,
   and `scripts/sbom.py --check`
 
 The Python tools must come from `.venv/bin` with an interpreter matching
-`.python-version`, and `ruff` and `mypy` must be the versions
+`.python-version`, and `ruff` and `ty` must be the versions
 `uv.lock` pins (`uv sync --frozen`); an empty or unpinned venv is not enough.
 CI runs that gate plus the aarch64 glibc cross-compile, a native aarch64
 runner running the same gate, the static
@@ -162,3 +162,7 @@ and `repro_check.sh` need nothing):
   the suite that happens to notice first.
 - **One rule file.** `CLAUDE.md` stays a symlink pointer to this file rather
   than a copy; edit rules here, never by replacing the pointer.
+
+## Python type checking
+
+Use `ty` for local Python type checking. Run `uvx ty check` on the relevant paths from the project root, or `uv run ty check` if the project already pins `ty`.

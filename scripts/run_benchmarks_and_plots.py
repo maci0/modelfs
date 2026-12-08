@@ -31,7 +31,7 @@ import peer_ping
 
 
 class _Args(argparse.Namespace):
-    """Typed CLI arguments so mypy checks every attribute access."""
+    """Typed CLI arguments so ty checks every attribute access."""
 
     update_docs: bool
     cpu: str

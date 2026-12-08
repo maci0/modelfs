@@ -114,11 +114,7 @@ _SUMS_NAME = "SHA256SUMS"
 # Action ids are LICENSE at the pinned commit. zig is MIT (ziglang/zig),
 # uv is MIT (astral-sh/uv), CPython is PSF-2.0.
 _SPDX: dict[str, str] = {
-    "ast-serialize": "MIT",
-    "librt": "MIT",
-    "mypy": "MIT",
-    "mypy-extensions": "MIT",
-    "pathspec": "MPL-2.0",
+    "ty": "MIT OR Apache-2.0",
     "ruff": "MIT",
     "typing-extensions": "PSF-2.0",
     "libfuse3": "GPL-2.0-only AND LGPL-2.1-or-later",
@@ -680,40 +676,39 @@ def build_bom(root: Path) -> dict[str, object]:
     )
     uv_ver = uv_version(root)
     py_version = python_version(root)
-    components.extend(
-        (
-            {
-                "type": "application",
-                "name": "zig",
-                "version": min_zig,
-                "purl": f"pkg:github/ziglang/zig@{min_zig}",
-                "hashes": hashes_cdx(
-                    [
-                        zig_tarball_sha256(root),
-                        zig_aarch64_tarball_sha256(root),
-                    ]
-                ),
-                "licenses": licenses_cdx("zig", required=True),
-                "scope": "excluded",
-            },
-            {
-                "type": "application",
-                "name": "uv",
-                "version": uv_ver,
-                "purl": f"pkg:github/astral-sh/uv@{uv_ver}",
-                "licenses": licenses_cdx("uv", required=True),
-                "scope": "excluded",
-            },
-            {
-                "type": "application",
-                "name": "python",
-                "version": py_version,
-                "purl": f"pkg:generic/python@{py_version}",
-                "licenses": licenses_cdx("python", required=True),
-                "scope": "excluded",
-            },
-        )
-    )
+    applications: list[dict[str, object]] = [
+        {
+            "type": "application",
+            "name": "zig",
+            "version": min_zig,
+            "purl": f"pkg:github/ziglang/zig@{min_zig}",
+            "hashes": hashes_cdx(
+                [
+                    zig_tarball_sha256(root),
+                    zig_aarch64_tarball_sha256(root),
+                ]
+            ),
+            "licenses": licenses_cdx("zig", required=True),
+            "scope": "excluded",
+        },
+        {
+            "type": "application",
+            "name": "uv",
+            "version": uv_ver,
+            "purl": f"pkg:github/astral-sh/uv@{uv_ver}",
+            "licenses": licenses_cdx("uv", required=True),
+            "scope": "excluded",
+        },
+        {
+            "type": "application",
+            "name": "python",
+            "version": py_version,
+            "purl": f"pkg:generic/python@{py_version}",
+            "licenses": licenses_cdx("python", required=True),
+            "scope": "excluded",
+        },
+    ]
+    components.extend(applications)
     components.sort(key=lambda c: str(c["purl"]))
     return {
         "bomFormat": "CycloneDX",
@@ -785,24 +780,24 @@ def _self_test_lock() -> None:
 
 
 def _self_test_bounds() -> None:
-    pin = LockedPackage(name="mypy", version="2.3.1", hashes=["ab"])
-    specs = parse_bounds('[dependency-groups]\ndev = ["mypy==2.3.1"]\n')
-    if specs != ["mypy==2.3.1"]:
+    pin = LockedPackage(name="ty", version="2.3.1", hashes=["ab"])
+    specs = parse_bounds('[dependency-groups]\ndev = ["ty==2.3.1"]\n')
+    if specs != ["ty==2.3.1"]:
         sys.exit(f"self-test failed: parse_bounds got {specs}")
     _must_exit(lambda: parse_bounds("[dependency-groups]\ndev = []\n"), "lists no packages")
     _must_exit(lambda: parse_bounds("[tool.uv]\n"), "is not a table")
     _must_exit(lambda: parse_bounds("[dependency-groups]\ndev = [1]\n"), "is not a string")
-    require_exact_pins(["mypy==2.3.1"], [pin])
-    require_exact_pins(["Mypy==2.3.1"], [pin])
-    _must_exit(lambda: require_exact_pins(["mypy>=2.1,<3"], [pin]), "must pin exactly")
-    _must_exit(lambda: require_exact_pins(["mypy==2.0.0"], [pin]), "does not match lock")
+    require_exact_pins(["ty==2.3.1"], [pin])
+    require_exact_pins(["Ty==2.3.1"], [pin])
+    _must_exit(lambda: require_exact_pins(["ty>=2.1,<3"], [pin]), "must pin exactly")
+    _must_exit(lambda: require_exact_pins(["ty==2.0.0"], [pin]), "does not match lock")
     _must_exit(
         lambda: require_exact_pins(
-            ["mypy==2.3.1"], [LockedPackage(name="ruff", version="1", hashes=["a"])]
+            ["ty==2.3.1"], [LockedPackage(name="ruff", version="1", hashes=["a"])]
         ),
         "missing from the lock",
     )
-    _must_exit(lambda: require_exact_pins(["mypy==2.3.1"], []), "lists no packages")
+    _must_exit(lambda: require_exact_pins(["ty==2.3.1"], []), "lists no packages")
 
 
 def _self_test_zon() -> None:
@@ -1001,9 +996,9 @@ def _self_test_load_actions(root: Path) -> None:
 
 
 def _self_test_spdx() -> None:
-    mit = licenses_cdx("mypy", required=True)
-    if mit != [{"license": {"id": "MIT"}}]:
-        sys.exit(f"self-test failed: mypy SPDX {mit}")
+    ty = licenses_cdx("ty", required=True)
+    if ty != [{"expression": "MIT OR Apache-2.0"}]:
+        sys.exit(f"self-test failed: ty SPDX {ty}")
     mixed = licenses_cdx("libfuse3-dev", required=True)
     if mixed != [{"expression": "GPL-2.0-only AND LGPL-2.1-or-later"}]:
         sys.exit(f"self-test failed: libfuse3-dev SPDX {mixed}")
@@ -1177,7 +1172,7 @@ def _self_test_bom_pins(root: Path, wanted: set[str]) -> None:
 def _self_test_repo(root: Path) -> None:
     packages = parse_lock((root / _LOCK_REL).read_text(encoding="utf-8"))
     names = {pkg.name for pkg in packages}
-    for required in ("mypy", "ruff"):
+    for required in ("ty", "ruff"):
         if required not in names:
             sys.exit(f"self-test failed: lock missing {required}")
     for pkg in packages:

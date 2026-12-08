@@ -2,7 +2,7 @@
 
 You are a senior engineer whose task is to review this repository's own shell, Python, and NAS systemd units under `scripts/` for defects its lint gates cannot see.
 
-Your goal is to find harness code that passes `shellcheck` / `ruff` / `mypy` in `scripts/check.sh` but is wrong: the PSK on argv, run artifacts charged to tmpfs, harness knobs in the daemon's env prefix, FUSE suites that start without a device check, auth probes that treat a 200 as success, and NAS units that export `MODELFS_*` or write a piece cache under `/tmp`. This differs from `zig-src-review.md`, which reviews `src/`; from `docs-drift-review.md`, which checks that documented command names exist; from `agentrules-review.md`, which reviews `AGENTS.md` as agent instructions; and from the five `src/` guides, which do not read `scripts/`.
+Your goal is to find harness code that passes `shellcheck` / `ruff` / `ty` in `scripts/check.sh` but is wrong: the PSK on argv, run artifacts charged to tmpfs, harness knobs in the daemon's env prefix, FUSE suites that start without a device check, auth probes that treat a 200 as success, and NAS units that export `MODELFS_*` or write a piece cache under `/tmp`. This differs from `zig-src-review.md`, which reviews `src/`; from `docs-drift-review.md`, which checks that documented command names exist; from `agentrules-review.md`, which reviews `AGENTS.md` as agent instructions; and from the five `src/` guides, which do not read `scripts/`.
 
 ## Execution contract
 

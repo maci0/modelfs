@@ -14,7 +14,7 @@ both at once:
 | Zig | exactly 0.17.1 | `minimum_zig_version` in [build.zig.zon](build.zig.zon) (setup-zig reads it; the build rejects other versions) |
 | Python | exactly 3.12.16 | [.python-version](.python-version) (setup-uv reads it; check.sh pins the venv to this patch) |
 | uv | 0.12.13 or newer | `[tool.uv] required-version` in [pyproject.toml](pyproject.toml); CI installs 0.12.13 itself through setup-uv's `version` input |
-| ruff, mypy | exact | `[dependency-groups] dev` in [pyproject.toml](pyproject.toml), hash-locked in [uv.lock](uv.lock) |
+| ruff, ty | exact | `[dependency-groups] dev` in [pyproject.toml](pyproject.toml), hash-locked in [uv.lock](uv.lock) |
 | shellcheck | 0.10 or newer (the floor the `enable=` names in [.shellcheckrc](.shellcheckrc) imply) | [.shellcheckrc](.shellcheckrc): `check.sh` compares those names against `shellcheck --list-optional` and fails naming the PATH version on one it does not know |
 
 shellcheck has no version pin because it is a distribution package and CI
@@ -63,7 +63,7 @@ bare `python3` — for every manual `scripts/*.py` command below
 3.12-only `tomllib` import and a newer one silently runs a different
 interpreter than the gate pins.
 `scripts/check.sh` puts `.venv/bin` on PATH itself, so you never activate it,
-but it refuses anything other than that lock's `python3`, `ruff`, and `mypy`:
+but it refuses anything other than that lock's `python3`, `ruff`, and `ty`:
 a bare `uv venv` or the OS copies disagree with CI and fail either here or
 only after push.
 
@@ -94,7 +94,7 @@ plus the `run:` steps the workflows and composite actions execute), the
 harness policy checks
 (lib.sh sourcing, `mktemp` scratch scope, NAS unit and drop-in
 `Environment=`/`ExecStart`, `MF_` knob documentation), `ruff check`,
-`ruff format --check`, mypy, and the CycloneDX inventory: exactly what
+`ruff format --check`, ty, and the CycloneDX inventory: exactly what
 the `check` CI job runs. CI also runs the native aarch64 gate, the aarch64
 cross-compile, both static musl smoke builds, and the reproducibility rebuild.
 Run the host gate, cross-compile, and reproducibility rebuild as one local step:

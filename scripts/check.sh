@@ -17,8 +17,8 @@ Usage: ./scripts/check.sh
 The blocking static gate: zig fmt, changelog headings and tag links
 versus build.zig.zon, src/root.zig imports, unit tests, the restore-drill
 stub suite, vendored libfuse3 digests and extract, review-guide applicability
-gates, shellcheck, ruff, mypy, sbom. Same command the CI `check` job runs.
-Requires the pinned .venv from setup (python3/ruff/mypy inside .venv/bin,
+gates, shellcheck, ruff, ty, sbom. Same command the CI `check` job runs.
+Requires the pinned .venv from setup (python3/ruff/ty inside .venv/bin,
 interpreter matching .python-version).
 
 Contributor commands (also listed by `zig build --help`; each script
@@ -98,16 +98,16 @@ mkdir -p "${SCRATCH_DIR}"
 : >"${GATE_TIMINGS_FILE}"
 
 # CI installs the pinned Python tooling into .venv and puts it on PATH
-# before running this script. Refuse to stand in with PATH's ruff/mypy:
+# before running this script. Refuse to stand in with PATH's ruff/ty:
 # those versions disagree with the lock and fail either here or only after
 # push. An empty directory (a bare uv venv without uv sync) used to pass
-# the existence check and then pick up the OS ruff/mypy/python3.
+# the existence check and then pick up the OS ruff/ty/python3.
 venv_bin="${ROOT_DIR}/.venv/bin"
 if [[ ! -d "${venv_bin}" ]]; then
     fail "pinned .venv not found; install it with: uv sync --frozen (see CONTRIBUTING.md)"
 fi
 export PATH="${venv_bin}:${PATH}"
-for tool in python3 ruff mypy; do
+for tool in python3 ruff ty; do
     resolved="$(command -v "${tool}" || true)"
     case "${resolved}" in
         "${venv_bin}"/*) ;;
@@ -118,7 +118,7 @@ for tool in python3 ruff mypy; do
 done
 
 # Exact patch CI's setup-uv installs from .python-version. A 3.13 venv
-# would type-check with mypy python_version=3.12 but run the scripts on a
+# would type-check with ty python-version=3.12 but run the scripts on a
 # different stdlib than the check job; a different 3.12 patch would too,
 # silently, so the gate pins the patch, not only the series.
 py_want="$(tr -d '[:space:]' < "${ROOT_DIR}/.python-version")"
@@ -133,17 +133,17 @@ if [[ "${py_got}" != "${py_want}" ]]; then
     fail "venv python is ${py_got}, want ${py_want} from .python-version; recreate with: uv sync --frozen (see CONTRIBUTING.md)"
 fi
 
-# pyproject.toml duplicates the Python version twice more: mypy's
-# python_version and ruff's target-version. Neither is read from
-# .python-version, so bumping .python-version alone leaves mypy checking
+# pyproject.toml duplicates the Python version twice more: ty's
+# python-version and ruff's target-version. Neither is read from
+# .python-version, so bumping .python-version alone leaves ty checking
 # the old stdlib and ruff linting for the old grammar while the venv runs
 # the new interpreter. Fail the gate on drift instead of letting the two
 # pins silently disagree.
-mypy_py="$(sed -n 's/^[[:space:]]*python_version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "${ROOT_DIR}/pyproject.toml")"
-[[ -n "${mypy_py}" && "${mypy_py}" != *$'\n'* ]] \
-    || fail "cannot read mypy python_version from pyproject.toml"
-if [[ "${mypy_py}" != "${py_need}" ]]; then
-    fail "pyproject.toml mypy python_version is ${mypy_py}, want ${py_need} from .python-version"
+ty_py="$(sed -n 's/^[[:space:]]*python-version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "${ROOT_DIR}/pyproject.toml")"
+[[ -n "${ty_py}" && "${ty_py}" != *$'\n'* ]] \
+    || fail "cannot read ty python-version from pyproject.toml"
+if [[ "${ty_py}" != "${py_need}" ]]; then
+    fail "pyproject.toml ty python-version is ${ty_py}, want ${py_need} from .python-version"
 fi
 ruff_target="$(sed -n 's/^[[:space:]]*target-version[[:space:]]*=[[:space:]]*"py\([^"]*\)".*/\1/p' "${ROOT_DIR}/pyproject.toml")"
 [[ -n "${ruff_target}" && "${ruff_target}" != *$'\n'* ]] \
@@ -157,7 +157,7 @@ fi
 # Name every missing tool at once instead of dying mid-gate on a bare
 # "command not found"; CONTRIBUTING.md documents where each comes from.
 missing=""
-for tool in zig shellcheck ruff mypy python3 sha256sum timeout; do
+for tool in zig shellcheck ruff ty python3 sha256sum timeout; do
     command -v "${tool}" >/dev/null 2>&1 || missing="${missing} ${tool}"
 done
 if [[ -n "${missing}" ]]; then
@@ -185,9 +185,9 @@ done <<<"${enabled_optional}"
 [[ -z "${unknown_optional}" ]] \
     || fail "shellcheck on PATH ($(shellcheck --version | sed -n 's/^version:[[:space:]]*//p' || true)) does not define the optional checks${unknown_optional} enabled in .shellcheckrc; install ShellCheck 0.10 or newer (see CONTRIBUTING.md)"
 
-# The venv on PATH must be the lockfile's ruff/mypy and the interpreter
+# The venv on PATH must be the lockfile's ruff/ty and the interpreter
 # .python-version names. ruff's required-version also refuses a mismatch,
-# but mypy has no equivalent, and a 3.13 venv would type-check a different
+# but ty has no equivalent, and a 3.13 venv would type-check a different
 # stdlib than CI.
 lock_pin() {
     local name="$1" ver
@@ -207,12 +207,12 @@ ruff_have="$(ruff --version)"
 if [[ "${ruff_have}" != "ruff ${ruff_want}" ]]; then
     fail "ruff is ${ruff_have}, lock pins ${ruff_want}; reinstall .venv with: uv sync --frozen"
 fi
-mypy_want="$(lock_pin mypy)"
-mypy_have="$(mypy --version)"
-case "${mypy_have}" in
-    "mypy ${mypy_want}" | "mypy ${mypy_want} "*) ;;
+ty_want="$(lock_pin ty)"
+ty_have="$(ty --version)"
+case "${ty_have}" in
+    "ty ${ty_want}" | "ty ${ty_want} "*) ;;
     *)
-        fail "mypy is ${mypy_have}, lock pins ${mypy_want}; reinstall .venv with: uv sync --frozen"
+        fail "ty is ${ty_have}, lock pins ${ty_want}; reinstall .venv with: uv sync --frozen"
         ;;
 esac
 
@@ -510,7 +510,7 @@ printf '%s\n' "${ci_shell}" | shellcheck -s bash -e SC2154,SC2312 - \
 
 # Properties of the harness itself, which no linter can see: a script that
 # exports a MODELFS_-spelled knob, a unit that exports one, or a piece cache
-# under /tmp passes shellcheck, ruff, and mypy while the modelfs calls in
+# under /tmp passes shellcheck, ruff, and ty while the modelfs calls in
 # that shell die on an unknown environment variable, or a run artifact is
 # charged to RAM. Check them here so a new script or unit is covered by
 # default instead of by a reviewer's memory.
@@ -788,8 +788,8 @@ ruff check || fail "ruff check reported violations"
 gate_step "ruff format --check"
 ruff format --check || fail "ruff format --check reported unformatted files; fix with: .venv/bin/ruff format"
 
-gate_step "mypy"
-mypy || fail "mypy reported errors"
+gate_step "ty"
+ty check || fail "ty reported errors"
 
 gate_step "sbom"
 python3 "${SCRIPTS_DIR}/sbom.py" --self-test || fail "sbom self-test failed"
