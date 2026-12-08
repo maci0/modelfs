@@ -171,7 +171,13 @@ require_zig() {
 # is .python-version (exact patch, the same pin CI installs); an older
 # interpreter used to die as a SyntaxError inside 3.10+ type hints. Harnesses
 # only require >= that floor; scripts/check.sh pins the venv to the exact patch.
+# A pinned .venv from `uv sync --frozen` wins over PATH's python3: CONTRIBUTING
+# tells contributors to use .venv/bin/python3, and a distro 3.12.3 beside a
+# correct 3.12.16 venv used to fail here while the gate passed.
 require_python() {
+    if [[ -x "${ROOT_DIR}/.venv/bin/python3" ]]; then
+        export PATH="${ROOT_DIR}/.venv/bin:${PATH}"
+    fi
     if ! command -v python3 >/dev/null 2>&1; then
         echo "cannot run: python3 not found on PATH -- see CONTRIBUTING.md (setup section)" >&2
         exit 1

@@ -67,6 +67,25 @@ expect_zig_version 999.0.0 1
 expect_zig_version "${zig_pin}-dev.1" 1
 expect_zig_version "" 1
 
+# require_python prefers the pinned .venv over a stale distro python3 on
+# PATH: a correct `uv sync --frozen` must not fail the e2e harnesses while
+# check.sh passes. The venv interpreter is the pin; PATH order is setup.
+if [[ -x "${ROOT_DIR}/.venv/bin/python3" ]]; then
+    shim_dir="${SCRATCH_DIR}/py-shim-test"
+    mkdir -p "${shim_dir}"
+    printf '#!/bin/sh\nprintf "3.0.0\\n"\n' >"${shim_dir}/python3"
+    chmod +x "${shim_dir}/python3"
+    saved_path="${PATH}"
+    export PATH="${shim_dir}:${PATH}"
+    # shellcheck disable=SC2310 # failure propagates via the status captured below
+    venv_py_out="$(require_python && command -v python3)" && venv_py_rc=0 || venv_py_rc=$?
+    export PATH="${saved_path}"
+    rm -rf "${shim_dir}"
+    [[ "${venv_py_rc}" -eq 0 ]] || fail "require_python rejected a correct .venv beside a stale PATH python3"
+    [[ "${venv_py_out}" == "${ROOT_DIR}/.venv/bin/python3" ]] \
+        || fail "require_python resolved python3 to ${venv_py_out}, want ${ROOT_DIR}/.venv/bin/python3"
+fi
+
 expect_release_tag() {
     local tag="$1" want="$2" output rc=0 operand_rc=0 operand_output
     # The operand form is the one release.yml runs
