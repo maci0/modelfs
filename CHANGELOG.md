@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+## [0.28.0] - 2026-12-08
+
+### Fixed - 2026-12-08
+- **`mf_create` opens without `O_TRUNC` and truncates only non-empty files, and harness scripts pass shellcheck 0.12 (`mf_create` in `src/fuse_fs.zig`, `scripts/ci.sh`, `scripts/run_cluster_e2e_9nodes.sh`, `scripts/run_vm_cluster_e2e.sh`, `scripts/test_static_recipe.sh`).** Opening an already-empty file with `O_TRUNC` updates inode `mtime`/`ctime` on filesystems such as btrfs, breaking `createReplayApplied` on a replayed FUSE `create`; `mf_create` now opens without `O_TRUNC` when `!excl` and calls `sys.ftruncate(fd, 0)` only when `st_size != 0`. `scripts/ci.sh`, `scripts/run_cluster_e2e_9nodes.sh`, and `scripts/run_vm_cluster_e2e.sh` enable `inherit_errexit`, and `scripts/test_static_recipe.sh` avoids a piped `grep -Fq` under `pipefail`.
+
 ### Documentation - 2026-12-08
 - **The agent rule file's gate list and token chains now match `scripts/check.sh` and `loadToken` (`AGENTS.md`).** The Gates enumeration omitted the sanitize-c test leg, the libfuse3-dev pin parity step, the static test recipe, and the NAS unit policy suite, and grouped the `--help` handlers under shellcheck instead of before any suite; the Hugging Face token chain omitted the `$XDG_CACHE_HOME/huggingface/token` arm (`loadToken` in `src/hf.zig`), `Store.claimHydrateBuf` was located in `src/fuse_fs.zig` instead of `src/store.zig`, and the dependabot row omitted the `uv` ecosystem bumps. No daemon, CLI, or wire behavior changes.
 
@@ -1800,7 +1805,8 @@ Changes made for the tag itself:
   3. 2 MB socket buffers (`SO_RCVBUF`/`SO_SNDBUF`) provide optimal throughput on local TCP loopback.
 - **Verification Integrity**: All 31 unit tests and 3 E2E integration test suites pass 100% cleanly with 0 memory leaks.
 
-[Unreleased]: https://github.com/maci0/modelfs/compare/v0.27.0...HEAD
+[Unreleased]: https://github.com/maci0/modelfs/compare/v0.28.0...HEAD
+[0.28.0]: https://github.com/maci0/modelfs/releases/tag/v0.28.0
 [0.27.0]: https://github.com/maci0/modelfs/releases/tag/v0.27.0
 [0.26.0]: https://github.com/maci0/modelfs/releases/tag/v0.26.0
 [0.25.0]: https://github.com/maci0/modelfs/releases/tag/v0.25.0

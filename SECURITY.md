@@ -7,7 +7,7 @@ this policy as well; the model for that plane is
 
 ## Supported versions
 
-`v0.27.0` is the current release: tag `v0.27.0`, matching `.version = "0.27.0"` in
+`v0.28.0` is the current release: tag `v0.28.0`, matching `.version = "0.28.0"` in
 [build.zig.zon](build.zig.zon), which `modelfs version` prints.
 
 Fixes land on `main` only. One concerning a released line is noted in
@@ -22,8 +22,8 @@ validation, the cluster-id bound, and the secret-handling hardening recorded und
 in `src/proto.zig`, `error.PskTooShort` in `loadPsk` in `src/main.zig`) and the
 `modelfs pull`/`modelfs update` fetch deadlines (`fetchWithTimeout` in
 `src/httpfetch.zig`), both under `## [0.27.0]` in [CHANGELOG.md](CHANGELOG.md).
-Deployments on `v0.27.0` additionally predate the post-tag `main` hardening recorded
-under `## [Unreleased]` in [CHANGELOG.md](CHANGELOG.md) -- handover knob validation
+Deployments on `v0.27.0` additionally predate the hardening recorded
+under `## [0.28.0]` in [CHANGELOG.md](CHANGELOG.md) -- handover knob validation
 (`checkKnobs` / `error.BadKnob` in `src/handover.zig`), the `config` PSK-source
 refusal, the `modelfs update --check`/`--reload` refusal, the widened static-ELF
 verifier (`assert_static_elf` in `scripts/lib.sh`), the hardened-ELF requirement
@@ -35,8 +35,8 @@ pull/update bearer tokens (`fetchNoRedirectLeak` in `src/httpfetch.zig`),
 `src/main.zig`), the measured drill-record alarm (`scripts/check_drill_log.sh`), and the
 finite NAS `TimeoutStartSec` bounds (`scripts/nas/syncoid-models.service`,
 `scripts/nas/modelfs-drill.service`) -- so a `v0.27.0` deployment is not
-credited with those controls until it moves to the next tag. See
-[docs/threat-model.md](docs/threat-model.md)'s post-`v0.27.0` drift list for the full set.
+credited with those controls until it moves to `v0.28.0`. See
+[docs/threat-model.md](docs/threat-model.md)'s post-`v0.27.0` controls list for the full set.
 
 If you build from an intermediate revision rather than a tag, pin the commit hash it
 came from, so you know exactly what you are running and can rebuild from a fixed

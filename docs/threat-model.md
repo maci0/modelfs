@@ -4,7 +4,7 @@
 |---|---|
 | Status | Living document; describes `src/` and the shipped NAS units and wrappers as of the date below |
 | Last reviewed | 2026-12-08 |
-| Covers | modelfs daemon (`mount`) and CLI as of `v0.27.0` plus the post-tag `main` drift recorded below, peer HTTP protocol, lease discovery, FUSE surface, handover IPC, Hugging Face pull, GitHub release self-update, and the shipped NAS snapshot/replica/drill/offsite plane (`scripts/nas/`, the restore and alarm wrappers) |
+| Covers | modelfs daemon (`mount`) and CLI as of `v0.28.0`, peer HTTP protocol, lease discovery, FUSE surface, handover IPC, Hugging Face pull, GitHub release self-update, and the shipped NAS snapshot/replica/drill/offsite plane (`scripts/nas/`, the restore and alarm wrappers) |
 | Security owner | Unassigned |
 | Review cadence | Unassigned; re-verify against `src/` after any protocol, auth, or listener change |
 
@@ -18,9 +18,9 @@ trusting the row. Boundaries B1 to B7 are the daemon and CLI; B8 is the shipped 
 (`scripts/nas/` and the restore and alarm wrappers), which runs on the origin host rather than
 inside the binary.
 
-**Post-`v0.27.0` drift on `main` (reviewed 2026-12-08, not yet a tagged release).** The
-controls below shipped after the `v0.27.0` tag this model last fully covered; each is recorded
-where it lands in the tables and text that follow, with the tag baseline kept distinct so a
+**Post-`v0.27.0` controls (shipped in `v0.28.0`).** The
+controls below shipped after `v0.27.0`; each is recorded
+where it lands in the tables and text that follow, with the `v0.27.0` baseline kept distinct so a
 `v0.27.0` deployment is not credited with a control it does not have:
 
 - `config` joins `mount` in the PSK-source exclusivity refusal: `MODELFS_PSK_VALUE` combined
@@ -1422,7 +1422,7 @@ nothing that survives the host. A replica that has silently stopped pulling is v
 `syncoid-models.service` failing, which the `OnFailure=` notifier records as one `logger` line on
 the replica itself.
 
-**Vulnerability handling.** [SECURITY.md](../SECURITY.md) names the supported version (`v0.27.0`
+**Vulnerability handling.** [SECURITY.md](../SECURITY.md) names the supported version (`v0.28.0`
 is current, and fixes land on `main` and ship as the next tag, with no backport line) and the
 route from report to shipped fix: email the maintainer at the address that policy names, and
 do not open a public issue. GitHub private vulnerability reporting is not enabled on the
