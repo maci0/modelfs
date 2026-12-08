@@ -244,6 +244,8 @@ fn unlinkOrWarn(path_z: [*:0]const u8, what: []const u8, rel: []const u8) void {
 /// pre-ctime 24-byte trailer remains decodable under the mtime-only rules
 /// (`ctime_known` false), so a mixed-version fleet degrades to the v1
 /// checks instead of refusing each other's artifacts.
+const ExchangeSlot = struct { a: []u8 = "", b: []u8 = "", id_a: OriginId = .{}, id_b: OriginId = .{}, epoch_a: u64 = 0, epoch_b: u64 = 0, used: bool = false };
+
 pub const OriginId = struct {
     mtime_sec: i64 = 0,
     mtime_nsec: i64 = 0,
@@ -494,6 +496,12 @@ pub const Store = struct {
     /// `getIdentified`, `getIdentifiedGuarded`, `applyWriteThrough`,
     /// `warmupCreated`, and `punchDiskBatch`.
     purge_epochs: [purge_epoch_shards]u64 = @splat(0),
+    /// Bounded replay ledger for RENAME_EXCHANGE (see renameOrigin): the
+    /// last completed exchanges keyed by the two names and the inode pair
+    /// they held, so a FUSE retry after a lost reply is told from a
+    /// distinct second exchange. Fixed ring under `mu`; never grows.
+    exchange_ring: [16]ExchangeSlot = @splat(.{}),
+    exchange_ring_next: usize = 0,
     /// How long a transient manifest-load failure waits before the next
     /// attempt (a field so tests shrink it; 3 s in production). Cheap:
     /// expectedHash consults the timestamp per miss against the caller's
@@ -938,6 +946,13 @@ pub const Store = struct {
         }
         self.files.deinit(self.gpa);
         self.disk_ops.deinit(self.gpa);
+        for (&self.exchange_ring) |*slot| {
+            if (slot.used) {
+                self.gpa.free(slot.a);
+                self.gpa.free(slot.b);
+                slot.used = false;
+            }
+        }
         for (&self.hydrate_bufs) |*slot| {
             if (slot.*) |b| {
                 self.gpa.free(b);
@@ -3231,6 +3246,37 @@ pub const Store = struct {
         var b: [sys.c.PATH_MAX]u8 = undefined;
         const oa = self.originPath(&a, orel) catch return -c.ENAMETOOLONG;
         const ob = self.originPath(&b, nrel) catch return -c.ENAMETOOLONG;
+        // RENAME_EXCHANGE is its own inverse: a FUSE retry after a lost
+        // reply would swap the pair back, undoing a completed exchange.
+        // A bounded ring records the inode pair each completed exchange
+        // leaves at (orel, nrel); an identical retry naming that pair is
+        // the replay, and converges without touching the origin. Any
+        // intervening write, unlink, or third exchange moves an inode
+        // (or the pair through the ring) and the call runs for real.
+        const is_exchange = (flags & c.RENAME_EXCHANGE) != 0 and !std.mem.eql(u8, orel, nrel);
+        if (is_exchange) {
+            var sa: c.struct_stat = undefined;
+            var sb: c.struct_stat = undefined;
+            if (sys.lstatPath(oa, &sa) == 0 and sys.lstatPath(ob, &sb) == 0 and
+                (sa.st_mode & c.S_IFMT) == @as(u32, @intCast(c.S_IFREG)) and
+                (sb.st_mode & c.S_IFMT) == @as(u32, @intCast(c.S_IFREG)) and
+                sa.st_ino != 0 and sb.st_ino != 0)
+            {
+                self.mu.lockUncancelable(self.io);
+                defer self.mu.unlock(self.io);
+                const ida = OriginId.fromStat(sa);
+                const idb = OriginId.fromStat(sb);
+                const ea = self.purgeEpochLocked(orel);
+                const eb = self.purgeEpochLocked(nrel);
+                for (&self.exchange_ring) |*slot| {
+                    if (slot.used and std.mem.eql(u8, slot.a, orel) and std.mem.eql(u8, slot.b, nrel) and
+                        slot.id_a.eql(ida) and slot.id_b.eql(idb) and slot.epoch_a == ea and slot.epoch_b == eb)
+                    {
+                        return 0;
+                    }
+                }
+            }
+        }
         if (!std.mem.eql(u8, orel, nrel)) {
             if (orel.len != 0) self.forget(orel);
             if (nrel.len != 0) self.forget(nrel);
@@ -3239,6 +3285,36 @@ pub const Store = struct {
         if (!std.mem.eql(u8, orel, nrel)) {
             if (orel.len != 0) self.forget(orel);
             if (nrel.len != 0) self.forget(nrel);
+            if (is_exchange and e == 0) {
+                var sa: c.struct_stat = undefined;
+                var sb: c.struct_stat = undefined;
+                if (sys.lstatPath(oa, &sa) == 0 and sys.lstatPath(ob, &sb) == 0 and sa.st_ino != 0 and sb.st_ino != 0) {
+                    const na = self.gpa.dupe(u8, orel) catch null;
+                    const nb = if (na != null) self.gpa.dupe(u8, nrel) catch null else null;
+                    self.mu.lockUncancelable(self.io);
+                    defer self.mu.unlock(self.io);
+                    const slot = &self.exchange_ring[self.exchange_ring_next];
+                    self.exchange_ring_next = (self.exchange_ring_next + 1) % self.exchange_ring.len;
+                    if (slot.used) {
+                        self.gpa.free(slot.a);
+                        self.gpa.free(slot.b);
+                    }
+                    slot.* = .{};
+                    if (na) |x| {
+                        if (nb) |y| {
+                            slot.a = x;
+                            slot.b = y;
+                            slot.id_a = OriginId.fromStat(sa);
+                            slot.id_b = OriginId.fromStat(sb);
+                            slot.epoch_a = self.purgeEpochLocked(orel);
+                            slot.epoch_b = self.purgeEpochLocked(nrel);
+                            slot.used = true;
+                        } else {
+                            self.gpa.free(x);
+                        }
+                    }
+                }
+            }
             // FUSE retry after a lost reply: the rename already landed, so
             // the retry sees ENOENT at the old name with the new name in
             // place. A first-call ENOENT (old name never existed) has no
@@ -7268,6 +7344,36 @@ test "unlinkOrigin twice matches once, and a retry after origin-only unlink stil
 // completed, reply lost) leaves both names' sidecars behind; the ENOENT
 // retry must still drop them, or a same-size recreate at either name
 // serves the pre-rename inode.
+test "renameOrigin EXCHANGE twice matches once, distinct second exchange still swaps" {
+    const gpa = std.testing.allocator;
+    var ob: [128]u8 = undefined;
+    var cb: [128]u8 = undefined;
+    const origin_d = try sys.scratchDir(&ob, "modelfs-o-rn-repro");
+    defer sys.deleteTree(std.testing.io, origin_d);
+    const cache_d = try sys.scratchDir(&cb, "modelfs-c-rn-repro");
+    defer sys.deleteTree(std.testing.io, cache_d);
+    var st = Store.init(gpa, std.testing.io, origin_d, cache_d, 16);
+    defer st.deinit();
+    try std.testing.expectEqual(@as(i32, 0), st.ensureLayout());
+    var oa: [sys.c.PATH_MAX]u8 = undefined;
+    var obuf: [sys.c.PATH_MAX]u8 = undefined;
+    try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try st.originPath(&oa, "a.bin"), "AAA"));
+    try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try st.originPath(&obuf, "b.bin"), "BBB"));
+    try std.testing.expectEqual(@as(i32, 0), st.renameOrigin("a.bin", "b.bin", c.RENAME_EXCHANGE));
+    var rb: [4]u8 = undefined;
+    try std.testing.expectEqualStrings("BBB", try sys.readFileBuf(&rb, try st.originPath(&oa, "a.bin")));
+    try std.testing.expectEqual(@as(i32, 0), st.renameOrigin("a.bin", "b.bin", c.RENAME_EXCHANGE));
+    try std.testing.expectEqualStrings("BBB", try sys.readFileBuf(&rb, try st.originPath(&oa, "a.bin")));
+    try std.testing.expectEqualStrings("AAA", try sys.readFileBuf(&rb, try st.originPath(&obuf, "b.bin")));
+    // A distinct second exchange after either name was replaced (new
+    // inode at a.bin) is not the replay: it swaps for real.
+    try std.testing.expectEqual(@as(i32, 0), st.unlinkOrigin("a.bin"));
+    try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try st.originPath(&oa, "a.bin"), "CCCC"));
+    try std.testing.expectEqual(@as(i32, 0), st.renameOrigin("a.bin", "b.bin", c.RENAME_EXCHANGE));
+    try std.testing.expectEqualStrings("AAA", try sys.readFileBuf(&rb, try st.originPath(&oa, "a.bin")));
+    try std.testing.expectEqualStrings("CCCC", try sys.readFileBuf(&rb, try st.originPath(&obuf, "b.bin")));
+}
+
 test "renameOrigin on a retry after origin-only rename still drops cache" {
     const gpa = std.testing.allocator;
     var ob: [128]u8 = undefined;

@@ -214,7 +214,12 @@ including when the origin name is already gone, so a replayed request cannot lea
 that a same-size recreate would then serve as the new file. A replayed rename whose source is
 gone converges to success only when the destination exists and the call did not ask
 `RENAME_NOREPLACE`: with that flag a destination that exists is the collision being refused, and
-reporting success would claim a move that never happened. Unlinking a file another process
+reporting success would claim a move that never happened. A replayed `RENAME_EXCHANGE`
+(`Store.renameOrigin`) would swap the pair back and undo a completed exchange, so a bounded
+16-slot ring records each completed exchange's post-swap `OriginId` pair plus both purge
+epochs; a retry naming that pair converges without touching the origin, while any intervening
+forget, write, or replacement moves an identity or epoch and the exchange runs for real.
+Unlinking a file another process
 still has open removes it: there is no `.fuse_hiddenNNNN` rename, which on a shared origin
 would be visible to every other node and orphaned if this one died.
 
