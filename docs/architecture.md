@@ -59,6 +59,10 @@ Every origin open is hostile-tree-safe. The data plane (`originPread` / `originP
 src/store.zig) uses `O_NOFOLLOW`, so a planted symlink is `ELOOP`, and `O_NONBLOCK`, so a FIFO
 at the name cannot hang a FUSE worker. `sys.chmod`, `sys.statfsNoFollow`, and
 `sys.opendirNoFollow` are `O_NOFOLLOW` the same way (`opendirNoFollow` is `O_NONBLOCK` too).
+`sys.chmod` falls back to `/proc/self/fd` on every libc spelling of a missing
+`AT_EMPTY_PATH` fchmodat (`EOPNOTSUPP` from musl, `ENOSYS`/`EINVAL` from glibc
+and older kernels; `chmodFallbackErrno` in `src/sys.zig`), so FUSE chmod works
+pre-6.6 on both libcs instead of failing with EOPNOTSUPP on musl.
 `preadAll` / `pwriteAll` / `writeAll` / `readOnce` in src/sys.zig return `-errno` from the raw
 syscall, the same contract `renameAt2` has, so an origin I/O failure surfaces as the real errno
 (EIO, ESTALE) rather than EPERM and an `EINTR` cannot be reclassified by a libc call that lands
@@ -138,7 +142,9 @@ that copy, and the cache block size in `validateCachePieceSize`, goes through `s
 which reinterprets the bits: glibc types `f_bsize`/`f_blocks` and friends as signed
 `__fsword_t`/`__fsblkcnt_t`, so an `@intCast` of a count past 2^63 panics in safe builds
 while the bit reinterpretation stays correct on both libcs. `build.zig` refuses any target
-that is not x86_64/aarch64 LP64 little-endian, and `sys.requireKernelFloor` probes `uname`
+that is not x86_64/aarch64 LP64 little-endian (checked with the target's own
+pointer width, so an x32 ABI cross build from a 64-bit host is refused too),
+and `sys.requireKernelFloor` probes `uname`
 at mount and handover startup against the documented 3.17 floor.
 
 The commands that skip FUSE (`status`, `peers`, `pin`, `unpin`, `verify`, `dupes`, `pull`,

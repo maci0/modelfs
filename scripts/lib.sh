@@ -137,9 +137,15 @@ static_test_flags() {
 # is bumped together with minimum_zig_version. run_vm_cluster_e2e.sh
 # verifies the tarball it fetches with it; scripts/sbom.py carries it as the
 # zig component's hash, so an inventory consumer sees which compiler bytes
-# this tree builds with.
+# this tree builds with. The aarch64 native gate installs the aarch64
+# Linux tarball instead, so its digest is pinned beside the x86_64 one:
+# otherwise an aarch64 contributor verifies a tarball this tree never
+# checks, and a bumped minimum_zig_version silently leaves the native
+# gate on unverified bytes.
 # shellcheck disable=SC2034 # read by run_vm_cluster_e2e.sh and scripts/sbom.py
 ZIG_TARBALL_SHA256="3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a"
+# shellcheck disable=SC2034 # read by scripts/sbom.py
+ZIG_AARCH64_TARBALL_SHA256="a1546d5646eb184437918d6635ca6b762a0e889eac09cef720ee7a1ed3fe7795"
 
 # Named preflight for scripts that invoke `zig build`: a missing toolchain
 # otherwise dies as bash "command not found" with no pointer at setup.

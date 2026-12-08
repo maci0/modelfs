@@ -222,8 +222,10 @@ require_zig
 # the download page serves that day. Fail if the docs stop pointing at it.
 grep -Fq 'ZIG_TARBALL_SHA256' "${ROOT_DIR}/CONTRIBUTING.md" \
     || fail "CONTRIBUTING.md manual Zig install no longer names ZIG_TARBALL_SHA256; verify the tarball against the lib.sh digest (see scripts/sbom.py)"
-grep -Fq 'Verify the x86_64 tarball against' "${ROOT_DIR}/CONTRIBUTING.md" \
+grep -Fq 'Verify the tarball for your host against' "${ROOT_DIR}/CONTRIBUTING.md" \
     || fail "CONTRIBUTING.md manual Zig install no longer instructs verifying the tarball against ZIG_TARBALL_SHA256"
+grep -Fq 'ZIG_AARCH64_TARBALL_SHA256' "${ROOT_DIR}/CONTRIBUTING.md" \
+    || fail "CONTRIBUTING.md manual Zig install no longer names ZIG_AARCH64_TARBALL_SHA256; verify the tarball against the lib.sh digest (see scripts/sbom.py)"
 
 # Instant, and must run before any suite: a missing --help handler used to
 # start e2e / FUSE / ReleaseFast work. timeout is the safety net if a handler

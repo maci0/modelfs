@@ -66,6 +66,7 @@ _LIB_REL = "scripts/lib.sh"
 # truncated or reflowed constant fails generation instead of emitting a
 # hash no consumer can match.
 _ZIG_TARBALL = re.compile(r'^ZIG_TARBALL_SHA256="([0-9a-f]{64})"$', re.MULTILINE)
+_ZIG_AARCH64_TARBALL = re.compile(r'^ZIG_AARCH64_TARBALL_SHA256="([0-9a-f]{64})"$', re.MULTILINE)
 # The CI libfuse3 headers come from apt at a pinned snapshot date, not the
 # live archive: install_libfuse3_dev.sh's default is part of the recorded
 # input (a contributor's MF_APT_SNAPSHOT_DATE override is local-only and
@@ -186,6 +187,24 @@ def zig_tarball_sha256(root: Path) -> str:
         sys.exit(f"no ZIG_TARBALL_SHA256 in {_LIB_REL}")
     # Same shape as zon_string: typeshed types a pattern's group() as
     # `str | Any`, so the capture is named before it is returned.
+    digest: str = match.group(1)
+    return digest
+
+
+def zig_aarch64_tarball_sha256(root: Path) -> str:
+    """The digest pinning the aarch64 Zig tarball the native gate builds with.
+
+    The native aarch64 CI job installs zig-aarch64-linux-*, not the
+    x86_64 tarball ZIG_TARBALL_SHA256 names, so that artifact needs its
+    own pin in the same lib.sh block; the zig component carries both
+    hashes (one per shipped toolchain tarball) so a minimum_zig_version
+    bump that updates only one fails --check instead of shipping the
+    other unverified.
+    """
+    text = (root / _LIB_REL).read_text(encoding="utf-8")
+    match = _ZIG_AARCH64_TARBALL.search(text)
+    if match is None:
+        sys.exit(f"no ZIG_AARCH64_TARBALL_SHA256 in {_LIB_REL}")
     digest: str = match.group(1)
     return digest
 
@@ -646,7 +665,12 @@ def build_bom(root: Path) -> dict[str, object]:
                 "name": "zig",
                 "version": min_zig,
                 "purl": f"pkg:github/ziglang/zig@{min_zig}",
-                "hashes": hashes_cdx([zig_tarball_sha256(root)]),
+                "hashes": hashes_cdx(
+                    [
+                        zig_tarball_sha256(root),
+                        zig_aarch64_tarball_sha256(root),
+                    ]
+                ),
                 "licenses": licenses_cdx("zig", required=True),
                 "scope": "excluded",
             },
@@ -795,6 +819,29 @@ def _self_test_zig_tarball(root: Path) -> None:
         ):
             text.write_text(bad, encoding="utf-8")
             _must_exit(lambda: zig_tarball_sha256(Path(tmp)), "no ZIG_TARBALL_SHA256")
+        # The aarch64 tarball the native gate installs is pinned the same
+        # way: a missing or malformed digest fails generation, so a
+        # minimum_zig_version bump cannot leave it stale unchecked.
+        digest64 = "e" * _SHA256_HEX_LEN
+        text.write_text(
+            f'ZIG_TARBALL_SHA256="{digest}"\nZIG_AARCH64_TARBALL_SHA256="{digest64}"\n',
+            encoding="utf-8",
+        )
+        if zig_aarch64_tarball_sha256(Path(tmp)) != digest64:
+            sys.exit("self-test failed: zig_aarch64_tarball_sha256")
+        if zig_tarball_sha256(Path(tmp)) != digest:
+            sys.exit("self-test failed: zig_tarball_sha256 read the aarch64 pin")
+        for bad in (
+            f'ZIG_AARCH64_TARBALL_SHA256="{digest64[:-1]}"\n',
+            f'ZIG_AARCH64_TARBALL_SHA256="{digest64.upper()}"\n',
+            f'  ZIG_AARCH64_TARBALL_SHA256="{digest64}"\n',
+            "# no constant here\n",
+        ):
+            text.write_text(bad, encoding="utf-8")
+            _must_exit(
+                lambda: zig_aarch64_tarball_sha256(Path(tmp)),
+                "no ZIG_AARCH64_TARBALL_SHA256",
+            )
 
 
 def _self_test_sums() -> None:
@@ -1061,7 +1108,7 @@ def _self_test_bom_pins(root: Path, wanted: set[str]) -> None:
     if "licenses" not in zig:
         sys.exit("self-test failed: zig component has no licenses")
     tarball = zig_tarball_sha256(root)
-    if zig.get("hashes") != hashes_cdx([tarball]):
+    if zig.get("hashes") != hashes_cdx([tarball, zig_aarch64_tarball_sha256(root)]):
         sys.exit("self-test failed: zig component does not carry ZIG_TARBALL_SHA256")
     _self_test_bom_apt_pins(root, by_name)
     _self_test_bom_toolchain_pins(root, by_name)

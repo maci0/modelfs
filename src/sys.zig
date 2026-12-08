@@ -679,7 +679,12 @@ pub fn unlink(path: [*:0]const u8) i32 {
 /// O_NOFOLLOW, refuse S_IFLNK on that fd (O_PATH opens the link itself),
 /// then fchmodat(AT_EMPTY_PATH): a co-tenant racing the name to a symlink
 /// cannot chmod the link's target, and a mode-000 file still chmods
-/// (O_RDONLY would EACCES; chmod(2) as owner does not).
+/// (O_RDONLY would EACCES; chmod(2) as owner does not). What older
+/// kernels/libcs return for the unsupported flag pair is libc-shaped:
+/// the kernel answers EOPNOTSUPP (musl passes it through), glibc's
+/// wrapper may answer ENOSYS or EINVAL -- all three mean "no
+/// AT_EMPTY_PATH fchmodat here", so all three take the /proc/self/fd
+/// fallback, which names the already-open fd and cannot race either.
 pub fn chmod(path: [*:0]const u8, mode: c.mode_t) i32 {
     const fd = open(path, c.O_PATH | c.O_NOFOLLOW, 0);
     if (fd < 0) return negErrno();
@@ -689,10 +694,19 @@ pub fn chmod(path: [*:0]const u8, mode: c.mode_t) i32 {
     const rc = c.fchmodat(fd, "", mode, c.AT_EMPTY_PATH);
     if (rc != 0) {
         const e0: i32 = negErrno();
-        if (e0 != -c.EINVAL and e0 != -c.ENOSYS) return e0;
+        if (!chmodFallbackErrno(e0)) return e0;
         return chmodViaProc(fd, mode);
     }
     return 0;
+}
+
+/// Errnos meaning "this libc/kernel has no AT_EMPTY_PATH fchmodat": the
+/// kernel's EOPNOTSUPP passes through musl unchanged, while glibc's
+/// wrapper answers ENOSYS/EINVAL for the same unsupported pair. Anything
+/// else (EACCES, EPERM, EROFS...) is a real failure and must not fall
+/// back -- the /proc chmod would fail the same way and mask the errno.
+fn chmodFallbackErrno(e: i32) bool {
+    return e == -c.EINVAL or e == -c.ENOSYS or e == -c.EOPNOTSUPP;
 }
 
 fn chmodViaProc(fd: c_int, mode: c.mode_t) i32 {
@@ -723,6 +737,22 @@ test "chmod proc fallback restores permissions without read access" {
     try std.testing.expectEqual(@as(c.mode_t, 0o640), st.st_mode & 0o777);
     var bytes: [16]u8 = undefined;
     try std.testing.expectEqualStrings("contents", try readFileBuf(&bytes, path));
+}
+
+test "chmod fallback covers every libc spelling of no AT_EMPTY_PATH fchmodat" {
+    // A pre-6.6 kernel rejects fchmodat(AT_EMPTY_PATH) in one libc-shaped
+    // way or another: musl passes the kernel's EOPNOTSUPP through, glibc
+    // pre-2.39 answers ENOSYS, and a kernel without AT_EMPTY_PATH support
+    // in fchmodat answers EINVAL. Missing EOPNOTSUPP left every FUSE
+    // chmod failing on musl hosts older than 6.6 while glibc hosts worked.
+    try std.testing.expect(chmodFallbackErrno(-c.EOPNOTSUPP));
+    try std.testing.expect(chmodFallbackErrno(-c.ENOSYS));
+    try std.testing.expect(chmodFallbackErrno(-c.EINVAL));
+    try std.testing.expect(!chmodFallbackErrno(-c.EACCES));
+    try std.testing.expect(!chmodFallbackErrno(-c.EPERM));
+    try std.testing.expect(!chmodFallbackErrno(-c.EROFS));
+    try std.testing.expect(!chmodFallbackErrno(-c.ENOENT));
+    try std.testing.expect(!chmodFallbackErrno(0));
 }
 
 /// opendir(3) without following a final symlink. O_NOFOLLOW (not O_PATH: that

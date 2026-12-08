@@ -287,7 +287,12 @@ pub fn build(b: *std.Build) void {
         test_step.dependOn(&fail.step);
         return;
     }
-    if (target.result.cpu.arch.endian() != .little or @sizeOf(usize) != 8) {
+    // @sizeOf(usize) here is the HOST's width, not the target's: an
+    // x86_64-linux-gnux32 cross build from a 64-bit host passes it while
+    // the target's `long`/pointers are 32-bit, so the LP64 layouts below
+    // (c_musl timespec, fuse_file_info) would be wrong with no error.
+    // ptrBitWidth(target) is the target's own width, x32 ABI included.
+    if (target.result.cpu.arch.endian() != .little or target.result.ptrBitWidth() != 64) {
         const fail = b.addFail("modelfs requires an LP64 little-endian target (x86_64/aarch64)");
         b.getInstallStep().dependOn(&fail.step);
         test_step.dependOn(&fail.step);

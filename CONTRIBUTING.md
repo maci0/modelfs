@@ -43,9 +43,11 @@ and repro recipes need and names the missing dialect up front.
 Zig itself is not packaged here: install exactly `minimum_zig_version` from
 [build.zig.zon](build.zig.zon) (0.17.1) from https://ziglang.org/download/ and
 put it on `PATH`; `require_zig` in [scripts/lib.sh](scripts/lib.sh) rejects any
-other version by name. Verify the x86_64 tarball against `ZIG_TARBALL_SHA256`
-in `scripts/lib.sh` (the same digest `run_vm_cluster_e2e.sh` checks) before
-extracting it — a version names a download, not the bytes behind it. Then:
+other version by name. Verify the tarball for your host against
+`ZIG_TARBALL_SHA256` (x86_64) or `ZIG_AARCH64_TARBALL_SHA256` (aarch64)
+in `scripts/lib.sh` before extracting it — a version names a download, not
+the bytes behind it; `run_vm_cluster_e2e.sh` checks the same x86_64 digest.
+Then:
 
 ```bash
 uv sync --frozen
@@ -221,10 +223,11 @@ the CycloneDX record and `.venv/bin/python3 scripts/sbom.py --check` holds the t
 * Zig's `minimum_zig_version` and a refresh of the vendored arm64 libfuse3
   `.deb`s (which also regenerates `.deps/fuse3-arm64/SHA256SUMS`) go through
   the same `--write`. The version names a download, so
-  `ZIG_TARBALL_SHA256` in `scripts/lib.sh` records the sha256 of the
-  `zig-x86_64-linux` tarball for that version and is the `zig` component's
-  hash; bump it with `minimum_zig_version`. The inventory refuses a
-  constant that is not 64 lowercase hex characters.
+  `ZIG_TARBALL_SHA256` and `ZIG_AARCH64_TARBALL_SHA256` in `scripts/lib.sh`
+  record the sha256 of the `zig-x86_64-linux` and `zig-aarch64-linux`
+  tarballs for that version and are the `zig` component's hashes; bump both
+  with `minimum_zig_version`. The inventory refuses a constant that is not
+  64 lowercase hex characters.
 * The vendored static libfuse3 source under `.deps/libfuse3-<version>/` is a
   required component: the release binaries compile it in, so its
   `SHA256SUMS` digests are in the record and a file the sums do not list
