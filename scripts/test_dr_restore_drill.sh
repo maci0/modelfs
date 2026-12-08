@@ -2018,6 +2018,18 @@ expect_point "point restore onto an existing clone mountpoint is an alarm" 1 "al
     "${POINT_SNAP}" --copy gguf/model.gguf --execute
 rm -rf "${TEMP}/recover"
 
+# A concurrent second restore (operator double-run) must refuse on the
+# run lock instead of snapshotting and cloning a second time against
+# the same fixed names. The holder here is this test process on the
+# lock the script derives from the clone mountpoint's parent.
+(
+    exec 8>"${TEMP}/.modelfs-point-restore.lock"
+    flock -n 8
+    expect_point "concurrent point restore refuses on the run lock" 1 "already running" \
+        "${POINT}" --live "${POINT_LIVE_TREE}" --clone-mp "${TEMP}/recover" \
+        "${POINT_SNAP}" --copy gguf/model.gguf --execute
+)
+
 # Symlink copy paths are refused before any copy runs: a snapshot
 # (or live tree) holding a symlink at the copy path or above it would
 # otherwise make cp -a follow it out of its tree. Each case also

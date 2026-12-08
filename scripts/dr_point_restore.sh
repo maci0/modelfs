@@ -156,6 +156,17 @@ if [[ "${EXECUTE}" -ne 1 ]]; then
     exit 0
 fi
 
+# One restore at a time on this host: a manual rerun overlapping the
+# first run would snapshot twice and clone the same fixed names twice
+# (second clone fails, first run's cleanup is the operator's manual
+# destroy) where a lock refusal is clean. fd 9 is held to exit; the
+# lock file itself is inert and left in place.
+command -v flock >/dev/null 2>&1 || die "flock not found; this restore runs on the NAS (util-linux)"
+LOCK_DIR="$(dirname -- "${CLONE_MP}")"
+mkdir -p "${LOCK_DIR}" || die "cannot create lock directory ${LOCK_DIR}"
+exec 9>"${LOCK_DIR}/.modelfs-point-restore.lock"
+flock -n 9 || die "another point restore is already running (lock ${LOCK_DIR}/.modelfs-point-restore.lock); wait for it or inspect it before retrying"
+
 echo "point-restore: clients must already be fenced (recovery.md procedure B, first paragraph)"
 zfs snapshot -r "${PRESERVE}" || die "could not preserve the current state at ${PRESERVE}; copy-back is refused without a pre-restore snapshot"
 echo "point-restore: preserved the pre-restore state at ${PRESERVE}"

@@ -289,7 +289,10 @@ above it, is refused rather than followed out of its tree. The FUSE layer serves
 only (operations.md: hub-cache symlink farms refused), so a symlink in a snapshot is never a
 restore source; name the regular file explicitly. It takes the pre-restore snapshot before it
 clones, so a failed run still leaves the current state preserved, and it leaves the clone
-mounted on success for inspection.
+mounted on success for inspection. With `--execute` it holds an `flock` run lock
+(`.modelfs-point-restore.lock` beside the clone mountpoint) for the whole restore, so a
+second concurrent run refuses before snapshotting or cloning instead of racing the fixed
+clone names; dry runs take no lock.
 
 ```bash
 ./scripts/dr_point_restore.sh "${SNAP}" --copy gguf/broken-model.gguf
