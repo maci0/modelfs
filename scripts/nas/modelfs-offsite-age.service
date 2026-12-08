@@ -15,6 +15,11 @@ Requires=zfs-import.target
 
 [Service]
 Type=oneshot
+# Finite bound, not the Type=oneshot default: a wedged zfs list against a
+# hung pool would otherwise hold the weekly alarm forever with OnFailure=
+# never firing. The check lists snapshots and probes one file per dataset;
+# 5 min is past any healthy run. Drop-in overridable.
+TimeoutStartSec=5min
 # Read-only zfs list. Keep /dev visible (/dev/zfs); do not set
 # PrivateDevices=yes. Set MF_OFFSITE_DATASET with `systemctl edit`
 # (a drop-in); --full is overwritten by --install. Leave it unset

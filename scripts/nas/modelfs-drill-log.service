@@ -5,6 +5,11 @@ OnFailure=notify-admin@%n.service
 
 [Service]
 Type=oneshot
+# Finite bound, not the Type=oneshot default: a wedged read would
+# otherwise leave the daily drill-log alarm hung with OnFailure= never
+# firing. The check reads one log file; 5 min is past any healthy read.
+# Drop-in overridable.
+TimeoutStartSec=5min
 # Reads the drill log only.
 ProtectSystem=strict
 ProtectHome=yes

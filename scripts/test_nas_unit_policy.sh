@@ -146,11 +146,30 @@ empty_out="$(run_case "${empty_tree}")"
 [[ "${empty_out}" == *"no nas/*.service"* ]] \
     || fail "an empty nas/ tree passed the scan clean (scan said: '${empty_out}')"
 
-# The long-running oneshots carry finite TimeoutStartSec bounds: an
-# infinity timeout lets a wedged syncoid/drill hang forever with
-# OnFailure= never firing, which is the failure the alarm exists for.
-# The bounds are generous (24 h syncoid, 12 h drill) and drop-in
-# overridable; this pins only that they stay finite and present.
+# Every oneshot carries a finite TimeoutStartSec bound: an infinity
+# timeout (or the Type=oneshot default against a wedged pool) lets a
+# wedged syncoid/drill/alarm hang forever with OnFailure= never firing,
+# which is the failure the alarm exists for. The long-running bounds are
+# generous (24 h syncoid, 12 h drill) and drop-in overridable; this pins
+# only that every shipped oneshot stays finite and present.
+shopt -s nullglob
+nas_services=("${SCRIPTS_DIR}"/nas/*.service)
+shopt -u nullglob
+[[ "${#nas_services[@]}" -gt 0 ]] || fail "no NAS services found to timeout-check"
+for svc_path in "${nas_services[@]}"; do
+    unit="${svc_path##*/}"
+    unit="${unit%.service}"
+    case "${unit}" in
+        syncoid-models | modelfs-drill | modelfs-snap-age | modelfs-drill-log | modelfs-offsite-age | notify-admin@) ;;
+        *) fail "new NAS oneshot ${unit}.service is not in the TimeoutStartSec list; add its finite bound (or extend this pin deliberately)" ;;
+    esac
+done
+for unit in syncoid-models modelfs-drill modelfs-snap-age modelfs-drill-log modelfs-offsite-age notify-admin@; do
+    uline="$(grep -E '^TimeoutStartSec=' "${SCRIPTS_DIR}/nas/${unit}.service" || true)"
+    [[ -n "${uline}" ]] || fail "${unit}.service names no TimeoutStartSec bound"
+    [[ "${uline}" != *infinity* ]] || fail "${unit}.service TimeoutStartSec=infinity lets a wedged run hang without OnFailure="
+done
+# The old two-unit loop stays as the generous-bounds pin for the long runs.
 for unit in syncoid-models modelfs-drill; do
     uline="$(grep -E '^TimeoutStartSec=' "${SCRIPTS_DIR}/nas/${unit}.service" || true)"
     [[ -n "${uline}" ]] || fail "${unit}.service names no TimeoutStartSec bound"

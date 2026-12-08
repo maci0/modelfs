@@ -10,6 +10,11 @@ Requires=zfs-import.target
 
 [Service]
 Type=oneshot
+# Finite bound, not the Type=oneshot default: a wedged zfs list against a
+# hung pool would otherwise hold the hourly alarm forever with OnFailure=
+# never firing. The check is a read-only list; 5 min is past any healthy
+# list. Drop-in overridable.
+TimeoutStartSec=5min
 # Read-only zfs list. Keep /dev visible (/dev/zfs); do not set
 # PrivateDevices=yes. Override MF_DRILL_DATASET / MF_DRILL_REPLICA with
 # `systemctl edit` (a drop-in); --full is overwritten by --install.

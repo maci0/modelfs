@@ -10,6 +10,10 @@ Documentation=file:///usr/local/share/doc/modelfs/recovery.md
 
 [Service]
 Type=oneshot
+# Finite bound, not the Type=oneshot default: a hung logger (no syslog
+# socket) must not wedge the OnFailure= path itself. A single logger call
+# finishes in seconds when healthy. Drop-in overridable.
+TimeoutStartSec=1min
 # logger only needs the journal/syslog socket. Keep /dev visible
 # (/dev/log); do not set PrivateDevices=yes.
 ProtectSystem=strict
