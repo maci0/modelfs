@@ -231,6 +231,15 @@ pub fn build(b: *std.Build) void {
     // zig build test -Dtest-filter=relOk
     const test_filter = b.option([]const u8, "test-filter", "only run unit tests whose name contains this substring");
 
+    // -Dsanitize-c=full wires Zig's undefined-behavior sanitizer (the
+    // -fsanitize-c=full of std.zig.SanitizeC; Zig has no address sanitizer)
+    // into the test and executable modules. Off by default so a release
+    // build cannot ship instrumented; the gate's sanitizer leg passes it
+    // explicitly with -Doptimize=safe, where findings trap instead of
+    // scrolling past. Injectable, never suppressed wholesale: a failing
+    // leg fails the gate.
+    const sanitize_c = b.option(std.zig.SanitizeC, "sanitize-c", "C/Zig undefined-behavior sanitizer for test builds (off|trap|full)");
+
     const fail_step = struct {
         fn add(b2: *std.Build, step: *std.Build.Step, msg: []const u8) void {
             const f = b2.addFail(msg);
@@ -388,6 +397,7 @@ pub fn build(b: *std.Build) void {
     // then depends on the linker rewriting text instead of the image being
     // born position-independent.
     exe_mod.stack_protector = true;
+    exe_mod.sanitize_c = sanitize_c;
     exe_mod.pic = true;
     if (stack_check_supported) {
         exe_mod.stack_check = true;
@@ -439,6 +449,7 @@ pub fn build(b: *std.Build) void {
         // Exercise the same canary-, probe-, and PIC-instrumented code the executable ships.
         .stack_protector = true,
         .stack_check = stack_check_supported,
+        .sanitize_c = sanitize_c,
         .pic = true,
     });
     if (fuse_static) {

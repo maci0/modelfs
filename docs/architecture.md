@@ -121,8 +121,15 @@ translate-c's musl timespec demotion, with `src/c-musl-shim/` first on the inclu
 `c.zig` re-exports that module and every other module goes through it. The vendored libfuse3
 for `-Dfuse-static` builds carries `-D_FORTIFY_SOURCE=2` in `fuse_static_cflags`, giving the
 static single-file binaries fortify buffer-overflow checks in `-Doptimize=fast`. `assert_static_elf`
-(`scripts/lib.sh`) refuses one whose `PT_GNU_STACK` is missing or executable, the same
-non-executable-stack check `checkHardenedElf` (`src/elf_check.zig`) runs on the install step.
+(`scripts/lib.sh`) holds the static binaries to the same bar `checkHardenedElf`
+(`src/elf_check.zig`) runs on the install step: ET_DYN static-PIE (`DF_1_PIE`), `PT_GNU_RELRO`,
+eager binding (`DT_BIND_NOW`/`DF_BIND_NOW`/`DF_1_NOW`), no `DT_NEEDED`, and a `PT_GNU_STACK`
+that is present and non-executable. Stripped release builds (`strip` outside `.debug` in
+`build.zig`) carry no DWARF, so no build path leaks into a shipped byte through debug info;
+Zig invokes the vendored C sources relatively, so even unstripped objects name only
+`./.deps/...` paths. `-Dsanitize-c` (`std.zig.SanitizeC`, off by default) wires Zig's
+undefined-behavior sanitizer into the executable and test modules for the gate's final
+`zig build test -Doptimize=safe -Dsanitize-c=full` leg in `scripts/check.sh`.
 The shipped musl test recipe (`-Dtarget`, `-Doptimize=fast`, `-Dfuse-static`) is single-sourced
 in `static_test_flags` (`scripts/lib.sh`), consumed by `scripts/ci.sh`, the static-linux CI
 job, `release.yml`, and CONTRIBUTING's manual recipe, and pinned by

@@ -88,9 +88,12 @@ echo "=== aarch64 ELF header check ok ==="
 echo "=== static ELF header check ==="
 static_dir="${OUT}/static-elf"
 mkdir -p "${static_dir}"
-# Minimal ELF64 images, written by python3: ET_DYN, EM_X86_64, one DT_NULL,
-# PT_GNU_RELRO, and a PT_GNU_STACK that is RW (good), RWE (ok), or absent
-# (nostack).
+# Minimal ELF64 images, written by python3: ET_DYN, EM_X86_64, DT_FLAGS
+# (DF_BIND_NOW) + DT_FLAGS_1 (DF_1_NOW|DF_1_PIE) + DT_NULL, PT_GNU_RELRO,
+# and a PT_GNU_STACK that is RW (good), RWE (ok), or absent (nostack).
+# nobindnow and nopie drop one eager-binding/PIE assertion each: the static
+# verifier must hold the same full-RELRO/PIE bar checkHardenedElf holds for
+# the host binary, or a lazy-binding static release ships unverified.
 python3 - "${static_dir}" <<'PY'
 import struct
 import sys
@@ -99,12 +102,14 @@ from pathlib import Path
 dest = Path(sys.argv[1])
 PT_DYNAMIC, PT_GNU_STACK, PT_GNU_RELRO = 2, 0x6474E551, 0x6474E552
 PF_R, PF_W, PF_X = 4, 2, 1
+DT_FLAGS, DT_FLAGS_1, DT_NULL = 30, 0x6FFFFFFB, 0
+DF_BIND_NOW, DF_1_NOW, DF_1_PIE = 0x8, 0x1, 0x08000000
 
 
-def image(phnum: int, stack_flags: int) -> bytes:
+def image(phnum: int, stack_flags: int, dyn_entries: list[tuple[int, int]]) -> bytes:
     phoff, phentsize = 64, 56
     dyn_off = phoff + 3 * phentsize
-    elf = bytearray(dyn_off + 16)
+    elf = bytearray(dyn_off + 16 * len(dyn_entries))
     elf[0:16] = b"\x7fELF\x02\x01\x01" + bytes(9)
     struct.pack_into("<HHIQQQIHHHHHH", elf, 16, 3, 0x3E, 1, 0, phoff, 0, 0, 64, phentsize, phnum, 0, 0, 0)
 
@@ -112,15 +117,20 @@ def image(phnum: int, stack_flags: int) -> bytes:
         struct.pack_into("<IIQQQQQQ", elf, phoff + index * phentsize, p_type, p_flags, p_offset, p_offset, p_offset, p_filesz, p_filesz, 8)
 
     phdr(0, PT_GNU_RELRO, PF_R, 0, 0)
-    phdr(1, PT_DYNAMIC, PF_R | PF_W, dyn_off, 16)
+    phdr(1, PT_DYNAMIC, PF_R | PF_W, dyn_off, 16 * len(dyn_entries))
     if phnum > 2:
         phdr(2, PT_GNU_STACK, stack_flags, 0, 0)
+    for i, (tag, val) in enumerate(dyn_entries):
+        struct.pack_into("<QQ", elf, dyn_off + i * 16, tag, val)
     return bytes(elf)
 
 
-(dest / "good").write_bytes(image(3, PF_R | PF_W))
-(dest / "ok").write_bytes(image(3, PF_R | PF_W | PF_X))
-(dest / "nostack").write_bytes(image(2, 0))
+hardened = [(DT_FLAGS, DF_BIND_NOW), (DT_FLAGS_1, DF_1_NOW | DF_1_PIE), (DT_NULL, 0)]
+(dest / "good").write_bytes(image(3, PF_R | PF_W, hardened))
+(dest / "ok").write_bytes(image(3, PF_R | PF_W | PF_X, hardened))
+(dest / "nostack").write_bytes(image(2, 0, hardened))
+(dest / "nobindnow").write_bytes(image(3, PF_R | PF_W, [(DT_FLAGS_1, DF_1_PIE), (DT_NULL, 0)]))
+(dest / "nopie").write_bytes(image(3, PF_R | PF_W, [(DT_FLAGS, DF_BIND_NOW), (DT_NULL, 0)]))
 PY
 # shellcheck disable=SC2310 # assert_static_elf returns explicitly, never relies on set -e
 assert_static_elf "${static_dir}/good" 3e00 && static_ok_rc=0 || static_ok_rc=$?
@@ -137,6 +147,18 @@ assert_static_elf "${static_dir}/nostack" 3e00 >"${static_dir}/nostack.log" 2>&1
 nostack_log="$(cat "${static_dir}/nostack.log")"
 grep -q 'without PT_GNU_STACK' <<<"${nostack_log}" \
     || fail "a missing stack segment was not named: ${nostack_log}"
+# shellcheck disable=SC2310 # assert_static_elf returns explicitly, never relies on set -e
+assert_static_elf "${static_dir}/nobindnow" 3e00 >"${static_dir}/nobindnow.log" 2>&1 && nobind_rc=0 || nobind_rc=$?
+[[ "${nobind_rc}" -ne 0 ]] || fail "assert_static_elf accepted a lazy-binding (no BIND_NOW) ET_DYN"
+nobind_log="$(cat "${static_dir}/nobindnow.log")"
+grep -q 'without eager binding' <<<"${nobind_log}" \
+    || fail "missing eager binding was not named: ${nobind_log}"
+# shellcheck disable=SC2310 # assert_static_elf returns explicitly, never relies on set -e
+assert_static_elf "${static_dir}/nopie" 3e00 >"${static_dir}/nopie.log" 2>&1 && nopie_rc=0 || nopie_rc=$?
+[[ "${nopie_rc}" -ne 0 ]] || fail "assert_static_elf accepted an ET_DYN without DF_1_PIE"
+nopie_log="$(cat "${static_dir}/nopie.log")"
+grep -q 'without DF_1_PIE' <<<"${nopie_log}" \
+    || fail "missing DF_1_PIE was not named: ${nopie_log}"
 echo "=== static ELF header check ok ==="
 
 fixture="$(mktemp -d "${SCRATCH_DIR}/fuse-manifest-test.XXXXXX")"

@@ -325,13 +325,18 @@ assert_aarch64_elf() {
 # True when path is a fully static 64-bit little-endian ELF of the given
 # machine ("3e00" = x86-64, "b700" = aarch64): ET_DYN (static-PIE, the
 # release binaries keep ASLR), a program header table with no PT_INTERP, a
-# dynamic table with no DT_NEEDED, a PT_GNU_RELRO entry, and a PT_GNU_STACK
-# whose flags are RW (non-executable). Reads raw header bytes (POSIX od)
-# like assert_aarch64_elf, not file(1) text. Does not rely on set -e
-# (callers use the status in &&/||).
+# dynamic table with no DT_NEEDED, eager binding (DT_BIND_NOW or DF_BIND_NOW
+# in DT_FLAGS, plus DF_1_NOW in DT_FLAGS_1) and DF_1_PIE in DT_FLAGS_1 --
+# the same full-RELRO/PIE assertions checkHardenedElf (src/elf_check.zig)
+# runs on the host-linked binary, so the static release binaries this
+# verifier alone gates cannot ship lazy binding or a non-PIE ET_DYN -- a
+# PT_GNU_RELRO entry, and a PT_GNU_STACK whose flags are RW
+# (non-executable). Reads raw header bytes (POSIX od) like
+# assert_aarch64_elf, not file(1) text. Does not rely on set -e (callers
+# use the status in &&/||).
 assert_static_elf() {
     local bin="$1" machine_want="$2"
-    local ident etype machine phoff phentsize phnum i off ptype pflags saw_relro=0 saw_interp=0 saw_dyn=0 saw_stack=0 dyn_off dtag
+    local ident etype machine phoff phentsize phnum i off ptype pflags saw_relro=0 saw_interp=0 saw_dyn=0 saw_stack=0 saw_bindnow=0 saw_pie=0 dyn_off dtag dval
     ident="$(od -An -t x1 -N 6 "${bin}")" || return 1
     ident="$(printf '%s' "${ident}" | tr -d '[:space:]')"
     if [[ "${ident}" != "7f454c460201" ]]; then
@@ -406,17 +411,38 @@ assert_static_elf() {
     fi
     # The dynamic table holds 16-byte entries (d_tag, d_val) and ends at
     # DT_NULL (0). DT_NEEDED is tag 1; a static binary must name no library.
+    # DT_BIND_NOW is tag 24; DT_FLAGS is tag 30 (DF_BIND_NOW = 0x8) and
+    # DT_FLAGS_1 is tag 0x6ffffffb (DF_1_NOW = 0x1, DF_1_PIE = 0x08000000).
+    # Values are read unsigned decimal from od -t u8, so the flag tests are
+    # arithmetic on the same integers elf_check.zig masks.
     for ((i = 0; i < 4096; i++)); do
         dtag="$(od -An -t u8 -j $(( dyn_off + i * 16 )) -N 8 "${bin}")" || return 1
         dtag="${dtag//[[:space:]]/}"
         [[ "${dtag}" == "0" ]] && break
+        dval="$(od -An -t u8 -j $(( dyn_off + i * 16 + 8 )) -N 8 "${bin}")" || return 1
+        dval="${dval//[[:space:]]/}"
         if [[ "${dtag}" == "1" ]]; then
             echo "not static: DT_NEEDED present in the dynamic table: ${bin}" >&2
             return 1
+        elif [[ "${dtag}" == "24" ]]; then
+            saw_bindnow=1
+        elif [[ "${dtag}" == "30" ]]; then
+            (( (dval & 8) != 0 )) && saw_bindnow=1
+        elif [[ "${dtag}" == "1879048187" ]]; then
+            (( (dval & 1) != 0 )) && saw_bindnow=1
+            (( (dval & 134217728) != 0 )) && saw_pie=1
         fi
     done
     if [[ "${dtag:-}" != "0" ]]; then
         echo "dynamic table has no DT_NULL within 4096 entries: ${bin}" >&2
+        return 1
+    fi
+    if [[ ${saw_bindnow} -eq 0 ]]; then
+        echo "static ELF without eager binding (DT_BIND_NOW/DF_BIND_NOW): ${bin}" >&2
+        return 1
+    fi
+    if [[ ${saw_pie} -eq 0 ]]; then
+        echo "static ELF without DF_1_PIE (not a PIE): ${bin}" >&2
         return 1
     fi
     return 0

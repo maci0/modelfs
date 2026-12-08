@@ -755,9 +755,16 @@ python3 "${SCRIPTS_DIR}/sbom.py" --self-test || fail "sbom self-test failed"
 python3 "${SCRIPTS_DIR}/sbom.py" --check || fail "sbom.cdx.json is out of date; regenerate with: python3 scripts/sbom.py --write"
 
 # Slowest step last: the linters above are instant, so a lint failure never
-# pays for the full compile first.
+# pays for the full compile first. The sanitizer leg runs last of all (a
+# cold safe+full compile dwarfs the cache-warm test above): Zig's
+# undefined-behavior sanitizer (-Dsanitize-c=full, build.zig) over the same
+# suite at -Doptimize=safe, so a finding traps and fails the gate rather
+# than shipping suppressed. No findings are filtered or tolerated.
 gate_step "zig build test"
 zig build test || fail "zig build test failed"
+
+gate_step "zig build test (sanitize-c)"
+zig build test -Doptimize=safe -Dsanitize-c=full || fail "sanitize-c test failed"
 
 # Close the last step's timing here: there is no next gate_step to
 # flush it, and the EXIT trap must not record a passed run as failed.
