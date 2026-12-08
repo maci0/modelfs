@@ -26,7 +26,11 @@ Deployments on `v0.27.0` additionally predate the post-tag `main` hardening reco
 under `## [Unreleased]` in [CHANGELOG.md](CHANGELOG.md) -- handover knob validation
 (`checkKnobs` / `error.BadKnob` in `src/handover.zig`), the `config` PSK-source
 refusal, the `modelfs update --check`/`--reload` refusal, the widened static-ELF
-verifier (`assert_static_elf` in `scripts/lib.sh`), `modelfs pins` cache-dir export
+verifier (`assert_static_elf` in `scripts/lib.sh`), the hardened-ELF requirement
+before a self-update replace (`verifyHardenedElf` in `src/elf_check.zig`,
+`error.UnverifiedElf` in `replaceVerifiedPath` in `src/update.zig`), first-request-only
+pull/update bearer tokens (`fetchNoRedirectLeak` in `src/httpfetch.zig`),
+`modelfs pins` cache-dir export
 (`cmdPins` in `src/main.zig`) with non-UTF-8 JSON string escaping (`jsonStringBytes` in
 `src/main.zig`), the measured drill-record alarm (`scripts/check_drill_log.sh`), and the
 finite NAS `TimeoutStartSec` bounds (`scripts/nas/syncoid-models.service`,

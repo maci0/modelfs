@@ -61,6 +61,21 @@ where it lands in the tables and text that follow, with the tag baseline kept di
   pull/dupes path fields emit as JSON strings via `jsonStringBytes`/`writeJsonParts`
   (src/main.zig) instead of std.json's byte-array form; `pins` was included after c93d264
   missed it.
+- `modelfs update` installs only a hardened ELF: the staged file must pass
+  `verifyHardenedElf` (src/elf_check.zig: PIE, full RELRO/BIND_NOW, RW GNU_STACK,
+  no RPATH/RUNPATH) inside `replaceVerifiedPath` (src/update.zig) before the
+  rename; non-ELF and script bytes are refused as `error.UnverifiedElf` and
+  unlinked (B7, R11/R12). A matching SHA256SUMS pair from a compromised release
+  account therefore still installs only if the bytes carry the hardening bar.
+- Pull/update bearer tokens are sent on the first request only: the shared
+  fetch (`fetchNoRedirectLeak` in `fetchWithTimeout`, src/httpfetch.zig) drives
+  `client.request` itself, rides the privileged set as an ordinary header on
+  hop one, and drops it from every redirect hop whatever host it names. This
+  replaces the stdlib behavior the earlier rows credited: Zig 0.17.1's
+  `sendHead` never emitted `privileged_headers` (private repos answered
+  anonymous) and its strip kept the header on same-parent-domain redirects;
+  a bodied request keeps the stdlib path and is unreachable from hf/update
+  today (B6/B7).
 - The drill-log alarm now requires the measured record, not a bare note
   (`scripts/check_drill_log.sh`): stamp, snapshot (`@`), `ok`, and
   `snap_age_s=`/`clone_s=`/`drift=`/`sample=`/`replica=`; a forged bare stamp-plus-`ok` line
@@ -220,8 +235,9 @@ tree: bytes that become the installed executable.
 * **Outbound credential.** `GITHUB_TOKEN` (`githubBearer` src/update.zig) is trimmed; empty or
   whitespace-only counts as unset and no bearer is sent, so anonymous use stays the default.
   Interior CR or LF and a value past `max_token_bytes` are refused (`TokenNotHeaderSafe`,
-  `TokenTooLarge`) rather than sent or silently dropped. It is sent as a privileged header, so
-  the HTTP client drops it on any cross-host redirect. The token is only needed for private
+  `TokenTooLarge`) rather than sent or silently dropped. It is sent as a privileged header
+  on the first request only, so no redirect hop carries it whatever host it names
+  (`fetchNoRedirectLeak` src/httpfetch.zig; see the post-`v0.27.0` drift list). The token is only needed for private
   repositories or for rate limits on api.github.com.
 * **Decision.** `decide` src/update.zig is pure and refuses, in order: a target with no release
   asset (`unsupported_target`), a missing asset or checksum sidecar, an untrusted asset or sums
@@ -247,8 +263,8 @@ is readable by another local uid, matching the 0600 cache path. Destination dire
 are still requested 0755 and a file already present at the listed size is skipped without
 being re-moded, so origin files published by other means keep their mode
 ([R10](#r10-pulled-origin-artifacts-land-owner-only-mitigated)). Transport is HTTPS with the platform
-trust store, and the `HF_TOKEN` bearer travels as a privileged header so it is stripped on the
-cross-host redirect.
+trust store, and the `HF_TOKEN` bearer rides the first request only as a privileged header
+and is dropped from every redirect hop (`fetchNoRedirectLeak` src/httpfetch.zig).
 
 ### `modelfs dupes` manifest telemetry
 
@@ -517,8 +533,11 @@ over HTTPS to fetch model file trees and weights into the origin directory (`src
     owner-only regardless of the caller's umask or a leftover looser-mode `.part`. Destination
     directories are still requested 0755, and an already-present file at the listed size is
     skipped without re-moding ([R10](#r10-pulled-origin-artifacts-land-owner-only-mitigated)).
-  - Credential containment: `HF_TOKEN` travels only to the primary host (`huggingface.co`) as a privileged
-    header and is stripped by `std.http.Client` on cross-host redirects to CDNs. The token is bounded to
+  - Credential containment: `HF_TOKEN` travels only on the first request to the primary host
+    (`huggingface.co`), as a privileged header `fetchNoRedirectLeak` (src/httpfetch.zig) sends
+    itself and drops from every redirect hop to a CDN, whatever host it names. The stdlib
+    `sendHead` never emitted the privileged set in 0.17.1 and its strip kept same-parent-domain
+    redirects, so this loop is the control, not `std.http.Client`. The token is bounded to
     4096 bytes (`max_token_bytes`), core dumps are disabled during execution (`disableCoreDumps` `src/main.zig`),
     and memory is zeroed on exit (`std.crypto.secureZero`).
   - Fetch deadlines: listing and download run through `fetchWithTimeout` (`src/httpfetch.zig`, shared with
@@ -556,9 +575,10 @@ B4 path.
 * **Controls**: `validRepo` on the repo name, `trustedGithubUrl` on both asset URLs and the page
   URL, per-request byte caps, and SHA-256 equality against the sidecar line for the exact asset
   name before any write. The verified bytes are written to `<exe>.tmp.<pid>` with
-  `sys.writeFileExec` (`O_NOFOLLOW | O_NONBLOCK`, mode 0755) and renamed onto the destination, so
-  a failed write leaves the installed binary intact and a staged file is dropped on both failure
-  arms.
+  `sys.writeFileExec` (`O_NOFOLLOW | O_NONBLOCK`, mode 0755), must pass `verifyHardenedElf`
+  (src/elf_check.zig; post-`v0.27.0` `main`) on the staged file, and are then renamed onto the
+  destination, so a failed write or an unhardened asset leaves the installed binary intact and
+  a staged file is dropped on failure.
 * **Not verified**: who published the release. The digest and the sidecar come from the same
   release on the same host, so a publisher account, a release edit, or a GitHub-side compromise
   that serves both consistently passes ([R11](#r11-self-update-trusts-the-publisher-not-just-the-bytes)).
@@ -627,12 +647,14 @@ Hugging Face tokens enter via `HF_TOKEN` in the environment, `$HF_HOME/token`, `
 `~/.cache/huggingface/token` when `modelfs pull` runs (`loadToken` src/hf.zig). The token is
 capped at 4096 bytes (`max_token_bytes`), core dumps are disabled during execution (`disableCoreDumps`
 src/main.zig), and the memory buffer is wiped with `secureZero` on exit. The token leaves the host
-over HTTPS only to `huggingface.co` and is stripped on redirects to CDN hosts (`pull` src/hf.zig).
+over HTTPS only to `huggingface.co`, on the first request only, and dropped from every
+redirect hop to a CDN host (`fetchNoRedirectLeak` src/httpfetch.zig, via `pull` src/hf.zig).
 
 `GITHUB_TOKEN` enters the same way for `modelfs update` (`githubBearer` src/update.zig): the
 environment only, no flag, no file fallback, and it is never read by the mount. It travels as a
-privileged `Authorization` header to api.github.com and to the release asset URLs, which must
-pass `trustedGithubUrl`, so a redirect or a JSON entry naming another host cannot receive it. The
+privileged `Authorization` header on the first request only to api.github.com and to the
+release asset URLs, which must pass `trustedGithubUrl`, so a redirect hop or a JSON entry
+naming another host cannot receive it (`fetchNoRedirectLeak` src/httpfetch.zig). The
 buffer lives only for the request and is stack memory in the CLI process; `cmdUpdate` wipes it
 with `secureZero` on exit and, when a token is in play, disables core dumps (`disableCoreDumps`
 `src/main.zig`) and refuses to fetch if that fails, matching `cmdPull` and `cmdMount`.
@@ -780,13 +802,13 @@ loops, and authenticated requests force per-piece origin reads plus NVMe writes
 | **S** spoofing the model hub or CDN | Mitigated by HTTPS and TLS certificate verification using the platform system trust store |
 | **T** tampering with origin tree via malicious listing or redirect | Mitigated: listing paths must pass `relOk` and `relIsCluster` both individually and joined under `--dest`, blocking path traversal and `.cluster` overwrites; downloads stream to `.part` files opened `O_NOFOLLOW` and atomically rename on complete (`parseTree`/`fetchOne` src/hf.zig) |
 | **R** repudiation of downloaded files | The CLI logs pulled and skipped file counts to stdout; no cryptographic commit signature verification is performed beyond TLS transport integrity |
-| **I** disclosure of Hugging Face access token | Mitigated: token is sent as a privileged header to `huggingface.co` and stripped on cross-host CDN redirects; core dumps disabled during pull when token is present; token buffer wiped with `secureZero` on exit (src/hf.zig, src/main.zig). The weights the pull writes are owner-only: `.part` and finished weights land 0600 via `stagePartial`, though 0755 destination directories still list their names and pre-existing origin files keep their published mode ([R10](#r10-pulled-origin-artifacts-land-owner-only-mitigated)) |
+| **I** disclosure of Hugging Face access token | Mitigated: token rides the first request only to `huggingface.co` as a privileged header and is dropped from every redirect hop (`fetchNoRedirectLeak` src/httpfetch.zig); core dumps disabled during pull when token is present; token buffer wiped with `secureZero` on exit (src/hf.zig, src/main.zig). The weights the pull writes are owner-only: `.part` and finished weights land 0600 via `stagePartial`, though 0755 destination directories still list their names and pre-existing origin files keep their published mode ([R10](#r10-pulled-origin-artifacts-land-owner-only-mitigated)) |
 | **D** denial of service via huge listing or stall | Mitigated: JSON listing is capped at 8 MiB (`max_listing_bytes`) via fixed-size writer; every fetch runs under `fetchWithTimeout` src/httpfetch.zig (used here) with a 30 s listing budget (`listing_timeout` src/hf.zig) and a per-file budget sized from the listed size (`downloadTimeout` src/hf.zig: 30 s + 1 MiB/s), surfacing as `ListingTimeout`/`DownloadTimeout`; aborted/stalled downloads leave `.part` files without corrupting existing destination files; streaming uses 1 MiB buffers (`body_buffer_bytes` src/hf.zig) |
 | **E** elevation of privilege on origin filesystem | Mitigated: paths cannot escape `--dest` or write into `.cluster` (`relOk`, `relIsCluster`); created files land 0600 (`stagePartial` fchmod) and cannot carry setuid/setgid bits |
 
 **Input containment and validation.** Model IDs and revisions are validated against strict character sets and bounded lengths before URL construction (`repoOk`, `revisionOk` src/hf.zig). Repository tree listings are parsed by `parseTree` (src/hf.zig), which refuses any entry that violates `relOk` or names `.cluster`, ensuring upstream JSON cannot escape destination directories or plant discovery leases.
 
-**Transport and credential protection.** Network communication uses platform TLS. Bearer tokens travel exclusively to `huggingface.co` and are stripped on cross-host redirects to download CDNs. Core dumps are disabled while tokens reside in memory (`disableCoreDumps` src/main.zig), and token allocations are zeroed with `secureZero` upon deinitialization.
+**Transport and credential protection.** Network communication uses platform TLS. Bearer tokens travel exclusively on the first request to `huggingface.co` and are dropped from every redirect hop to download CDNs (`fetchNoRedirectLeak` src/httpfetch.zig). Core dumps are disabled while tokens reside in memory (`disableCoreDumps` src/main.zig), and token allocations are zeroed with `secureZero` upon deinitialization.
 
 **Staged downloads.** Downloads stream into temporary `.part` files created with `O_NOFOLLOW` and fchmoded to 0600 on the fd (`stagePartial` src/hf.zig), and are atomically renamed into place only after the body lands at exactly the listed size, preventing interrupted downloads from leaving partial models that could be mistaken for valid weights. The rename preserves that mode, so the finished weight is 0600 on the shared origin as well; destination directories stay 0755 and skipped pre-existing files are not re-moded. See [R10](#r10-pulled-origin-artifacts-land-owner-only-mitigated).
 
@@ -795,11 +817,11 @@ loops, and authenticated requests force per-piece origin reads plus NVMe writes
 | Threat | State |
 |---|---|
 | **S** spoofing the release publisher | Not mitigated. TLS proves the host, `trustedGithubUrl` confines it to GitHub, and SHA-256 proves the two downloads agree; nothing binds them to the project or to an offline-known digest ([R11](#r11-self-update-trusts-the-publisher-not-just-the-bytes)) |
-| **T** tampering with the installed image | Mitigated against transport and truncation: the digest must match the sidecar line for that exact asset name, a short or oversized body is `BodyTooLarge` rather than a partial install, and the staged file is renamed atomically. Not mitigated against a malicious publisher |
+| **T** tampering with the installed image | Mitigated against transport and truncation: the digest must match the sidecar line for that exact asset name, a short or oversized body is `BodyTooLarge` rather than a partial install, the staged bytes must pass `verifyHardenedElf` (src/elf_check.zig) before the rename, and the file is renamed atomically. Weakened or non-ELF publisher bytes are refused as `UnverifiedElf`; a hardened malicious publisher binary still passes (R11) |
 | **R** repudiation of what was installed | Partial. The command prints `Installed {tag} to {path}` and the handover prints `updated pid {d}`, both on the operator's stdout. Nothing records the installed digest, so there is no way afterwards to prove which bytes a node runs |
-| **I** disclosure of `GITHUB_TOKEN` | Mitigated for transmission: privileged header, stripped on cross-host redirect, and only ever sent to a `trustedGithubUrl` host. Mitigated for local memory: `cmdUpdate` (`src/main.zig`) disables core dumps when a token is in play (refusing to fetch if that fails) and wipes the bearer buffer with `secureZero` on exit, matching `cmdMount` and `cmdPull` |
+| **I** disclosure of `GITHUB_TOKEN` | Mitigated for transmission: privileged header sent on the first request only and dropped from every redirect hop (`fetchNoRedirectLeak` src/httpfetch.zig), and only ever sent to a `trustedGithubUrl` host. Mitigated for local memory: `cmdUpdate` (`src/main.zig`) disables core dumps when a token is in play (refusing to fetch if that fails) and wipes the bearer buffer with `secureZero` on exit, matching `cmdMount` and `cmdPull` |
 | **D** denial of service via a hostile release | Bounded: 1 MiB JSON, 64 KiB sidecar, 100 MiB asset, and a pure `decide` that returns before any write. Every fetch runs under `fetchWithTimeout` src/httpfetch.zig with a budget sized from its cap (`assetFetchTimeout` src/update.zig: 30 s + 1 MiB/s), surfacing as `FetchTimeout` (`updateFetchHint` src/main.zig), so a stalled host cannot hang the CLI forever. A truncated or lying release yields an error, not a broken install. `decide` returns `.current` on equal versions and `.ahead` on a running build the tag does not exceed, and in both cases nothing is downloaded |
-| **E** elevation through the replacement | Not mitigated beyond the filesystem. The bytes land at mode 0755 over whatever `/proc/self/exe` names, and the same run then drives the B4 handover, so a replaced binary executes inside the live daemon ([R12](#r12-self-update-replaces-the-installed-binary-and-triggers-handover)) |
+| **E** elevation through the replacement | Not mitigated beyond the filesystem and the hardened-ELF bar. The bytes land at mode 0755 over whatever `/proc/self/exe` names, and the same run then drives the B4 handover, so a replaced binary executes inside the live daemon ([R12](#r12-self-update-replaces-the-installed-binary-and-triggers-handover)) |
 
 ### B8: replica host to NAS, and local uid to the NAS alarm plane
 
@@ -830,7 +852,7 @@ Controls that exist in code, grouped by what they defend.
 | Mount zeros `RLIMIT_CORE`, X-fills `MODELFS_PSK_VALUE` in the environment in place so the `auto_unmount` helper cannot inherit it, and `secureZero`s the in-memory copy on teardown | `disableCoreDumps` / `scrubPskEnv` src/main.zig, called from `cmdMount` | Closes [R8](#r8-crash-time-psk-spill-mitigated). A `setrlimit` failure refuses to start. Residual: the secret still lives in process memory for the mount's lifetime |
 | Duplicate-bind refusal: listeners use SO_REUSEADDR only, never SO_REUSEPORT | src/peer.zig, with a regression test | B2/S: a co-tenant daemon (usually with a different PSK) silently splitting connections with the real one |
 | Handover PSK transport via sealed memfd, zeroed on decode, state fd closed immediately, core dumps disabled and env scrubbed in replacement image | `sys.memfdSealed` src/sys.zig, `readStateFd` src/handover.zig, `cmdHandover` src/main.zig | B4/I: secret leakage across live process-image replacement; keeps the PSK off argv, disk, or /proc/<pid>/fd |
-| `HF_TOKEN` loaded exclusively from environment or token file (no CLI flag), capped at 4096 bytes, core dumps disabled during pull when token is present, in-memory buffer wiped with `secureZero` on exit, and stripped by HTTP client on cross-host CDN redirects | `loadToken` src/hf.zig, `cmdPull` src/main.zig, `std.http.Client` | B6/I: Hugging Face bearer token leakage via argv (`/proc/<pid>/cmdline`), memory dumps, post-exit memory retention, or cross-host redirect to third-party CDNs |
+| `HF_TOKEN` loaded exclusively from environment or token file (no CLI flag), capped at 4096 bytes, core dumps disabled during pull when token is present, in-memory buffer wiped with `secureZero` on exit, and sent on the first request only (dropped from every redirect hop) | `loadToken` src/hf.zig, `cmdPull` src/main.zig, `fetchNoRedirectLeak`/`fetchWithTimeout` src/httpfetch.zig | B6/I: Hugging Face bearer token leakage via argv (`/proc/<pid>/cmdline`), memory dumps, post-exit memory retention, or redirect to third-party CDNs |
 
 ### Attribution
 
@@ -977,8 +999,8 @@ rather than ignore.
 | Every remote URL, including both `browser_download_url` values taken from the release JSON and the page URL printed by `--check`, must be `https` with no userinfo or whitespace and a host in `github.com`, `*.github.com`, `*.githubusercontent.com` | `trustedGithubUrl` / `hostTrusted` src/update.zig, applied in `decide` and before each `fetchUrl` in `cmdUpdate` | B7/S: `github.com.evil.com`, `evil@github.com`, `http://api.github.com`, and a release document redirecting assets to an attacker's host are all refused before a byte is fetched |
 | SHA-256 of the asset must equal the sidecar line naming that exact asset, with the `  ` or ` *` separator `sha256sum` writes; a sidecar with no such line is refused | `parseChecksum` / `checksumMatches` / `decide` src/update.zig | B7/T: transport corruption, truncation, and an asset swapped for a different file from the same release. Not publisher identity (R11) |
 | Per-request byte caps with `WriteFailed` past the cap reported as `BodyTooLarge`, fetch deadlines (`fetchWithTimeout` src/httpfetch.zig/`assetFetchTimeout` src/update.zig: 30 s base + 1 MiB/s of cap, `FetchTimeout` on expiry), and `.current`/`.ahead` short-circuit before any download | `max_json_bytes`, `max_sums_bytes`, `max_asset_bytes` in `fetchUrl`; `decide` src/update.zig | B7/D: a hostile or broken release cannot drive unbounded allocation, hang the CLI on a stalled host, or force a 100 MiB download to compare versions |
-| Staged write beside the destination with `O_NOFOLLOW | O_NONBLOCK` at mode 0755, renamed onto `/proc/self/exe`'s target, staging file unlinked on both failure arms | `replaceVerifiedPath` src/update.zig, `sys.writeFileExec` src/sys.zig | B7/T: a failed write leaves the installed binary intact, and a planted symlink at the staging name fails closed instead of receiving the bytes |
-| `GITHUB_TOKEN` is environment-only and trimmed; empty counts as unset, interior CR/LF and a value past `max_token_bytes` are refused, and it is sent as a privileged header to trusted hosts only | `githubBearer` src/update.zig, `fetchUrl` `privileged_headers`, `cmdUpdate` `src/main.zig` | B7/I: the token stays off argv and out of a redirected third-party request; core dumps are disabled while it is in memory and the bearer buffer is wiped on exit |
+| Staged write beside the destination with `O_NOFOLLOW | O_NONBLOCK` at mode 0755, renamed onto `/proc/self/exe`'s target, staging file unlinked on both failure arms; the staged bytes must first pass the build-time hardening bar (post-`v0.27.0` `main`) | `replaceVerifiedPath` src/update.zig, `verifyHardenedElf` src/elf_check.zig, `sys.writeFileExec` src/sys.zig | B7/T: a failed write leaves the installed binary intact, a planted symlink at the staging name fails closed instead of receiving the bytes, and non-ELF or hardening-weakened bytes from a compromised release are refused as `UnverifiedElf` before the rename. Not publisher identity (R11): a hardened malicious binary passes |
+| `GITHUB_TOKEN` is environment-only and trimmed; empty counts as unset, interior CR/LF and a value past `max_token_bytes` are refused, and it is sent as a privileged header on the first request only to trusted hosts | `githubBearer` src/update.zig, `fetchUrl` `privileged_headers`, `fetchNoRedirectLeak` src/httpfetch.zig, `cmdUpdate` `src/main.zig` | B7/I: the token stays off argv and out of a redirected third-party request; core dumps are disabled while it is in memory and the bearer buffer is wiped on exit |
 | The handover gate is unchanged by a self-update: a live daemon still refuses a request it does not own and still requires `SIGUSR2` | `handover.reqOwnerOk` src/handover.zig, `onUsr2` / `execHandover` src/fuse_fs.zig | B4: replacing the on-disk binary does not let a different local uid drive the exec; the run that replaced it is the one that asks |
 
 ### Recovery plane (NAS units and root wrappers)
@@ -1187,14 +1209,20 @@ a live FUSE session, the peer listen sockets, and the cluster PSK (B7, B4).
 
 Countermeasures that exist and are worth saying plainly: TLS with the platform trust store,
 `trustedGithubUrl` on every URL including the ones the release document itself supplies, the
-digest check, and a mode where an operator who does not run `modelfs update` is never exposed to
-this path at all. The gap is the publisher binding, and closing it means a signature or a pinned
+digest check, the hardened-ELF bar on the staged file (`verifyHardenedElf` src/elf_check.zig;
+post-`v0.27.0` `main`: PIE, full RELRO/BIND_NOW, RW GNU_STACK, no RPATH/RUNPATH, refusal as
+`UnverifiedElf`), and a mode where an operator who does not run `modelfs update` is never
+exposed to this path at all. The ELF bar blocks non-ELF and hardening-weakened payloads; a
+hardened malicious binary from the same compromised account still passes, so R11 stands. The
+gap is the publisher binding, and closing it means a signature or a pinned
 digest, which is a design change for a later pass, not a bug here.
 
 ### R12: self-update replaces the installed binary and triggers handover
 
-**No mitigation beyond the filesystem.** `replaceExecutable` (src/update.zig) resolves
-`/proc/self/exe` and renames the verified bytes over it at mode 0755. Write access to that path's
+**No mitigation beyond the filesystem and the hardened-ELF bar.** `replaceExecutable` (src/update.zig) resolves
+`/proc/self/exe` and renames the verified bytes over it at mode 0755; on post-`v0.27.0` `main`
+the staged file must first pass `verifyHardenedElf` (src/elf_check.zig) inside
+`replaceVerifiedPath`. Write access to that path's
 directory is therefore full control of the next `modelfs` invocation, of the next daemon start on
 a node that runs the mount from a unit or an operator script, and, once a daemon is live, of the
 running mount itself: `cmdUpdate` falls through to `cmdReload` (`liveDaemon` gate on
@@ -1319,8 +1347,9 @@ holding the installed binary.
 9. **Shipping code through a release an operator trusts.** A publisher holding the GitHub account
    publishes an ordinary release whose asset is built from an attacker-controlled source tree, with
    a matching `SHA256SUMS` line, because both files come from that same account. `trustedGithubUrl`
-   passes, `decide` returns `.replaced`, and the bytes land over `/proc/self/exe` at 0755
-   (`replaceVerifiedPath` src/update.zig). Every operator who then runs `modelfs update` on a node
+   passes, `decide` returns `.replaced`, the staged file passes `verifyHardenedElf`
+   (src/elf_check.zig, post-`v0.27.0` `main`) if the payload keeps the hardening bar, and the bytes
+   land over `/proc/self/exe` at 0755 (`replaceVerifiedPath` src/update.zig). Every operator who then runs `modelfs update` on a node
    with a live mount also hands that image the FUSE session, the peer listen sockets, and the
    cluster PSK, because `cmdUpdate` falls through to the handover. Nothing in the path records the
    installed digest, so the surviving evidence is the release record and the operator's terminal
