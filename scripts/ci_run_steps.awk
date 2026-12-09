@@ -1,14 +1,7 @@
-# Emit the shell of every GitHub Actions `run:` step, one bash script on
-# stdout, for scripts/check.sh to shellcheck. A `run:` value is either a
-# command on the step's own line or a block scalar whose body runs until the
-# first line indented no further than the key. Each step opens with a
-# marker comment so the gate can assert it found one block per `run:` key
-# instead of silently linting nothing.
-#
-# A `${{ ... }}` placeholder is YAML substitution, not a shell parameter
-# expansion, so it is replaced with GHA_EXPR before linting: shellcheck
-# cannot parse the braces and would report every step that passes a matrix
-# value as a syntax error.
+# Extract every GitHub Actions `run:` step (inline or block scalar) to stdout for
+# scripts/check.sh to shellcheck. Prefixes each step with `# modelfs-ci-run-step` so
+# the gate verifies one block per `run:` key instead of silently linting nothing.
+# Replaces YAML `${{ ... }}` expressions with GHA_EXPR so shellcheck parses them cleanly.
 
 function gha(line) {
     gsub(/\$\{\{[^}]*\}\}/, "GHA_EXPR", line)

@@ -1,5 +1,4 @@
-//! Test aggregator: pulls every module's tests into the test binary.
-//! A new src/*.zig file is invisible to `zig build test` until imported here.
+//! Test aggregator: `zig build test` only discovers src/*.zig files imported here.
 test {
     _ = @import("piece.zig");
     _ = @import("proto.zig");

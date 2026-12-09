@@ -1,13 +1,8 @@
 #!/usr/bin/env bash
-# Regression tests for scripts/dr_restore_drill.sh, hold_monthlies.sh,
-# check_drill_log.sh, check_offsite.sh, dr_pool_restore.sh,
-# dr_point_restore.sh, and install_nas_backup.sh. The real drill runs on
-# the NAS against tank/ai; this drives it through a stub zfs(8) that
-# copies fixture trees in place of clone, so CI can fail a drill that
-# would hash the live export against itself, bless an empty or lease-only
-# snapshot, ignore a dead autosnap schedule, hold a replica with no
-# snapshots, bless a stale, unmounted or empty offsite copy, recv onto
-# the live export, or leave a corrupted file unrestored.
+# Regression tests for dr_restore_drill.sh, hold_monthlies.sh, check_drill_log.sh,
+# check_offsite.sh, dr_pool_restore.sh, dr_point_restore.sh, and install_nas_backup.sh
+# via a stub zfs(8) copying fixture trees: verifies distinct clone mp, empty/lease-only/stale
+# alarms, holds, offsite checks, pool/point restores, and installer invariants.
 set -euo pipefail
 
 # shellcheck source=scripts/lib.sh
@@ -48,17 +43,13 @@ STUB_BIN="${TEMP}/bin"
 STUB_STATE="${TEMP}/stub"
 mkdir -p "${STUB_BIN}" "${STUB_STATE}"
 
-# Stub implements the zfs subcommands the drill calls. Clone copies
-# STUB_SNAP_TREE to the requested mountpoint; without -o mountpoint= it
-# inherits the live tree, which is the production bug this suite exists to
-# catch if the drill ever drops that flag.
+# Stub zfs(8) for drill tests: copies SNAP_TREE to -o mountpoint=, or inherits
+# ORIGIN_MP if omitted (catching the production live-self-hash regression).
 cat >"${STUB_BIN}/zfs" <<'STUB'
 #!/usr/bin/env bash
 set -euo pipefail
 STATE="${STUB_STATE:?}"
-# "${STATE}/env" and "${STATE}/clone" are written at runtime by this stub
-# (and the test harness). They are not files in the repo, so the source
-# directives below cannot be followed at lint time.
+# Runtime state files (${STATE}/env, ${STATE}/clone) are generated dynamically.
 read_state() {
     # shellcheck source=/dev/null
     source "${STATE}/env"
@@ -342,8 +333,7 @@ CHILD_SNAP_CREATION=$(printf '%q' "${CHILD_CREATION:-}")
 EOF
 }
 
-# The drill knobs every assertion below pins to their defaults. live and log
-# vary per case and its own assignments ride in after these, so they win.
+# Default drill knobs pinned per test; case-specific trailing args override them.
 DRILL_DEFAULTS=(
     MF_DRILL_KEEP=
     MF_DRILL_CLONE_MP=
@@ -353,8 +343,7 @@ DRILL_DEFAULTS=(
     MF_DRILL_MAX_REPLICA_AGE=
 )
 
-# env + the drill binary, not a function: a function inside $(...) or ||
-# disables set -e (SC2310) and would hide a crash inside the helper.
+# Invoke via `env` (not a function) so $(...) / || does not mask set -e (SC2310).
 expect_ok() {
     local name="$1"
     local live="$2"
@@ -408,8 +397,7 @@ STALE=$((NOW - 200000))
 LIVE1="${TEMP}/live1"
 SNAP1="${TEMP}/snap1"
 mkdir -p "${LIVE1}/gguf" "${LIVE1}/.cluster" "${SNAP1}/gguf" "${SNAP1}/.cluster"
-# 64-byte weight on both sides (stable). A larger file on both sides is the
-# sample the sorter must pick over the tiny sidecar.
+# Larger stable weight file on both sides; sorter must pick it over tiny sidecar.
 dd if=/dev/zero of="${SNAP1}/gguf/model.gguf" bs=4096 count=8 status=none
 cp -a "${SNAP1}/gguf/model.gguf" "${LIVE1}/gguf/model.gguf"
 echo tiny >"${SNAP1}/gguf/sidecar.txt"
@@ -449,9 +437,7 @@ else
     pass "happy path destroyed the clone"
 fi
 
-# A concurrent second drill (timer + manual rerun) must refuse cleanly
-# on the run lock instead of racing the fixed clone name: the holder
-# here is this test process on the same scratch dir the drill uses.
+# Concurrent second drill must fail cleanly on the flock rather than racing clone names.
 (
     exec 8>"${TEMP}/scratch/drill.lock"
     flock -n 8
@@ -516,11 +502,7 @@ zfs destroy tank/drill
 LIVE2="${TEMP}/live2"
 mkdir -p "${LIVE2}"
 write_env tank/ai "${LIVE2}" "" "${FRESH}" "${TEMP}/empty-snap"
-# Override SNAP_NAME empty via env file: list -t snapshot prints a tab-only line
-# if SNAP_NAME is empty. Force the stub to print nothing by using a snap name
-# of empty string: printf '%s\t%s\n' "" epoch still prints a tab. Use a
-# dedicated snaps-empty mode: SNAP_NAME empty and snap_creation 0, and tweak
-# the stub to print nothing when SNAP_NAME is empty.
+# Empty SNAP_NAME makes the stub emit nothing for `list -t snapshot`.
 LOG2="${TEMP}/drill2.log"
 write_env tank/ai "${LIVE2}" "" "${FRESH}" "${TEMP}/nosnap"
 expect_fail "no snapshots is an alarm" "no snapshots" "${LIVE2}" "${LOG2}"
@@ -535,8 +517,7 @@ LOG3="${TEMP}/drill3.log"
 write_env tank/ai "${LIVE3}" tank/ai@old "${STALE}" "${SNAP3}"
 expect_fail "stale snapshot is an alarm" "past the" "${LIVE3}" "${LOG3}"
 
-# 200000s-old snap: octal 0300000 is 98304 (would still fail); decimal
-# 300000 is above the age, so a leading zero must not keep the alarm.
+# 200000s-old snap: octal 0300000 = 98304 (fails), decimal 300000 passes.
 LOG3A="${TEMP}/drill3a.log"
 write_env tank/ai "${LIVE3}" tank/ai@old "${STALE}" "${SNAP3}"
 expect_ok "padded MF_DRILL_MAX_SNAP_AGE=0300000 is decimal" "${LIVE3}" "${LOG3A}" \
@@ -612,9 +593,7 @@ cp -a "${SNAP_NAMES}/gguf/${SAMPLE_NAME}" "${LIVE_NAMES}/gguf/${SAMPLE_NAME}"
 write_env tank/ai "${LIVE_NAMES}" tank/ai@names "${FRESH}" "${SNAP_NAMES}"
 expect_ok "sampler preserves a trailing tab in a filename" "${LIVE_NAMES}" "${TEMP}/names.log"
 
-# An origin filename carrying a newline cannot be written to the one-line
-# drill log: the break would split the record, and check_drill_log.sh reads
-# only the last non-empty line. Such a name must not be sampled.
+# Origin filenames with newlines must not be sampled (would split the drill log).
 LIVE_NL="${TEMP}/live-newline"
 SNAP_NL="${TEMP}/snap-newline"
 mkdir -p "${LIVE_NL}/gguf" "${SNAP_NL}/gguf"
@@ -1150,12 +1129,8 @@ echo "not-a-stamp tank/ai@x ok" >"${TEMP}/bad-stamp.log"
 expect_check "non-UTC stamp is an alarm" 1 "no drill record" \
     MF_DRILL_LOG="${TEMP}/bad-stamp.log"
 
-# Epoch seconds, not `date -d '+2 hours'`. A leading sign is a zone offset
-# (`+2` is UTC+02), so under a non-UTC TZ the "future" stamp lands in the
-# past and the alarm never fires. A relative item (`now - 40 days`) is
-# calendar arithmetic in the host zone and `date` rejects it outright when
-# the result falls in a spring-forward gap (America/New_York 2026-03-08
-# 02:00-03:00 never exists). @epoch is one UTC instant in every zone.
+# Use @epoch seconds, not relative `date -d` strings (avoids sign-as-TZ-offset
+# and DST spring-forward gaps such as America/New_York 2026-03-08 02:00-03:00).
 NOW_EPOCH="$(date -u +%s)"
 FUTURE_STAMP="$(date -u -d "@$((NOW_EPOCH + 2 * 3600))" +%Y-%m-%dT%H:%M:%SZ)"
 echo "${FUTURE_STAMP} tank/ai@x ok snap_age_s=1 clone_s=0.1 drift=0 sample=/gguf/m.gguf replica=unchecked" \
@@ -1175,11 +1150,8 @@ echo "${FRESH_STAMP} tank/ai@x ok snap_age_s=1 clone_s=0.1 drift=0 sample=/gguf/
 expect_check "fresh drill log is ok" 0 "drill-log OK" \
     MF_DRILL_LOG="${TEMP}/fresh-drill.log"
 
-# The installer used to append backup_config's output to this same file.
-# That output ends in prose, so a checker that ages the last non-empty
-# line pages every day after a capture even though the drill record
-# above it is fresh, and an operator who then truncates the log to stop
-# the pages deletes the only evidence the drill ran.
+# Trailing prose (e.g. legacy backup_config captures) after a fresh drill record
+# must not trigger false alarms.
 {
     echo "${STALE_STAMP} tank/ai@old ok snap_age_s=1 clone_s=0.1 drift=0 sample=/gguf/old.gguf replica=unchecked"
     echo "${FRESH_STAMP} tank/ai@x ok snap_age_s=1 clone_s=0.1 drift=0 sample=/gguf/m.gguf replica=unchecked"
@@ -1189,8 +1161,7 @@ expect_check "fresh drill log is ok" 0 "drill-log OK" \
 expect_check "prose after a fresh drill record is still ok" 0 "drill-log OK" \
     MF_DRILL_LOG="${TEMP}/captured-drill.log"
 
-# The opposite direction: a note written after a stale record must not
-# hide it. Only a line that is itself a drill record resets the age.
+# A fresh non-record note after a stale drill record must not reset the age.
 {
     echo "${STALE_STAMP} tank/ai@old ok snap_age_s=1 clone_s=0.1 drift=0 sample=/gguf/old.gguf replica=unchecked"
     echo "${FRESH_STAMP} note: operator inspected the log, no drill ran"
@@ -1198,9 +1169,7 @@ expect_check "prose after a fresh drill record is still ok" 0 "drill-log OK" \
 expect_check "a fresh non-record cannot hide a stale drill record" 1 "has not succeeded recently" \
     MF_DRILL_LOG="${TEMP}/note-after-stale.log"
 
-# Newest means the greatest stamp, not the last line: a clock step back
-# during an append leaves a fresh record above an older one, and
-# last-line aging alarms on a drill that ran an hour ago.
+# Greatest UTC stamp wins (not last line), surviving clock steps back during append.
 {
     echo "${FRESH_STAMP} tank/ai@x ok snap_age_s=1 clone_s=0.1 drift=0 sample=/gguf/m.gguf replica=unchecked"
     echo "${STALE_STAMP} tank/ai@old ok snap_age_s=1 clone_s=0.1 drift=0 sample=/gguf/old.gguf replica=unchecked"
@@ -1211,9 +1180,7 @@ expect_check "a stale record after a fresh one is still ok" 0 "drill-log OK" \
 expect_check "bad MF_DRILL_LOG_MAX_AGE is an alarm" 1 "whole number of seconds" \
     MF_DRILL_LOG="${TEMP}/fresh-drill.log" MF_DRILL_LOG_MAX_AGE="30d"
 
-# Leading zeros are decimal seconds, not octal. 08 used to abort inside
-# [[ -gt ]] ("value too great for base"). 0120 octal is 80, so a 90s-old
-# log would fail that limit; decimal 120 keeps it fresh.
+# Leading zeros parse as decimal (08 must not error; 0120 is 120s, not octal 80s).
 NINETY_STAMP="$(date -u -d "@$((NOW_EPOCH - 90))" +%Y-%m-%dT%H:%M:%SZ)"
 echo "${NINETY_STAMP} tank/ai@x ok snap_age_s=1 clone_s=0.1 drift=0 sample=/gguf/m.gguf replica=unchecked" \
     >"${TEMP}/ninety-drill.log"
@@ -1224,29 +1191,22 @@ expect_check "padded MF_DRILL_LOG_MAX_AGE=0120 is 120 seconds, not octal 80" 0 "
 expect_check "overlong MF_DRILL_LOG_MAX_AGE is an alarm" 1 "whole number of seconds" \
     MF_DRILL_LOG="${TEMP}/fresh-drill.log" MF_DRILL_LOG_MAX_AGE="12345678901"
 
-# 02:30 America/Los_Angeles on 2026-03-08 does not exist (spring-forward).
-# GNU date without a Z suffix rejects that wall time under that TZ. A UTC
-# stamp with Z must still parse. Max age is ~31 y so the fixture cannot
-# go stale.
+# UTC Z-stamp at 2026-03-08T02:30:00Z must parse under America/Los_Angeles
+# (local spring-forward gap); ~31 y max age prevents fixture staleness.
 echo "2026-03-08T02:30:00Z tank/ai@x ok snap_age_s=1 clone_s=0.1 drift=0 sample=/gguf/m.gguf replica=unchecked" \
     >"${TEMP}/dst-gap-drill.log"
 expect_check "spring-forward UTC stamp ages under America/Los_Angeles" 0 "drill-log OK" \
     TZ=America/Los_Angeles MF_DRILL_LOG="${TEMP}/dst-gap-drill.log" MF_DRILL_LOG_MAX_AGE="999999999"
 
-# Fall-back 01:30 America/Los_Angeles occurs twice (PDT then PST). A Z
-# stamp is one instant; GNU date under that TZ must not pick the other
-# 01:30 and disagree with UTC age. 2025-11-02T09:30:00Z is the second
-# 01:30 (PST).
+# UTC Z-stamp 2025-11-02T09:30:00Z (second 01:30 PST fall-back) must resolve
+# unambiguously under America/Los_Angeles.
 echo "2025-11-02T09:30:00Z tank/ai@x ok snap_age_s=1 clone_s=0.1 drift=0 sample=/gguf/m.gguf replica=unchecked" \
     >"${TEMP}/dst-fold-drill.log"
 expect_check "fall-back UTC stamp ages under America/Los_Angeles" 0 "drill-log OK" \
     TZ=America/Los_Angeles MF_DRILL_LOG="${TEMP}/dst-fold-drill.log" MF_DRILL_LOG_MAX_AGE="999999999"
 
-# A bare stamp-plus-" ok " note is not a drill record: anyone who can
-# append to the log (or a stray script) must not silence the monthly
-# alarm for 35 days without restoring anything. The drill record
-# carries the snapshot and its measured fields; a note without them is
-# skipped, and a file holding only notes has no record at all.
+# Bare "stamp ... ok" notes lacking snapshot/measured fields must be ignored so
+# stray appends cannot silence the 35-day alarm.
 echo "${FRESH_STAMP} snapshot checked ok" >"${TEMP}/bare-ok-drill.log"
 expect_check "a bare stamp ok note is not a drill record" 1 "no drill record" \
     MF_DRILL_LOG="${TEMP}/bare-ok-drill.log"
@@ -1359,9 +1319,7 @@ else
     if [[ -n "${missing}" ]]; then
         fail "installer --install missing:${missing}"
     elif [[ -n "$(find "${INSTALL_DEST}" -type d ! -perm 0755 -print -quit || true)" ]]; then
-        # The --install above ran under `umask 0077`, which sudo preserves.
-        # Directories must carry 0755 explicitly rather than inheriting it,
-        # or a restrictive operator umask leaves the unit directories 0700.
+        # Installed dirs must be 0755 explicitly even under caller umask 0077 (sudo).
         fail "installer --install created a directory without mode 0755 under umask 0077"
     elif [[ ! -x "${INSTALL_DEST}/usr/local/sbin/modelfs-restore-drill" ]]; then
         fail "installer --install drill wrapper is not executable"
@@ -1370,10 +1328,7 @@ else
         fail "installer --install sanoid drop-in lost OnFailure"
     elif ! grep -q "^Environment=TZ=UTC$" \
         "${INSTALL_DEST}/etc/systemd/system/sanoid.service.d/tz.conf"; then
-        # sanoid names its hourly/daily/monthly snapshots off the host TZ, so
-        # a DST host loses an hour of the claimed RPO every spring. Without
-        # this drop-in the shipped 1 h RPO holds only when the NAS happens to
-        # run UTC, which sanoid.conf cannot pin on its own.
+        # TZ=UTC drop-in prevents DST spring-forward from gapping the 1 h RPO.
         fail "installer --install sanoid tz drop-in lost Environment=TZ=UTC"
     elif grep -q "OnFailure" "${INSTALL_DEST}/etc/systemd/system/modelfs-drill.timer"; then
         fail "installer --install put OnFailure on the drill timer (belongs on the service)"
@@ -1381,9 +1336,7 @@ else
         fail "installer --install put OnFailure on the snap-age timer (belongs on the service)"
     elif ! grep -q "^TimeoutStartSec=24h$" \
         "${INSTALL_DEST}/etc/systemd/system/syncoid-models.service"; then
-        # Finite, not infinity: a wedged pull must fail the unit and
-        # fire OnFailure= rather than hang forever (24 h is drop-in
-        # overridable for larger initial pulls).
+        # Finite 24 h timeout (vs infinity) ensures wedged pulls fire OnFailure=.
         fail "installer --install syncoid unit lost its finite TimeoutStartSec bound"
     elif ! grep -q "BatchMode=yes" \
         "${INSTALL_DEST}/etc/systemd/system/syncoid-models.service"; then
@@ -1511,8 +1464,7 @@ else
     fi
 fi
 
-# A drop-in override must survive a second --install (`systemctl edit`,
-# not --full). The unit file is refreshed; override.conf is not.
+# Drop-in override.conf must survive a second --install while the unit refreshes.
 OVERRIDE_DIR="${INSTALL_DEST}/etc/systemd/system/syncoid-models.service.d"
 mkdir -p "${OVERRIDE_DIR}"
 printf '%s\n' '[Service]' 'Environment=MF_SYNCOID_SRC=replica@nas:tank/ai' \
@@ -1564,11 +1516,8 @@ if [[ "${INTERRUPTED_RC}" -eq 0 ]]; then
 elif [[ -e "${INTERRUPTED_DEST}/etc/sanoid/sanoid.conf" ]]; then
     fail "installer published an incomplete snapshot policy"
 else
-    # The directory may not exist at all: the fixture stubs `install` out,
-    # and `install -d -m 0755` is the installer's first external call, so
-    # the failure can land before the directory is created. A missing
-    # directory trivially holds no leftover temporary, which is what this
-    # leg asserts; an existing-but-empty one says the same thing.
+    # Stubbed `install` fails at `install -d`, so etc/sanoid may not exist yet;
+    # either absent or empty proves no leftover temp file remained.
     INTERRUPTED_LEFTOVERS="$(find "${INTERRUPTED_DEST}/etc/sanoid" -mindepth 1 -print -quit 2>/dev/null || true)"
     if [[ -n "${INTERRUPTED_LEFTOVERS}" ]]; then
         fail "installer left a temporary policy after copy failure"
@@ -1589,20 +1538,14 @@ else
 fi
 
 # --- check_offsite.sh: site-loss copy freshness
-# Re-baseline NOW. check_offsite.sh ages the stub's snapshot against the wall
-# clock at the moment it runs, so a creation stamp taken at the top of this
-# suite is already older by however long the preceding fixtures took. The
-# MF_OFFSITE_MAX_AGE=0120 case below has only 30 s between its 90 s-old stamp
-# and its 120 s limit, so reusing the top-of-suite NOW made that case fail on
-# any suite slower than half a minute.
+# Re-baseline NOW so elapsed test runtime does not eat into the 30 s slack of
+# the 90 s / MF_OFFSITE_MAX_AGE=0120 case below.
 OFFSITE_NOW="$(date -u +%s)"
 OFFSITE="${SCRIPTS_DIR}/check_offsite.sh"
 OFFSITE_BIN="${TEMP}/offsitebin"
 OFFSITE_STATE="${TEMP}/offsitestub"
 mkdir -p "${OFFSITE_BIN}" "${OFFSITE_STATE}"
-# Mountpoint fixtures for the payload check: one holding a real file, one
-# holding only leases and the snapdir, and one that does not exist at all
-# (an offsite dataset nobody imported).
+# Mountpoint fixtures: real payload, lease/snapdir-only, and missing path.
 OFFSITE_PAYLOAD="${OFFSITE_STATE}/payload"
 mkdir -p "${OFFSITE_PAYLOAD}/gguf"
 printf 'weights\n' >"${OFFSITE_PAYLOAD}/gguf/model.gguf"
@@ -1621,9 +1564,7 @@ sub="$1"
 shift
 case "${sub}" in
     get)
-        # `zfs get -H -o value mounted <ds>`: the mounted property, which
-        # is what says the copy can be read, and is set independently of
-        # the mountpoint property the list branch answers.
+        # `zfs get -H -o value mounted <ds>` (independent of mountpoint property).
         read_state
         dataset=""
         while [[ $# -gt 0 ]]; do
@@ -1755,16 +1696,13 @@ expect_offsite "bad MF_OFFSITE_MAX_AGE is an alarm" 1 "whole number of seconds" 
 expect_offsite "overlong MF_OFFSITE_MAX_AGE is an alarm" 1 "whole number of seconds" \
     MF_OFFSITE_MAX_AGE="12345678901" "${OFFSITE}" tank/ai-offsite
 
-# A 90s-old snap is stale under decimal 08 and fresh under decimal 0120
-# (octal 0120 is 80, which would fail). Off OFFSITE_NOW, so the 30 s of slack
-# between this stamp and the 120 s limit is real slack and not suite runtime.
+# 90s-old snap off OFFSITE_NOW: stale under 08, fresh under decimal 0120 (vs octal 80).
 NINETY_CTIME=$((OFFSITE_NOW - 90))
 write_offsite_env tank/ai-offsite tank/ai-offsite@ok "${NINETY_CTIME}"
 expect_offsite "padded MF_OFFSITE_MAX_AGE=0120 is 120 seconds, not octal 80" 0 "offsite OK" \
     MF_OFFSITE_MAX_AGE=0120 "${OFFSITE}" tank/ai-offsite
 
-# Freshness is not a restore point: a rotation that lands a snapshot of an
-# empty or unimported copy is as fresh as a good one.
+# Freshness alone is insufficient: reject empty/unimported copies.
 write_offsite_env tank/ai-offsite tank/ai-offsite@empty "${OFFSITE_FRESH}" "${OFFSITE_LEASES_ONLY}"
 expect_offsite "fresh but empty offsite copy is an alarm" 1 "holds no files" \
     "${OFFSITE}" tank/ai-offsite
@@ -1773,9 +1711,7 @@ write_offsite_env tank/ai-offsite tank/ai-offsite@unmounted "${OFFSITE_FRESH}" "
 expect_offsite "unmounted offsite copy is an alarm" 1 "is not mounted" \
     "${OFFSITE}" tank/ai-offsite
 
-# Mountpoint property set but the filesystem never mounted: the pool was
-# imported and nothing mounted it, so the path holds host content, not the
-# copy. Reading the mountpoint property alone called this offsite OK.
+# Mountpoint set but mounted=no must fail (host dir is not the imported copy).
 write_offsite_env tank/ai-offsite tank/ai-offsite@notmounted "${OFFSITE_FRESH}" \
     "${OFFSITE_PAYLOAD}" "no"
 expect_offsite "imported but not mounted offsite copy is an alarm" 1 "is not mounted" \
@@ -1791,8 +1727,7 @@ expect_offsite "fresh offsite copy holding files is ok" 0 "offsite OK" \
     "${OFFSITE}" tank/ai-offsite
 
 # --- dr_point_restore.sh: procedure B copy-back
-# A stub zfs that records every call. Clone copies the fixture snapshot
-# tree to the requested mountpoint, so cp/cmp/sync run on real bytes.
+# Stub zfs logging calls; clone copies SNAPSHOT_TREE so cp/cmp/sync test real bytes.
 POINT="${SCRIPTS_DIR}/dr_point_restore.sh"
 POINT_BIN="${TEMP}/pointbin"
 POINT_STATE="${TEMP}/pointstub"
@@ -1841,10 +1776,7 @@ case "${sub}" in
         printf '%s\n' "${SNAPSHOT_NAME}"
         ;;
     snapshot)
-        # Simulate a snapshot already taken in the same wall-clock second:
-        # zfs refuses a duplicate snapshot name, which is how a rerun of
-        # dr_point_restore.sh inside one second used to fail hard at the
-        # preserve step.
+        # Reject duplicate snapshot names to catch same-second preserve-snap collisions.
         dest=""
         while [[ $# -gt 0 ]]; do
             case "$1" in
@@ -1957,10 +1889,7 @@ if ! cmp -s "${POINT_SNAP_TREE}/gguf/model.gguf" "${POINT_LIVE_TREE}/gguf/model.
 else
     pass "point restore replaced the corrupt live file"
 fi
-# The copy-back is scoped to --copy: other.gguf holds "untouched" live and
-# "good other" in the snapshot, so a blanket overwrite would replace it.
-# Both branches used to pass, which asserted nothing about a procedure whose
-# whole point is a narrow copy.
+# Copy-back is scoped to --copy: other.gguf must keep live "untouched" contents.
 if [[ "$(<"${POINT_LIVE_TREE}/gguf/other.gguf")" == "untouched" ]] \
     && ! cmp -s "${POINT_SNAP_TREE}/gguf/other.gguf" "${POINT_LIVE_TREE}/gguf/other.gguf"; then
     pass "point restore left paths outside --copy alone"
@@ -1978,10 +1907,7 @@ else
     pass "point restore preserved the pre-restore state before cloning, readonly"
 fi
 
-# Rerun within the same wall-clock second must not collide on the
-# pre-restore snapshot name: the stub records every snapshot taken, so
-# a second --execute in the same second fails unless the name carries
-# a per-run disambiguator.
+# Same-second reruns must disambiguate preserve snapshot names (stubbed `date`).
 POINT_SEED_TS="$(date -u +%s)"
 POINT_DATE_BIN="${TEMP}/pointdatebin"
 mkdir -p "${POINT_DATE_BIN}"
@@ -2010,18 +1936,14 @@ else
     fail "point restore rerun within the same second collided on its preserve snapshot (first=${POINT_FIRST_RC} second=${POINT_SECOND_RC})"
 fi
 
-# An existing clone dataset or mountpoint is someone else's restore
-# point; reusing it restores whatever it was cloned from.
+# Pre-existing clone mountpoint must be refused (never reuse another restore).
 mkdir -p "${TEMP}/recover"
 expect_point "point restore onto an existing clone mountpoint is an alarm" 1 "already exists" \
     "${POINT}" --live "${POINT_LIVE_TREE}" --clone-mp "${TEMP}/recover" \
     "${POINT_SNAP}" --copy gguf/model.gguf --execute
 rm -rf "${TEMP}/recover"
 
-# A concurrent second restore (operator double-run) must refuse on the
-# run lock instead of snapshotting and cloning a second time against
-# the same fixed names. The holder here is this test process on the
-# lock the script derives from the clone mountpoint's parent.
+# Concurrent second restore must fail cleanly on the parent-dir flock.
 (
     exec 8>"${TEMP}/.modelfs-point-restore.lock"
     flock -n 8
@@ -2030,12 +1952,8 @@ rm -rf "${TEMP}/recover"
         "${POINT_SNAP}" --copy gguf/model.gguf --execute
 )
 
-# Symlink copy paths are refused before any copy runs: a snapshot
-# (or live tree) holding a symlink at the copy path or above it would
-# otherwise make cp -a follow it out of its tree. Each case also
-# plants a later --copy that alone would succeed, so a partial
-# restore before the refusal is visible wherever the refusal sits in
-# the list. Clean up every link planted here before the next case.
+# Refuse symlinks (file or ancestor dir in snapshot or live) before any copy;
+# each case adds a valid second --copy to assert zero partial copies occurred.
 POINT_VICTIM="${TEMP}/point-victim"
 mkdir -p "${POINT_VICTIM}"
 printf 'victim\n' >"${POINT_VICTIM}/target"
@@ -2106,10 +2024,7 @@ RESTORE="${SCRIPTS_DIR}/dr_pool_restore.sh"
 RESTORE_BIN="${TEMP}/restorebin"
 RESTORE_STATE="${TEMP}/restorestub"
 mkdir -p "${RESTORE_BIN}" "${RESTORE_STATE}"
-# Payload the post-restore verification scans: a real file outside
-# .cluster/.zfs at the mountpoint the stub reports. RESTORE_PAYLOAD_MP
-# is the knob write_restore_env sets to point the stub mountpoint at a
-# tree that holds (or, for the empty cases, holds none of) the payload.
+# Post-restore payload fixtures (real file vs .cluster/.zfs-only); controlled by RESTORE_PAYLOAD_MP.
 RESTORE_PAYLOAD="${TEMP}/restore-payload"
 mkdir -p "${RESTORE_PAYLOAD}/gguf"
 printf 'restored weights\n' >"${RESTORE_PAYLOAD}/gguf/model.gguf"
@@ -2175,8 +2090,7 @@ case "${sub}" in
             printf '%s\n' "${LOCAL_FROM}"
             exit 0
         fi
-        # Exact snapshot name: the restore skips recv -F only when this
-        # answers. runtime keeps the snap across zfs set; a fresh env does not.
+        # Exact snapshot match lets reruns skip recv -F (persisted in runtime across zfs set).
         if [[ -n "${DEST_RECV_SNAP:-}" && "${dataset}" == "${DEST_RECV_SNAP}" ]]; then
             printf '%s\n' "${dataset}"
             exit 0
@@ -2416,11 +2330,8 @@ else
     pass "pool restore --execute --from recorded syncoid, properties, holds, and recv_s"
 fi
 
-# Same dest+source is one log line. A different source is a new restore
-# even when an older line already contains this dest and another already
-# contains this source: the RTO record is the pair, not either token.
-# --force: the stub's recv left DEST mounted, which a real rerun on the
-# replacement NAS also sees.
+# Deduplicate RTO log by dest+source pair (not either token alone); --force
+# matches a real rerun against a mounted DEST.
 RLOG_LINES="$(wc -l <"${RLOG}" | tr -d ' ')"
 expect_restore "pool restore rerun of the same source does not append" 0 "already recorded" \
     MF_RESTORE_LOG="${RLOG}" "${RESTORE}" --execute --force --from replica-host:tank/ai
@@ -2459,10 +2370,8 @@ elif ! grep -q "zfs send" "${RESTORE_STATE}/commands.log" || ! grep -q "zfs recv
 else
     pass "pool restore --execute --local-from used send/recv, held monthlies, and printed the cache wipe"
 fi
-# The recv above left DEST@autosnap_ok in the stub runtime. A second
-# --execute must not zfs recv -F that snapshot again: -F would roll DEST
-# back and drop snapshots taken after the first restore. --force because
-# the stub's recv mounted DEST, which a real rerun also sees.
+# Rerun with DEST@autosnap_ok already present must skip `zfs recv -F` (--force
+# needed because prior recv mounted DEST).
 RECV_BEFORE="$(grep -c 'zfs recv' "${RESTORE_STATE}/commands.log" || true)"
 expect_restore "pool restore --local-from rerun skips recv -F" 0 "already present" \
     MF_RESTORE_LOG="${RLOG2}" "${RESTORE}" --execute --force --local-from tank/ai-backup
@@ -2473,11 +2382,8 @@ else
     fail "pool restore --local-from rerun ran recv -F again (${RECV_BEFORE} -> ${RECV_AFTER})"
 fi
 
-# A recv that lands empty or unmounted must not be recorded as the
-# RTO: the log line recovery.md cites would then claim a recovery
-# that recovered nothing. The empty case points the stub mountpoint
-# at a tree holding only leases; the unmounted case answers
-# mounted=no after the pull. Neither may append a line or hold.
+# Empty (lease-only) or unmounted (mounted=no) recv must fail without logging
+# RTO or applying monthly holds.
 RLOG_EMPTY="${TEMP}/pool-restore-empty.log"
 write_restore_env tank/ai 0 no "${RESTORE_EMPTY_PAYLOAD}"
 rm -f "${RESTORE_STATE}/hold.log"
@@ -2500,11 +2406,8 @@ else
 fi
 
 # --- backup_config.sh: the drop-in values a rebuilt host needs
-# The dataset each backup points at lives in a systemd drop-in on the
-# running host and nowhere else, so what is captured is what a replica or
-# offsite host lost with its disk is rebuilt from. A unit that still
-# carries the shipped placeholder must say so: the value parses as a
-# dataset and the pull then names a host nobody chose.
+# Verify effective drop-in overrides and PLACEHOLDER flagging for unedited
+# syncoid-models.service units.
 BACKUP_CONFIG="${SCRIPTS_DIR}/backup_config.sh"
 BC_TREE="${TEMP}/backup-config-root"
 mkdir -p "${BC_TREE}/etc/systemd/system/syncoid-models.service.d" "${BC_TREE}/etc/sanoid"
@@ -2529,8 +2432,7 @@ else
     pass "backup config reports the effective drop-in values and the snapshot policy"
 fi
 
-# Without the drop-in the unit still carries the shipped placeholder, and
-# that is the state a host sits in until an operator picks the SSH target.
+# Without override.conf, the shipped placeholder must be flagged.
 rm "${BC_TREE}/etc/systemd/system/syncoid-models.service.d/override.conf"
 BC_PH_RC=0
 BC_PH_OUT="$("${BACKUP_CONFIG}" "${BC_TREE}" 2>&1)" || BC_PH_RC=$?
@@ -2542,10 +2444,7 @@ else
     pass "backup config flags a syncoid source still at the shipped placeholder"
 fi
 
-# A chosen dataset whose value merely ends in the placeholder text
-# (tank/ai-backup, the drill replica) is not the placeholder: only the
-# exact shipped value is. Flagging a chosen value sends the operator to
-# re-edit a drop-in that was already right.
+# Exact match only: chosen datasets sharing a placeholder-shaped suffix (tank/ai-backup) pass.
 mkdir -p "${BC_TREE}/etc/systemd/system/modelfs-drill.service.d"
 cp "${SCRIPTS_DIR}/nas/modelfs-drill.service" "${BC_TREE}/etc/systemd/system/"
 printf '%s\n' '[Service]' 'Environment=MF_DRILL_REPLICA=tank/ai-backup' \

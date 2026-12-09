@@ -1,10 +1,7 @@
 #!/usr/bin/env bash
-# Assert the pushed tag names the version in build.zig.zon, and print that
-# version. .github/workflows/release.yml's three build/publish steps run this
-# instead of each repeating the sed-and-compare recipe inline, where no gate
-# could shellcheck or exercise it. scripts/check.sh reads the same version
-# through zon_version in lib.sh, so the tag check and the changelog gate
-# cannot be looking at different strings.
+# Assert TAG (or GITHUB_REF_NAME) matches v<build.zig.zon version> and print that version.
+# Shared by .github/workflows/release.yml (so gates can shellcheck/test it) and reads lib.sh's
+# zon_version like scripts/check.sh so tag and changelog checks stay aligned.
 set -euo pipefail
 shopt -s inherit_errexit
 
@@ -21,10 +18,8 @@ Run by .github/workflows/release.yml before a release is published.
 EOF
 }
 
-# A local usage, not lib.sh's usage_no_args: this script's documented
-# operand is the tag, and usage_no_args refuses every argument but -h, so
-# the `check_release_tag.sh "${TAG}"` call in release.yml died with the
-# usage text and exit 2 before the tag was ever compared.
+# Local usage handler (not lib.sh's usage_no_args): accepts the optional TAG operand
+# used by release.yml (`check_release_tag.sh "${TAG}"`).
 if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
     usage
     exit 0

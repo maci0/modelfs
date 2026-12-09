@@ -1,6 +1,5 @@
-//! Peer HTTP server (/ping, /have, /data) and the matching fetch
-//! client: bearer auth, bounded head reads, range hydration, and zero-copy
-//! streaming.
+//! Peer HTTP server (/ping, /have, /data) and fetch client: bearer auth,
+//! bounded head reads, range hydration, and zero-copy streaming.
 const std = @import("std");
 const piece = @import("piece.zig");
 const proto = @import("proto.zig");
@@ -11,9 +10,7 @@ const fuzzcorpus = @import("fuzzcorpus.zig");
 const c = sys.c;
 
 pub const Server = struct {
-    /// Concurrent connection handlers the accept loop admits, and the worker
-    /// count fillFromPeers probes with: probing harder than a peer accepts
-    /// would only buy rejections, so both sides share one cap.
+    /// Max concurrent server handlers and max `fillFromPeers` probe workers.
     const max_inflight: u32 = 16;
 
     gpa: std.mem.Allocator,
@@ -21,42 +18,28 @@ pub const Server = struct {
     psk: []const u8,
     store: *store_mod.Store,
     listen_fds: std.ArrayList(c_int) = .empty,
-    /// Guards listen_fds between serve()'s accept-loop spawner and stop():
-    /// an unmount landing while the freshly spawned serve thread is still
-    /// walking the list would otherwise close fds and free the list under it.
-    /// bindAll runs strictly before either thread exists, so it needs no lock.
+    /// Guards `listen_fds` between `serve()` spawner and `stop()`;
+    /// `bindAll` runs single-threaded before either exists.
     fds_mu: std.Io.Mutex = .init,
     running: std.atomic.Value(bool) = .init(true),
     http_inflight: std.atomic.Value(u32) = .init(0),
-    /// Accept loops still running: incremented on entry, decremented on exit,
-    /// so a test can assert serve() joined every loop it started instead of
-    /// stranding one past shutdown.
+    /// Live accept loops (+1 on entry, -1 on exit) to verify `serve()` joins all.
     accept_loops: std.atomic.Value(u32) = .init(0),
-    /// Monotonic ms of the last journal line for a rejected bearer. The
-    /// inflight cap bounds *concurrent* 401 handlers, but a scanner that
-    /// serially opens and drops connections can still drive one warn per
-    /// request; the CAS in handleConn caps the journal rate at one line per
-    /// auth_warn_min_gap_ms while http_unauthorized keeps the exact count.
-    /// Initialized to -auth_warn_min_gap_ms so a fresh server logs its first
-    /// warning even when monotonic uptime is below one second.
+    /// Monotonic ms of last rate-limited journal warn per event class
+    /// (initialized to `-auth_warn_min_gap_ms` so first warn logs at uptime < 1s).
+    /// Counters (`http_unauthorized`, `http_405`, `http_dropped`) remain exact;
+    /// CAS in `claimWarn` caps journal output to 1 line per `auth_warn_min_gap_ms`.
     last_auth_warn_ms: std.atomic.Value(i64) = .init(-auth_warn_min_gap_ms),
     last_method_warn_ms: std.atomic.Value(i64) = .init(-auth_warn_min_gap_ms),
-    /// Monotonic ms of the last journal line for a connection refused at the
-    /// inflight cap. The cap is a self-inflicted refusal: fetchers on the
-    /// other end see a timeout, so the source address is the only way to
-    /// tell one peer flooding this node from a fleet-wide overload. The same
-    /// CAS gap caps the journal while http_dropped keeps the exact count.
+    /// Monotonic ms of last inflight-cap refusal warn (names source IP to
+    /// distinguish single-peer flood from fleet overload; exact count in `http_dropped`).
     last_drop_warn_ms: std.atomic.Value(i64) = .init(-auth_warn_min_gap_ms),
-    /// Lazy-cached SHA-256 digest of `psk` (0 = uninitialized, 1 = computing,
-    /// 2 = ready) so `handleConn` does not re-hash the static cluster PSK on
-    /// every peer request.
+    /// Lazy-cached SHA-256 of `psk` (0=init, 1=computing, 2=ready).
     psk_hash_state: std.atomic.Value(u8) = .init(0),
     psk_hash: [32]u8 = undefined,
 
-    /// Bounded lazy worker pool (capped at `max_inflight` = 16 threads) fed by
-    /// a fixed ring buffer so steady-state `/ping`, `/have`, and `/data`
-    /// connections reuse warm worker stacks without per-request thread spawns,
-    /// stack page faults, or `munmap` TLB shootdowns.
+    /// Bounded lazy worker pool (<= `max_inflight` threads) over a fixed ring
+    /// buffer; reuses warm stacks without per-request thread spawn/teardown.
     pool_mu: std.Io.Mutex = .init,
     pool_cond: std.Io.Condition = .init,
     pool_queue: [max_inflight]ConnJob = undefined,
@@ -65,8 +48,7 @@ pub const Server = struct {
     pool_idle: u32 = 0,
     pool_spawned: u32 = 0,
     pool_closed: bool = false,
-    /// Detached pool worker threads still alive (incremented before spawn,
-    /// decremented as each worker's final action after releasing `pool_mu`).
+    /// Live detached pool workers (+1 before spawn, -1 at exit after `pool_mu` unlock).
     pool_alive: std.atomic.Value(u32) = .init(0),
 
     const ConnJob = struct {
@@ -74,9 +56,7 @@ pub const Server = struct {
         peer: c.struct_sockaddr_in,
     };
 
-    /// True while any HTTP connection is inflight or any worker thread has not
-    /// finished exiting. Shutdown drain loops (`State.deinit`, `TestServer.stop`)
-    /// wait for `!isBusy()` before destroying `Server`/`Store`.
+    /// True while any handler or pool worker is active; shutdown drains until false.
     pub fn isBusy(self: *const Server) bool {
         return self.http_inflight.load(.acquire) != 0 or self.pool_alive.load(.acquire) != 0;
     }
@@ -115,12 +95,8 @@ pub const Server = struct {
         sockaddrV4(ip, port, &addr) catch return error.BadIp;
         const fd = sys.socket(c.AF_INET, c.SOCK_STREAM, 0);
         if (fd < 0) return error.Socket;
-        // SO_REUSEADDR alone keeps restarts fast (TIME_WAIT leftovers from
-        // accepted connections do not block the rebind). SO_REUSEPORT would
-        // let a second modelfs bind the same live port and silently split
-        // connections between the old and new process -- usually different
-        // PSKs, so peers see random 401s -- instead of failing the duplicate
-        // start loudly like the FUSE mount side does.
+        // SO_REUSEADDR only (fast restart past TIME_WAIT). Omit SO_REUSEPORT so
+        // a second daemon fails loudly with EADDRINUSE instead of splitting traffic.
         sys.setReuseAddr(fd);
         if (sys.bind(fd, &addr) != 0) {
             sys.close(fd);
@@ -135,10 +111,8 @@ pub const Server = struct {
         std.log.info("peer http on {s}:{d}", .{ ip, port });
     }
 
-    /// Take over an already-listening fd (handover). Does not bind or
-    /// listen. SO_REUSEPORT is refused so a replacement cannot split the
-    /// port with another daemon. CLOEXEC is set: the auto_unmount helper
-    /// must not inherit this fd after attach.
+    /// Adopts an already-listening handover fd (no bind/listen). Refuses
+    /// SO_REUSEPORT and sets CLOEXEC so `auto_unmount` cannot inherit it.
     pub fn adoptListenFd(self: *Server, fd: c_int) !void {
         var addr = std.mem.zeroes(c.struct_sockaddr_in);
         if (sys.getsockname(fd, &addr) != 0) return error.BadFd;
@@ -152,8 +126,7 @@ pub const Server = struct {
         for (self.listen_fds.items) |fd| _ = sys.setCloexec(fd, on);
     }
 
-    /// Empty the listen list without closing or shutting down, so exec can
-    /// inherit the fds. stop() would close them.
+    /// Drops `listen_fds` ownership without closing fds so `exec` inherits them.
     fn detachListenFds(self: *Server) void {
         self.listen_fds.deinit(self.gpa);
         self.listen_fds = .empty;
@@ -166,14 +139,9 @@ pub const Server = struct {
             threads.deinit(self.gpa);
             self.closePool();
         }
-        // The spawn phase takes fds_mu so stop() cannot tear the list down
-        // mid-walk; it must NOT span the join below, or an unmount would
-        // block in stop() behind a lock serve only releases after every
-        // accept loop exits.
+        // Hold `fds_mu` only during spawn, NOT across `t.join()` (would deadlock
+        // `stop()`). Pre-reserve `threads` so an append failure cannot strand a loop.
         {
-            // Reserve one slot per listener before spawning anything: an
-            // append failure after a spawn used to detach that accept loop
-            // beyond the join-all below, leaving it unsupervised at shutdown.
             self.fds_mu.lockUncancelable(self.io);
             defer self.fds_mu.unlock(self.io);
             threads.ensureTotalCapacity(self.gpa, self.listen_fds.items.len) catch {
@@ -209,23 +177,18 @@ fn acceptLoop(self: *Server, fd: c_int) void {
     defer _ = self.accept_loops.fetchSub(1, .monotonic);
     var failing = false;
     while (self.running.load(.acquire)) {
-        // The accepted address rides along so security-relevant events can
-        // name their source; connection handlers are the only consumers.
+        // Retain peer address for security-event logs.
         var peer: c.struct_sockaddr_in = undefined;
         const cfd = sys.accept(fd, &peer);
         if (cfd < 0) {
             if (!self.running.load(.acquire)) return;
             const e = sys.errno();
-            // A listener fd that can no longer accept (EBADF/EINVAL/ENOTSOCK,
-            // e.g. closed out from under the loop) would otherwise spin here
-            // at 50 Hz forever with the port silently unserved.
+            // Exit if listener fd is unusable instead of spinning at 50 Hz.
             if (e == c.EBADF or e == c.EINVAL or e == c.ENOTSOCK) {
                 std.log.warn("peer http: listen fd {d} unusable (errno {d}); port unserved", .{ fd, e });
                 return;
             }
-            // One line per consecutive-failure run, not one per retry: fd
-            // exhaustion (EMFILE/ENFILE) is worth acting on, a 50 Hz stream is
-            // noise that hides everything else.
+            // Log once per consecutive failure run (e.g. EMFILE/ENFILE).
             if (!failing) std.log.warn("peer http: accept failed (errno {d}); retrying", .{e});
             failing = true;
             sys.sleepMs(self.io, 20);
@@ -233,19 +196,10 @@ fn acceptLoop(self: *Server, fd: c_int) void {
         }
         if (failing) std.log.info("peer http: accept recovered", .{});
         failing = false;
-        // Claim-then-check with one atomic: several listen fds run accept
-        // loops concurrently, and a load-then-add between two of them lets
-        // every loop pass the cap at once. fetchAdd returns the previous
-        // value, so exactly the claims beyond the cap undo themselves.
+        // Atomic claim-then-check across concurrent accept loops.
         if (self.http_inflight.fetchAdd(1, .monotonic) >= Server.max_inflight) {
             _ = self.http_inflight.fetchSub(1, .monotonic);
-            // Counted on every refusal; the line is rate-limited, not
-            // dropped. Logging nothing at all left the operator with
-            // `httpdrop=N` and no way to tell one peer opening connections
-            // faster than this node can drain them from a fleet-wide
-            // overload. The CAS in claimDropWarn keeps the same bound the
-            // 401 and 405 lines use, so a connection storm cannot buy a warn
-            // per accept; status.json keeps the exact count either way.
+            // Count every refusal; rate-limit journal warn with source IP.
             _ = self.store.stats.http_dropped.fetchAdd(1, .monotonic);
             if (claimDropWarn(self, sys.monoMs(self.io))) {
                 var abuf: [64]u8 = undefined;
@@ -260,9 +214,8 @@ fn acceptLoop(self: *Server, fd: c_int) void {
     }
 }
 
-/// Enqueues an admitted connection for the bounded worker pool, spawning a new
-/// worker lazily up to `Server.max_inflight` when idle workers cannot cover
-/// queued demand.
+/// Enqueues an admitted connection on the worker pool, lazily spawning up to
+/// `Server.max_inflight` workers when idle workers cannot cover queued work.
 fn dispatchConn(self: *Server, cfd: c_int, peer: c.struct_sockaddr_in) void {
     var need_spawn = false;
     {
@@ -292,8 +245,7 @@ fn dispatchConn(self: *Server, cfd: c_int, peer: c.struct_sockaddr_in) void {
             self.pool_mu.lockUncancelable(self.io);
             defer self.pool_mu.unlock(self.io);
             self.pool_spawned -= 1;
-            // If zero workers remain to drain the queue, close every queued
-            // connection immediately so http_inflight is never stranded.
+            // No workers left to drain queue: close all queued fds so `http_inflight` clears.
             if (self.pool_spawned == 0) {
                 while (self.pool_len > 0) {
                     orphan_fds[orphan_n] = self.pool_queue[self.pool_head].fd;
@@ -335,22 +287,14 @@ fn poolWorker(self: *Server) void {
     }
 }
 
-/// Steady-state socket send/receive timeout for peer connections. Head
-/// reads clamp it to the head budget's remainder and must restore it
-/// afterwards, or a dribbled head leaves body streaming a millisecond-scale
-/// send ceiling and piece transfers die mid-flight.
+/// Steady-state peer socket send/recv timeout (ms). Head reads clamp it to the
+/// head budget and must restore it before body streaming.
 const sock_timeout_ms: u32 = 30_000;
 
-/// Minimum gap between journal lines for rejected bearer requests (ms).
-/// Every rejection still bumps http_unauthorized; the line is the audit
-/// trail, not the counter, so one per second keeps the journal bounded
-/// without hiding a probing campaign.
+/// Min gap (ms) between rate-limited journal warns (401/405/drop); counters stay exact.
 const auth_warn_min_gap_ms: i64 = 1000;
 
-/// True when a 401 journal line may be emitted for `now_ms`: at most one
-/// per auth_warn_min_gap_ms, claimed with a CAS so concurrent handlers
-/// cannot pile up lines in the same window. The rejection itself is always
-/// counted; only the line is throttled.
+/// CAS-claims one warn slot per `auth_warn_min_gap_ms` window across threads.
 fn claimWarn(slot: *std.atomic.Value(i64), now_ms: i64) bool {
     const prev = slot.load(.monotonic);
     return now_ms -| prev >= auth_warn_min_gap_ms and
@@ -373,8 +317,7 @@ test "claimDropWarn keeps its own window" {
     var srv = Server{ .gpa = std.testing.allocator, .io = std.testing.io, .psk = "x", .store = undefined };
     try std.testing.expect(claimDropWarn(&srv, 3_000));
     try std.testing.expect(!claimDropWarn(&srv, 3_500));
-    // The cap refusal and the 401/405 lines share auth_warn_min_gap_ms but
-    // not the slot: a saturated listener must still name its source.
+    // Independent slot from 401/405 (shares `auth_warn_min_gap_ms` only).
     try std.testing.expect(claimAuthWarn(&srv, 3_000));
     try std.testing.expect(!claimAuthWarn(&srv, 3_500));
 }
@@ -428,9 +371,7 @@ test "checkRangeReply rejects full-u64 inclusive range without saturating" {
         error.LengthMismatch,
         checkRangeReply(head, 0, std.math.maxInt(u64)),
     );
-    // Neighbours that must not be rejected by the same arm: a one-byte
-    // range at the top of u64 (end-start+1 does not overflow) and the
-    // largest span whose length still fits a u64 Content-Length.
+    // Boundary cases: 1-byte range at maxInt(u64) and max u64-fitting span.
     const top_head =
         "HTTP/1.1 206 Partial Content\r\n" ++
         "Content-Range: bytes 18446744073709551615-18446744073709551615/*\r\n" ++
@@ -449,76 +390,40 @@ test "checkRangeReply rejects full-u64 inclusive range without saturating" {
     try std.testing.expectError(error.LengthMismatch, checkRangeReply(short_head, 0, 15));
 }
 
-/// SO_RCVBUF/SO_SNDBUF for every peer socket. The server accept path and the
-/// outbound dial must agree: a lopsided pair turns throughput into the small
-/// side's default window.
+/// Peer socket SO_RCVBUF/SO_SNDBUF (matched on accept and dial sides).
 const sock_buf_bytes: c_int = 2 * 1024 * 1024;
 
-/// Elapsed-time budget for one outbound dial (connect(2) wait plus the
-/// steady socket timeout armed before it), measured with monoMs. A blocking
-/// connect can otherwise sit for minutes on a blackholed peer address.
+/// Total outbound dial budget (ms), preventing multi-minute blackholed connects.
 const dial_timeout_ms: u32 = 15_000;
 
-/// Elapsed-time budget for reading one request/response head, measured with
-/// monoMs. SO_RCVTIMEO is per-recv and resets on every dribbled byte, so
-/// without a total cap one connection can hold an inflight slot (or a client
-/// fill thread) forever by sending a partial head slower than the timeout.
+/// Total elapsed budget (ms) for reading one request/response head; bounds
+/// slow-dribble attacks that would otherwise keep resetting SO_RCVTIMEO.
 const head_deadline_ms: i64 = 10_000;
 
-/// Longest origin-relative path the wire can carry, in bytes: a decoded rel
-/// must fit a PATH_MAX join against the origin/cache roots, so both the
-/// client's encode buffer and the server's decode buffer take this size.
-/// Stated in bytes (not characters): percent-decoding expands escapes to
-/// the raw filename bytes a multi-byte name holds, and the filesystem
-/// limit it must satisfy is a byte limit.
+/// Max wire origin-relative path length in bytes (matches PATH_MAX join limit).
 pub const max_rel_bytes: usize = sys.c.PATH_MAX;
 
-/// Largest request head the protocol can produce: a PATH_MAX rel whose bytes
-/// all need percent-escaping encodes to three times its length, and the
-/// bearer token rides verbatim up to proto.max_psk_bytes, with method,
-/// target framing, Host, Range, and Connection overhead under the slack.
-/// sendRequest builds into this budget and the server reads heads into it,
-/// so every request a client can legally emit fits one head read on both
-/// sides; sizing either side smaller would drop those requests instead of
-/// serving them.
+/// Max request head bytes: 3x `max_rel_bytes` (worst-case %XX) + `max_psk_bytes`
+/// + 512 B framing slack. Shared by `sendRequest` and `handleConn`.
 const max_head_bytes: usize = max_rel_bytes * 3 + proto.max_psk_bytes + 512;
 
-/// Elapsed-time budget for one response body, read or served, measured with
-/// monoMs: a base allowance plus 1s per expected MiB (Content-Length is known
-/// before any body byte moves). Same per-transfer-reset hole as the head budget covers: SO_RCVTIMEO
-/// resets on every dribbled byte, so a slow sender must not hold a client fill
-/// (and the piece's filling claim every other reader of that piece waits
-/// behind) open-endedly; SO_SNDTIMEO resets on every drain, so a receiver
-/// reading one byte per timeout window cannot pin a /data handler slot (plus
-/// thread, socket, and entry reference) forever -- sixteen of those deaden the
-/// peer service permanently. Scaled so healthy but slow links never trip it:
-/// an 8 MiB piece gets 68s (needs ~0.1 MB/s).
+/// Whole-body elapsed budget (read or served): base + 1 s/MiB (8 MiB -> 68 s,
+/// ~0.1 MB/s floor). Bounds dribbling peers that reset SO_RCVTIMEO/SO_SNDTIMEO
+/// and would otherwise pin fill claims or all 16 server inflight slots.
 const body_deadline_base_ms: i64 = 60_000;
 const body_deadline_per_mib_ms: i64 = 1_000;
 
-/// Deadline instant for the body budget above, stamped at the call so every
-/// chunk check compares against one sample.
+/// Computes body deadline instant from `want_len` using saturating arithmetic.
 fn bodyDeadlineFor(io: std.Io, want_len: u64) i64 {
-    // saturating, not @intCast: want_len is a peer-declared Content-Length on
-    // the read side and an origin-reported file size on the /data serve side
-    // (serveData's `want` is bounded by the origin stat, which a sparse file
-    // on the origin sets freely), so it is not bounded by any cap this
-    // function can rely on. A file past 8 EiB would overflow the cast, which
-    // panics under the safety build and wraps silently in ReleaseFast.
+    // Saturate before `@intCast`: `want_len` comes from peer Content-Length or
+    // origin stat (unbounded sparse files > 8 EiB must not overflow/wrap).
     const mibs: i64 = @intCast(@min(@divFloor(want_len, 1024 * 1024), @as(u64, std.math.maxInt(i64))));
     return sys.monoMs(io) +| body_deadline_base_ms +| (mibs *| body_deadline_per_mib_ms);
 }
 
-/// Arms one blocking chunk against a total elapsed-time budget. False when
-/// `deadline_ms` has already passed (the caller reports its own timeout
-/// error); otherwise the socket timeout is clamped to the remaining budget,
-/// so the last blocking syscall wakes at the deadline instead of a full
-/// steady-state window. One copy of this rule for every head/body/send
-/// loop: the clamp condition and the expiry comparison must not drift
-/// between them. Connections close when a transfer stage ends, so the
-/// clamp never needs restoring mid-stage (readHeadFull restores it for the
-/// body stages that follow a completed head). Saturating remainder so a
-/// deadline behind monoMs cannot wrap to a huge positive wait.
+/// Clamps socket recv/send timeout to remaining `deadline_ms` budget; returns
+/// false if expired (saturating subtraction avoids negative wrap). Shared by
+/// all head/body loops; `finishBodyLen` restores `sock_timeout_ms` after head.
 fn armRcvTimeout(io: std.Io, fd: c_int, deadline_ms: i64) bool {
     const remain_ms = deadline_ms -| sys.monoMs(io);
     if (remain_ms <= 0) return false;
@@ -535,17 +440,12 @@ fn armSndTimeout(io: std.Io, fd: c_int, deadline_ms: i64) bool {
     return true;
 }
 
-/// Cap on a peer-chosen Content-Length driving an allocation in
-/// readFlexBodyAlloc. Caller-supplied destinations bypass it: their length is
-/// verified against Content-Length instead.
+/// Max peer-declared Content-Length allocated by `readFlexBodyAlloc`
+/// (bypassed when caller supplies `out`, whose length is checked instead).
 const max_alloc_body_bytes: usize = 512 * 1024 * 1024;
 
-/// Tighter cap on a peer-chosen /have body, which is a piece bitmap:
-/// bytesLen(pieces) for the serving grid. 16 MiB names 2^27 pieces -- a 1 PiB
-/// file at the default 8 MiB grid -- so any larger answer is broken or
-/// hostile. Honoring it up to max_alloc_body_bytes would drive a half-gigabyte
-/// allocation per probe, and havePut caches the answer (have_cache_cap
-/// entries), pinning copies of it past the probe.
+/// Max `/have` bitmap bytes (16 MiB = 2^27 pieces = 1 PiB at 8 MiB pieces);
+/// prevents huge per-probe allocations pinned in `have_cache`.
 const max_have_body_bytes: usize = 16 * 1024 * 1024;
 
 fn readHeadFull(io: std.Io, fd: c_int, buf: []u8, out_head_len: *usize, out_total_read: *usize) !void {
@@ -578,9 +478,7 @@ fn readHeadFullDeadline(io: std.Io, fd: c_int, buf: []u8, out_head_len: *usize, 
     return error.HeadTooBig;
 }
 
-/// "IP:port" text for a connected peer's address, for security-event log
-/// lines. Falls back to "unknown" rather than failing the caller: an
-/// unformattable address (never seen with AF_INET accepts) must still log.
+/// Formats peer as "IP:port" for security logs; falls back to "unknown".
 fn peerAddrText(peer: c.struct_sockaddr_in, buf: []u8) []const u8 {
     var ip_buf: [c.INET_ADDRSTRLEN]u8 = undefined;
     const ip = sys.dottedQuad(&ip_buf, peer.sin_addr.s_addr) orelse return "unknown";
@@ -590,29 +488,19 @@ fn peerAddrText(peer: c.struct_sockaddr_in, buf: []u8) []const u8 {
     }) catch "unknown";
 }
 
-/// A request that declares a body gets a bounded drain before the reply:
-/// closing a socket with unread receive data sends RST instead of FIN, and
-/// an RST discards the client's unread response queue -- the 401/405/404
-/// replies exist to educate exactly the clients that send bodies, so they
-/// must survive the close. Best-effort and bounded, so the drain cannot
-/// become a new way to pin an inflight slot; every in-protocol request is a
-/// bodyless GET, so only broken or probing clients pay this path.
+/// Bounded pre-reply drain for requests declaring a body so close() sends FIN
+/// rather than RST (preserving 401/405/404 replies). Normal GETs have no body.
 const drain_body_cap_bytes: usize = 64 * 1024;
 const drain_deadline_ms: i64 = 10_000;
 
-/// User-space send chunk for a response body: the /have bitmap and the
-/// /data sendfile fallback both drain a want-sized buffer this far at a
-/// time, so a large range cannot drive a want-sized allocation.
+/// Chunk size for user-space body sends (`/have` and `/data` sendfile fallback).
 const send_chunk_bytes: usize = 4 * 1024 * 1024;
 
 fn drainDeclaredBody(io: std.Io, fd: c_int, cl: ?[]const u8, head_len: usize, total_read: usize) void {
     const cl_s = cl orelse return;
     const want = proto.parseU64Fast(cl_s) orelse return;
     var left: u64 = @min(want, drain_body_cap_bytes);
-    // readHeadFull may have pulled body bytes past the head into head_buf
-    // in the same readOnce; those are already off the socket and must not
-    // be waited for again (a pipelined small body would otherwise stall
-    // the full drain budget before the reply goes out).
+    // Discount pipelined body bytes already read into `head_buf` by `readHeadFull`.
     left -|= total_read -| head_len;
     if (left == 0) return;
     const deadline_ms = sys.monoMs(io) +| drain_deadline_ms;
@@ -633,21 +521,14 @@ fn handleConn(self: *Server, fd: c_int, peer: c.struct_sockaddr_in) void {
     }
     sys.setTcpNoDelay(fd);
     sys.setSockBuffers(fd, sock_buf_bytes);
-    // Arm SO_SNDTIMEO once for response writes; readHeadFull arms SO_RCVTIMEO
-    // for the request head (2 timeout setsockopt syscalls total instead of 4).
+    // Arm SO_SNDTIMEO once; `readHeadFull` arms SO_RCVTIMEO (2 syscalls vs 4).
     sys.setSockSndTimeout(fd, sock_timeout_ms);
-    // Sized to max_head_bytes: the wire form of a legal deeply-nested
-    // non-ASCII path plus a full-size bearer token must complete here, or
-    // the connection is dropped as malformed instead of served.
-    // readHeadFull arms head_deadline_ms via armRcvTimeout before its first
-    // read and restores sock_timeout_ms on completion.
+    // Sized to `max_head_bytes` so worst-case encoded rel + `max_psk_bytes` fits.
     var head_buf: [max_head_bytes]u8 = undefined;
     var n: usize = 0;
     var total_read: usize = 0;
     readHeadFull(self.io, fd, &head_buf, &n, &total_read) catch {
-        // Connect-and-drop scanners, dribbled heads, oversized heads: the
-        // request never became routable, so there is nothing to answer and
-        // logging each one would only hand scanners a log-flooding lever.
+        // Unroutable/timed-out/oversized heads: count silently (no log-flood lever).
         countMalformed(self);
         return;
     };
@@ -662,40 +543,24 @@ fn handleConn(self: *Server, fd: c_int, peer: c.struct_sockaddr_in) void {
         countMalformed(self);
         return;
     };
-    // A completed head whose request line names no target ("HELP\r\n") is the
-    // same scanner noise the timeout/oversize paths count; a bare drop here
-    // would make those probes invisible to status.json.
+    // Targetless request lines ("HELP\r\n") count as malformed scanner noise.
     const target = it.next() orelse {
         countMalformed(self);
         return;
     };
-    // Before any reply path, so the status line survives the close even for
-    // a client that sent a body with its (broken) request.
-    // Auth, Range, and Content-Length in a single pass over the request head
-    // instead of three separate header scans: drainDeclaredBody and the later
-    // CL digit check reuse the same slice.
+    // Single-pass header scan; drain any declared body pre-auth so replies survive close.
     const auth_h, const range_h, const cl_h = proto.headerGet3(head, "Authorization", "Range", "Content-Length");
     drainDeclaredBody(self.io, fd, cl_h, n, total_read);
     const auth = auth_h orelse "";
     if (!proto.bearerOkDigest(auth, self.pskDigest())) {
-        // Security-relevant event: without this line a wrong-PSK node or an
-        // unauthenticated prober is invisible to the operator, and without
-        // the source address a probing campaign leaves nothing to
-        // investigate after the fact. The counter below stays exact on every
-        // rejection for status.json; the journal line is capped to one per
-        // auth_warn_min_gap_ms because the inflight cap only bounds
-        // *concurrent* 401s -- a scanner that serially opens and drops
-        // connections can otherwise fill the operator's log volume one warn
-        // per request. Auth runs before the method gate so an
-        // unauthenticated POST cannot learn that GET is the only verb this
-        // listener accepts.
+        // Auth before method gate (hides allowed verbs from unauthed callers);
+        // exact count in `http_unauthorized`, journal capped to 1/auth_warn_min_gap_ms.
         _ = self.store.stats.http_unauthorized.fetchAdd(1, .monotonic);
         if (claimAuthWarn(self, sys.monoMs(self.io))) {
             var abuf: [64]u8 = undefined;
             std.log.warn("peer http: rejected unauthorized request from {s}", .{peerAddrText(peer, &abuf)});
         }
-        // RFC 9110 §15.5.2: a 401 must carry a challenge naming the scheme
-        // a client should retry with; same empty-body framing as replyStatus.
+        // RFC 9110 §15.5.2: 401 must include WWW-Authenticate challenge.
         reply(fd, "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
         return;
     }
@@ -703,14 +568,10 @@ fn handleConn(self: *Server, fd: c_int, peer: c.struct_sockaddr_in) void {
         _ = self.store.stats.http_405.fetchAdd(1, .monotonic);
         if (claimMethodWarn(self, sys.monoMs(self.io))) {
             var abuf: [64]u8 = undefined;
-            // The request-line method is attacker-chosen once the bearer
-            // check has passed. Echoing it verbatim would let a PSK holder
-            // forge follow-up journal lines (CR/LF) or inject terminal
-            // escapes, the same class a planted lease name already cannot.
+            // Sanitize attacker-controlled method token via `displayName`.
             std.log.warn("peer http: rejected unsupported {s} from {s}", .{ proto.displayName(method), peerAddrText(peer, &abuf) });
         }
-        // RFC 9110 §15.5.5: a 405 must name the methods the resource
-        // supports, so a probing client can discover the shape of the API.
+        // RFC 9110 §15.5.5: 405 must include Allow header.
         reply(fd, "HTTP/1.1 405 Method Not Allowed\r\nAllow: GET\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
         return;
     }
@@ -735,18 +596,11 @@ fn handleConn(self: *Server, fd: c_int, peer: c.struct_sockaddr_in) void {
     }
     const path = proto.pathOnly(target);
     if (std.mem.eql(u8, path, "/ping")) {
-        // Liveness probe: what health checks, load balancers, and monitoring
-        // poll to know the process is alive and answering on its listen port.
-        // Untimed on purpose: http_ok counts data-plane replies, and folding
-        // ping wall time into http_nanos would make a health-check poll fire
-        // an otherwise-idle tick line of zeros (http_us 0, httpok 0).
+        // Liveness probe; untimed so health polls do not inflate `http_nanos`/`http_ok`.
         reply(fd, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
         return;
     }
-    // Route before touching the query string: an unknown path is 404 no
-    // matter what rides behind it. Validating the path parameter first used
-    // to shadow the 404 branch, so e.g. "/nope" answered 400 on one request
-    // shape and 404 on another.
+    // Route before query validation so unknown paths always answer 404.
     const routed = std.mem.eql(u8, path, "/have") or std.mem.eql(u8, path, "/data");
     if (!routed) {
         replyStatus(self, fd, "404 Not Found");
@@ -757,24 +611,17 @@ fn handleConn(self: *Server, fd: c_int, peer: c.struct_sockaddr_in) void {
         replyStatus(self, fd, "400 Bad Request");
         return;
     };
-    // Remote-supplied paths join the origin/cache roots downstream; a ".."
-    // component here would read (and via cache hydration, write) outside them.
+    // Reject traversal, absolute paths, empty segments, and control bytes.
     if (!proto.relOk(rel)) {
         replyStatus(self, fd, "400 Bad Request");
         return;
     }
-    // `.cluster` is the discovery control plane, not a model: FUSE hides it
-    // (ENOENT lookup) and a GET here would hydrate lease JSON into the piece
-    // cache and advertise it via `/have`. Same 404 as an unknown route so
-    // the data plane does not confirm the control dir's existence.
+    // Hide `.cluster` control plane with 404 (matches FUSE ENOENT).
     if (proto.relIsCluster(rel)) {
         replyStatus(self, fd, "404 Not Found");
         return;
     }
-    // Both data-plane routes time only the reply they actually serve: a
-    // request rejected above (including /data's missing or unparsable Range)
-    // returns before the defer is armed, so http_completed counts served
-    // data-plane requests only, and /ping stays untimed.
+    // Time only served data-plane replies (excludes pre-route rejects and `/ping`).
     if (std.mem.eql(u8, path, "/have")) {
         const t0 = sys.monoNs(self.io);
         defer noteCompleted(self, t0);
@@ -817,11 +664,9 @@ const OriginReg = struct {
     id: store_mod.OriginId,
 };
 
-/// Origin size and identity of a regular file at `rel`, or null after sending
-/// the matching error reply. /have and /data share this so a directory
-/// cannot 404 on one route and 502 on another, and an unusable st_size stays
-/// 502 on every route. Identity rides with the size so a same-size rewrite
-/// wipes this node's marks before /have advertises them or /data serves them.
+/// Origin size + identity of regular file `rel`, or null after sending error
+/// reply (404 for non-regular/missing, 400 for ENAMETOOLONG, 502 for origin error).
+/// Shared by `/have` and `/data`; identity detects same-size rewrites.
 fn originRegular(self: *Server, fd: c_int, rel: []const u8) ?OriginReg {
     var st: sys.c.struct_stat = undefined;
     const rc = self.store.statOrigin(rel, &st);
@@ -829,12 +674,7 @@ fn originRegular(self: *Server, fd: c_int, rel: []const u8) ?OriginReg {
         replyOriginStat(self, fd, rel, rc);
         return null;
     }
-    // Same answer for the same resource state: a directory (or any
-    // non-regular file) at the path is a miss per the documented status
-    // table ("no regular file at path"), not an origin failure. Without this
-    // gate the directory's st_size passed the range checks and hydration's
-    // pread on the dir fd turned it into a 502 -- one resource, two answers,
-    // and fill_err_origin blaming the NFS tier for a client bug.
+    // Non-regular files (e.g. directories) are 404 misses, not 502 origin errors.
     if ((st.st_mode & sys.c.S_IFMT) != sys.c.S_IFREG) {
         replyStatus(self, fd, "404 Not Found");
         return null;
@@ -858,8 +698,7 @@ fn cacheEntryGuarded(
     orig: OriginReg,
 ) union(enum) { entry: *store_mod.Store.Cached, raced, failed } {
     const res = self.store.getIdentifiedGuarded(base, rel, orig.size, orig.id, sys.monoSec(self.io)) catch |err| {
-        // The fetching peer only sees 500; without this line the serving
-        // node's log says nothing about why.
+        // Log server-side reason; peer only sees 500.
         std.log.warn("cache entry open failed for {s} ({t}); replying 500", .{ rel, err });
         replyStatus(self, fd, "500 Internal Server Error");
         return .failed;
@@ -877,11 +716,7 @@ fn serveHave(self: *Server, fd: c_int, rel: []const u8) void {
             const base = self.store.snapshotWriteBase(rel);
             defer if (base.file) |bf| self.store.releaseFile(bf);
             const orig = originRegular(self, fd, rel) orelse return;
-            // Fetchers refuse a /have body above max_have_body_bytes, so serving
-            // one would open a cache entry, materialize a bitmap past the cap
-            // (max_alloc_body_bytes at --piece 1 on a large sparse file), and dupe
-            // it for a reply no peer would accept. Refuse before get() so the
-            // snapshot cannot land.
+            // Refuse bitmaps past `max_have_body_bytes` before opening a cache entry.
             const nbits = piece.count(orig.size, self.store.piece_size);
             if (piece.Bitfield.bytesLen(nbits) > max_have_body_bytes) {
                 std.log.warn("have bitmap for {s} exceeds {d} bytes; replying 500", .{ rel, max_have_body_bytes });
@@ -901,11 +736,8 @@ fn serveHave(self: *Server, fd: c_int, rel: []const u8) void {
         }
     };
     defer self.store.releaseFile(file);
-    // Snapshot the bits under the lock and answer outside it: a stalled peer
-    // socket (30s send timeout) must not pin file.mu and freeze local reads,
-    // fills, and culls for that file. Use a stack buffer for bitmaps up to
-    // 16 KiB (covers files up to 1 TiB at 8 MiB pieces, matching Store.saveBits)
-    // so /have probes do not allocate on the heap under file.mu.
+    // Snapshot bits under `file.mu` and write outside it so a stalled socket
+    // never blocks local ops. 16 KiB stack covers <= 1 TiB at 8 MiB pieces.
     var stack: [16 * 1024]u8 = undefined;
     var heap: []u8 = &.{};
     defer if (heap.len != 0) self.gpa.free(heap);
@@ -941,18 +773,10 @@ fn serveHave(self: *Server, fd: c_int, rel: []const u8) void {
         std.log.warn("have header send failed for {s} (errno {d}); dropping peer transfer", .{ rel, -hw });
         return;
     }
-    // Counted once the 200 is on the wire, Content-Length included: a
-    // serving node must be visible in status.json even when every transfer
-    // succeeds (http_5xx stays 0). Truncated bodies keep the count and the
-    // warn below; the bump is before the body write so a client that has
-    // already read the reply cannot race it, matching replyStatus.
+    // Count once 200 header is sent (before body, avoiding client-read races).
     _ = self.store.stats.http_ok.fetchAdd(1, .monotonic);
     _ = self.store.stats.bytes_to_peer.fetchAdd(snap.len, .monotonic);
-    // Same whole-body budget streamRange gives /data (see bodyDeadlineFor):
-    // SO_SNDTIMEO resets on every drained byte, so a receiver trickling one
-    // byte per window could otherwise pin this inflight slot -- thread,
-    // socket, and snapshot -- for as long as the trickle continues, and
-    // sixteen of those deaden the peer service permanently.
+    // Whole-body send budget (see `bodyDeadlineFor`) bounds trickling receivers.
     const deadline_ms = bodyDeadlineFor(self.io, snap.len);
     var done: usize = 0;
     while (done < snap.len) {
@@ -963,10 +787,7 @@ fn serveHave(self: *Server, fd: c_int, rel: []const u8) void {
         const take = @min(snap.len - done, send_chunk_bytes);
         const put = sys.writeAll(fd, snap[done..][0..take]);
         if (put < 0) {
-            // The 200 header is already on the wire, so the fetching peer
-            // only sees a truncated body; this line is the sender-side trace
-            // of why (EPIPE/ECONNRESET for a departed peer, EAGAIN for the
-            // budget expiry above).
+            // 200 header is already sent; log sender-side error and drop socket.
             std.log.warn("have bits send failed for {s} (errno {d}); dropping peer transfer", .{ rel, -put });
             return;
         }
@@ -975,24 +796,18 @@ fn serveHave(self: *Server, fd: c_int, rel: []const u8) void {
     sent_complete = true;
 }
 
-/// Per-/data-response scratch state: one reusable piece-sized buffer for cold
-/// hydration in `hydrateRange`, plus a 64-piece bitmask of pieces freshly
-/// admitted from origin in this response so `verifyRange` skips re-reading and
-/// re-hashing bytes already hashed at admission under the same `beginXfer`.
-/// Allocated lazily on the first missing piece; warm `/data` serves allocate
-/// nothing (`verifyRange` stream-hashes at-rest pieces into a stack buffer).
+/// Per-`/data`-response scratch: lazily claims one pooled piece buffer on cold
+/// hydration, caches `cfd` between `verifyRange` and `streamRange`, and tracks
+/// freshly admitted pieces so `verifyRange` skips re-hashing them under `beginXfer`.
 const RangeScratch = struct {
     store: *store_mod.Store,
     hbuf: ?store_mod.Store.HydrateBuf = null,
-    /// Cache fd opened in `verifyRange` and reused by `streamRange` under the
-    /// same `beginXfer`, avoiding a second `openCache` `file.mu` lock trip.
+    /// Cache fd opened in `verifyRange` and reused by `streamRange` under `beginXfer`.
     cfd: c_int = -1,
     fresh_base: u32 = 0,
     fresh_mask: u64 = 0,
-    /// Contiguous freshly-hydrated run `[fresh_run_start, fresh_run_end)`
-    /// (`u64` end prevents overflow at `pi == maxInt(u32)`), covering long
-    /// cold multi-piece ranges past `fresh_mask`'s 64-piece window with zero
-    /// allocations.
+    /// Contiguous fresh run `[fresh_run_start, fresh_run_end)` (`u64` avoids
+    /// `maxInt(u32)` overflow), extending beyond `fresh_mask`'s 64-piece window.
     fresh_run_start: u32 = 0,
     fresh_run_end: u64 = 0,
 
@@ -1014,8 +829,7 @@ const RangeScratch = struct {
         } else if (pi_u64 == self.fresh_run_end) {
             self.fresh_run_end = pi_u64 + 1;
         } else if (self.fresh_run_end <= @as(u64, self.fresh_base) + 64) {
-            // Prior run is fully retained inside `fresh_mask`; start tracking
-            // the new contiguous run so a warm prefix + >64 cold suffix stays covered.
+            // Prior run is covered by `fresh_mask`; track the new contiguous run.
             self.fresh_run_start = pi;
             self.fresh_run_end = pi_u64 + 1;
         }
@@ -1034,20 +848,12 @@ const RangeScratch = struct {
     }
 };
 
-/// Hydrates every piece the range touches before streaming; unhydrated
-/// holes read back as zeros, so a multi-piece range must fill each one.
-/// Uses one reusable buffer in `scratch` for every missing piece in the range,
-/// allocated only when a covered piece actually lacks its bit: fully-cached
-/// ranges skip the allocation. Sends the error reply itself; false means
-/// streaming cannot proceed.
+/// Hydrates all missing pieces in `span` before streaming (lazy single buffer
+/// in `scratch`; zero alloc if warm). Sends error reply and returns false on failure.
 fn hydrateRange(self: *Server, fd: c_int, file: *store_mod.Store.Cached, span: piece.Span, file_size: u64, scratch: *RangeScratch) bool {
     const cov = piece.cover(span, file_size, self.store.piece_size);
     if (cov.start >= cov.end) return true;
-    // Caller (serveData) already holds xfer: one stamp + geometry/allSet check
-    // covers the span. Reject a dead entry or a concurrent resize that changed
-    // the covered piece length (otherwise `verifyRange` could hash against a
-    // differently sized digest and falsely heal a valid cached piece, or
-    // `streamRange` could send sparse hole tails).
+    // Caller (`serveData`) holds `xfer`: stamp + verify geometry/bits in one pass.
     switch (self.store.touchRangeMatches(file, span, file_size, sys.monoSec(self.io))) {
         .filled => return true,
         .mismatch => {
@@ -1058,9 +864,7 @@ fn hydrateRange(self: *Server, fd: c_int, file: *store_mod.Store.Cached, span: p
         .missing => {},
     }
     const piece_size = self.store.piece_size;
-    // One origin open for every piece this span hydrates (opened lazily
-    // on the first missing piece): a fleet-wide /data for a cold file
-    // previously paid an NFS open/close per piece.
+    // Reuse one lazy origin fd across all missing pieces in `span`.
     var origin_fd: c_int = -c.EIO;
     var origin_opened = false;
     defer if (origin_opened and origin_fd >= 0) sys.close(origin_fd);
@@ -1076,10 +880,7 @@ fn hydrateRange(self: *Server, fd: c_int, file: *store_mod.Store.Cached, span: p
             },
             .missing => {},
         }
-        // Allocate before claiming: nothing but finishPiece removes a
-        // filling entry, so an allocation failure after the claim would
-        // leave the piece claimed forever and wedge every later filler
-        // of it into the claim's retry spin.
+        // Claim buffer before `beginFill` so alloc failure never strands a fill claim.
         const buf = scratch.get() orelse {
             std.log.warn("hydration buffer alloc failed for {s} piece {d}; replying 500", .{ file.rel, pi });
             replyStatus(self, fd, "500 Internal Server Error");
@@ -1089,9 +890,7 @@ fn hydrateRange(self: *Server, fd: c_int, file: *store_mod.Store.Cached, span: p
             origin_fd = self.store.originOpenRead(file.rel);
             origin_opened = true;
         }
-        // Claim and completion take separate samples, like the FUSE
-        // hydration path: a fill that streamed for minutes must land a
-        // fresh recency stamp at completion, not the claim's.
+        // Sample recency separately at claim and completion (matches FUSE path).
         const cl = self.store.beginFill(file, pi, sys.monoSec(self.io)) catch |err| {
             std.log.warn("fill claim failed for {s} piece {d} ({t}); replying 500", .{ file.rel, pi, err });
             replyStatus(self, fd, "500 Internal Server Error");
@@ -1099,46 +898,32 @@ fn hydrateRange(self: *Server, fd: c_int, file: *store_mod.Store.Cached, span: p
         };
         var is_marked = false;
         switch (cl) {
-            // A concurrent filler finished while we waited on its claim:
-            // revalidate both geometry and bit under file.mu before streaming.
+            // Concurrent filler finished: revalidate geometry and bit under `file.mu`.
             .filled => is_marked = self.store.pieceReady(file, pi, want_len) == .filled,
-            // The entry was forgotten, or a concurrent shrink moved EOF
-            // below this piece: refuse with 500 instead of continuing and
-            // letting `streamRange` send unhydrated hole zeros behind 206.
+            // Entry forgotten or shrunk past piece: reply 500, never stream hole zeros.
             .raced => {
                 std.log.warn("piece fill raced forget/shrink for {s} piece {d}; replying 500", .{ file.rel, pi });
                 replyStatus(self, fd, "500 Internal Server Error");
                 return false;
             },
             .len => |ln| {
-                // A concurrent mid-piece shrink narrowed `file.size` below
-                // the advertised `file_size`: hydrating only `ln` bytes
-                // would leave the tail of this piece as hole zeros in the
-                // untruncated `cache_fd` under `xfer`. Abort and reply 500.
+                // Mid-piece shrink changed length vs advertised `file_size`: abort with 500.
                 if (ln != want_len) {
                     self.store.abortFill(file, pi, sys.monoSec(self.io));
                     std.log.warn("piece length shrank mid-transfer for {s} piece {d} ({d} != {d}); replying 500", .{ file.rel, pi, ln, want_len });
                     replyStatus(self, fd, "500 Internal Server Error");
                     return false;
                 }
-                // Same fill accounting as FUSE hydratePiece: a peer-serving
-                // origin hydration that never touched a local read used to
-                // leave fills_origin and fill_err_* flat while this node
-                // hammered NFS on behalf of the fleet.
+                // Mirror FUSE `hydratePiece` origin fill accounting.
                 const fill_t0 = sys.monoNs(self.io);
                 const got = self.store.originPreadFd(file.rel, origin_fd, buf[0..ln], piece.offset(pi, piece_size));
                 if (got == @as(isize, @intCast(ln))) {
-                    // Origin bytes are the trust root: record their digest
-                    // at admit so this node can verify later refills and
-                    // its own at-rest bytes before serving them.
+                    // Origin is trust root: record BLAKE3 digest at admission.
                     var h: [piece.digest_len]u8 = undefined;
                     piece.digest(buf[0..ln], &h);
                     const w = self.store.completeFillMarked(file, pi, buf[0..ln], h, sys.monoSec(self.io), &is_marked);
                     if (w != 0) {
-                        // The bytes are in hand but the cache fs refused them
-                        // (full or failing disk). Falling through to the
-                        // !is_marked check would reply 404 and make the
-                        // fetching peer believe the path is gone.
+                        // Cache write refused (full/failing disk): reply 500, not 404.
                         _ = self.store.stats.fill_err_cache.fetchAdd(1, .monotonic);
                         std.log.warn("cache write failed for {s} piece {d} (errno {d}); replying 500", .{ file.rel, pi, -w });
                         replyStatus(self, fd, "500 Internal Server Error");
@@ -1151,13 +936,7 @@ fn hydrateRange(self: *Server, fd: c_int, file: *store_mod.Store.Cached, span: p
                     scratch.markFresh(pi);
                 } else {
                     self.store.abortFill(file, pi, sys.monoSec(self.io));
-                    // statOrigin passed, so the file exists: a failed or short
-                    // read is an upstream (origin) failure. Reporting 404 here
-                    // would make peers believe the path is gone. Log it too:
-                    // the 502 alone leaves the local operator no trace of why
-                    // hydration failed. A negative result is an errno; a
-                    // non-negative short count is not -- same split the FUSE
-                    // originFillBuf path already uses.
+                    // Origin read failed/short after stat succeeded: count and reply 502 (not 404).
                     _ = self.store.stats.fill_err_origin.fetchAdd(1, .monotonic);
                     if (got < 0)
                         std.log.warn("origin pread failed for {s} piece {d} (errno {d}); replying 502", .{ file.rel, pi, -got })
@@ -1169,12 +948,7 @@ fn hydrateRange(self: *Server, fd: c_int, file: *store_mod.Store.Cached, span: p
             },
         }
         if (!is_marked) {
-            // completeFillMarked returns 0 on a skipped claim (local write
-            // generation mismatch, forget) as well as a landed fill.
-            // Treating that as 404 tells the fetching peer the path is
-            // gone, the same lie the cache-write-fail branch above
-            // already refuses. The origin stat at the top of serveData
-            // already proved the file exists.
+            // Skipped claim (write-gen mismatch/forget): reply 500, not 404.
             std.log.warn("piece unmarked after fill for {s} piece {d}; replying 500", .{ file.rel, pi });
             replyStatus(self, fd, "500 Internal Server Error");
             return false;
@@ -1183,45 +957,23 @@ fn hydrateRange(self: *Server, fd: c_int, file: *store_mod.Store.Cached, span: p
     return true;
 }
 
-/// Streams [start, start+want) from the cache entry. Zero-copy kernel
-/// sendfile, piece-sized chunk at a time; each chunk re-stamps recency so
-/// idle-time accounting tracks the transfer. Punch protection is the
-/// caller's xfer guard (serveData): stamping alone cannot cover a single
-/// chunk that stalls past the cull window. The 206 header is already on
-/// the wire here, so any failure must just drop the connection: a second
-/// status line would be parsed as body bytes and corrupt the response. The
-/// user-space fallback streams fixed chunks so a large range cannot drive a
-/// want-sized allocation. `deadline_ms` bounds the whole send (see
-/// bodyDeadlineFor): SO_SNDTIMEO resets on every drained byte, so the
-/// per-chunk clamp to its remainder is what keeps a dribbling receiver from
-/// holding an inflight slot forever. The piece-sized sendfile chunking is
-/// load-bearing for that budget: one whole-range `sendfileAll` would loop
-/// inside the kernel call with no per-chunk deadline re-check, so a
-/// receiver trickling one byte per timeout window could pin the handler
-/// past `deadline_ms` indefinitely.
+/// Streams `span` via piece-sized kernel `sendfile` (or bounded user-space
+/// fallback) under caller's `xfer` guard. Piece-sized chunking re-checks
+/// `deadline_ms` via `armSndTimeout` between chunks so trickling receivers
+/// cannot pin a handler past budget. 206 header is already sent; errors drop
+/// the connection.
 fn streamRange(self: *Server, fd: c_int, file: *store_mod.Store.Cached, span: piece.Span, file_size: u64, pre_cfd: c_int, deadline_ms: i64) void {
     var sent_complete = false;
     defer if (!sent_complete) {
         _ = self.store.stats.http_send_err.fetchAdd(1, .monotonic);
     };
-    // Sendfile copies the cache fd, including sparse holes. A range the
-    // bitfield cannot name would ship those zeros as a 206 body and the
-    // fetching peer would mark them filled. file_size is the origin sample
-    // this 206 advertised: reading file.size unlocked races a concurrent
-    // truncate and can treat an untracked tail as cacheable.
+    // Only sendfile cached ranges covered by bitfield; untracked ranges read
+    // origin directly (uses advertised `file_size`, not unlocked `file.size`).
     const start = span.off;
     const want = span.len;
     const cache_ok = piece.rangeTracked(span, file_size, self.store.piece_size);
     const cfd: c_int = if (!cache_ok) -1 else if (pre_cfd >= 0) pre_cfd else self.store.openCache(file);
-    // One monotonic sample for the recency stamps below: per-chunk
-    // `monoSec` paid a clock syscall per piece (sendfile path) or per
-    // 4 MiB chunk (fallback) to re-stamp the same second -- `touch` itself
-    // already no-ops when the second is unchanged, and a transfer that
-    // crosses a second boundary stamps that boundary second at its start
-    // rather than the end, which only makes the entry look idle at most
-    // one second earlier than the per-chunk stamps did. The deadline
-    // checks (`armSndTimeout`) keep their own per-chunk samples: they
-    // enforce the total body budget, so they must not be hoisted.
+    // Single `monoSec` sample for recency stamps; `armSndTimeout` keeps per-chunk clock checks.
     const now_sec = sys.monoSec(self.io);
     if (cfd >= 0) {
         var done: u64 = 0;
@@ -1234,15 +986,9 @@ fn streamRange(self: *Server, fd: c_int, file: *store_mod.Store.Cached, span: pi
             const take: usize = @intCast(@min(want - done, @as(u64, self.store.piece_size)));
             const sent = sys.sendfileAll(fd, cfd, start + done, take);
             if (sent != @as(isize, @intCast(take))) {
-                // Partial kernel send with bytes already on the wire:
-                // resending would duplicate them. Drop the connection and let
-                // the peer treat it as a failed fetch. A failed FIRST chunk
-                // still falls back to user-space streaming below.
+                // Bytes already sent: drop connection (no resend); first-chunk failure falls back.
                 if (sent > 0 or done > 0) {
-                    // The fetching peer only sees a truncated body; this line
-                    // is the sender-side trace of where the transfer died. A
-                    // negative result is an errno (EAGAIN is the send-timeout
-                    // expiry), not a count -- name it as one.
+                    // Log sender-side cause (negative = errno, e.g. EAGAIN timeout).
                     if (sent < 0)
                         std.log.warn("sendfile failed for {s} at offset {d} (errno {d}); dropping peer transfer", .{ file.rel, start + done, -sent })
                     else
@@ -1260,8 +1006,7 @@ fn streamRange(self: *Server, fd: c_int, file: *store_mod.Store.Cached, span: pi
     }
 
     const buf = self.gpa.alloc(u8, @min(want, send_chunk_bytes)) catch {
-        // The 206 header is already on the wire, so the peer only sees a
-        // truncated body; this line is the sender-side trace of why.
+        // 206 header already sent; log cause and drop connection.
         std.log.warn("range stream buffer alloc failed for {s}; dropping connection", .{file.rel});
         return;
     };
@@ -1279,9 +1024,7 @@ fn streamRange(self: *Server, fd: c_int, file: *store_mod.Store.Cached, span: pi
         else
             self.store.originPread(file.rel, buf[0..take], off);
         if (n < 0 or @as(u64, @intCast(n)) != take) {
-            // Same contract as the sendfile path: the peer sees a truncated
-            // body, so the local log must carry where and why. A negative
-            // result is an errno, not a count -- name it as one.
+            // Log sender-side read error (negative = errno) and drop connection.
             if (n < 0)
                 std.log.warn("cache read failed for {s} at offset {d} (errno {d}); dropping peer transfer", .{ file.rel, off, -n })
             else
@@ -1290,9 +1033,7 @@ fn streamRange(self: *Server, fd: c_int, file: *store_mod.Store.Cached, span: pi
         }
         const w = sys.writeAll(fd, buf[0..take]);
         if (w < 0) {
-            // Same contract as the sendfile and short-read paths above: the
-            // peer sees a truncated body, so the local log must carry where
-            // the transfer died.
+            // Log sender-side write errno and drop connection.
             std.log.warn("peer send failed for {s} at offset {d} (errno {d}); dropping peer transfer", .{ file.rel, off, -w });
             return;
         }
@@ -1302,42 +1043,25 @@ fn streamRange(self: *Server, fd: c_int, file: *store_mod.Store.Cached, span: pi
     sent_complete = true;
 }
 
-/// At-rest integrity pass before a /data reply: every covered piece with a
-/// trusted digest is rehashed from the cache fd and compared. A mismatch
-/// (hole zeros from a crashed punch, bit rot, local tamper) must not reach
-/// the fetching peer -- the peer would mark it filled and the fleet would
-/// serve corrupt bytes. The transfer is dropped with a 500 (the peer falls
-/// through to its next path, then the origin) and the mismatch is counted
-/// in serve_verify_fail so a node whose cache is silently corrupt is
-/// visible in status.json. Pieces without a trusted digest (legacy cache
-/// entries that predate hashing, or files with no manifest and no origin
-/// fill this session) stream as before: their provenance cannot be proven,
-/// and refusing them would turn every pre-upgrade cache into a full refill.
+/// Pre-206 at-rest integrity check: rehashes every covered piece with a trusted
+/// digest (streamed in 64 KiB stack chunks). On mismatch, generation-checked
+/// heals the mark, bumps `serve_verify_fail`, and replies 500. Unhashed legacy
+/// pieces stream as before.
 fn verifyRange(self: *Server, fd: c_int, file: *store_mod.Store.Cached, span: piece.Span, file_size: u64, scratch: *RangeScratch) bool {
     const cov = piece.cover(span, file_size, self.store.piece_size);
     if (cov.start >= cov.end) return true;
     const piece_size = self.store.piece_size;
-    // One monotonic-ms sample for every piece in the range: retry due/not
-    // is a function of that instant, not of how long each piece took.
+    // Single `monoMs` sample for manifest-retry checks across the range.
     const now_ms = sys.monoMs(self.io);
-    // Stream-hash into a 64 KiB stack chunk instead of allocating a full
-    // piece_size buffer (8-256 MiB) on every warm /data serve: eliminates
-    // per-request mmap/page-fault/munmap TLB shootdowns while producing
-    // bit-exact BLAKE3 digests. Caller (serveData) already holds `beginXfer`.
+    // 64 KiB stack chunk avoids piece-sized heap allocs on warm serves (`beginXfer` held).
     var chunk: [64 * 1024]u8 = undefined;
     var cfd: c_int = scratch.cfd;
     var pi = cov.start;
     while (pi < cov.end) : (pi += 1) {
-        // Pieces freshly hydrated from origin in `hydrateRange` during this
-        // same `beginXfer` transfer were just hashed at admission and cannot
-        // have been punched or overwritten under `xfer`.
+        // Freshly hydrated under this `beginXfer`: already hashed at admission.
         if (scratch.isFresh(pi)) continue;
-        // verifyExpect may load the origin manifest once per entry size; the
-        // serving node must not hold file locks across it, and this loop
-        // holds none. It also validates live geometry + piece bit under the
-        // same `file.mu` hold and returns `file.writes` alongside the digest
-        // so generation-checked `healPieceIfGen` avoids false corruption heals
-        // on concurrent same-size rewrites + refills.
+        // `verifyExpect` validates geometry/bit unlocked of `file.mu` across manifest
+        // I/O and returns `writes`/`heal_gen` for generation-checked `healPieceIfGen`.
         const ln = piece.len(file_size, pi, piece_size);
         if (ln == 0) continue;
         const exp = switch (self.store.verifyExpect(file, pi, ln, now_ms)) {
@@ -1377,11 +1101,8 @@ fn verifyRange(self: *Server, fd: c_int, file: *store_mod.Store.Cached, span: pi
         var h: [piece.digest_len]u8 = undefined;
         hasher.final(&h);
         if (!piece.digestEql(&h, &exp.digest)) {
-            // Self-heal only if the entry is still at the verified generation
-            // and geometry: a concurrent same-size rewrite, resize + refill, or
-            // an earlier verifier's heal + refill under `xfer` changes `writes`,
-            // `heal_gen`, or `size` and must not record false at-rest corruption
-            // or evict valid replacement bytes.
+            // Heal only if generation/geometry still match (`writes`/`heal_gen`/`ln`),
+            // avoiding false corruption heals on concurrent rewrites or refills.
             if (!self.store.healPieceIfGen(file, pi, exp.writes, exp.heal_gen, ln)) {
                 std.log.warn("piece {s} {d} changed mid-transfer; replying 500", .{ file.rel, pi });
                 replyStatus(self, fd, "500 Internal Server Error");
@@ -1405,10 +1126,7 @@ fn serveData(self: *Server, fd: c_int, rel: []const u8, rg: proto.Range) void {
             const orig = originRegular(self, fd, rel) orelse return;
             const size = orig.size;
             if (rg.start >= size or rg.end < rg.start) {
-                // RFC 9110 §15.5.17/§14.4: a 416 should carry the selected
-                // representation's complete length, so a client can recompute a
-                // satisfiable range instead of probing. Falls back to the bare
-                // status framing if the header ever fails to render.
+                // RFC 9110 §15.5.17/§14.4: 416 includes complete length `bytes */N`.
                 var rbuf: [128]u8 = undefined;
                 const r = std.mem.print(&rbuf, "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{d}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", .{size}) catch {
                     replyStatus(self, fd, "416 Range Not Satisfiable");
@@ -1417,10 +1135,7 @@ fn serveData(self: *Server, fd: c_int, rel: []const u8, rg: proto.Range) void {
                 reply(fd, r);
                 return;
             }
-            // An end position past the last byte still names a satisfiable range
-            // (RFC 9110): it means "to EOF", so clamp instead of refusing. Refusing
-            // here would break ordinary HTTP clients asking for the rest of the file;
-            // the internal peer protocol always sends exact piece bounds.
+            // RFC 9110: clamp end past EOF to `size - 1`.
             const rg_end = @min(rg.end, size - 1);
             switch (cacheEntryGuarded(self, fd, base, rel, orig)) {
                 .entry => |f| break :blk .{ .size = size, .rg_end = rg_end, .file = f },
@@ -1438,33 +1153,18 @@ fn serveData(self: *Server, fd: c_int, rel: []const u8, rg: proto.Range) void {
     const rg_end = opened.rg_end;
     const file = opened.file;
     defer self.store.releaseFile(file);
-    // The whole response (hydration plus streaming) is one transfer: hold
-    // punchPiece off for its duration. Per-chunk recency stamping alone
-    // cannot do this -- one stalled sendfile blocks up to the 30s socket
-    // timeout, far past the 10s cull window, and a punch mid-send ships
-    // hole zeros that the fetching peer then marks filled. beginXfer takes
-    // content_mu so copyIntoCache cannot pwrite under the sendfile.
+    // Hold `xfer` across hydrate+verify+stream to block `punchPiece` and `copyIntoCache`.
     const xfer_ep = self.store.beginXferEpoch(file);
     defer self.store.endXferEpoch(file, xfer_ep);
     const want = rg_end -| rg.start +| 1;
 
-    // Per-response scratch: lazily claims one pooled piece-sized buffer only
-    // when `hydrateRange` fills a missing piece, caches `cfd` from
-    // `verifyRange` for `streamRange`, and carries `fresh_mask` so
-    // `verifyRange` skips freshly admitted pieces while stream-hashing older
-    // at-rest pieces into a 64 KiB stack chunk (`streamRange` uses sendfile).
     var scratch: RangeScratch = .{ .store = self.store };
     defer scratch.deinit();
     const span: piece.Span = .{ .off = rg.start, .len = want };
-    // Ranges extending past `piece.trackedEnd` (either wholly past it or
-    // straddling the boundary) bypass the cache and stream straight from
-    // origin in `streamRange`; do not pass them into `hydrateRange`/`verifyRange`
-    // where `touchRangeMatches` rejects untracked spans with HTTP 500.
+    // Untracked ranges past `piece.trackedEnd` bypass cache and stream from origin.
     if (piece.rangeTracked(span, size, self.store.piece_size)) {
         if (!hydrateRange(self, fd, file, span, size, &scratch)) return;
-        // At-rest verification before the 206 goes on the wire: hydrated pieces
-        // were verified at admit, and cached pieces must still match their
-        // trusted digest or they are not served (verifyRange replies 500).
+        // Verify at-rest cached pieces before sending 206 (`verifyRange` replies 500).
         if (!verifyRange(self, fd, file, span, size, &scratch)) return;
     }
 
@@ -1482,10 +1182,7 @@ fn serveData(self: *Server, fd: c_int, rel: []const u8, rg: proto.Range) void {
         std.log.warn("data header send failed for {s} (errno {d}); dropping peer transfer", .{ rel, -hw });
         return;
     }
-    // Same as serveHave: the 206 going out is the success this node's
-    // http_ok / bytes_to_peer must see, or a busy serving node looks idle
-    // in status.json. Counted before the body so a client that has already
-    // read the reply cannot race the bump, matching replyStatus.
+    // Count once 206 header is sent (before body, avoiding client-read races).
     _ = self.store.stats.http_ok.fetchAdd(1, .monotonic);
     _ = self.store.stats.bytes_to_peer.fetchAdd(want, .monotonic);
 
@@ -1496,9 +1193,7 @@ fn reply(fd: c_int, s: []const u8) void {
     _ = sys.writeAll(fd, s);
 }
 
-/// Empty-body response; every error path shares this framing. 500 and 502
-/// feed the store's http_5xx counter so a failing node is visible in
-/// status.json without grepping the journal.
+/// Empty-body error reply; 5xx bumps `http_5xx`, 400 bumps `http_malformed`.
 fn replyStatus(self: *Server, fd: c_int, status: []const u8) void {
     if (status.len >= 3 and status[0] == '5')
         _ = self.store.stats.http_5xx.fetchAdd(1, .monotonic);
@@ -1509,13 +1204,8 @@ fn replyStatus(self: *Server, fd: c_int, status: []const u8) void {
     reply(fd, res);
 }
 
-/// 404 when the origin reports the path truly absent, 400 when the path is
-/// too long to name any file under the origin root (client input, like the
-/// other unsafe-path rejections: a 502 here would feed the http_5xx health
-/// gauge and send peers retrying every node for a request that can never
-/// succeed), 502 when the origin itself failed (NFS I/O error, stale mount):
-/// a fetching peer and an operator must be able to tell a missing file from
-/// an unavailable one.
+/// Maps origin stat errno: ENOENT/ENOTDIR -> 404, ENAMETOOLONG -> 400 (client
+/// input, not 5xx), other errnos -> 502 (upstream NFS/origin failure).
 fn replyOriginStat(self: *Server, fd: c_int, rel: []const u8, rc: i32) void {
     if (rc == -sys.c.ENOENT or rc == -sys.c.ENOTDIR) {
         replyStatus(self, fd, "404 Not Found");
@@ -1527,18 +1217,9 @@ fn replyOriginStat(self: *Server, fd: c_int, rel: []const u8, rc: i32) void {
     }
 }
 
-/// Fetches one /have answer: the peer's cached-piece bitmap plus the piece
-/// size its bits are indexed against (X-Piece-Size). A bitmap's bit i names
-/// pieces of the SERVER's --piece grid, so without the size on the wire a
-/// fleet running mixed piece sizes silently misreads every answer -- bit i
-/// covers different byte ranges per node. Absent header (an older peer)
-/// reads as 0, meaning unknown; consumers assume alignment for those. An
-/// advertised 0 is not unknown: no legal --piece is zero, so it fails the
-/// probe like any other malformed grid. A malformed header fails the probe
-/// like any other bad reply so failures stay uncached and retried.
-///
-/// The returned bits are a fresh `gpa` allocation the caller must free with
-/// the same `gpa`; the other producers of this type hand back borrowed views.
+/// Fetches `/have` bitmap + `X-Piece-Size` (omitted -> 0 = unknown/assumed
+/// aligned; explicit 0 or malformed -> `error.BadPieceSize`; 404 -> `error.PeerMiss`).
+/// Returned `bits` is a fresh `gpa` allocation that caller must free.
 fn fetchHave(gpa: std.mem.Allocator, io: std.Io, psk: []const u8, ip: []const u8, port: u16, rel: []const u8) !proto.HaveBits {
     const fd = try sendRequest(io, psk, ip, port, rel, null);
     defer sys.close(fd);
@@ -1549,9 +1230,8 @@ fn fetchHave(gpa: std.mem.Allocator, io: std.Io, psk: []const u8, ip: []const u8
     return haveFromHead(gpa, io, fd, &head_buf, head_len, total_read);
 }
 
-/// Parses one /have response head (already read, body bytes possibly
-/// pipelined behind it in head_buf) and completes the bitmap body. The
-/// seam between dialing and parsing so tests can drive replies directly.
+/// Parses a pre-read `/have` head (plus any pipelined body bytes) and reads
+/// the remaining bitmap body. Seam for direct socketpair tests.
 fn haveFromHead(gpa: std.mem.Allocator, io: std.Io, fd: c_int, head_buf: []const u8, head_len: usize, total_read: usize) !proto.HaveBits {
     return haveFromHeadDeadline(gpa, io, fd, head_buf, head_len, total_read, null);
 }
@@ -1560,21 +1240,14 @@ fn haveFromHeadDeadline(gpa: std.mem.Allocator, io: std.Io, fd: c_int, head_buf:
     const head = head_buf[0..head_len];
     const status_end = std.mem.find(u8, head, "\r\n") orelse return error.BadHttp;
     const status_line = head[0..status_end];
-    // Null parse matches the old double-httpStatusIs miss path: HttpStatus,
-    // not BadHttp, so fuzz and callers keep the same error contract.
+    // Unparsable status line returns `HttpStatus` (not `BadHttp`) to match callers/fuzz.
     const status = proto.httpStatusCode(status_line) orelse return error.HttpStatus;
     if (status != 200) {
-        // A 404 is a healthy peer answering "not cached here" -- the normal
-        // shape of a fleet where replicas differ. It gets its own error so
-        // the probe-failure counter can exclude it and stay meaningful;
-        // everything else (auth rejected, peer broken, malformed reply)
-        // means this node cannot actually talk to the cluster.
+        // 404 is a healthy peer miss (excluded from `probe_err`); other codes are errors.
         if (status == 404) return error.PeerMiss;
         return error.HttpStatus;
     }
-    // Absent X-Piece-Size (an older peer) is unknown (0) and assumed
-    // aligned. An advertised 0 is not absence: no legal --piece is zero,
-    // so it is malformed like any other bad grid.
+    // Absent X-Piece-Size -> 0 (unknown); explicit 0 or invalid -> `BadPieceSize`.
     const ps_h, const cl_h = proto.headerGet2(head, "X-Piece-Size", "Content-Length");
     const piece_size: u32 = if (ps_h) |ps_str| blk: {
         const piece_size_n = proto.parseU64Fast(ps_str) orelse return error.BadPieceSize;
@@ -1582,11 +1255,7 @@ fn haveFromHeadDeadline(gpa: std.mem.Allocator, io: std.Io, fd: c_int, head_buf:
         if (ps == 0) return error.BadPieceSize;
         break :blk ps;
     } else 0;
-    // Refuse absurd bitmaps before the allocation instead of letting
-    // finishBodyLen honor them up to max_alloc_body_bytes (see
-    // max_have_body_bytes). A missing header reads as length 0, matching the
-    // zero-length success below. The same 1*DIGIT parser Range uses: a
-    // "+16" or "16_0" length is malformed, not a size.
+    // Cap `/have` body at `max_have_body_bytes` before allocation; absent CL -> 0.
     const cl_str = cl_h orelse "0";
     const declared = proto.parseU64Fast(cl_str) orelse return error.BadContentLength;
     if (declared > max_have_body_bytes) return error.BodyTooLarge;
@@ -1595,10 +1264,8 @@ fn haveFromHeadDeadline(gpa: std.mem.Allocator, io: std.Io, fd: c_int, head_buf:
     return .{ .bits = bits, .piece_size = piece_size };
 }
 
-/// Dials and sends one GET (/have, or /data when range is set); returns the
-/// connected socket with the request already on the wire. One builder for
-/// both shapes so URL encoding, bearer auth, and Connection framing cannot
-/// drift between them.
+/// Dials and sends GET `/have` (or `/data` when `range` is set); returns the
+/// connected fd. Shared by both routes for uniform encoding/auth/framing.
 fn sendRequest(io: std.Io, psk: []const u8, ip: []const u8, port: u16, rel: []const u8, range: ?proto.Range) !c_int {
     var qbuf: [max_rel_bytes * 3]u8 = undefined;
     const enc = try proto.urlEncode(&qbuf, rel);
@@ -1617,32 +1284,24 @@ fn sendRequest(io: std.Io, psk: []const u8, ip: []const u8, port: u16, rel: []co
     return fd;
 }
 
-/// Test-only: the one production fetch is fetchRangeInto, which streams into
-/// a caller buffer whose length must match the peer's Content-Length. This
-/// reads the body into a buffer sized from the bytes that actually arrive,
-/// so a peer that clamps an over-long request still reads back here.
+/// Test-only allocating range fetch (handles EOF-clamped replies; production
+/// uses `fetchRangeInto` with a fixed caller buffer).
 fn fetchRange(gpa: std.mem.Allocator, io: std.Io, psk: []const u8, ip: []const u8, port: u16, rel: []const u8, start: u64, end: u64) ![]u8 {
     const fd = try sendRequest(io, psk, ip, port, rel, .{ .start = start, .end = end });
     defer sys.close(fd);
     return readRangeBodyAllocDeadline(gpa, io, fd, start, end, null, null);
 }
 
-/// Like fetchRange, but streams the body directly into `out` (whose length
-/// must match the peer's Content-Length): one fewer piece-sized allocation
-/// and copy per fetched piece. Inclusive `range` is named so the start and
-/// end cannot swap at the call site.
+/// Streams a `/data` range directly into `out` (length must match Content-Length;
+/// avoids extra piece alloc/copy). `range` is inclusive.
 fn fetchRangeInto(gpa: std.mem.Allocator, io: std.Io, psk: []const u8, ip: []const u8, port: u16, rel: []const u8, range: proto.Range, out: []u8) !void {
     const fd = try sendRequest(io, psk, ip, port, rel, range);
     defer sys.close(fd);
     _ = try readRangeBodyAllocDeadline(gpa, io, fd, range.start, range.end, out, null);
 }
 
-/// Binds a 206 body to the range we asked for. Content-Length alone cannot
-/// tell piece i from a same-sized window at a different offset (or a 200
-/// of the file prefix), and the server already sends Content-Range on
-/// every /data success. An over-long request end is clamped at EOF (RFC
-/// 9110), so a smaller advertised end is accepted; a start that is not
-/// ours, or an end past what we asked, is not.
+/// Validates 206 status, binds `Content-Range` to `[start, end]` (allowing EOF
+/// clamp `r.end <= end`), and verifies `Content-Length` equals `r.end - r.start + 1`.
 fn checkRangeReply(head: []const u8, start: u64, end: u64) !u64 {
     const status_end = std.mem.find(u8, head, "\r\n") orelse return error.BadHttp;
     const status_line = head[0..status_end];
@@ -1651,12 +1310,8 @@ fn checkRangeReply(head: []const u8, start: u64, end: u64) !u64 {
     const cr = cr_h orelse return error.MissingContentRange;
     const r = proto.parseContentRange(cr) orelse return error.BadContentRange;
     if (r.start != start or r.end < start or r.end > end) return error.RangeMismatch;
-    // Content-Length is the body the caller will accept; Content-Range is
-    // the window those bytes claim to cover. A mismatch would mark a
-    // shorter (or longer) body filled under the requested piece bounds.
-    // Absent length keeps the same 0 reading finishBodyAlloc uses. A full-u64
-    // inclusive span [0, maxInt(u64)] has length 2^64, which cannot match any
-    // u64 Content-Length; checked addition rejects it instead of saturating.
+    // Absent Content-Length -> 0 (matches `finishBodyAlloc`). Checked `+ 1`
+    // rejects full-u64 `[0, maxInt(u64)]` (length 2^64) instead of saturating.
     const cl_str = cl_h orelse "0";
     const cl = proto.parseU64Fast(cl_str) orelse return error.BadContentLength;
     const want = std.math.add(u64, r.end - r.start, 1) catch return error.LengthMismatch;
@@ -1675,12 +1330,8 @@ fn readRangeBodyAllocDeadline(gpa: std.mem.Allocator, io: std.Io, fd: c_int, sta
     return finishBodyLen(gpa, io, fd, &head_buf, head_len, total_read, want_len, out, deadline_ms);
 }
 
-/// Measured goodput above this is treated as an unmeasurable interval
-/// (same as dt_ns <= 0). 1 TB/s is faster than a DRAM copy of a 16 MiB
-/// piece, let alone the peer HTTP path; a 1 ns clock tick on that piece
-/// is ~1.7e16 B/s, which is finite and would pull the EWMA toward "this
-/// path is infinitely fast" the way a 0 ns tick used to pull it toward
-/// dead.
+/// Goodput ceiling (1 TB/s): faster samples (e.g. 1 ns clock tick -> ~1.7e16 B/s)
+/// return 0 so they are ignored instead of poisoning the path EWMA.
 const max_sample_bps: f64 = 1e12;
 
 fn rangeBps(bytes: u64, dt_ns: i128) f64 {
@@ -1691,8 +1342,7 @@ fn rangeBps(bytes: u64, dt_ns: i128) f64 {
     return bps;
 }
 
-/// Parses "IP" text plus numeric port into a sockaddr_in at the boundary
-/// where untrusted address strings meet the kernel socket API.
+/// Parses IPv4 text and port into `sockaddr_in`.
 fn sockaddrV4(ip: []const u8, port: u16, out: *c.struct_sockaddr_in) !void {
     out.* = std.mem.zeroes(c.struct_sockaddr_in);
     out.sin_family = c.AF_INET;
@@ -1702,11 +1352,8 @@ fn sockaddrV4(ip: []const u8, port: u16, out: *c.struct_sockaddr_in) !void {
     if (c.inet_pton(c.AF_INET, z, &out.sin_addr) != 1) return error.BadIp;
 }
 
-/// Connect budget for one dial under an injected deadline (see
-/// readHeadFullDeadline): null stamps the full dial_timeout_ms like every
-/// production entry point; a live deadline clamps the wait to its remainder;
-/// a spent one refuses before any blocking syscall, so a simulator expires
-/// the wire round trip at the dial instead of after it.
+/// Remaining connect budget (ms): null -> `dial_timeout_ms`, live deadline ->
+/// clamped remainder, expired -> 0 (refused before syscall).
 fn dialBudgetMs(io: std.Io, deadline_ms: ?i64) u32 {
     const d = deadline_ms orelse return dial_timeout_ms;
     const remain_ms = d -| sys.monoMs(io);
@@ -1721,19 +1368,15 @@ fn dial(io: std.Io, ip: []const u8, port: u16, deadline_ms: ?i64) !c_int {
     if (budget_ms == 0) return error.ConnectTimeout;
     const fd = sys.socket(c.AF_INET, c.SOCK_STREAM, 0);
     if (fd < 0) return error.Socket;
-    // Only SO_SNDTIMEO is needed for the outbound request write; readHeadFull
-    // arms SO_RCVTIMEO when reading the reply (avoids redundant setsockopt).
+    // Arm SO_SNDTIMEO for outbound request; `readHeadFull` arms SO_RCVTIMEO.
     sys.setSockSndTimeout(fd, budget_ms);
     sys.setTcpNoDelay(fd);
     sys.setSockBuffers(fd, sock_buf_bytes);
-    // Bounded connect: SO_RCVTIMEO does not cover the dial itself, and a
-    // blocking connect to a dead address stalls the fill path for minutes.
+    // Bounded connect (SO_RCVTIMEO does not cover connect(2)).
     const rc = sys.connectIn(io, fd, &addr, budget_ms);
     if (rc != 0) {
         sys.close(fd);
-        // Same split as readHeadFullDeadline: a spent or elapsed budget is
-        // ConnectTimeout, not Connect, so a piece-fetch warn names the
-        // deadline instead of a refused or unreachable address.
+        // Map ETIMEDOUT to `ConnectTimeout` so logs distinguish deadline vs refusal.
         return if (rc == -c.ETIMEDOUT) error.ConnectTimeout else error.Connect;
     }
     return fd;
@@ -1752,14 +1395,9 @@ fn readFlexBodyAllocDeadline(gpa: std.mem.Allocator, io: std.Io, fd: c_int, out:
     return finishBodyAlloc(gpa, io, fd, &head_buf, head_len, total_read, out, deadline_ms);
 }
 
-/// Completes a response body whose head is already read: validates the
-/// status line, lifts pipelined body bytes out of head_buf, enforces
-/// Content-Length against out (or allocates), and streams to the deadline.
-/// The one body reader every fetch path shares, so the length-matching
-/// contract cannot drift between them. head_buf must stay alive for the
-/// call; the returned slice never aliases it. Returns `out` when one is
-/// supplied (the caller keeps owning it); otherwise a fresh `gpa`
-/// allocation the caller frees with the same `gpa`.
+/// Validates 200/206 status and Content-Length on a pre-read head, then reads
+/// the body via `finishBodyLen`. Returns `out` (caller-owned) or a fresh `gpa`
+/// slice (never aliases `head_buf`).
 fn finishBodyAlloc(gpa: std.mem.Allocator, io: std.Io, fd: c_int, head_buf: []const u8, head_len: usize, total_read: usize, out: ?[]u8, deadline_ms: ?i64) ![]u8 {
     const head = head_buf[0..head_len];
     const status_end = std.mem.find(u8, head, "\r\n") orelse return error.BadHttp;
@@ -1769,37 +1407,23 @@ fn finishBodyAlloc(gpa: std.mem.Allocator, io: std.Io, fd: c_int, head_buf: []co
     if (status != 200 and status != 206) return error.HttpStatus;
 
     const cl_str = proto.headerGet(head, "Content-Length") orelse "0";
-    // A malformed or overflowing length is a broken reply, not a zero-byte
-    // one: coercing it to 0 would let e.g. "Content-Length: 16Mi" succeed as
-    // an empty body, and the /have caller would then cache an empty bitmap
-    // and route every fill away from a healthy peer for the probe TTL. Same
-    // policy as haveFromHead's X-Piece-Size parse, and the same 1*DIGIT
-    // rule Range uses so a "+16" or "16_0" length cannot size a body.
-    // An absent header keeps its legacy 0 reading; the out-length contract
-    // below still fails those.
+    // Reject malformed/overflowing CL (strict 1*DIGIT; never coerce to 0); absent -> 0.
     const want_len_n = proto.parseU64Fast(cl_str) orelse return error.BadContentLength;
     const want_len = std.math.cast(usize, want_len_n) orelse return error.BadContentLength;
     return finishBodyLen(gpa, io, fd, head_buf, head_len, total_read, want_len, out, deadline_ms);
 }
 
-/// Streams a response body of already-validated length `want_len` once the
-/// caller has validated the status line and parsed Content-Length. Shared by
-/// `finishBodyAlloc`, `haveFromHeadDeadline`, and `readRangeBodyAllocDeadline`
-/// so `/have` and `/data` replies do not scan and parse the head twice.
+/// Streams `want_len` body bytes (lifting pipelined bytes from `head_buf`)
+/// after status/CL validation. Shared by `finishBodyAlloc`, `haveFromHeadDeadline`,
+/// and `readRangeBodyAllocDeadline`.
 fn finishBodyLen(gpa: std.mem.Allocator, io: std.Io, fd: c_int, head_buf: []const u8, head_len: usize, total_read: usize, want_len: usize, out: ?[]u8, deadline_ms: ?i64) ![]u8 {
-    // A caller-supplied buffer streams straight into it (no piece-sized
-    // allocation and copy per fetch); its length must match exactly. With a
-    // matching buffer there is nothing left to allocate, so the size cap
-    // below does not apply: piece sizes up to u32 stay fetchable. The match
-    // is checked before any early return -- including the zero-length case,
-    // or a peer omitting Content-Length would "succeed" without writing a
-    // byte and the fetched piece would be marked filled over hole zeros.
+    // Caller-supplied `out` must match `want_len` (checked even at 0) and
+    // bypasses `max_alloc_body_bytes` (no allocation needed).
     if (out) |supplied| {
         if (supplied.len != want_len) return error.LengthMismatch;
         if (want_len == 0) return supplied[0..0];
     } else {
-        // Content-Length is untrusted peer input: refuse absurd bodies
-        // instead of letting one bad response drive a giant allocation.
+        // Cap untrusted peer Content-Length before heap allocation.
         if (want_len > max_alloc_body_bytes) return error.BodyTooLarge;
         if (want_len == 0) return try gpa.alloc(u8, 0);
     }
@@ -1825,8 +1449,7 @@ fn finishBodyLen(gpa: std.mem.Allocator, io: std.Io, fd: c_int, head_buf: []cons
             sys.setSockRcvTimeout(fd, @intCast(remain_ms));
             rcv_restored = false;
         } else if (!rcv_restored) {
-            // Undo readHeadFullDeadline's 10 s clamp once when the body
-            // actually needs additional socket reads past head_buf.
+            // Restore steady-state timeout once when extra socket reads are needed.
             sys.setSockRcvTimeout(fd, sock_timeout_ms);
             rcv_restored = true;
         }
@@ -1860,26 +1483,14 @@ const ProbeCtx = struct {
     slots: []?bool,
     cat: *discover.Catalog,
     stats: *store_mod.Stats,
-    /// The fill's one edge instant (see probeSlots): fresh answers are put
-    /// into the have cache stamped with the same sample the cache-hit
-    /// decisions ran on, so every TTL entry this fill writes is a pure
-    /// function of the tick's clock sample, never of when each worker
-    /// happened to win its slot.
+    /// Fill-start timestamp (`probeSlots`) shared by cache reads and `havePut` TTL writes.
     now_ms: i64,
     next: std.atomic.Value(u32) = .init(0),
 };
 
-/// Claims one unprobed group at a time and records its /have answer (null
-/// on connection failure; false on a cached 404). Addresses are tried
-/// best-first: the first answer wins, so a
-/// healthy multi-homed node costs one wire round trip total, and a dead
-/// preferred address falls through to the same node's remaining interfaces
-/// instead of hiding the whole node behind one unreachable NIC. Successes
-/// feed the catalog's short-TTL have cache so later pieces of the same file
-/// skip the probe entirely, including a 404 (cached as an empty bitmap).
-/// A failed address is counted unless it answered 404 (a healthy peer
-/// without the file): without this count, PSK drift or a partitioned peer
-/// silently degrades every fill to the origin tier.
+/// Probes uncached peer groups best-first until one address answers (null on
+/// failure, false on cached 404). Populates `have_cache` and counts non-404
+/// probe failures in `probe_err`.
 fn probeWorker(ctx: *ProbeCtx) void {
     while (true) {
         const t = ctx.next.fetchAdd(1, .monotonic);
@@ -1889,11 +1500,7 @@ fn probeWorker(ctx: *ProbeCtx) void {
             const p = ctx.paths[pi];
             const rep = fetchHave(ctx.gpa, ctx.cat.io, ctx.psk, p.ip, p.port, ctx.rel) catch |err| {
                 if (err == error.PeerMiss) {
-                    // Healthy miss: cache as empty so the next piece of
-                    // this file does not re-dial a peer that already said
-                    // it has nothing. Connection failures stay uncached.
-                    // A 404 proves the peer is reachable again, so it also
-                    // clears any probe-down state from earlier failures.
+                    // Healthy 404: cache empty bitmap and clear any prior probe-down state.
                     ctx.cat.havePut(ctx.rel, p.ip, p.port, &.{}, 0, ctx.now_ms);
                     if (ctx.cat.clearProbeDown(p.ip, p.port))
                         std.log.info("peer {s}:{d} /have probe recovered", .{ p.ip, p.port });
@@ -1901,21 +1508,14 @@ fn probeWorker(ctx: *ProbeCtx) void {
                     break;
                 }
                 _ = ctx.stats.probe_err.fetchAdd(1, .monotonic);
-                // Edge-triggered like the origin-outage journal: the first
-                // failure since the peer answered names address and error
-                // class, later ones ride the counter, and a success below
-                // logs recovery. Without it a climbing probe_err has no log
-                // line explaining which peer is down, PSK-drifted, or wedged
-                // -- the read silently degrades to the origin tier.
+                // Edge-triggered outage warn; subsequent failures ride `probe_err`.
                 if (ctx.cat.noteProbeDown(p.ip, p.port))
                     std.log.warn("peer {s}:{d} /have probe failed for {s}: {t}; fills fall back to origin", .{ p.ip, p.port, ctx.rel, err });
                 continue;
             };
             defer ctx.gpa.free(rep.bits);
             if (rep.piece_size != 0 and rep.piece_size != ctx.local_piece_size) {
-                // A grid mismatch is a healthy peer on another piece size,
-                // not an outage: log once via the non-suppressing edge and
-                // never dial-suppress a peer that answers fine.
+                // Grid mismatch is not an outage: warn once without dial-backoff suppression.
                 _ = ctx.stats.probe_err.fetchAdd(1, .monotonic);
                 if (ctx.cat.noteProbeMismatch(p.ip, p.port))
                     std.log.warn("peer {s}:{d} /have grid mismatch for {s}: {d}, expected {d}; trying next path", .{ p.ip, p.port, ctx.rel, rep.piece_size, ctx.local_piece_size });
@@ -1930,12 +1530,9 @@ fn probeWorker(ctx: *ProbeCtx) void {
     }
 }
 
-/// Fills slots[] with whether each peer group has piece idx: groups answered
-/// by the recent-probe cache skip the wire entirely (haveHas tests the one
-/// bit in place, no bitmap copy); the rest are probed concurrently (a serial
-/// probe would pay one full connect+request+response round trip per peer
-/// before any piece data moves), walking each group's addresses best-first
-/// until one answers. slots must be all-null.
+/// Populates `slots[]` (must start all-null): answers from `have_cache` via
+/// in-place `haveHas`, suppresses backed-off groups, and concurrently probes
+/// remaining groups best-first.
 fn probeSlots(
     gpa: std.mem.Allocator,
     psk: []const u8,
@@ -1951,10 +1548,7 @@ fn probeSlots(
     var todo: std.ArrayList(usize) = .empty;
     defer todo.deinit(gpa);
     try todo.ensureTotalCapacity(gpa, groups.len);
-    // One edge instant for the whole fill: cache-hit decisions across groups
-    // share the same clock sample instead of drifting mid-walk, and the
-    // probe workers stamp their fresh answers into the have cache with this
-    // same sample (see ProbeCtx.now_ms).
+    // One clock sample for cache checks and worker `havePut` TTL stamps.
     const now_ms = sys.monoMs(cat.io);
     for (groups, 0..) |g, gi| {
         var suppressed = g.len > 0;
@@ -1966,9 +1560,7 @@ fn probeSlots(
             }
             if (!cat.probeBackoffActive(p.ip, p.port, now_ms)) suppressed = false;
         }
-        // Every address in the group failed a probe inside the backoff
-        // window: answer "no piece" without dialing. A sequential fill
-        // against a dead peer previously paid one connect per piece.
+        // All group addresses in probe backoff: answer false without dialing.
         if (slots[gi] == null and suppressed) slots[gi] = false;
         if (slots[gi] == null) try todo.append(gpa, gi);
     }
@@ -1988,35 +1580,21 @@ fn probeSlots(
         .stats = stats,
         .now_ms = now_ms,
     };
-    // Cap at the server's own inflight limit: probing harder than a peer
-    // accepts would only buy rejections. Run one worker on this thread so
-    // a task is not paid for the last slot.
-    //
-    // The fan-out goes through the injected Io (std.Io.Group) rather than
-    // std.Thread: which peers a fill probes, and in what order their
-    // answers land in the have cache, is then decided by the Io's
-    // scheduler, so a simulator driving a virtual clock interleaves this
-    // walk instead of leaving it to OS thread timing. The daemon's Threaded
-    // Io runs the same tasks on its pool.
+    // Cap fan-out at `Server.max_inflight`; run 1 worker inline, rest via
+    // injected `std.Io.Group` (deterministic under simulated Io, pooled in prod).
     const nworkers = @min(todo.items.len, Server.max_inflight);
     var group: std.Io.Group = .init;
     for (0..nworkers -| 1) |_| group.async(cat.io, probeWorker, .{&ctx});
     probeWorker(&ctx);
-    // Every task has run by the time await returns, canceled or not, and
-    // nothing here requests cancelation: the group is drained, not abandoned.
+    // Drain all tasks; none request cancelation.
     group.await(cat.io) catch |err| {
         std.log.warn("probe group await failed for {t}; probe results may be incomplete", .{err});
     };
 }
 
-/// Total order for the probe walk inside one peer-id group: higher lease
-/// prior first (pathScore with inflight fixed at 0, the pre-probe state),
-/// then addrTieLess (ip bytes, then port). The tie-break is
-/// what keeps the walk a function of the address set alone: on a cold
-/// cluster every path carries the same prior, so without it the first-tried
-/// address would be decided by the publisher's getifaddrs order riding in
-/// the lease document -- environment enumeration order choosing which NIC
-/// gets the wire round trip and the first goodput sample.
+/// Total order within a peer-id group: higher `pathScore(ewma_bps, hops, 0)`
+/// first, tie-broken by `addrTieLess` (ip bytes, port) so `getifaddrs` lease
+/// order never picks the probed NIC.
 fn probeOrderLess(a: discover.Path, b: discover.Path) bool {
     const sa = discover.pathScore(a.ewma_bps, a.hops, 0);
     const sb = discover.pathScore(b.ewma_bps, b.hops, 0);
@@ -2024,16 +1602,10 @@ fn probeOrderLess(a: discover.Path, b: discover.Path) bool {
     return discover.addrTieLess(a.ip, a.port, b.ip, b.port);
 }
 
-/// Groups snapshot indexes by unique peer id, each group sorted best-first
-/// by probeOrderLess, then the outer list by peer id so probe todo does
-/// not follow lease-readdir first-seen order. Caller frees the outer slice
-/// and every inner group with gpa.
+/// Groups `paths` indexes by peer id (each group sorted by `probeOrderLess`,
+/// outer list sorted by peer id). Caller frees inner and outer slices with `gpa`.
 fn groupPathsByPeerId(gpa: std.mem.Allocator, paths: []const discover.Path) ![][]usize {
-    // Groups are ArrayLists until the sort below: the old per-element
-    // realloc(+1) plus insertion sort paid O(k) allocation/copy and O(k)
-    // swaps per address of one peer. Append amortized, then sort each
-    // group once by the same total order (probeOrderLess is total over
-    // distinct addresses, so the sorted result is identical).
+    // Amortized append per peer id, then sort once by total order `probeOrderLess`.
     var groups: std.ArrayList(std.ArrayList(usize)) = .empty;
     errdefer {
         for (groups.items) |*g| g.deinit(gpa);
@@ -2060,9 +1632,7 @@ fn groupPathsByPeerId(gpa: std.mem.Allocator, paths: []const discover.Path) ![][
             }
         }.lessThan);
     }
-    // Outer list in peer-id order so probe todo (and sequential havePut
-    // insertion on the single-thread path) is a function of the peer set,
-    // never of which lease refresh happened to visit first.
+    // Sort outer list by `peer_id` so probe order is independent of lease-walk order.
     std.mem.sort(std.ArrayList(usize), groups.items, paths, struct {
         fn lessThan(p: []const discover.Path, a: std.ArrayList(usize), b: std.ArrayList(usize)) bool {
             return std.mem.order(u8, p[a.items[0]].peer_id, p[b.items[0]].peer_id) == .lt;
@@ -2080,31 +1650,21 @@ fn groupPathsByPeerId(gpa: std.mem.Allocator, paths: []const discover.Path) ![][
     return out;
 }
 
-/// Snapshot of the catalog reduced to one candidate per lease path, each
-/// carrying its node's /have answer for piece idx: peers answered by the
-/// recent-probe cache skip the wire; the rest are probed concurrently, one
-/// best-first address walk per unique peer id. local_piece_size is this
-/// node's grid; a peer whose advertised grid differs answers unusable bits,
-/// so its candidates are marked !have rather than routing fills by them.
-/// Caller frees the returned slice with gpa.
+/// Snapshots catalog and probes uncached peers (one best-first walk per peer id)
+/// for piece `idx` on `local_piece_size`. Grid-mismatched peers get `have = false`.
+/// Caller frees returned slice and each `cand.ip` with `gpa`.
 fn probeCandidates(gpa: std.mem.Allocator, psk: []const u8, cat: *discover.Catalog, rel: []const u8, idx: u32, local_piece_size: u32, stats: *store_mod.Stats) ![]discover.PathCand {
     const paths = try cat.snapshot(gpa);
     defer discover.Catalog.freeSnapshot(gpa, paths);
 
-    // Probing every address of every node would duplicate wire round trips
-    // and slots; probing only each node's first lease entry would probe
-    // interface enumeration order instead of fabric preference -- on
-    // multi-homed hosts that is whichever NIC getifaddrs listed first,
-    // which strands every fetch there no matter what pathScore would have
-    // picked. The walk keeps one probe per healthy node while letting a down
-    // preferred address fall through to that node's remaining interfaces.
+    // Group by peer id: one probe per healthy multi-homed node, best-first
+    // by fabric preference with fallback to secondary NICs on failure.
     const groups = try groupPathsByPeerId(gpa, paths);
     defer {
         for (groups) |g| gpa.free(g);
         gpa.free(groups);
     }
-    // peer_id -> group slot: each group's first index carries the group's
-    // peer id by construction (the entry that created the group).
+    // Map peer_id -> group slot (each group is non-empty).
     var group_of: std.StringHashMapUnmanaged(usize) = .empty;
     defer group_of.deinit(gpa);
     for (groups, 0..) |g, gi| {
@@ -2115,8 +1675,7 @@ fn probeCandidates(gpa: std.mem.Allocator, psk: []const u8, cat: *discover.Catal
     defer gpa.free(slots);
     @memset(slots, null);
 
-    // One concurrent best-first probe per unique peer id, so a sequential
-    // fill of one file probes once per peer per TTL instead of once per piece.
+    // Concurrent best-first probe per peer id (populates have_cache across TTL).
     try probeSlots(gpa, psk, cat, rel, idx, local_piece_size, paths, groups, slots, stats);
 
     var cands: std.ArrayList(discover.PathCand) = .empty;
@@ -2140,10 +1699,8 @@ fn probeCandidates(gpa: std.mem.Allocator, psk: []const u8, cat: *discover.Catal
     return cands.toOwnedSlice(gpa);
 }
 
-/// Fetch from the max-score candidate whose /have bit is set. Sequential
-/// fallback (never two sources at once); error.NoPeer means the caller
-/// should take the origin. Mutates `cands` (clears .have on a failed fetch)
-/// so the same buffer can be retried without rebuilding it.
+/// Fetches piece `idx` from the best `have` candidate with sequential fallback
+/// (mutates `cands` on failure); `error.NoPeer` signals origin fallback.
 fn fetchFromCands(
     gpa: std.mem.Allocator,
     psk: []const u8,
@@ -2160,24 +1717,13 @@ fn fetchFromCands(
         const win = remaining[bi];
         _ = cat.inflight(win.ip, win.port, 1);
         const start = piece.offset(idx, piece_size);
-        // Saturating: a caller passing an empty buffer (only possible via an
-        // out-of-band truncate race today) must not underflow the range end.
+        // Saturating end avoids underflow if a truncate race hands an empty `out`.
         const range: proto.Range = .{ .start = start, .end = start +| out.len -| 1 };
         const t0 = sys.monoNs(cat.io);
         // Stream the body straight into out: no piece-sized allocation or
         // copy on the fetch path.
         fetchRangeInto(gpa, cat.io, psk, win.ip, win.port, rel, range, out) catch |err| {
-            // The loop falls through to the next candidate (then the caller
-            // falls back to the origin), but without this line nothing
-            // records which dependency failed and why -- the read would
-            // simply come back slow from NFS with no trace of the peer that
-            // should have served it. Counted here rather than at the caller
-            // so "nobody had the piece" (NoPeer with no attempt made) stays
-            // out of the failure counters. Edge-triggered like probe_down:
-            // the first failure per outage names the peer, later failures
-            // ride the fill_err_peer counter so one wedged peer (answering
-            // /have but failing every /data) cannot flood the journal with
-            // a warn per piece.
+            // Edge-triggered outage warn + `fill_err_peer` (keeps benign NoPeer uncounted).
             if (cat.noteFetchDown(win.ip, win.port))
                 std.log.warn("piece fetch failed on {s}:{d} for {s} piece {d}: {t}", .{ win.ip, win.port, rel, idx, err });
             _ = stats.fill_err_peer.fetchAdd(1, .monotonic);
@@ -2194,18 +1740,13 @@ fn fetchFromCands(
     return error.NoPeer;
 }
 
-/// How long a filler waits for another filler's shared probe walk before
-/// probing on its own. One walk costs at most a dial timeout per address
-/// (`dial_timeout_ms`), so a peer that is down or wedged can hold the claim
-/// for seconds while this read stalls behind it. Past the bound the waiter
-/// takes the same unclaimed probe `probe_inflight_cap` overflow takes: the
-/// work is then done twice, which beats never being done.
+/// Max wait (ms) for another filler's shared probe walk before probing
+/// independently (same fallback as `probe_inflight_cap` overflow).
 const probe_wait_max_ms: i64 = 2_000;
 
-/// Hydrate one piece from the cluster: probe one best-first address walk
-/// per peer, then fetch from the max-score path whose /have bit is set.
-/// Sequential fallback (never two sources at once); error.NoPeer means the
-/// caller should take the origin.
+/// Hydrates one piece from peers: probes best-first per peer id (coalesced on
+/// cache miss), then fetches sequentially from best `have` path; `error.NoPeer`
+/// falls back to origin.
 pub fn fillFromPeers(
     gpa: std.mem.Allocator,
     psk: []const u8,
@@ -2216,13 +1757,9 @@ pub fn fillFromPeers(
     out: []u8,
     stats: *store_mod.Stats,
 ) !void {
-    // Sequential fills of one file spend the 2s TTL here after the first
-    // piece: every live peer already has a cache line (hit or healthy 404),
-    // so there is no snapshot, no grouping, and no probe thread. Concurrent
-    // fills of the same file (a large FUSE read covering many pieces, or a
-    // TTL expiry under several workers) share one probe walk: without
-    // probeTryClaim each worker would /have every peer at once and
-    // saturate the 16 inflight slots.
+    // Fast path during 2s have_cache TTL (no snapshot/grouping/threads); on
+    // miss, coalesce concurrent fillers via `probeTryClaim` to avoid flooding
+    // peers' 16-slot inflight cap.
     var cand_buf: [discover.Catalog.cached_cand_cap]discover.PathCand = undefined;
     var ip_buf: [discover.Catalog.cached_cand_cap][discover.Catalog.ip4_text_max]u8 = undefined;
     const wait_deadline_ms = sys.monoMs(cat.io) +| probe_wait_max_ms;
@@ -2236,9 +1773,8 @@ pub fn fillFromPeers(
         if (claim != .busy or remain_ms <= 0) {
             var probe_held = claim == .claimed;
             defer if (probe_held) cat.probeRelease(rel);
-            // The previous owner may have populated the cache while we
-            // claimed; release immediately before fetching so other waiters
-            // do not stall behind our data transfer.
+            // Re-check cache in case previous owner just populated it; release
+            // claim before fetching so waiters do not stall behind transfer I/O.
             const now2 = sys.monoMs(cat.io);
             if (cat.collectCachedCands(rel, idx, piece_size, now2, &cand_buf, &ip_buf)) |cached| {
                 if (probe_held) {
@@ -2255,36 +1791,22 @@ pub fn fillFromPeers(
                 for (cands) |cand| gpa.free(cand.ip);
                 gpa.free(cands);
             }
-            // Probe walk finished and populated have_cache: wake all waiting
-            // fillers immediately instead of holding `probe_inflight` across
-            // the 8-256 MiB piece transfer.
+            // Release claim once `have_cache` is populated (before piece transfer).
             if (probe_held) {
                 cat.probeRelease(rel);
                 probe_held = false;
             }
             return fetchFromCands(gpa, psk, cat, rel, idx, piece_size, out, cands, stats);
         }
-        // Another filler of this file owns the walk. Park on `Catalog.probe_cond`
-        // through the injected `Io` so this waiter wakes immediately when
-        // `probeRelease` finishes instead of sleep-polling, while still honoring
-        // `probe_wait_max_ms` if the owner wedges.
+        // Park on `Catalog.probe_cond` until owner releases or `probe_wait_max_ms` expires.
         cat.probeWait(rel, remain_ms);
     }
 }
 
 test "bodyDeadlineFor survives a want_len past the i64 MiB range" {
     const io = std.testing.io;
-    // An origin-reported file size reaches here through serveData's `want`,
-    // and a sparse file on the origin sets that size freely. Past 8 EiB the
-    // MiB count stops fitting i64; the deadline must saturate, not overflow
-    // (a panic under the safety build, a silent wrap to a negative budget in
-    // ReleaseFast, which armRcvTimeout/armSndTimeout would then read as
-    // already expired).
-    // Pin the exact budget delta, not merely `> 0`: a wrap in the MiB
-    // multiply or the base add would land on a small positive deadline
-    // that still passes `> 0` yet expires a /data serve of a huge sparse
-    // file immediately. Delta is the MiB count times the per-MiB budget,
-    // plus at most one call's clock drift.
+    // Sparse files past 8 EiB must saturate (no i64 cast panic or wrap); pin
+    // exact delta `mibs * body_deadline_per_mib_ms` (+ <=1s clock drift).
     const empty_before_ms = bodyDeadlineFor(io, 0);
     const huge = std.math.maxInt(u64);
     const deadline_ms = bodyDeadlineFor(io, huge);
@@ -2293,9 +1815,7 @@ test "bodyDeadlineFor survives a want_len past the i64 MiB range" {
     try std.testing.expect(grew_huge_ms >= huge_mibs * body_deadline_per_mib_ms);
     try std.testing.expect(grew_huge_ms < huge_mibs * body_deadline_per_mib_ms + 1_000);
 
-    // The ordinary path is unchanged: an 8 MiB piece gets the base plus 8s
-    // of budget over the same base the empty case gets. monoMs advances
-    // between the two calls, so the delta is the budget plus that drift.
+    // Ordinary 8 MiB piece: base + 8s (+ <=1s clock drift).
     const empty_ms = bodyDeadlineFor(io, 0);
     const piece_ms = bodyDeadlineFor(io, 8 * 1024 * 1024);
     const grew_ms = piece_ms - empty_ms;
@@ -2307,36 +1827,24 @@ test "rangeBps" {
     // Exact rate: 16 MiB over 8 ms.
     const b = rangeBps(16 * 1024 * 1024, 8_000_000);
     try std.testing.expectEqual(@as(f64, 16 * 1024 * 1024) / 0.008, b);
-    // A non-positive elapsed time must yield 0, not inf/NaN. Catalog.updateGoodput
-    // ignores that 0 rather than treating it as a real sample (which would
-    // pull the EWMA 30% toward zero on a same-ns clock tick).
+    // Non-positive dt returns 0 (ignored by `Catalog.updateGoodput`).
     try std.testing.expectEqual(@as(f64, 0), rangeBps(16 * 1024 * 1024, 0));
     try std.testing.expectEqual(@as(f64, 0), rangeBps(16 * 1024 * 1024, -1));
-    // Dual of the 0 ns case: 16 MiB in 1 ns is ~1.7e16 B/s, finite, and
-    // would poison pickBest toward this path until tens of real samples
-    // decayed the EWMA. Sub-resolution ticks keep the prior.
+    // Sub-resolution 1 ns tick (~1.7e16 B/s) exceeds cap -> 0 (keeps prior).
     try std.testing.expectEqual(@as(f64, 0), rangeBps(16 * 1024 * 1024, 1));
-    // 16 MiB in 160 us is 100 GB/s: inside the cap, so a real fabric-speed
-    // sample still updates the EWMA.
+    // 100 GB/s (16 MiB / 160 us) is within `max_sample_bps`.
     const fabric = rangeBps(16 * 1024 * 1024, 160_000);
     try std.testing.expectEqual(@as(f64, 16 * 1024 * 1024) / 0.00016, fabric);
     try std.testing.expect(fabric <= max_sample_bps);
-    // Just past the cap the sample is refused outright (0), not clamped
-    // to max_sample_bps: a clamped value would still pull the EWMA toward
-    // an unreal rate. Zero bytes is likewise no sample at any elapsed.
+    // Past cap returns 0 (not clamped); zero bytes also returns 0.
     try std.testing.expectEqual(@as(f64, 0), rangeBps(16 * 1024 * 1024, 1_000));
     try std.testing.expectEqual(@as(f64, 0), rangeBps(0, 8_000_000));
 }
 
 test "groupPathsByPeerId orders ties by ip and port, never by arrival order" {
     const gpa = std.testing.allocator;
-    // One multi-homed node whose lease lists addresses in scrambled order
-    // (that order is the publisher's getifaddrs enumeration). Cold-cluster
-    // priors are equal, so the probe walk's first-tried address must follow
-    // ip/port bytes alone: both arrival permutations below must produce the
-    // same per-group walk. Regression: ties used to keep lease arrival
-    // order, letting environment enumeration choose which NIC got probed
-    // (and the goodput sample) first.
+    // Both arrival permutations must produce identical peer-id and ip/port order
+    // (never `getifaddrs` lease arrival order).
     const mk = struct {
         fn path(id: []const u8, ip: []const u8, port: u16, mbps_bps: f64) discover.Path {
             return .{ .peer_id = id, .ip = ip, .port = port, .ewma_bps = mbps_bps, .hops = 0 };
@@ -2362,9 +1870,7 @@ test "groupPathsByPeerId orders ties by ip and port, never by arrival order" {
 
     try std.testing.expectEqual(@as(usize, 2), groups1.len);
     try std.testing.expectEqual(@as(usize, 2), groups2.len);
-    // Outer list is peer-id order ("other" < "spark"), not first-seen.
-    // Within spark, highest prior walks first; equal-prior ties break by
-    // ip, then port. Both arrival permutations must produce that walk.
+    // Outer list sorted by peer_id ("other" < "spark"); ties break by ip, port.
     try std.testing.expectEqualSlices(usize, &.{3}, groups1[0]);
     try std.testing.expectEqualSlices(usize, &.{ 0, 1, 2 }, groups1[1]);
     try std.testing.expectEqualSlices(usize, &.{0}, groups2[0]);
@@ -2372,9 +1878,7 @@ test "groupPathsByPeerId orders ties by ip and port, never by arrival order" {
 }
 
 test "peerAddrText formats the accepted peer address for security logs" {
-    // The 401 rejection line names its source: a probing campaign must be
-    // attributable after the fact (threat-model.md R8). Loopback and a routable
-    // address both format exactly, port included.
+    // Formats source IP:port for 401/405/drop security logs (threat-model.md R8).
     var buf: [64]u8 = undefined;
     const lo = loopbackAddr(18080);
     try std.testing.expectEqualStrings("127.0.0.1:18080", peerAddrText(lo, &buf));
@@ -2391,8 +1895,7 @@ test "peerAddrText formats the accepted peer address for security logs" {
     try std.testing.expectEqualStrings("unknown", peerAddrText(lo, buf[0..0]));
 }
 
-/// Connected socketpair with `response` already written into fds[0]: a
-/// deterministic stand-in for the server side of the fetch* helpers.
+/// Connected AF_UNIX socketpair with `response` pre-written to `fds[0]`.
 fn responsePair(response: []const u8) ![2]c_int {
     var fds: [2]c_int = undefined;
     if (c.socketpair(c.AF_UNIX, c.SOCK_STREAM, 0, &fds) != 0) return error.Socket;
@@ -2404,9 +1907,7 @@ fn responsePair(response: []const u8) ![2]c_int {
 
 test "readFlexBodyAlloc consumes body bytes pipelined with the header" {
     const gpa = std.testing.allocator;
-    // Head and body delivered in one segment: over TCP this coalescing only
-    // happens sometimes, so without this test the branch that lifts body
-    // bytes out of the header buffer ran by luck, not by assertion.
+    // Head + body coalesced in one read: exercises pipelined tail extraction.
     const pair = try responsePair("HTTP/1.1 206 Partial Content\r\nContent-Length: 8\r\nConnection: close\r\n\r\n12345678");
     defer sys.close(pair[0]);
     defer sys.close(pair[1]);
@@ -2459,9 +1960,7 @@ test "readFlexBodyAlloc rejects hostile responses" {
 
 test "readFlexBodyAlloc keeps the out contract when Content-Length is absent" {
     const gpa = std.testing.allocator;
-    // A peer answering without Content-Length must fail the fetch rather
-    // than silently succeed having written nothing: the caller would mark
-    // the piece filled over hole zeros.
+    // Absent Content-Length must fail `LengthMismatch` against non-empty `out`.
     {
         const pair = try responsePair("HTTP/1.1 206 Partial Content\r\nConnection: close\r\n\r\n");
         defer sys.close(pair[0]);
@@ -2481,9 +1980,7 @@ test "readFlexBodyAlloc keeps the out contract when Content-Length is absent" {
 
 test "range fetch binds the 206 body to the requested Content-Range" {
     const gpa = std.testing.allocator;
-    // A same-sized window at offset 0 is the wrong piece: Content-Length
-    // matches, Content-Range does not. Marking it filled would poison the
-    // cache with prefix bytes for a later piece.
+    // Wrong offset with matching length must fail `RangeMismatch`.
     {
         const pair = try responsePair("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-7/32\r\nContent-Length: 8\r\nConnection: close\r\n\r\nABCDEFGH");
         defer sys.close(pair[0]);
@@ -2497,8 +1994,7 @@ test "range fetch binds the 206 body to the requested Content-Range" {
         defer sys.close(pair[1]);
         try std.testing.expectError(error.HttpStatus, readRangeBodyAllocDeadline(gpa, std.testing.io, pair[1], 0, 7, null, null));
     }
-    // Missing Content-Range on an otherwise well-formed 206 is the same
-    // unbound-window case as a mismatched one.
+    // Missing Content-Range on 206 fails `MissingContentRange`.
     {
         const pair = try responsePair("HTTP/1.1 206 Partial Content\r\nContent-Length: 8\r\nConnection: close\r\n\r\nABCDEFGH");
         defer sys.close(pair[0]);
@@ -2514,9 +2010,7 @@ test "range fetch binds the 206 body to the requested Content-Range" {
         defer gpa.free(body);
         try std.testing.expectEqualStrings("ABCDEFGH", body);
     }
-    // Content-Range and Content-Length must name the same selected size:
-    // a 4-byte body under an 8-byte window would be marked filled as the
-    // requested piece.
+    // Content-Length must match Content-Range span length.
     {
         const pair = try responsePair("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-7/8\r\nContent-Length: 4\r\nConnection: close\r\n\r\nABCD");
         defer sys.close(pair[0]);
@@ -2548,11 +2042,8 @@ test "range fetch rejects an end outside the complete representation" {
 
 test "readFlexBodyAlloc rejects a malformed Content-Length instead of coercing to 0" {
     const gpa = std.testing.allocator;
-    // Regression: an unparsable or overflowing length used to read as 0, so
-    // a 200 reply with e.g. "Content-Length: 16Mi" succeeded as an empty
-    // body and fetchHave cached an empty bitmap for the probe TTL, routing
-    // every fill away from a healthy peer. It must fail like any other
-    // malformed reply so it stays uncached and retried.
+    // Regression: invalid/overflowing/signed/grouped CL must fail `BadContentLength`,
+    // never coerce to 0.
     {
         const pair = try responsePair("HTTP/1.1 200 OK\r\nContent-Length: 16Mi\r\nConnection: close\r\n\r\n0123456789abcdef");
         defer sys.close(pair[0]);
@@ -2566,9 +2057,7 @@ test "readFlexBodyAlloc rejects a malformed Content-Length instead of coercing t
         defer sys.close(pair[1]);
         try std.testing.expectError(error.BadContentLength, readFlexBodyAlloc(gpa, std.testing.io, pair[1], null));
     }
-    // Sign and underscore are parseInt's extras, not RFC 9110 1*DIGIT: the
-    // Range parser already refuses them, and a length must not accept what
-    // a Range on the same peer would reject.
+    // Strict RFC 9110 `1*DIGIT` rejects '+' and '_'.
     {
         const pair = try responsePair("HTTP/1.1 200 OK\r\nContent-Length: +8\r\nConnection: close\r\n\r\n01234567");
         defer sys.close(pair[0]);
@@ -2584,9 +2073,7 @@ test "readFlexBodyAlloc rejects a malformed Content-Length instead of coercing t
 }
 
 test "readHeadFullDeadline aborts a dribbled head at the deadline" {
-    // Half a request line, then silence: SO_RCVTIMEO alone would hold this
-    // connection (and one of 16 inflight slots) until the sender resumes.
-    // The total head budget must expire instead.
+    // Partial head then silence must hit total `HeadTimeout` deadline.
     const pair = try responsePair("");
     defer sys.close(pair[0]);
     defer sys.close(pair[1]);
@@ -2601,10 +2088,7 @@ test "readHeadFullDeadline aborts a dribbled head at the deadline" {
 }
 
 test "readFlexBodyAllocDeadline aborts a dribbled body at the deadline" {
-    // Half the promised body, then silence. SO_RCVTIMEO alone resets on the
-    // dribble, so the fetch -- and on the fill path, the piece's filling
-    // claim every other reader of that piece spins behind -- would hang
-    // forever; the total body budget must expire instead.
+    // Partial body then silence must hit total `BodyTimeout` deadline.
     const pair = try responsePair("HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\n1234");
     defer sys.close(pair[0]);
     defer sys.close(pair[1]);
@@ -2615,10 +2099,7 @@ test "readFlexBodyAllocDeadline aborts a dribbled body at the deadline" {
 }
 
 test "readFlexBodyAllocDeadline and readRangeBodyAllocDeadline keep HeadTimeout" {
-    // A spent head budget used to become error.Head at these wrappers, so a
-    // piece-fetch warn named a truncated request instead of the deadline that
-    // actually fired. The inner reader already distinguishes the two; the
-    // wrappers must not collapse them.
+    // Wrappers must preserve `HeadTimeout` (never collapse to `error.Head`).
     const gpa = std.testing.allocator;
     {
         const pair = try responsePair("");
@@ -2639,10 +2120,7 @@ test "readFlexBodyAllocDeadline and readRangeBodyAllocDeadline keep HeadTimeout"
 }
 
 test "readHeadFullDeadline expires an injected budget without waiting real time" {
-    // Nothing staged and an already-past budget: the first armRcvTimeout
-    // check must refuse before any blocking syscall, so a simulator (or this
-    // test) can drive head expiry virtually instead of holding a socket
-    // timeout open for sock_timeout_ms.
+    // Already-expired budget must return `HeadTimeout` before any blocking syscall.
     const pair = try responsePair("");
     defer sys.close(pair[0]);
     defer sys.close(pair[1]);
@@ -2659,8 +2137,7 @@ test "haveFromHeadDeadline pairs refusal at an expired budget with success at a 
     const gpa = std.testing.allocator;
     const wire = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nX-Piece-Size: 4096\r\nConnection: close\r\n\r\nok";
     const head_len = std.mem.find(u8, wire, "\r\n\r\n").? + 4;
-    // Drains exactly the head bytes off the socket, leaving only the bitmap
-    // body staged -- the state fetchHave hands to this function.
+    // Drain head bytes only so staged bitmap body remains on socket.
     const drainHead = struct {
         fn go(fd: c_int, head_bytes: usize) !void {
             var sink: [96]u8 = undefined;
@@ -2672,12 +2149,8 @@ test "haveFromHeadDeadline pairs refusal at an expired budget with success at a 
             }
         }
     }.go;
-    // Head pre-read exactly like fetchHave leaves it; the bitmap
-    // bytes stay staged in the socket behind it.
+    // Expired budget refuses even staged bytes; live budget parses normally.
     {
-        // Fully staged reply, expired budget: no further byte may move under
-        // a dead budget, even bytes already in the receive buffer -- same
-        // rule streamRange applies to the send side.
         const pair = try responsePair(wire);
         defer sys.close(pair[0]);
         defer sys.close(pair[1]);
@@ -2686,9 +2159,7 @@ test "haveFromHeadDeadline pairs refusal at an expired budget with success at a 
         try std.testing.expectError(error.BodyTimeout, haveFromHeadDeadline(gpa, std.testing.io, pair[1], wire[0..head_len], head_len, head_len, t0 - 1));
     }
     {
-        // The identical reply under a live injected budget parses exactly as
-        // the real-clock path would: injection changes only when the budget
-        // expires, never what a valid answer yields.
+        // Live injected budget matches normal parsing.
         const pair = try responsePair(wire);
         defer sys.close(pair[0]);
         defer sys.close(pair[1]);
@@ -2727,11 +2198,7 @@ test "streamRange honors the response body budget in both directions" {
     const f = srv.store.lookupRef("budget.bin").?;
     defer srv.store.releaseFile(f);
 
-    // Expired budget: the send must refuse before writing a byte and return
-    // immediately instead of holding the inflight slot for a receiver that
-    // drains one byte per timeout window (SO_SNDTIMEO resets on every such
-    // drain; only the total budget ends the transfer). Expected-path warning
-    // kept off the runner's stderr like the sibling fault-tolerance tests.
+    // Expired budget must send 0 bytes and count `http_send_err` immediately.
     {
         const prev_log_level = std.testing.log_level;
         std.testing.log_level = .err;
@@ -2788,16 +2255,14 @@ test "server start and stop" {
         .psk = "secret",
         .store = &st,
     };
-    // Port 0 lets the kernel pick a free ephemeral port: no collision with
-    // any modelfs instance (default listen 18080) already running on host.
+    // Port 0 picks a free ephemeral port (no collision with host :18080).
     try server.bindOne("127.0.0.1", 0);
     try std.testing.expectEqual(@as(usize, 1), server.listen_fds.items.len);
     const bound_port = boundPort(server.listen_fds.items[0]);
     try std.testing.expect(bound_port > 0);
     server.stop();
     try std.testing.expectEqual(@as(usize, 0), server.listen_fds.items.len);
-    // stop() must release the port so a restart can bind it; a leaked
-    // listener would still occupy the address.
+    // `stop()` must close the listener so the same port can be rebound.
     try server.bindOne("127.0.0.1", bound_port);
     try std.testing.expectEqual(@as(usize, 1), server.listen_fds.items.len);
     try std.testing.expectEqual(bound_port, boundPort(server.listen_fds.items[0]));
@@ -2806,10 +2271,7 @@ test "server start and stop" {
 }
 
 test "duplicate bind of a live port fails instead of sharing it" {
-    // Re-execution guard: starting a second daemon against a port whose
-    // first owner still lives must fail loudly (EADDRINUSE), never silently
-    // share the port via SO_REUSEPORT and split connections -- typically
-    // across two different PSKs -- between old and new process.
+    // Duplicate bind on a live port must fail (EADDRINUSE), never share via SO_REUSEPORT.
     const gpa = std.testing.allocator;
     var first = Server{
         .gpa = gpa,
@@ -2893,10 +2355,7 @@ test "adoptListenFd serves /ping on the inherited fd without bind" {
 }
 
 test "adoptListenFd refuses a non-listening fd and a reuseport listener" {
-    // The handover blob names the fd to inherit, so both gates the success
-    // path above never reaches have their own case: a replacement must not
-    // end up serving from a socket that cannot accept, and must not share a
-    // port with a still-live daemon.
+    // Verify `adoptListenFd` rejects non-listening and SO_REUSEPORT fds.
     const gpa = std.testing.allocator;
     var ob: [128]u8 = undefined;
     var cb: [128]u8 = undefined;
@@ -2910,8 +2369,7 @@ test "adoptListenFd refuses a non-listening fd and a reuseport listener" {
     var srv = Server{ .gpa = gpa, .io = std.testing.io, .psk = "adopt-secret", .store = &st };
     defer srv.stop();
 
-    // A plain socket names fine and is not listening: getsockname alone
-    // cannot tell an inherited listener from anything else.
+    // Non-listening socket passes getsockname but must fail `NotListening`.
     const plain = sys.socket(c.AF_INET, c.SOCK_STREAM, 0);
     if (plain < 0) return error.SkipZigTest;
     defer sys.close(plain);
@@ -2920,8 +2378,7 @@ test "adoptListenFd refuses a non-listening fd and a reuseport listener" {
     try std.testing.expectEqual(error.NotListening, srv.adoptListenFd(plain));
     try std.testing.expectEqual(@as(usize, 0), srv.listen_fds.items.len);
 
-    // SO_REUSEPORT is the split-the-port failure the refusal exists for: the
-    // kernel would hand half the connections to a second daemon.
+    // SO_REUSEPORT listener must fail `ReusePort` without closing caller's fd.
     const rp = sys.socket(c.AF_INET, c.SOCK_STREAM, 0);
     if (rp < 0) return error.SkipZigTest;
     defer sys.close(rp);
@@ -2949,11 +2406,7 @@ test "bindAll collapses duplicate specs and refuses an already-bound port" {
         }
     }.addr;
 
-    // Kernel-chosen ports everywhere, like every sibling test: nothing here
-    // races a fixed default (18080) a modelfs instance may already own.
-    // Duplicate port-0 specs name one port as far as the seen-port set is
-    // concerned, so they collapse into a single listener instead of two fds
-    // fighting over one address.
+    // Duplicate port-0 specs deduplicate to one listener; live port conflicts fail `error.Bind`.
     var dedup = Server{ .gpa = gpa, .io = std.testing.io, .psk = "secret", .store = undefined };
     defer dedup.stop();
     try dedup.bindAll(&.{ spec(0), spec(0) });
@@ -2961,14 +2414,11 @@ test "bindAll collapses duplicate specs and refuses an already-bound port" {
     const port = boundPort(dedup.listen_fds.items[0]);
     try std.testing.expect(port > 0);
 
-    // A later call appends its own listener instead of resetting the fd
-    // registry serve() walks.
+    // Later `bindAll` appends rather than resetting `listen_fds`.
     try dedup.bindAll(&.{spec(0)});
     try std.testing.expectEqual(@as(usize, 2), dedup.listen_fds.items.len);
 
-    // A spec naming a live listener's port must fail the whole call loudly
-    // like a double daemon start (EADDRINUSE; no SO_REUSEPORT sharing), and
-    // add no listener of its own.
+    // Conflicting port fails loudly (EADDRINUSE) without adding a listener.
     var refused = Server{ .gpa = gpa, .io = std.testing.io, .psk = "secret", .store = undefined };
     defer refused.stop();
     try std.testing.expectError(error.Bind, refused.bindAll(&.{spec(port)}));
@@ -2988,35 +2438,22 @@ test "fault tolerance: bad psk fetchHave fails with http status" {
     defer srv.stop();
     const port = srv.port();
 
-    // Try fetching /have with wrong PSK. The expected 401 makes the server
-    // log its security warning; raising the test log level keeps that one
-    // expected line off the runner's stderr (zig build renders any captured
-    // stderr as a step-failure block even on green runs). Restored on scope
-    // exit so unexpected warnings from later tests still surface.
+    // Wrong PSK -> 401; suppress expected server warning from test stderr.
     const prev_log_level = std.testing.log_level;
     std.testing.log_level = .err;
     defer std.testing.log_level = prev_log_level;
     const err = fetchHave(gpa, std.testing.io, "wrong_secret", "127.0.0.1", port, "foo.bin");
     try std.testing.expectError(error.HttpStatus, err);
 
-    // The rejection must land in the counter status.json publishes -- and
-    // only there: a 401 is auth noise, never a node-health 5xx -- or a
-    // wrong-PSK prober stays invisible to the operator between ticks.
-    // Reading the error reply above proves the handler finished its bump.
+    // 401 bumps `http_unauthorized` only (never `http_5xx` or `http_ok`).
     try std.testing.expectEqual(@as(u64, 1), srv.store.stats.http_unauthorized.load(.monotonic));
     try std.testing.expectEqual(@as(u64, 0), srv.store.stats.http_5xx.load(.monotonic));
     try std.testing.expectEqual(@as(u64, 0), srv.store.stats.http_ok.load(.monotonic));
 }
 
 test "request bodies are drained: pipelined bytes are not re-waited and replies survive" {
-    // The drain runs pre-auth so 401/405 replies survive a close that would
-    // otherwise RST them away. Three shapes pinned here:
-    // - pipelined: readHeadFull consumed the body bytes in the same read;
-    //   the drain must discount them or it stalls the full 10 s budget
-    //   re-reading bytes that are already off the socket;
-    // - unsent: a declared body the client actually sends is consumed and
-    //   the reply still lands;
-    // - unauthorized: a body-sending prober still gets its 401.
+    // Pre-auth body drain preserves replies across close: pipelined (discounted,
+    // no timeout stall), separately sent, and unauthorized (401 survives).
     const gpa = std.testing.allocator;
     var bb: [128]u8 = undefined;
     const base_d = try sys.scratchDir(&bb, "modelfs-srv-drain-base");
@@ -3037,9 +2474,7 @@ test "request bodies are drained: pipelined bytes are not re-waited and replies 
     std.testing.log_level = .err;
     defer std.testing.log_level = prev_log_level;
 
-    // Pipelined: head and body in one segment. If the drain re-waited for
-    // the consumed bytes, this reply would arrive only after the socket
-    // timeout; five seconds means the discount worked.
+    // Pipelined head+body: must finish well under the 10s drain budget.
     {
         const fd = try dial(std.testing.io, "127.0.0.1", port, null);
         defer sys.close(fd);
@@ -3059,8 +2494,7 @@ test "request bodies are drained: pipelined bytes are not re-waited and replies 
         try std.testing.expect(elapsed < 5000);
     }
 
-    // Unsent: head declares a body the client sends right after; the drain
-    // consumes it and /ping still answers.
+    // Body sent after head: drained and 200 returned.
     {
         const fd = try dial(std.testing.io, "127.0.0.1", port, null);
         defer sys.close(fd);
@@ -3099,9 +2533,7 @@ test "request bodies are drained: pipelined bytes are not re-waited and replies 
 test "fault tolerance: traversal path is rejected with 400" {
     const gpa = std.testing.allocator;
     var bb: [128]u8 = undefined;
-    // Per-pid base tree (scratchDir) so the traversal target ../secret.txt is
-    // a real sibling file of origin (not a shared .zig-cache/tmp/secret.txt
-    // other test processes would race on) and one deleteTree cleans all.
+    // Per-pid scratch base so `../secret.txt` is an isolated sibling of `origin/`.
     const base_d = try sys.scratchDir(&bb, "modelfs-srv-trav-base");
     defer sys.deleteTree(std.testing.io, base_d);
     var obuf: [160]u8 = undefined;
@@ -3122,27 +2554,17 @@ test "fault tolerance: traversal path is rejected with 400" {
     defer srv.stop();
     const port = srv.port();
 
-    // /have and /data with a ".." component must fail at the boundary.
-    // The wire carries these percent-encoded (urlEncode escapes "/"), and
-    // the server decodes exactly once, so this arrives back as ".." and is
-    // refused with 400.
+    // Single-pass decode rejects `../secret.txt` (400); literal `%2e%2e` misses (404).
     try std.testing.expectError(error.HttpStatus, fetchHave(gpa, std.testing.io, "correct_secret", "127.0.0.1", port, "../secret.txt"));
     try std.testing.expectError(error.HttpStatus, fetchRange(gpa, std.testing.io, "correct_secret", "127.0.0.1", port, "../secret.txt", 0, 8));
-    // Pre-encoded dots survive the single-pass decode as a literal "%2e%2e"
-    // filename: no traversal component, so the boundary passes it through
-    // and the origin simply misses (404, seen here as PeerMiss). Nothing
-    // outside the origin is reachable either way.
+    // Double-encoded dots stay literal `%2e%2e` -> origin 404 (`PeerMiss`).
     try std.testing.expectError(error.PeerMiss, fetchHave(gpa, std.testing.io, "correct_secret", "127.0.0.1", port, "%2e%2e/secret.txt"));
     // Absolute paths are refused too, not silently re-rooted into the origin.
     try std.testing.expectError(error.HttpStatus, fetchHave(gpa, std.testing.io, "correct_secret", "127.0.0.1", port, "/etc/passwd"));
 }
 
 test "peer /have and /data hide .cluster the way FUSE does" {
-    // A PSK holder used to fetch origin/.cluster/<id>.json through the piece
-    // protocol (relOk admits a leading-dot component), hydrating lease JSON
-    // into the cache and advertising it via /have. FUSE lookup is ENOENT;
-    // the data plane must match, even when the lease file is a regular file
-    // the origin would otherwise serve.
+    // `.cluster` control plane must 404 on `/have` and `/data` (matches FUSE ENOENT).
     const gpa = std.testing.allocator;
     var ob: [128]u8 = undefined;
     var cb: [128]u8 = undefined;
@@ -3158,8 +2580,7 @@ test "peer /have and /data hide .cluster the way FUSE does" {
     var lz: [224]u8 = undefined;
     const lease_fp = try std.mem.print(&lbuf, "{s}/spark1.json", .{cluster_dir});
     try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&lz, lease_fp), "{\"id\":\"spark1\",\"until\":4102444800,\"addrs\":[]}"));
-    // Prefix, not substring: a model named .clusterfoo is a regular origin
-    // file and must still be reachable through /have.
+    // Prefix only: `.clusterfoo` is a normal model file.
     const model_fp = try std.mem.print(&lbuf, "{s}/.clusterfoo", .{origin_d});
     try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&lz, model_fp), "weights"));
 
@@ -3175,16 +2596,14 @@ test "peer /have and /data hide .cluster the way FUSE does" {
     var data = try roundTrip(port, "GET /data?path=.cluster%2Fspark1.json HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer secret\r\nRange: bytes=0-15\r\nConnection: close\r\n\r\n");
     defer data.deinit(gpa);
     try std.testing.expect(std.mem.startsWith(u8, data.items, "HTTP/1.1 404 Not Found\r\n"));
-    // Missing Range on a cluster path is still 404, not 400: the resource
-    // is not a piece, so the Range gate never runs.
+    // `.cluster` 404 runs before `/data`'s Range check.
     var norange = try roundTrip(port, "GET /data?path=.cluster HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer secret\r\nConnection: close\r\n\r\n");
     defer norange.deinit(gpa);
     try std.testing.expect(std.mem.startsWith(u8, norange.items, "HTTP/1.1 404 Not Found\r\n"));
     var model = try roundTrip(port, "GET /have?path=.clusterfoo HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer secret\r\nConnection: close\r\n\r\n");
     defer model.deinit(gpa);
     try std.testing.expect(std.mem.startsWith(u8, model.items, "HTTP/1.1 200 OK\r\n"));
-    // Percent-encoded leading dot is still the control dir after decodePath;
-    // hiding only the literal spelling would let a PSK holder hydrate leases.
+    // Percent-encoded `%2ecluster` still matches `relIsCluster` after `decodePath`.
     var encoded = try roundTrip(port, "GET /have?path=%2ecluster HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer secret\r\nConnection: close\r\n\r\n");
     defer encoded.deinit(gpa);
     try std.testing.expect(std.mem.startsWith(u8, encoded.items, "HTTP/1.1 404 Not Found\r\n"));
@@ -3199,9 +2618,7 @@ test "origin stat failures answer 502 while true misses stay healthy 404s" {
     const cache_d = try sys.scratchDir(&cb, "modelfs-srv-c-originfail");
     defer sys.deleteTree(std.testing.io, cache_d);
 
-    // A symlink loop under the origin makes stat of everything beneath it
-    // fail with ELOOP deterministically (works even as root): an origin-side
-    // failure, not a miss. deleteTree unlinks the link without following it.
+    // Symlink loop yields deterministic ELOOP (even as root); `deleteTree` unlinks it.
     var lb: [192]u8 = undefined;
     var tz: [192]u8 = undefined;
     var lz: [192]u8 = undefined;
@@ -3212,32 +2629,22 @@ test "origin stat failures answer 502 while true misses stay healthy 404s" {
     defer srv.stop();
     const port = srv.port();
 
-    // Expected-path warning from replyOriginStat; keep it off the runner's
-    // stderr like sibling fault-tolerance tests do. Restored on scope exit.
+    // Suppress expected `replyOriginStat` warning from test stderr.
     const prev_log_level = std.testing.log_level;
     std.testing.log_level = .err;
     defer std.testing.log_level = prev_log_level;
 
-    // /have and /data must report the origin as unavailable (502,
-    // surfacing here as HttpStatus), never as a healthy miss: a fetching
-    // peer and an operator must be able to tell "nobody has this file" from
-    // "the origin is broken" -- fillFromPeers keys probe_err and its
-    // fallback tier on exactly this distinction.
+    // Origin ELOOP -> 502 (`HttpStatus`), not 404 (`PeerMiss`), bumping `http_5xx`.
     try std.testing.expectError(error.HttpStatus, fetchHave(gpa, std.testing.io, "secret", "127.0.0.1", port, "loop/x.bin"));
     try std.testing.expectError(error.HttpStatus, fetchRange(gpa, std.testing.io, "secret", "127.0.0.1", port, "loop/x.bin", 0, 8));
 
-    // Both failures are server-side trouble: each must land in the
-    // http_5xx counter status.json publishes (one per reply, bumped before
-    // the head the client above already read), or an origin outage is
-    // indistinguishable from ordinary traffic between discovery ticks.
+    // Both 502s must land in `http_5xx`.
     try std.testing.expectEqual(@as(u64, 2), srv.store.stats.http_5xx.load(.monotonic));
 
-    // A genuinely absent path stays a healthy miss (404 => PeerMiss), the
-    // shape fillFromPeers relies on to keep probe_err clean on skewed fleets.
+    // True ENOENT stays healthy 404 (`PeerMiss`) without bumping `http_5xx`.
     try std.testing.expectError(error.PeerMiss, fetchHave(gpa, std.testing.io, "secret", "127.0.0.1", port, "gone.bin"));
 
-    // The healthy miss must not have fed the failure gauge: 404s are fleet
-    // skew, not broken nodes.
+    // `http_5xx` unchanged by healthy 404.
     try std.testing.expectEqual(@as(u64, 2), srv.store.stats.http_5xx.load(.monotonic));
 }
 
@@ -3254,13 +2661,7 @@ test "a path too long for the origin answers 400 on /have and /data alike" {
     defer srv.stop();
     const port = srv.port();
 
-    // The longest rel the request boundary can carry (decodePath's buffer
-    // cap): relOk-clean bytes that can never name a file because the joined
-    // origin path exceeds PATH_MAX. That is client input -- the same family
-    // as ".." and absolute paths -- so both data endpoints must answer 400,
-    // not 502: a server-failure code here would bump the http_5xx health
-    // counter and send the fetching peer retrying every node for a request
-    // that can never succeed.
+    // `relOk`-clean 4096-byte path triggers ENAMETOOLONG on origin join -> 400 (not 502).
     const long_rel = &@as([4096]u8, @splat('a'));
 
     {
@@ -3277,8 +2678,7 @@ test "a path too long for the origin answers 400 on /have and /data alike" {
         defer res.deinit(gpa);
         try std.testing.expect(std.mem.startsWith(u8, res.items, "HTTP/1.1 400 Bad Request\r\n"));
     }
-    // And none of the replies may pollute the 5xx health gauge status.json
-    // publishes: nothing server-side failed here.
+    // Client 400s must not bump `http_5xx`.
     try std.testing.expectEqual(@as(u64, 0), srv.store.stats.http_5xx.load(.monotonic));
 }
 
@@ -3291,9 +2691,7 @@ test "a symlink planted at an origin model path is a miss, never served" {
     const cache_d = try sys.scratchDir(&cb, "modelfs-srv-c-origsym");
     defer sys.deleteTree(std.testing.io, cache_d);
 
-    // Co-tenant plants steal.bin -> secret.txt inside the shared origin:
-    // serving it would hand out the link's client-local target bytes (and
-    // cache them) on every node that answers a peer fetch for that name.
+    // Origin symlink `steal.bin -> secret.txt` must never be served or cached.
     var sz: [192]u8 = undefined;
     const secret_fp = try std.mem.print(&sz, "{s}/secret.txt", .{origin_d});
     var zbuf: [192]u8 = undefined;
@@ -3307,11 +2705,7 @@ test "a symlink planted at an origin model path is a miss, never served" {
     defer srv.stop();
     const port = srv.port();
 
-    // statOrigin's S_IFLNK sample fails both routes' regular-file gate: both
-    // answer like any absent path (/have => 404 => PeerMiss here; /data's
-    // client folds every non-success status into HttpStatus), and no byte of
-    // the target may come back or land in the local cache. The zeroed 5xx
-    // counter below pins "healthy miss", not an origin failure.
+    // `S_IFLNK` fails the regular-file gate -> 404 on both routes, `http_5xx == 0`.
     try std.testing.expectError(error.PeerMiss, fetchHave(gpa, std.testing.io, "secret", "127.0.0.1", port, "steal.bin"));
     try std.testing.expectError(error.HttpStatus, fetchRange(gpa, std.testing.io, "secret", "127.0.0.1", port, "steal.bin", 0, 8));
     try std.testing.expectEqual(@as(u64, 0), srv.store.stats.http_5xx.load(.monotonic));
@@ -3336,8 +2730,7 @@ fn boundPort(fd: c_int) u16 {
     return std.mem.bigToNative(u16, addr.sin_port);
 }
 
-/// Loopback client address for a test dial: one construction so the
-/// 127.0.0.1 spelling and byte orders cannot drift between call sites.
+/// Loopback `sockaddr_in` helper (127.0.0.1:port).
 fn loopbackAddr(port: u16) c.struct_sockaddr_in {
     var addr = std.mem.zeroes(c.struct_sockaddr_in);
     addr.sin_family = c.AF_INET;
@@ -3346,9 +2739,7 @@ fn loopbackAddr(port: u16) c.struct_sockaddr_in {
     return addr;
 }
 
-/// Reserves a kernel-picked free loopback TCP port and releases it, for tests
-/// that need a port dialing fails on: a hardcoded one would break on any host
-/// where a real service already holds it.
+/// Reserves and releases a kernel-picked loopback TCP port for unreachable-dial tests.
 fn freeTcpPort() !u16 {
     const lfd = c.socket(c.AF_INET, c.SOCK_STREAM, 0);
     try std.testing.expect(lfd >= 0);
@@ -3360,11 +2751,8 @@ fn freeTcpPort() !u16 {
     return std.mem.bigToNative(u16, got.sin_port);
 }
 
-/// Test harness: one Store plus a Server bound to an ephemeral kernel-picked
-/// port with its accept loop running. Heap-allocated so the Server's store
-/// pointer stays valid across the return. stop() is the single shutdown
-/// path: signal, shut the listener down so accept() wakes, join the accept
-/// thread, then release the store.
+/// Test harness: heap-allocated `Store` + ephemeral-port `Server` + accept thread.
+/// `stop()` is the sole shutdown/destroy path.
 const TestServer = struct {
     gpa: std.mem.Allocator,
     store: store_mod.Store,
@@ -3372,10 +2760,7 @@ const TestServer = struct {
     accept_thread: ?std.Thread = null,
 
     fn start(gpa: std.mem.Allocator, origin: []const u8, cache: []const u8, piece_size: u32, psk: []const u8) !*TestServer {
-        // stop() is the single destruction path (it ends in gpa.destroy), so
-        // cleanup after it is registered must go through stop() alone: a
-        // parallel destroy errdefer would double-free on the first failure
-        // past that point. Nothing between create and registration can fail.
+        // After `errdefer ts.stop()`, all cleanup flows through `stop()` (which frees `ts`).
         const ts = try gpa.create(TestServer);
         ts.* = .{
             .gpa = gpa,
@@ -3395,26 +2780,13 @@ const TestServer = struct {
     }
 
     fn stop(self: *TestServer) void {
-        // Signal before shutdown: the bare join would otherwise block forever
-        // in accept() and mask whatever error brought us here.
+        // Clear `running` before shutdown so `acceptLoop` exits cleanly.
         self.server.running.store(false, .release);
         for (self.server.listen_fds.items) |fd| _ = c.shutdown(fd, c.SHUT_RDWR);
         if (self.accept_thread) |t| t.join();
         self.server.closePool();
-        // Drain connection handlers and pool workers before freeing what they
-        // reference (the same order as State.deinit): a worker still inside
-        // serveData/serveHave or waking on pool_cond would otherwise touch
-        // State, Store, and Server through the TestServer struct the destroy
-        // below frees. Bounded so a wedged handler cannot hang the runner.
-        //
-        // The bound is a real deadline, not a retry count, and on expiry the
-        // whole struct is leaked rather than freed. A 3 s cap here was
-        // shorter than a legitimate handler: a /data serve of a large range
-        // hydrates its pieces from the origin first, and under a loaded test
-        // runner that outlived the cap, so the destroy below handed a running
-        // thread a freed Store. That is the segfault State.deinit already
-        // refuses to commit, and the leak is the same policy: process exit
-        // reclaims it, and a leaked struct cannot corrupt the next test.
+        // Drain handlers/workers up to 30s before freeing (matches `State.deinit`);
+        // leak on timeout rather than use-after-free a live thread's `Store`.
         const deadline = sys.monoMs(self.server.io) +| 30_000;
         while (self.server.isBusy() and sys.monoMs(self.server.io) < deadline) {
             sys.sleepMs(self.server.io, 10);
@@ -3437,11 +2809,7 @@ test "fault tolerance: dial unreachable peer fails gracefully" {
 }
 
 test "dial expires an injected budget that is already spent" {
-    // A spent budget must refuse at the dial stage itself, before the socket
-    // even exists, so a test (or any simulator driving virtual deadlines)
-    // can expire a connect without connect(2) ever running against a real
-    // address. Named ConnectTimeout like HeadTimeout, not Connect: the
-    // fetch warn must say the budget fired, not that the peer refused.
+    // Already-expired budget returns `ConnectTimeout` before creating a socket.
     const t0 = sys.monoMs(std.testing.io);
     const err = dial(std.testing.io, "10.255.255.255", 18080, t0 - 1);
     try std.testing.expectError(error.ConnectTimeout, err);
@@ -3449,11 +2817,7 @@ test "dial expires an injected budget that is already spent" {
 }
 
 test "dial clamps the connect wait to an injected budget's remainder" {
-    // Unroutable RFC1918 sink (same shape as sys.zig's connectIn bound test;
-    // a sandboxed fast refusal also satisfies rc != 0). Without the clamp
-    // this dial would hold the fill path for the full dial_timeout_ms no
-    // matter what budget the caller injected; with it, expiry lands with the
-    // deadline instead of after the steady-state window.
+    // Unroutable RFC1918 sink: connect wait must clamp to injected 250 ms budget.
     const t0 = sys.monoMs(std.testing.io);
     const err = dial(std.testing.io, "10.255.255.255", 18080, t0 + 250);
     if (err) |_| {
@@ -3464,10 +2828,7 @@ test "dial clamps the connect wait to an injected budget's remainder" {
     try std.testing.expect(sys.monoMs(std.testing.io) - t0 <= 2000);
 }
 
-/// One raw request over its own connection; returns everything the server
-/// wrote until it closed the socket (every reply here carries
-/// "Connection: close"). Read failures surface so a hung handler fails the
-/// test on the client socket timeout instead of hanging the runner.
+/// Sends one raw request on a fresh loopback connection and reads until EOF.
 fn roundTrip(port: u16, req: []const u8) !std.ArrayList(u8) {
     const gpa = std.testing.allocator;
     var addr = loopbackAddr(port);
@@ -3501,9 +2862,7 @@ test "handleConn counts a targetless request line as malformed" {
     const srv = try TestServer.start(gpa, origin_d, cache_d, 16, "secret");
     defer srv.stop();
 
-    // A completed head whose request line names no target ("HELP") is the
-    // scanner noise the timeout and oversize paths count; it must land in
-    // http_malformed too instead of dropping invisibly.
+    // Targetless request line ("HELP") counts in `http_malformed` and closes silently.
     var addr = loopbackAddr(srv.port());
     const fd = c.socket(c.AF_INET, c.SOCK_STREAM, 0);
     try std.testing.expect(fd >= 0);
@@ -3521,13 +2880,7 @@ test "handleConn counts a targetless request line as malformed" {
     }
     try std.testing.expectEqual(before + 1, srv.store.stats.http_malformed.load(.monotonic));
 
-    // Same counter on its other bump site: a head that fills the handler's
-    // buffer without ever completing (no "\r\n\r\n" anywhere) is scanner
-    // noise too. Sized to handleConn's own head budget so the test tracks
-    // it; every byte lands before the server can close (it must consume all
-    // of them to hit the limit), so no late write races the close. EOF ends
-    // the drain like above; a reset from the closed socket surfaces as an
-    // error instead.
+    // Oversized unterminated head (`max_head_bytes` of 'A') also counts in `http_malformed`.
     const cfd2 = c.socket(c.AF_INET, c.SOCK_STREAM, 0);
     try std.testing.expect(cfd2 >= 0);
     defer sys.close(cfd2);
@@ -3688,29 +3041,21 @@ test "serveHave answers with the exact cached bitfield blob" {
     const warm = try fetchRange(gpa, std.testing.io, "secret", "127.0.0.1", port, "bits.bin", 0, 31);
     gpa.free(warm);
 
-    // The /have body is the raw cache bitfield: bit i names piece i, one
-    // byte per eight pieces. The X-Piece-Size header names the grid those
-    // bits are indexed against, so a fetcher running a different --piece
-    // can tell the answer apart from its own; fillFromPeers' candidate
-    // "have" decisions are computed from exactly these bytes.
+    // Raw bitfield + `X-Piece-Size` grid header.
     const rep = try fetchHave(gpa, std.testing.io, "secret", "127.0.0.1", port, "bits.bin");
     defer gpa.free(rep.bits);
     try std.testing.expectEqual(@as(usize, 1), rep.bits.len);
     try std.testing.expectEqual(@as(u8, 0b00000011), rep.bits[0]);
     try std.testing.expectEqual(@as(u32, 16), rep.piece_size);
-    // Serving path used to leave status.json looking idle: one /data 206
-    // (32 body bytes, two origin hydrations) plus one /have 200 (1-byte
-    // bitmap) must land in http_ok / bytes_to_peer / fills_origin.
+    // Expect 1 `/data` 206 (32 B, 2 origin fills) + 1 `/have` 200 (1 B bitmap).
     try std.testing.expectEqual(@as(u64, 2), srv.store.stats.http_ok.load(.monotonic));
     try std.testing.expectEqual(@as(u64, 33), srv.store.stats.bytes_to_peer.load(.monotonic));
     try std.testing.expectEqual(@as(u64, 2), srv.store.stats.fills_origin.load(.monotonic));
     try std.testing.expectEqual(@as(u64, 32), srv.store.stats.bytes_from_origin.load(.monotonic));
-    // Data-plane replies are timed; /ping's http_nanos==0 is only
-    // meaningful if these transfers actually move the counter.
+    // Data-plane replies move `http_nanos` (unlike untimed `/ping`).
     try std.testing.expect(srv.store.stats.http_nanos.load(.monotonic) > 0);
 
-    // A directory at the requested path is a miss (404), same as ENOENT:
-    // /have advertises regular files only.
+    // Directories answer 404 (regular files only).
     try std.testing.expectEqual(@as(i32, 0), sys.mkdirAll(std.mem.span(try sys.joinZ(&fz, origin_d, "sub")), 0o755));
     var res = try roundTrip(port, "GET /have?path=sub HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer secret\r\nConnection: close\r\n\r\n");
     defer res.deinit(gpa);
@@ -3745,15 +3090,13 @@ test "serveHave refuses a bitmap above the fetch body bound before opening a cac
     defer srv.stop();
     try std.testing.expectError(error.HttpStatus, fetchHave(gpa, std.testing.io, "secret", "127.0.0.1", srv.port(), "huge.bin"));
     try std.testing.expectEqual(@as(u64, 1), srv.store.stats.http_5xx.load(.monotonic));
-    // The bound fires before cacheEntry/get: a miss here would have allocated
-    // the 16 MiB+ bitfield the fetcher already refuses.
+    // Must refuse before `cacheEntry`/`get` allocates the >16 MiB bitfield.
     try std.testing.expectEqual(@as(usize, 0), srv.store.files.count());
 }
 
 test "fetchHave surfaces the advertised piece size and rejects malformed ones" {
     const gpa = std.testing.allocator;
-    // haveFromHead is fetchHave minus the dial: replies are driven through a
-    // socketpair like every other response-parser test here.
+    // `haveFromHead` is `fetchHave` minus dial; test via socketpair.
     {
         const head = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nX-Piece-Size: 4194304\r\nConnection: close\r\n\r\n";
         const pair = try responsePair(head ++ "ab");
@@ -3774,8 +3117,7 @@ test "fetchHave surfaces the advertised piece size and rejects malformed ones" {
         defer gpa.free(rep.bits);
         try std.testing.expectEqual(@as(u32, 0), rep.piece_size);
     }
-    // A healthy peer answering "not cached here" is its own outcome, distinct
-    // from broken peers so the probe-failure counter can exclude it.
+    // Healthy 404 -> `PeerMiss` (excluded from `probe_err`).
     {
         const head = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
         const pair = try responsePair(head);
@@ -3783,8 +3125,7 @@ test "fetchHave surfaces the advertised piece size and rejects malformed ones" {
         defer sys.close(pair[1]);
         try std.testing.expectError(error.PeerMiss, haveFromHead(gpa, std.testing.io, pair[1], head, head.len, head.len));
     }
-    // A malformed header fails the probe like any other bad reply so it is
-    // never cached and retried on the next piece.
+    // Malformed `X-Piece-Size` fails `BadPieceSize` (uncached).
     {
         const head = "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nX-Piece-Size: huge\r\nConnection: close\r\n\r\nz";
         const pair = try responsePair(head);
@@ -3792,8 +3133,7 @@ test "fetchHave surfaces the advertised piece size and rejects malformed ones" {
         defer sys.close(pair[1]);
         try std.testing.expectError(error.BadPieceSize, haveFromHead(gpa, std.testing.io, pair[1], head, head.len, head.len));
     }
-    // Same 1*DIGIT rule as Content-Length and Range: a signed or grouped
-    // grid is malformed, not "unknown" (0) and not a real piece size.
+    // Strict `1*DIGIT` rejects '+' and '_'.
     {
         const head = "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nX-Piece-Size: +16\r\nConnection: close\r\n\r\nz";
         const pair = try responsePair(head);
@@ -3808,8 +3148,7 @@ test "fetchHave surfaces the advertised piece size and rejects malformed ones" {
         defer sys.close(pair[1]);
         try std.testing.expectError(error.BadPieceSize, haveFromHead(gpa, std.testing.io, pair[1], head, head.len, head.len));
     }
-    // An advertised 0 is not "unknown": unknown is the header missing.
-    // --piece 0 is refused at mount, so 0 on the wire is a bad grid.
+    // Explicit `X-Piece-Size: 0` is malformed (absent header is unknown).
     {
         const head = "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nX-Piece-Size: 0\r\nConnection: close\r\n\r\nz";
         const pair = try responsePair(head);
@@ -3836,14 +3175,7 @@ test "fetchHave surfaces the advertised piece size and rejects malformed ones" {
 
 test "haveFromHead refuses a bitmap above the /have body bound before allocating" {
     const gpa = std.testing.allocator;
-    // A truthful /have body is bytesLen(pieces) -- KiB-scale for any real
-    // model. A peer-chosen Content-Length one byte past max_have_body_bytes
-    // must fail the probe at parse time: finishBodyAlloc would otherwise
-    // honor it up to max_alloc_body_bytes, and havePut caches the answer,
-    // pinning the allocation in the probe cache past the probe itself.
-    // Under the bound the body readers behave as every sibling test above
-    // pins (small bodies parse, missing bytes fail ReadIncomplete), so only
-    // the refusal needs its own case here.
+    // Content-Length past `max_have_body_bytes` (16 MiB) must fail `BodyTooLarge` pre-alloc.
     {
         const head = "HTTP/1.1 200 OK\r\nContent-Length: 16777217\r\nX-Piece-Size: 16777216\r\nConnection: close\r\n\r\n";
         const pair = try responsePair(head);
@@ -3866,22 +3198,19 @@ test "peer http dispatch answers ping, wrong method, and unknown paths" {
     defer srv.stop();
     const port = srv.port();
 
-    // /ping is the liveness probe: 200 with body "ok", typed like every
-    // other success reply here.
+    // `/ping` liveness probe: 200 text/plain "ok", untimed (`http_ok`/`http_nanos` == 0).
     {
         var res = try roundTrip(port, "GET /ping HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer secret\r\nConnection: close\r\n\r\n");
         defer res.deinit(gpa);
         try std.testing.expect(std.mem.startsWith(u8, res.items, "HTTP/1.1 200 OK\r\n"));
         try std.testing.expect(std.mem.find(u8, res.items, "Content-Type: text/plain\r\n") != null);
         try std.testing.expect(std.mem.endsWith(u8, res.items, "\r\n\r\nok"));
-        // /ping is liveness, not a piece transfer: it must not inflate http_ok
-        // or http_nanos (a health-check poll must not fire an idle tick).
+        // Untimed liveness probe: counters stay 0.
         try std.testing.expectEqual(@as(u64, 0), srv.store.stats.http_ok.load(.monotonic));
         try std.testing.expectEqual(@as(u64, 0), srv.store.stats.http_nanos.load(.monotonic));
         try std.testing.expectEqual(@as(u64, 0), srv.store.stats.http_completed.load(.monotonic));
     }
-    // A non-GET method is refused even with valid auth, and the refusal
-    // names what the resource accepts (RFC 9110 §15.5.5).
+    // Non-GET with valid auth -> 405 with `Allow: GET` (RFC 9110 §15.5.5).
     {
         var res = try roundTrip(port, "POST /ping HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer secret\r\nConnection: close\r\n\r\n");
         defer res.deinit(gpa);
@@ -3891,10 +3220,7 @@ test "peer http dispatch answers ping, wrong method, and unknown paths" {
         try std.testing.expectEqual(@as(u64, 0), srv.store.stats.http_ok.load(.monotonic));
         try std.testing.expectEqual(@as(u64, 0), srv.store.stats.http_unauthorized.load(.monotonic));
     }
-    // A method carrying CR/LF is still 405 (the reply never echoes it) and
-    // still counts; the journal goes through displayName so the raw token
-    // cannot split a log line. The warn is suppressed here the way the 401
-    // path already is.
+    // Control-byte method -> 405, sanitized via `displayName` in log.
     {
         const prev_log_level = std.testing.log_level;
         std.testing.log_level = .err;
@@ -3905,11 +3231,8 @@ test "peer http dispatch answers ping, wrong method, and unknown paths" {
         try std.testing.expect(std.mem.find(u8, res.items, "Allow: GET\r\n") != null);
         try std.testing.expectEqual(@as(u64, 2), srv.store.stats.http_405.load(.monotonic));
     }
-    // A missing bearer token is a 401 that names the scheme to retry with
-    // (RFC 9110 §15.5.2). The expected rejection warning stays off the
-    // runner's stderr like sibling fault-tolerance tests. Auth is checked
-    // before the method gate, so an unauthenticated POST is the same 401
-    // (not a 405 that would advertise GET as the only verb).
+    // Missing bearer -> 401 with `WWW-Authenticate: Bearer` (RFC 9110 §15.5.2);
+    // auth runs before method gate so unauthed POST is 401, not 405.
     {
         const prev_log_level = std.testing.log_level;
         std.testing.log_level = .err;
@@ -3922,16 +3245,11 @@ test "peer http dispatch answers ping, wrong method, and unknown paths" {
         defer post.deinit(gpa);
         try std.testing.expect(std.mem.startsWith(u8, post.items, "HTTP/1.1 401 Unauthorized\r\n"));
         try std.testing.expect(std.mem.find(u8, post.items, "Allow: GET") == null);
-        // Auth runs before the method gate: both missing-bearer requests
-        // count as 401, and the earlier 405s (POST, then the CR/LF method)
-        // must not move.
+        // Both unauthed requests bump `http_unauthorized`, leaving `http_405` at 2.
         try std.testing.expectEqual(@as(u64, 2), srv.store.stats.http_unauthorized.load(.monotonic));
         try std.testing.expectEqual(@as(u64, 2), srv.store.stats.http_405.load(.monotonic));
     }
-    // Unknown paths are 404 regardless of the query string behind them.
-    // Regression: routing used to run after path-parameter decoding, so an
-    // unknown path without a decodable ?path= answered 400 while the same
-    // path with one answered 404 -- two answers for one resource state.
+    // Unknown routes always answer 404 before `?path=` validation.
     {
         for ([_][]const u8{
             "GET /nope HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer secret\r\nConnection: close\r\n\r\n",
@@ -3944,9 +3262,7 @@ test "peer http dispatch answers ping, wrong method, and unknown paths" {
             try std.testing.expect(std.mem.startsWith(u8, res.items, "HTTP/1.1 404 Not Found\r\n"));
         }
     }
-    // A routed path without its ?path= parameter is a client error answered
-    // before any storage touch, not a 404 and not a crash. /data is the same
-    // even when a Range is present: missing path is not a missing Range.
+    // Routed `/have` and `/data` without valid `?path=` answer 400 pre-storage.
     {
         var res = try roundTrip(port, "GET /have HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer secret\r\nConnection: close\r\n\r\n");
         defer res.deinit(gpa);
@@ -3980,15 +3296,11 @@ test "peer http dispatch answers ping, wrong method, and unknown paths" {
             try std.testing.expect(std.mem.startsWith(u8, res.items, "HTTP/1.1 206 Partial Content\r\n"));
             try std.testing.expect(std.mem.find(u8, res.items, "Content-Type: application/octet-stream\r\n") != null);
             try std.testing.expect(std.mem.endsWith(u8, res.items, "\r\n\r\ndata"));
-            // Dual of /ping above: a data-plane 206 must count in http_ok
-            // and http_nanos, or ping's zeros would still pass if every
-            // reply skipped those counters.
+            // Data-plane 206 must bump `http_ok` and `http_nanos`.
             try std.testing.expectEqual(@as(u64, 1), srv.store.stats.http_ok.load(.monotonic));
             try std.testing.expect(srv.store.stats.http_nanos.load(.monotonic) > 0);
         }
-        // A directory at the path is the same miss /have reports (404), not
-        // an origin failure (502): hydration's pread on the dir fd must never
-        // be reached. Regression: serveData skipped the regular-file gate.
+        // Directory on `/data` answers 404 (matches `/have`), never 502.
         try std.testing.expectEqual(@as(i32, 0), sys.mkdirAll(std.mem.span(try sys.joinZ(&fz, origin_d, "subdir")), 0o755));
         {
             var res = try roundTrip(port, "GET /data?path=subdir HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer secret\r\nRange: bytes=0-15\r\nConnection: close\r\n\r\n");
@@ -4022,9 +3334,7 @@ test "serveData replies 500 when the cache refuses hydrated bytes" {
     const cache_d = try sys.scratchDir(&cb, "modelfs-srv-c-rocache");
     defer sys.deleteTree(std.testing.io, cache_d);
 
-    // Regression: when the origin read succeeded but the cache fs refused the
-    // bytes, the unset bit fell through to a 404 -- telling the fetching
-    // peer the path was gone -- with no log.
+    // Regression: cache write failure after origin read must reply 500, not 404.
     var pattern: [16]u8 = undefined;
     for (&pattern, 0..) |*b, i| b.* = @truncate(i *% 53);
     var fbuf: [192]u8 = undefined;
@@ -4036,10 +3346,7 @@ test "serveData replies 500 when the cache refuses hydrated bytes" {
     defer srv.stop();
     const port = srv.port();
 
-    // Directory at the cache data path: openCache's O_RDWR|O_CREAT fails
-    // EISDIR for every uid (root's DAC_OVERRIDE cannot open a directory
-    // for writing). A 0444 file used to skip this case as root and leave
-    // the 500-vs-404 regression untested in root containers and VMs.
+    // Directory at cache data path forces EISDIR on `openCache` even as root.
     try std.testing.expectEqual(@as(i32, 0), srv.store.ensureLayout());
     var dbuf: [sys.c.PATH_MAX]u8 = undefined;
     const dp = try srv.store.cacheDataPath(&dbuf, "ro.bin");
@@ -4059,11 +3366,7 @@ test "serveData replies 500 when the cache refuses hydrated bytes" {
     try readHeadFull(std.testing.io, fd, &head_buf, &head_len, &total_read);
     // The status must name the server-side cache failure (500), not 404.
     try std.testing.expect(std.mem.startsWith(u8, head_buf[0..head_len], "HTTP/1.1 500"));
-    // The same event feeds the http_5xx counter status.json publishes (the
-    // bump precedes the head this client just read): a cache tier refusing
-    // hydrated bytes must be visible without journal access. The fill-tier
-    // counter must move too -- this is an origin hydration the cache then
-    // refused, not a FUSE read, and used to leave fill_err_cache flat.
+    // Expect 500, `http_5xx == 1`, `fill_err_cache == 1`, `http_ok == 0`.
     try std.testing.expectEqual(@as(u64, 1), srv.store.stats.http_5xx.load(.monotonic));
     try std.testing.expectEqual(@as(u64, 1), srv.store.stats.fill_err_cache.load(.monotonic));
     try std.testing.expectEqual(@as(u64, 0), srv.store.stats.http_ok.load(.monotonic));
@@ -4082,17 +3385,11 @@ test "serve joins its accept loops once stop shuts the listeners down" {
 
     var server = Server{ .gpa = gpa, .io = std.testing.io, .psk = "secret", .store = &st };
     try server.bindOne("127.0.0.1", 0);
-    // serve() blocks joining its accept loops; the join below must return
-    // promptly once stop() signals and shuts the listeners down. Regression:
-    // an append failure used to strand an accept loop detached from this
-    // join, unsupervised past shutdown.
+    // `serve()` must join every accept loop promptly after `stop()` (`accept_loops == 0`).
     const t = try std.Thread.spawn(.{}, Server.serve, .{&server});
     server.stop();
     t.join();
-    // Every accept loop serve() started must be gone now, not merely joined
-    // from serve's own bookkeeping: the regression this guards (an append
-    // failure stranding a loop beyond the join-all) used to leave serve's
-    // return and this join both clean while the loop kept running.
+    // Verify no accept loop was stranded beyond `serve()`'s join.
     try std.testing.expectEqual(@as(u32, 0), server.accept_loops.load(.monotonic));
 }
 
@@ -4113,9 +3410,7 @@ test "acceptLoop exits instead of spinning when the listen fd is unusable" {
     const prev_log_level = std.testing.log_level;
     std.testing.log_level = .err;
     defer std.testing.log_level = prev_log_level;
-    // A fd number that is not open makes accept fail with EBADF every time.
-    // Regression: the loop used to retry that forever at 50 Hz with the port
-    // silently unserved; it must return so the failure stays observable.
+    // Closed/invalid fd (EBADF) must exit `acceptLoop` immediately (not spin at 50 Hz).
     const t0 = sys.monoMs(std.testing.io);
     const t = try std.Thread.spawn(.{}, acceptLoop, .{ &server, @as(c_int, 0x4000_0000) });
     t.join();
@@ -4137,10 +3432,7 @@ test "acceptLoop closes connections beyond the inflight handler cap" {
     const srv = try TestServer.start(gpa, origin_d, cache_d, 16, "secret");
     defer srv.stop();
 
-    // More idle connections than the cap, none sending a head: admitted
-    // handlers park on their head read until their clients close below, and
-    // every connection beyond the cap must be closed outright. The
-    // claim-then-check atomic decides which ones; only the count matters.
+    // Open `max_inflight + 8` idle connections; excess 8 must close with EOF.
     const n_conns: usize = Server.max_inflight + 8;
     var fds: [n_conns]c_int = undefined;
     var addr = loopbackAddr(srv.port());
@@ -4151,9 +3443,7 @@ test "acceptLoop closes connections beyond the inflight handler cap" {
     }
     defer for (&fds) |fd| sys.close(fd);
 
-    // Rejected connections see EOF as soon as the accept loop claims them;
-    // bounded retries absorb scheduler delay without masking a regression
-    // (a missing or miscounted cap leaves every socket open).
+    // Poll for EOF on the 8 rejected connections (absorbs scheduler delay).
     const expect_eof = n_conns - Server.max_inflight;
     var eof: usize = 0;
     var waited: u32 = 0;
@@ -4206,9 +3496,7 @@ test "serveData serves ranges beyond the old 64MiB transfer cap" {
     const cache_d = try sys.scratchDir(&cb, "modelfs-srv-c-big");
     defer sys.deleteTree(std.testing.io, cache_d);
 
-    // Sparse 70MiB origin file (5 pieces at 16MiB). Regression: any range
-    // above 64MiB was answered 416, silently disabling the peer tier for
-    // --piece sizes beyond it (the config still accepts them).
+    // Sparse 70 MiB file (5x16 MiB pieces): regression for old 64 MiB range cap.
     var fbuf: [192]u8 = undefined;
     var fz: [192]u8 = undefined;
     const fp = try std.mem.print(&fbuf, "{s}/big.bin", .{origin_d});
@@ -4338,9 +3626,7 @@ test "serveData counts as access for cull recency" {
         f.mu.unlock(std.testing.io);
     }
 
-    // Regression: serving a cached range over sendfile left last_access
-    // ancient, so cullBatch could punch a piece mid-stream and ship hole zeros
-    // that the fetching peer then marked filled.
+    // Regression: sendfile serve must update `last_access` so cull cannot punch mid-stream.
     const body = try fetchRange(gpa, std.testing.io, "secret", "127.0.0.1", port, "rec.bin", 0, 31);
     defer gpa.free(body);
     try std.testing.expectEqualSlices(u8, &pattern, body);
@@ -4359,10 +3645,8 @@ test "serveData serves a legal path whose encoded form exceeds 8KiB" {
     const cache_d = try sys.scratchDir(&cb, "modelfs-srv-c-longname");
     defer sys.deleteTree(std.testing.io, cache_d);
 
-    // A deeply nested non-ASCII rel: each "é/" component is 3 raw bytes but
-    // 9 percent-encoded bytes (%C3%A9%2F), so ~1000 components push the
-    // request line past the old 8 KiB server head budget while staying
-    // inside sendRequest's documented maximum (and PATH_MAX joins).
+    // Deep non-ASCII rel (`é/` -> 9 encoded bytes) pushes request line past 8 KiB
+    // while staying inside `max_head_bytes` and `PATH_MAX`.
     var rel_buf: [4096]u8 = undefined;
     var rl: usize = 0;
     while (rl + "f.bin".len + 3 <= 3000) : (rl += 3) {
@@ -4379,11 +3663,7 @@ test "serveData serves a legal path whose encoded form exceeds 8KiB" {
     const body = "payload";
     try std.testing.expectEqual(@as(i32, 0), sys.writeFile(fp, body));
 
-    // A loadPsk-maximum secret rides along: the request frame must carry
-    // the escaped PATH_MAX rel AND a proto.max_psk_bytes token together.
-    // Regression: the builder budgeted only fixed overhead past the encoded
-    // path, so exactly this combination overflowed sendRequest and silently
-    // disabled the peer tier for nodes with long secrets.
+    // Combine max-length rel with `proto.max_psk_bytes` secret in one request frame.
     const psk = &@as([proto.max_psk_bytes]u8, @splat('k'));
     const srv = try TestServer.start(gpa, origin_d, cache_d, 16, psk);
     defer srv.stop();
@@ -4418,8 +3698,7 @@ test "serveData refuses ranges starting past EOF with 416" {
     // Inverted range stays refused too.
     try std.testing.expectError(error.HttpStatus, fetchRange(gpa, std.testing.io, "secret", "127.0.0.1", port, "tiny.bin", 2, 1));
 
-    // The 416 names the complete length (RFC 9110 §15.5.17/§14.4) so a
-    // client can recompute a satisfiable range instead of probing.
+    // 416 includes `Content-Range: bytes */3` (RFC 9110 §15.5.17/§14.4).
     var res = try roundTrip(port, "GET /data?path=tiny.bin HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer secret\r\nRange: bytes=3-9\r\nConnection: close\r\n\r\n");
     defer res.deinit(gpa);
     try std.testing.expect(std.mem.startsWith(u8, res.items, "HTTP/1.1 416 Range Not Satisfiable\r\n"));
@@ -4462,9 +3741,7 @@ test "fillFromPeers probes concurrently and streams piece into out" {
     defer srv2.stop();
     const port2 = srv2.port();
 
-    // Two candidates in path order: one whose origin lacks the file (/have
-    // fails there), one that has it. The concurrent probe must mark the
-    // first !have and stream the piece from the second.
+    // Two peers: first misses (/have 404 -> !have), second serves the piece.
     var cat = discover.Catalog.init(gpa, std.testing.io, origin_d, "me", &.{}, &.{}, &.{});
     defer cat.deinit();
     try cat.paths.append(gpa, .{
@@ -4485,32 +3762,21 @@ test "fillFromPeers probes concurrently and streams piece into out" {
     var out: [16]u8 = undefined;
     try fillFromPeers(gpa, "secret", &cat, "one.bin", 0, 16, &out, &srv.store.stats);
     try std.testing.expectEqualSlices(u8, &pattern, &out);
-    // The empty peer answered /have with a healthy 404 (PeerMiss): a normal
-    // fleet miss, never a probe failure. The counter must stay at zero here
-    // or it would cry wolf on every replica-skewed cluster.
+    // Healthy 404 (`PeerMiss`) is cached as empty bitmap and excluded from `probe_err`.
     try std.testing.expectEqual(@as(u64, 0), srv.store.stats.probe_err.load(.monotonic));
-    // That 404 is cached as an empty bitmap so the next piece does not
-    // re-dial a peer that already said it has nothing. haveHas is false,
-    // not null: null would send the next fill back onto the wire.
+    // Cached 404 returns `false` (not `null`), preventing re-dial on next piece.
     const t_hit = sys.monoMs(cat.io);
     try std.testing.expectEqual(@as(?bool, false), cat.haveHas("one.bin", "127.0.0.1", port2, 0, 16, t_hit));
     try std.testing.expectEqual(@as(?bool, true), cat.haveHas("one.bin", "127.0.0.1", port, 0, 16, t_hit));
 
-    // Regression: a zero-length out (reachable only when a truncate raced
-    // hydration) must fail cleanly instead of underflowing the requested
-    // range end and aborting the daemon. The winning peer answers 206 with
-    // Content-Length 1 against a 0-byte destination, the fetch fails with
-    // LengthMismatch, and the candidate loop drains to NoPeer. The failed
-    // attempt now also logs its warn; raising the print threshold keeps
-    // that expected line off the runner's stderr. Restored on scope exit.
+    // Regression: empty `out` (truncate race) must fail `LengthMismatch` -> `NoPeer`
+    // without range-end underflow, bumping `fill_err_peer`.
     {
         const prev_log_level = std.testing.log_level;
         std.testing.log_level = .err;
         defer std.testing.log_level = prev_log_level;
         try std.testing.expectError(error.NoPeer, fillFromPeers(gpa, "secret", &cat, "one.bin", 0, 16, &.{}, &srv.store.stats));
-        // An attempted-and-failed transfer lands in the error counters that
-        // status.json publishes; a benign NoPeer with no attempt (the
-        // missing.bin case below) must not.
+        // Attempted transfer failure bumps `fill_err_peer` (benign NoPeer below does not).
         try std.testing.expectEqual(@as(u64, 1), srv.store.stats.fill_err_peer.load(.monotonic));
     }
     try std.testing.expectEqual(@as(u64, 1), srv.store.stats.fill_err_peer.load(.monotonic));
@@ -4518,9 +3784,7 @@ test "fillFromPeers probes concurrently and streams piece into out" {
     // No candidate has the piece: NoPeer surfaces (caller falls back to NFS).
     try std.testing.expectError(error.NoPeer, fillFromPeers(gpa, "secret", &cat, "missing.bin", 0, 16, &out, &srv.store.stats));
     try std.testing.expectEqual(@as(u64, 1), srv.store.stats.fill_err_peer.load(.monotonic));
-    // Both 404s are cached: a second fill of the same missing path must
-    // not re-probe (probe_err stays 0) and must still return NoPeer with
-    // no fetch attempt (fill_err_peer stays 1).
+    // Both 404s cached -> second fill skips wire (`probe_err == 0`, `fill_err_peer == 1`).
     try std.testing.expectEqual(@as(?bool, false), cat.haveHas("missing.bin", "127.0.0.1", port, 0, 16, sys.monoMs(cat.io)));
     try std.testing.expectEqual(@as(?bool, false), cat.haveHas("missing.bin", "127.0.0.1", port2, 0, 16, sys.monoMs(cat.io)));
     try std.testing.expectError(error.NoPeer, fillFromPeers(gpa, "secret", &cat, "missing.bin", 0, 16, &out, &srv.store.stats));
@@ -4574,9 +3838,7 @@ test "fillFromPeers counts failed /have probes but not healthy misses" {
         .hops = 0,
     });
 
-    // The probe failure must land in the counter status.json publishes:
-    // without it a PSK drift or a partitioned peer silently degrades every
-    // fill to the origin tier while reads keep succeeding.
+    // Dead peer failure must bump `probe_err`.
     var out: [16]u8 = undefined;
     try std.testing.expectError(error.NoPeer, fillFromPeers(gpa, "secret", &cat, "x.bin", 0, 16, &out, &st.stats));
     try std.testing.expectEqual(@as(u64, 1), st.stats.probe_err.load(.monotonic));
@@ -4604,18 +3866,13 @@ test "fillFromPeers probes on its own once the shared-walk wait runs out" {
         .hops = 0,
     });
 
-    // A claim this fill cannot take and whose owner never comes back: the
-    // walk it names is not going to populate the have cache. Unbounded, the
-    // yield loop below spins on the catalog locks until the process does,
-    // and the read never returns. The waiter must fall through to its own
-    // probe, exactly as probe_inflight_cap overflow already does, and fail
-    // the piece the way a peer that is simply down fails it.
+    // Abandoned probe claim: after `probe_wait_max_ms`, waiter probes independently
+    // without stealing or releasing the existing owner's claim.
     try std.testing.expectEqual(discover.Catalog.ProbeClaim.claimed, cat.probeTryClaim("x.bin"));
     var out: [16]u8 = undefined;
     try std.testing.expectError(error.NoPeer, fillFromPeers(gpa, "secret", &cat, "x.bin", 0, 16, &out, &st.stats));
     try std.testing.expectEqual(@as(u64, 1), st.stats.probe_err.load(.monotonic));
-    // The other filler's claim is still its own: giving up on waiting is not
-    // giving up its line, and this fill took none to release.
+    // Original owner's claim remains intact.
     try std.testing.expectEqual(discover.Catalog.ProbeClaim.busy, cat.probeTryClaim("x.bin"));
     cat.probeRelease("x.bin");
 }
@@ -4635,10 +3892,7 @@ test "fillFromPeers excludes peers whose advertised piece size differs" {
     const fp = try std.mem.print(&fbuf, "{s}/grid.bin", .{origin_d});
     try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&fz, fp), &pattern));
 
-    // Misaligned peer: same origin file cached on a 64M grid, listed first.
-    // Its bitmap's bit 0 covers bytes 0..64M of its grid while ours covers
-    // 0..16M, so consulting it would route fills by bits that mean different
-    // byte ranges per node; it must read as no-answer instead.
+    // Misaligned 64M-grid peer listed first must be skipped as grid mismatch.
     var mb: [128]u8 = undefined;
     const cache_mis = try sys.scratchDir(&mb, "modelfs-ffp-c-mis");
     defer sys.deleteTree(std.testing.io, cache_mis);
@@ -4647,8 +3901,7 @@ test "fillFromPeers excludes peers whose advertised piece size differs" {
     const warm = try fetchRange(gpa, std.testing.io, "secret", "127.0.0.1", srv_mis.port(), "grid.bin", 0, 15);
     gpa.free(warm);
 
-    // Aligned peer on our own grid, serving identical bytes from the shared
-    // origin: despite the misaligned peer listing first, this one serves.
+    // Aligned 16-byte-grid peer serves the piece.
     var nb: [128]u8 = undefined;
     const cache_ok = try sys.scratchDir(&nb, "modelfs-ffp-c-ok");
     defer sys.deleteTree(std.testing.io, cache_ok);
@@ -4708,12 +3961,7 @@ test "probeSlots runs every group exactly once under concurrent workers" {
         try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&fz, fp), &pattern));
     }
 
-    // Five holding peers (one warmed piece each) and one dead peer, each a
-    // distinct peer id so each is its own probe group. Holders answer true
-    // and land in the have cache; the dead group must end null with no
-    // cache line, so a group skipped by the fan-out (still null, no cache
-    // line after a holder answer) or replayed (double probe error on the
-    // dead peer) shows instead.
+    // 5 warmed holders + 1 dead peer (6 groups): every group probed once.
     const n_groups = 6;
     const n_holders = 5;
     var holders: [n_holders]*TestServer = undefined;
@@ -4765,10 +4013,7 @@ test "probeSlots runs every group exactly once under concurrent workers" {
     var stats: store_mod.Stats = .{};
     try probeSlots(gpa, "secret", &cat, "probe-once.bin", 0, 16, paths, groups, &slots, &stats);
 
-    // Every group probed exactly once: holders answer true, the dead one
-    // ends null (no answer), and exactly one probe error was counted for
-    // the dead address. A dropped group stays null or never reaches the
-    // have cache; a replayed group double-counts the dead peer's error.
+    // Holders -> true + cached; dead -> null + uncached + `probe_err == 1`.
     var seen_holder: [n_holders]bool = @splat(false);
     var seen_dead = false;
     for (groups, 0..) |g, gi| {
@@ -4834,9 +4079,7 @@ const fuzz_reply_corpus = [_][]const u8{
     &seed_reply_bitmap,
 };
 
-/// Connected socketpair with `wire` already written into fds[0]: a
-/// deterministic stand-in for the peer side of the response parsers. False
-/// when the pair could not be created or the bytes could not be staged.
+/// Pre-writes `wire` into `fds[0]` and closes write end; false on setup error.
 fn stageWire(wire: []const u8, out: *[2]c_int) bool {
     out.* = .{ -1, -1 };
     if (c.socketpair(c.AF_UNIX, c.SOCK_STREAM, 0, out) != 0) return false;
@@ -4848,10 +4091,7 @@ fn stageWire(wire: []const u8, out: *[2]c_int) bool {
 /// Alias of `proto.refDigitsU64` (see its doc in src/proto.zig); peer.zig
 /// carries no second copy.
 const refDigitsU64 = proto.refDigitsU64;
-/// Independent restatement of HaveBits.hasPiece: a mismatched advertised
-/// grid is no-answer, and bit `idx` is packed little-endian (bit 0 of
-/// byte 0) with an index past the slice unset. Digit-shift math instead
-/// of piece.bitIsSet so a corrupted packing helper cannot self-confirm.
+/// Independent `HaveBits.hasPiece` oracle (direct bit-shift, independent of `piece.bitIsSet`).
 fn refHasPiece(bits: []const u8, piece_size: u32, idx: u32, local_piece_size: u32) bool {
     if (piece_size != 0 and piece_size != local_piece_size) return false;
     const byte_i = @divFloor(@as(usize, idx), 8);
@@ -4863,11 +4103,8 @@ fn refHasPiece(bits: []const u8, piece_size: u32, idx: u32, local_piece_size: u3
 /// carries no second copy.
 const refHttpStatusIs = proto.refHttpStatusIs;
 
-/// Independent restatement of checkRangeReply: 206 required (exactly 3
-/// digits), first Content-Range header parsed with digit-only integers,
-/// start must equal the request, advertised end must sit in [start, request
-/// end], and Content-Length (missing reads as 0) must equal the selected
-/// window size.
+/// Independent `checkRangeReply` oracle: 206, first `Content-Range` in
+/// `[start, end]`, and `Content-Length` (absent -> 0) matching span length.
 fn refCheckRangeReply(head: []const u8, start: u64, end: u64) !void {
     const status_end = std.mem.find(u8, head, "\r\n") orelse return error.BadHttp;
     if (!refHttpStatusIs(head[0..status_end], 206)) return error.HttpStatus;
@@ -4936,9 +4173,7 @@ fn fuzzHaveReplyOne(_: void, smith: *std.testing.Smith) anyerror!void {
     var wire_buf: [2048]u8 = undefined;
     const wire = wire_buf[0..smith.slice(&wire_buf)];
 
-    // fetchHave leg: the bitmap answer rides an allocation sized by
-    // Content-Length. A reply this parser rejects skips the assertions that
-    // need a parsed value; the out-buffer leg below still runs on every input.
+    // `/have` allocating leg (`haveFromHead`); out-buffer leg below runs on all inputs.
     {
         var fds: [2]c_int = undefined;
         defer sys.close(fds[1]);
@@ -4963,10 +4198,7 @@ fn fuzzHaveReplyOne(_: void, smith: *std.testing.Smith) anyerror!void {
                     const ps = ps_str orelse "0";
                     const ps_n = proto.parseU64Fast(ps) orelse return error.TestUnexpectedResult;
                     try std.testing.expectEqual(std.math.cast(u32, ps_n) orelse return error.TestUnexpectedResult, rep.piece_size);
-                    // hasPiece is the fill-routing trust boundary: a
-                    // misaligned advertised grid cannot look like a hit,
-                    // and an index past the bitmap stays unset. Fixed
-                    // indices so existing corpus field mapping is unchanged.
+                    // Fixed indices preserve corpus field mapping; verify `hasPiece` vs oracle.
                     for ([_]u32{ 0, 7, 8, 15, 63, std.math.maxInt(u32) }) |idx| {
                         for ([_]u32{ 0, 16, 4096, 8192, rep.piece_size }) |local_ps| {
                             try std.testing.expectEqual(
@@ -4980,11 +4212,7 @@ fn fuzzHaveReplyOne(_: void, smith: *std.testing.Smith) anyerror!void {
         }
     }
 
-    // /data fetch leg (fetchRangeInto): the same wire against a
-    // caller-supplied destination whose length must match Content-Length
-    // exactly -- the piece-fill trust boundary where a fetched piece may be
-    // marked filled only over bytes actually received. Runs on every input,
-    // including replies the /have leg rejects.
+    // `/data` fixed-buffer leg (`fetchRangeInto`): runs on all inputs.
     {
         var dest_fds: [2]c_int = undefined;
         defer sys.close(dest_fds[1]);
@@ -4994,10 +4222,7 @@ fn fuzzHaveReplyOne(_: void, smith: *std.testing.Smith) anyerror!void {
             var dest_total: usize = 0;
             if (readHeadFull(std.testing.io, dest_fds[1], &dest_head_buf, &dest_head_len, &dest_total)) |_| {
                 const dest_head = dest_head_buf[0..dest_head_len];
-                // Content-Range binding is the /data trust boundary:
-                // checkRangeReply decides whether fetched bytes may be
-                // marked filled. The body-reader assertions below stay
-                // independent of it.
+                // Verify `checkRangeReply` against independent oracle.
                 {
                     const start = smith.value(u64);
                     const extra = smith.value(u64) % 256;
@@ -5038,16 +4263,13 @@ fn fuzzHaveReplyOne(_: void, smith: *std.testing.Smith) anyerror!void {
                     return;
                 };
                 if (dest_len != want) {
-                    // A mismatching destination is refused before any byte
-                    // moves, whatever the body looks like behind the head.
+                    // Mismatched destination refuses before reading body bytes.
                     try std.testing.expectError(error.LengthMismatch, dest_call);
                     return;
                 }
                 _ = dest_call catch |err| switch (err) {
                     error.ReadIncomplete => {
-                        // EOF before Content-Length is data loss: refused
-                        // outright, never a short success the fill path
-                        // would mark filled over hole zeros.
+                        // EOF before Content-Length must fail `ReadIncomplete`.
                         try std.testing.expect(wire.len - dest_head_len < want);
                         return;
                     },
@@ -5186,15 +4408,8 @@ test "fuzz request head parsing pipeline gates auth paths and ranges" {
     try std.testing.fuzz({}, fuzzRequestHeadOne, .{ .corpus = &fuzz_request_corpus });
 }
 
-// The request-head harness above mirrors handleConn's pipeline, so parser
-// drift shows up as oracle mismatches -- but wiring drift (a reordered
-// branch, an uncounted rejection, a reply missing its challenge header)
-// would leave both the handler and its mirror agreeing on the wrong thing.
-// This harness drives the real handleConn over a socketpair instead and
-// pins the published routing contract end to end: auth before method gate,
-// method gate before routing, unknown routes 404 ahead of query validation,
-// traversal/control paths refused, Range required on /data, and every
-// outcome landed in the counter status.json publishes.
+// Drives real `handleConn` over a socketpair to verify full routing order
+// (auth -> method -> route -> path -> Range), headers, and status counters.
 
 const seed_serve_ping_ok = fuzzcorpus.entry("GET /ping HTTP/1.1\r\nAuthorization: Bearer fuzz-psk\r\n\r\n");
 const seed_serve_post_ping = fuzzcorpus.entry("POST /ping HTTP/1.1\r\nAuthorization: Bearer fuzz-psk\r\n\r\n");
@@ -5235,15 +4450,11 @@ const fuzz_serve_corpus = [_][]const u8{
     &seed_serve_cluster_path,
 };
 
-/// Every outcome handleConn's published order can produce for a head whose
-/// origin lookups all miss. `dropped` covers both unroutable shapes: a head
-/// that never terminates (EOF before \r\n\r\n) and one whose request line
-/// names no target; neither earns a reply, only the malformed counter.
+/// `handleConn` outcome classes on an absent-origin fixture (`dropped` =
+/// unterminated or targetless head -> silent close + `http_malformed`).
 const ServeClass = enum { dropped, unauthorized, method_not_allowed, ping_ok, no_route, bad_path, bad_range, miss };
 
-/// Independent walk of handleConn's decision order over the head the
-/// handler will actually see (everything up to and including the blank
-/// line; pipelined bytes past it belong to no request).
+/// Independent oracle of `handleConn`'s decision order up to `\r\n\r\n`.
 fn classifyServedHead(head: []const u8) ServeClass {
     const done = std.mem.find(u8, head, "\r\n\r\n") orelse return .dropped;
     const served = head[0 .. done + 4];
@@ -5281,17 +4492,12 @@ fn classifyServedHead(head: []const u8) ServeClass {
     return .miss;
 }
 
-/// One connection served end to end against the classifier: the shared
-/// body of the fuzz entry below and the mutation drill behind it, kept a
-/// plain function of the head so both callers assert identical facts.
+/// Shared single-connection assertion against `classifyServedHead` for fuzz and mutation tests.
 fn serveConnCheck(head: []const u8) anyerror!void {
     const want = classifyServedHead(head);
 
     const gpa = std.testing.allocator;
-    // No origin or cache tree sits behind this server: every routed request
-    // stops at statOrigin's ENOENT and touches no disk, so a check is a
-    // pure function of the input and the only mutable state is the
-    // monotonic counters asserted as deltas below.
+    // Absent origin/cache: routed requests stop at ENOENT without disk I/O.
     var st = store_mod.Store.init(gpa, std.testing.io, "/modelfs-fuzz-absent-origin", "/modelfs-fuzz-absent-cache", 16);
     defer st.deinit();
     var srv = Server{ .gpa = gpa, .io = std.testing.io, .psk = fuzz_request_psk, .store = &st };
@@ -5301,9 +4507,7 @@ fn serveConnCheck(head: []const u8) anyerror!void {
     defer sys.close(fds[0]);
     defer sys.close(fds[1]);
     if (sys.writeAll(fds[0], head) < 0) return;
-    // End the write half so a non-terminating head meets EOF instead of
-    // holding the handler for the full head budget; replies still flow
-    // back through this half of the pair.
+    // Close write half so unterminated heads hit EOF immediately instead of timing out.
     _ = c.shutdown(fds[0], c.SHUT_WR);
 
     // Expected-path warnings (401 source lines, 502 traces) stay off the
@@ -5314,9 +4518,7 @@ fn serveConnCheck(head: []const u8) anyerror!void {
 
     const malformed_before = st.stats.http_malformed.load(.monotonic);
     const unauthorized_before = st.stats.http_unauthorized.load(.monotonic);
-    // acceptLoop claims one inflight slot per admitted connection; claim
-    // the matching slot here so handleConn's unconditional release leaves
-    // the gauge level.
+    // Match `acceptLoop`'s inflight claim so `handleConn`'s release balances.
     _ = srv.http_inflight.fetchAdd(1, .monotonic);
 
     handleConn(&srv, fds[1], std.mem.zeroes(c.struct_sockaddr_in));
@@ -5387,12 +4589,7 @@ test "fuzz server conn answers every head per the routing contract" {
 }
 
 test "fuzz server conn contract holds for mutated corpus heads" {
-    // std.testing.fuzz runs each corpus entry once outside the --fuzz
-    // runner, so the continuous loop this module's other harnesses rely on
-    // never spins here.
-    // This drill stands in: mutated corpus shapes get the exact assertions
-    // the fuzzer would apply, deterministically, on every ordinary
-    // `zig build test` run.
+    // Deterministic mutation drill for regular `zig build test` (runs corpus mutations).
     var prng = std.Random.DefaultPrng.init(20260826);
     const rand = prng.random();
     const specials = "\r\n ?=&%.00";
@@ -5418,14 +4615,8 @@ test "fuzz server conn contract holds for mutated corpus heads" {
     }
 }
 
-// The harnesses above drive handleConn against a deliberately absent origin,
-// so every routed request stops at statOrigin's ENOENT and the /data body
-// path -- where attacker-chosen Range values meet real file bytes, hydration
-// and the streaming loop -- never runs under fuzz. This section pins that
-// branch: a tiny fixture origin (one 48-byte model on a 16-byte piece grid,
-// one empty file, one directory) sits behind the same socketpair harness,
-// and every head is classified by an independent walk of handleConn plus
-// serveData's published decisions before the reply bytes are asserted.
+// Live-origin socketpair harness (48-byte model, 0-byte file, dir) fuzzing
+// `handleConn` + `serveData`/`serveHave` range clamping, hydration, and bodies.
 
 /// The fixture model's bytes: distinct per position so any off-by-one in the
 /// range clamp or the streaming offsets shows up as a body mismatch.
@@ -5461,10 +4652,8 @@ const DataClass = union(enum) {
     partial: struct { start: u64, end: u64 },
 };
 
-/// Independent restatement of handleConn's gate order plus serveData's
-/// and serveHave's decisions over the fixture. Must stay a pure function
-/// of the head: no store state, no clocks. Range on /data is classified
-/// before origin kind, so a missing Range on an absent path is 400, not 404.
+/// Pure oracle of `handleConn` + `serveData`/`serveHave` over `DataFixture`
+/// (`Range` checked before origin kind, so missing Range on absent path -> 400).
 fn classifyDataHead(head: []const u8) DataClass {
     const done = std.mem.find(u8, head, "\r\n\r\n") orelse return .dropped;
     const served = head[0 .. done + 4];
@@ -5513,9 +4702,7 @@ fn classifyDataHead(head: []const u8) DataClass {
     };
 }
 
-/// Bits the server hands out must never carry uninitialized pad bits: the
-/// bitmap rides the wire to peers verbatim, so a stray high bit would be a
-/// heap-info leak across the trust boundary, not just a wrong answer.
+/// Mask of trailing unused bitmap pad bits (must stay 0 to avoid heap info leak).
 fn havePadMask(nbits: usize) u8 {
     const rem = nbits % 8;
     return if (rem == 0) 0xFF else ~((@as(u8, 1) << @intCast(rem)) - 1);
@@ -5573,11 +4760,8 @@ const DataFixture = struct {
     }
 };
 
-/// One connection against the fixture, asserted per classifyDataHead. The
-/// cache behind the fixture may already hold pieces from earlier heads in
-/// the same run; every assertion below is a function of the origin bytes and
-/// geometry only, so state evolution changes nothing the oracle expects --
-/// which is what makes the mutated-head drill below safe to sequence.
+/// Runs one request against `DataFixture` and asserts reply vs `classifyDataHead`
+/// (origin-only invariant holds even as cache state evolves across requests).
 fn serveDataCheck(f: *DataFixture, head: []const u8) anyerror!void {
     const want = classifyDataHead(head);
 
@@ -5739,10 +4923,7 @@ test "fuzz data path serves attacker ranges within the published contract" {
 }
 
 test "fuzz data path contract holds for mutated corpus heads" {
-    // Same stand-in for the continuous --fuzz runner as the routing drill
-    // above, with one addition the absent-origin harness cannot offer:
-    // sequenced heads evolve the cache (fills land, bits persist), and the
-    // oracle must hold identically on every iteration anyway.
+    // Deterministic mutation drill over `DataFixture` as cache state evolves.
     const gpa = std.testing.allocator;
     const fixture = try DataFixture.create(gpa);
     defer fixture.destroy();
@@ -5823,9 +5004,7 @@ test "serveData verifies cached pieces against their trusted digest before strea
     const junk: [16]u8 = @splat(0xAA);
     try std.testing.expectEqual(@as(isize, 16), sys.pwriteAll(cfd, &junk, 0));
 
-    // The same range must now be refused before the 206 goes on the wire:
-    // the peer falls through to another path (then the origin), and this
-    // node's serve_verify_fail counter makes the corruption visible.
+    // Refuse before 206, bump `serve_verify_fail`, and clear mark for origin refill.
     const before = fixture.st.stats.serve_verify_fail.load(.monotonic);
     const head = "GET /data?path=m.bin HTTP/1.1\r\nAuthorization: Bearer fuzz-psk\r\nRange: bytes=0-15\r\n\r\n";
     var rbuf: [256]u8 = undefined;
@@ -5956,9 +5135,7 @@ test "RangeScratch allocates zero buffers when cached and one buffer across mult
     }
     try std.testing.expectEqual(@as(usize, 0), ca_cold2_srv.allocs);
 
-    // Warm 3-piece range: hydrateRange + verifyRange (with trusted hashes
-    // present) must perform ZERO heap allocations of any size on BOTH srv.gpa
-    // and st.gpa, and cache cfd on scratch for streamRange reuse.
+    // Warm 3-piece range: zero heap allocs on both `srv.gpa` and `st.gpa`, caches `cfd`.
     var ca_warm_srv = CountingAlloc{ .backing = gpa };
     var ca_warm_st = CountingAlloc{ .backing = gpa };
     {
@@ -5977,9 +5154,7 @@ test "RangeScratch allocates zero buffers when cached and one buffer across mult
     try std.testing.expectEqual(@as(usize, 0), ca_warm_srv.allocs);
     try std.testing.expectEqual(@as(usize, 0), ca_warm_st.allocs);
 
-    // RangeScratch.markFresh anchors on the first hydrated piece and tracks a
-    // contiguous run alongside the 64-piece bitmask, so pieces past +63 in a
-    // contiguous cold run stay fresh while unhydrated pieces stay false.
+    // `markFresh` tracks 64-piece bitmask + contiguous run; distant gap falls back.
     var anchored = RangeScratch{ .store = &st };
     anchored.markFresh(100);
     try std.testing.expect(anchored.isFresh(100));
@@ -6087,9 +5262,7 @@ test "handleConn records real http_nanos for served /have and /data replies" {
     var srv = Server{ .gpa = gpa, .io = std.testing.io, .psk = "s", .store = &st };
     var rbuf: [4096]u8 = undefined;
 
-    // Hold file.mu until serveHave enters (taking a ref: refs > 2) and hold it
-    // for 25 ms more so serveHave spends real time inside the timed region; a
-    // defer-exit timestamp regression would record < 1 ms and fail.
+    // Hold `file.mu` 25 ms after `serveHave` takes a ref (`refs > 2`) to verify `http_nanos`.
     {
         var ready = std.atomic.Value(bool).init(false);
         const holder = try std.Thread.spawn(.{}, struct {
@@ -6156,9 +5329,7 @@ test "Server worker pool reuses warm threads across sequential requests" {
         var res = try roundTrip(port, "GET /ping HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer secret\r\nConnection: close\r\n\r\n");
         defer res.deinit(gpa);
         try std.testing.expect(std.mem.startsWith(u8, res.items, "HTTP/1.1 200 OK\r\n"));
-        // Wait for the worker to return to the idle pool before sending the
-        // next sequential request so CI scheduling jitter cannot race
-        // `pool_idle += 1` against the next `accept`.
+        // Wait until worker is idle before next request to avoid scheduling race.
         const deadline = sys.monoMs(std.testing.io) +| 2_000;
         while (sys.monoMs(std.testing.io) < deadline) {
             srv.server.pool_mu.lockUncancelable(std.testing.io);
@@ -6186,14 +5357,8 @@ test "Server worker pool runs every concurrent job exactly once" {
     const srv = try TestServer.start(gpa, origin_d, cache_d, 16, "secret");
     defer srv.stop();
 
-    // Distinct batch sizes, including fewer jobs than workers, one job, a
-    // full ring, and more jobs than the ring (reused workers): every batch
-    // must run each job exactly once. Counted on http_unauthorized: each
-    // job is a wrong-PSK /ping, so one run bumps it once, a dropped job
-    // leaves it short, a double-run overshoots. A planted ring fault (a
-    // worker not advancing pool_head, or the head restoring from a
-    // successor batch) either starves a job or replays one, and the count
-    // catches it.
+    // Batch sizes across 1, <ring, full ring, and >ring: every wrong-PSK job
+    // must run exactly once (exact `http_unauthorized` delta catches drops/replays).
     const req = "GET /ping HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer wrong\r\nConnection: close\r\n\r\n";
     for ([_]usize{ 1, 7, Server.max_inflight, Server.max_inflight - 1, 31 }) |n_jobs| {
         const before = srv.store.stats.http_unauthorized.load(.monotonic);
@@ -6228,9 +5393,7 @@ test "Server worker pool runs every concurrent job exactly once" {
         }
         try std.testing.expect(done);
 
-        // The batch must have used more than one worker: with exactly one
-        // worker the test would only prove the serial path, and a pool
-        // that silently fell back to one thread would pass it.
+        // Ensure pool actually scales beyond 1 worker for multi-job batches.
         srv.server.pool_mu.lockUncancelable(std.testing.io);
         const spawned = srv.server.pool_spawned;
         srv.server.pool_mu.unlock(std.testing.io);
@@ -6387,10 +5550,8 @@ test "hydrateRange replies 500 when a concurrent shrink races the range" {
         try std.testing.expect(!st.bitSet(file, 1));
     }
 
-    // Subcase C: concurrent shrink to 20 + valid refill of 4-byte piece 1 with
-    // trusted digest -> hydrateRange (already-marked fast path) and verifyRange
-    // must BOTH reply 500 against stale file_size=32 without incrementing
-    // serve_verify_fail or healing the valid 4-byte piece.
+    // Subcase C: shrink to 20 + valid 4-byte refill -> both `hydrateRange` and
+    // `verifyRange` reply 500 for stale `file_size=32` without false verify fail/heal.
     {
         const tail4: [4]u8 = @splat('V');
         var h4: [piece.digest_len]u8 = undefined;
@@ -6535,9 +5696,7 @@ test "streamRange reads origin directly for ranges straddling piece.trackedEnd" 
     try std.testing.expectEqualStrings(pattern, &got);
 }
 
-/// One request against the fixture server over a socketpair, replied into
-/// the caller's buffer; returns the full reply bytes (head + body) as a
-/// slice of it.
+/// Stages one request against `srv` over a socketpair and returns full reply slice.
 fn stageRequest(srv: *Server, head: []const u8, rbuf: []u8) ![]u8 {
     var fds: [2]c_int = undefined;
     if (c.socketpair(c.AF_UNIX, c.SOCK_STREAM, 0, &fds) != 0) return error.Socket;

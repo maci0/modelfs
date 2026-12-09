@@ -1,5 +1,4 @@
-//! clispec 0.4 document for `modelfs schema`, plus the output-mode decision
-//! the CLI shares. Schema rendering reads no config, token, or network.
+//! clispec 0.4 document (`modelfs schema`) and shared CLI output-mode logic; reads no config, token, or network.
 const std = @import("std");
 const builtin = @import("builtin");
 
@@ -12,8 +11,7 @@ pub fn parseOutput(raw: []const u8) ?Output {
     return null;
 }
 
-/// Set by the CLI before it dispatches. Tests leave it unset and get the
-/// historical auto behavior (status JSON, every other report text).
+/// Set by CLI before dispatch; unset in tests for legacy auto mode (status JSON, others text).
 var bound_io: ?std.Io = null;
 pub var tty_override: ?bool = null;
 pub var errors_as_json: bool = false;
@@ -34,8 +32,7 @@ pub fn stdoutIsTty() bool {
     return false;
 }
 
-/// `legacy_json_on_auto` is the behavior tests already pin: status served
-/// JSON before `-o` existed, and the other commands served text.
+/// `legacy_json_on_auto` preserves pre-`-o` test behavior (status JSON, other commands text).
 pub fn asJson(output: Output, legacy_json_on_auto: bool) bool {
     return switch (output) {
         .json => true,
@@ -44,8 +41,7 @@ pub fn asJson(output: Output, legacy_json_on_auto: bool) bool {
     };
 }
 
-/// Text table for status and peers. Auto during tests keeps the historical
-/// lines (status JSON, peers prose) so those tests stay on the bytes they pin.
+/// Text table for status/peers; test `.auto` keeps legacy output (status JSON, peers prose).
 pub fn asTextTable(output: Output) bool {
     return switch (output) {
         .text => true,
@@ -166,11 +162,8 @@ const cache_arg = Arg{
     .default = "/var/cache/modelfs",
     .description = "Local piece cache. MODELFS_CACHE sets the same value; the flag wins.",
 };
-/// `--psk` parses on every command (parseArgs in main.zig accepts it
-/// unconditionally); only mount — and config, which reports it — reads it.
-/// Declaring it per command keeps the schema matching the binary: a client
-/// generated from the document must not be told a flag the binary accepts
-/// does not exist, which is how the e2e suites pass it to pin/peers today.
+/// Declared on every command to match parseArgs in main.zig (e2e suites pass it
+/// to pin/peers); only mount reads it and config reports it.
 const psk_arg = Arg{
     .name = "--psk",
     .type = "path",
@@ -475,8 +468,7 @@ pub fn schemaJson(gpa: std.mem.Allocator, version: []const u8, path: ?[]const u8
         .commands = if (path == null) &all else matched[0..n],
         .errors = &errors,
     };
-    // `all` is a local array. Stringify copies the values it walks before
-    // returning, so the allocated document does not borrow it.
+    // Stringify serializes `all` by value before returning, so no borrow escapes.
     return std.json.Stringify.valueAlloc(gpa, doc, .{ .emit_null_optional_fields = false });
 }
 
@@ -561,9 +553,7 @@ test "schema document is clispec 0.4 and names output, errors, and effects" {
     try std.testing.expect(std.mem.find(u8, commandNamed(parsed.value, "mount").?.get("description").?.string, "cannot be made safe") != null);
     try std.testing.expect(std.mem.find(u8, commandNamed(parsed.value, "update").?.get("description").?.string, "cannot be made safe") != null);
 
-    // Mount defaults in the schema must name the daemon's real defaults
-    // (Opts in main.zig, Water in cull.zig, piece.default_size): a schema
-    // consumer sizing a cache from `default` must not be told nothing.
+    // Schema mount defaults must match daemon defaults (Opts in main.zig, Water in cull.zig, piece.default_size).
     var mount_defaults: std.StringHashMap([]const u8) = .init(gpa);
     defer mount_defaults.deinit();
     for (commandNamed(parsed.value, "mount").?.get("args").?.array.items) |arg| {
@@ -593,8 +583,7 @@ test "schema path filter keeps the top-level document" {
     try std.testing.expectEqual(@as(usize, 1), parsed.value.object.get("commands").?.array.items.len);
     try std.testing.expectEqualStrings("status", commandNamed(parsed.value, "status").?.get("name").?.string);
     try std.testing.expectError(error.UnknownCommand, schemaJson(gpa, "0.22.0", "nope"));
-    // The schema documents the filter as "that name and names that start
-    // with it": a prefix keeps every command it names.
+    // Prefix filter keeps matching command names.
     const prefixed = try schemaJson(gpa, "0.22.0", "st");
     defer gpa.free(prefixed);
     const parsed_prefixed = try std.json.parseFromSlice(std.json.Value, gpa, prefixed, .{});
@@ -604,11 +593,8 @@ test "schema path filter keeps the top-level document" {
 }
 
 test "schema declares --psk on every command that accepts it" {
-    // Bug pinned: parseArgs accepts --psk unconditionally (the e2e suites
-    // pass it to pin/peers), but the schema listed it only on mount and
-    // config. A client generated from the document was told the flag does
-    // not exist on status/peers/pin/unpin/verify/dupes/pull/update/schema
-    // while the binary accepted it there: the schema must match the binary.
+    // Regression: parseArgs accepts --psk on all commands (e2e passes it to
+    // pin/peers), so the schema must declare it on every command except version.
     const gpa = std.testing.allocator;
     const bytes = try schemaJson(gpa, "0.22.0", null);
     defer gpa.free(bytes);
@@ -622,17 +608,13 @@ test "schema declares --psk on every command that accepts it" {
         }
         try std.testing.expect(saw);
     }
-    // version takes no arguments at all; --psk before it is consumed as a
-    // global, never declared on the command itself.
+    // `version` takes no args; leading --psk is global, not a command arg.
     const ver = commandNamed(parsed.value, "version").?;
     try std.testing.expect(ver.get("args") == null);
 }
 
 test "parseOutput accepts only the three documented modes" {
-    // Bug pinned: a case-folding or prefix match ("JSON", "js") lets an
-    // operator believe output is JSON while every callsite falls back to
-    // its default; null is the only refusal signal peelOutput/parseArgs
-    // have, so any other string must be null, not a guessed mode.
+    // Regression: exact match only; peelOutput/parseArgs rely on null to reject invalid modes (no case-folding/prefixes).
     try std.testing.expectEqual(Output.auto, parseOutput("auto").?);
     try std.testing.expectEqual(Output.text, parseOutput("text").?);
     try std.testing.expectEqual(Output.json, parseOutput("json").?);
@@ -642,11 +624,7 @@ test "parseOutput accepts only the three documented modes" {
 }
 
 test "config schema lists no directory positional" {
-    // Bug pinned: config reused the mount argument list verbatim, so the
-    // scriptable document demanded a required `dir` that `modelfs config`
-    // itself refuses ("config takes no arguments"). A client generated
-    // from the schema would always fail; config shares mount's options
-    // minus the mountpoint.
+    // Regression: config shares mount options minus the required `dir` positional (`modelfs config` refuses positionals).
     const all = commands();
     var mount: Command = undefined;
     var config: Command = undefined;
@@ -663,10 +641,7 @@ test "config schema lists no directory positional" {
 }
 
 test "asJson and asTextTable resolve auto from the terminal, not the legacy flag" {
-    // Bug pinned: auto+tty must be text table and NOT json, auto+pipe the
-    // reverse; swapping stdoutIsTty() polarity (or honoring
-    // legacy_json_on_auto outside test-auto) flips status/peers to the
-    // wrong shape on every real terminal invocation.
+    // Regression: auto+tty => text table (not JSON), auto+pipe => JSON; legacy_json_on_auto applies only when tty_override == null in tests.
     try std.testing.expect(asJson(.json, false));
     try std.testing.expect(asJson(.json, true));
     try std.testing.expect(!asJson(.text, true));

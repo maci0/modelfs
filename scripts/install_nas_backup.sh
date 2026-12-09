@@ -1,10 +1,8 @@
 #!/usr/bin/env bash
-# Copy the NAS snapshot/replica/drill/offsite units from scripts/nas/
-# into a destination tree, plus the restore and offsite wrappers.
-# Default is a dry-run (prints the plan, writes nothing). --install
-# copies; MF_NAS_DEST relocates the root so tests can land files under
-# .scratch and an operator can preview before writing to /. Never starts
-# timers: the printed systemctl lines are the operator's.
+# Install NAS snapshot/replica/drill/offsite units from scripts/nas/ plus restore
+# and offsite wrappers. Dry-run by default; --install copies into MF_NAS_DEST
+# (default /, or .scratch for tests/preview). Never starts timers; operator runs
+# printed systemctl commands.
 set -euo pipefail
 
 # shellcheck source=scripts/lib.sh
@@ -45,8 +43,7 @@ fi
 
 NAS_DIR="${SCRIPTS_DIR}/nas"
 DEST="${MF_NAS_DEST:-/}"
-# A dest of / is the live NAS. Anything else is a prefix (tests, preview).
-# Strip a trailing slash so joins stay single-slashed, except keep "/" itself.
+# Strip trailing slash on non-"/" prefix so path joins stay single-slashed.
 if [[ "${DEST}" != "/" ]]; then
     DEST="${DEST%/}"
 fi
@@ -68,13 +65,9 @@ copy_one() (
         echo "kept ${dest_path}"
         return 0
     fi
-    # install -d -m, not bare mkdir -p: `sudo` keeps the caller's umask and
-    # mkdir -p -m sets only the final component, so an operator with umask
-    # 0027/0077 would otherwise leave /etc/systemd/system/sanoid.service.d
-    # at 0700, a mode no installed unit directory carries and one that
-    # hides the units from an admin group reading them. install -d applies
-    # the mode to every component it creates. The files themselves already
-    # carry an explicit mode; the directories below them must too.
+    # Use `install -d -m 0755` (not `mkdir -p`): `sudo` inherits caller umask and
+    # `mkdir -p -m` only modes the leaf, risking 0700 parent dirs under 0027/0077
+    # umasks. `install -d` modes every created component.
     install -d -m 0755 -- "$(dirname "${dest_path}")"
     local temporary
     temporary="$(mktemp "${dest_path}.tmp.XXXXXX")"
@@ -101,14 +94,9 @@ copy_one() (
     exit 1
 }
 
-# The atomic install below needs GNU coreutils: `mv -T` (replace the
-# destination itself, never a directory to move into) and `install
-# --owner/--group` have no POSIX spelling, and BusyBox mv has no -T at
-# all. Probing mv by running it is not an option (any invocation that
-# reaches the filesystem writes, and this script is dry-run by default),
-# so read its version banner; BusyBox and BSD mv have no --version and
-# fall through to the named failure below, the way dr_restore_drill.sh
-# fails by name on a missing find -printf rather than mid-copy.
+# Atomic install requires GNU coreutils (`mv -T`, `install --owner/--group`;
+# absent in POSIX/BusyBox/BSD). Check `mv --version` rather than probing on disk
+# (script is dry-run by default) so unsupported hosts fail cleanly up front.
 mv_version="$(mv --version 2>/dev/null | head -1 || true)"
 if [[ "${mv_version}" != "mv (GNU coreutils)"* ]]; then
     echo "install FAIL: GNU coreutils are required (need mv -T, install --owner/--group); this host has ${mv_version:-a mv without --version}" >&2
@@ -118,9 +106,8 @@ fi
 copy_one "${NAS_DIR}/sanoid.conf" "etc/sanoid/sanoid.conf"
 copy_one "${NAS_DIR}/notify-admin@.service" "etc/systemd/system/notify-admin@.service"
 copy_one "${NAS_DIR}/drop-ins/sanoid.service.d/fail.conf" "etc/systemd/system/sanoid.service.d/fail.conf"
-# TZ=UTC: sanoid has no timezone knob, so its hourly/daily/monthly names
-# follow the host TZ and a DST spring-forward deletes an hourly interval
-# from the claimed 1 h RPO. The drop-in pins the unit instead.
+# Pin TZ=UTC: sanoid uses host TZ for snapshot names, so DST spring-forward
+# would drop an hourly boundary from the 1 h RPO.
 copy_one "${NAS_DIR}/drop-ins/sanoid.service.d/tz.conf" "etc/systemd/system/sanoid.service.d/tz.conf"
 copy_one "${NAS_DIR}/drop-ins/sanoid-prune.service.d/fail.conf" "etc/systemd/system/sanoid-prune.service.d/fail.conf"
 copy_one "${NAS_DIR}/syncoid-models.service" "etc/systemd/system/syncoid-models.service"

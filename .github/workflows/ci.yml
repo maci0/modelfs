@@ -1,16 +1,11 @@
-# Blocking gate: the same scripts/check.sh that README documents for local
-# runs, so a lint/type/test failure fails CI instead of scrolling by.
+# Blocking CI gate running the same scripts/check.sh documented in README.
 name: check
 
 on:
   push:
     branches: [main]
   pull_request:
-  # Weekly scheduled run: pinned actions, the apt snapshot, and the
-  # setup-uv/setup-zig resolvers can all drift or deprecate between tag
-  # pushes, and a branch that is quiet for weeks would otherwise meet
-  # that breakage at release time. The schedule runs the same gate;
-  # concurrency below groups it under github.ref like any other run.
+  # Weekly run catches pinned-action, apt-snapshot, or resolver drift on quiet branches before release.
   schedule:
     - cron: "23 5 * * 1"
 
@@ -23,38 +18,23 @@ concurrency:
   group: check-${{ github.ref }}
   cancel-in-progress: true
 
-# Zig toolchain version: no knob here on purpose. setup-zig resolves the
-# exact version from minimum_zig_version in build.zig.zon when the `version`
-# input is empty, so that field is the single source of truth: bumping it
-# updates both jobs at once, and a parallel env pin that could drift from the
-# manifest cannot exist.
+# Zig version is resolved solely from minimum_zig_version in build.zig.zon via checkout-zig.
 
 jobs:
   check:
-    # Sparks deploy on Ubuntu 24.04; pin the runner so a ubuntu-latest jump
-    # (new glibc, new libfuse3) cannot silently change what the native
-    # compile tests against.
+    # Pin ubuntu-24.04 (matching spark deploy ABI) so ubuntu-latest jumps cannot shift glibc/libfuse3.
     runs-on: ubuntu-24.04
-    # Fail a hung run (stuck apt, wedged compile or test) instead of burning
-    # the 6-hour runner default; typical runs finish well inside this.
+    # Bound hung runs instead of burning the 6-hour default.
     timeout-minutes: 30
     steps:
-      # Checkout without a leftover write token, then the pinned Zig
-      # toolchain resolved from build.zig.zon. The composite action owns
-      # both, and the compile-cache entry setup-zig keeps per job.
+      # Checkout without leftover write token + pinned Zig from build.zig.zon.
       - uses: ./.github/actions/checkout-zig
       - uses: ./.github/actions/setup-gate-tooling
       # shellcheck is preinstalled on ubuntu-24.04 runners.
       - name: Static analysis gate
         run: ./scripts/check.sh
-      # check.sh keeps one wall-seconds line per step in
-      # .scratch/gate-timings.txt; upload it (pass or fail) so a step
-      # that grew is attributable from the run's artifacts instead of
-      # only from the job's log tail. Same SHA pin release.yml reads.
-      # if-no-files-found: error, like release.yml's uploads: ignore
-      # would let a run that died before check.sh created the timings
-      # file (checkout, toolchain or setup failure) report a green
-      # upload with no artifact, hiding that no gate time was kept.
+      # Upload per-step timings (pass or fail) for attribution. Use if-no-files-found: error
+      # (like release.yml) so pre-check.sh failures do not silently succeed with no artifact.
       - name: Upload gate timings
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -62,18 +42,11 @@ jobs:
           name: gate-timings-x86_64
           path: .scratch/gate-timings.txt
           if-no-files-found: error
-          # A re-run of failed jobs re-uploads under this name; without
-          # overwrite the v7 action errors on the existing artifact
-          # (the same re-run trap release.yml's rel-* uploads guard).
-          # Retention bounds the weekly schedule's accumulation; the
-          # default (90 days) would keep a timing file per run.
+          # overwrite: true makes re-runs safe (v7); retention-days bounds weekly accumulation.
           overwrite: true
           retention-days: 7
 
-  # The same gate natively on aarch64: GitHub's arm64 runners run every test
-  # the x86_64 job runs, so aarch64-only breakage (a signed/unsigned shift, a
-  # translate-c quirk, a musl/glibc assumption) fails CI instead of shipping
-  # to the sparks unnoticed. Same pinned runner family, same hang guard.
+  # Native aarch64 gate catches arm64-only breakage (shifts, translate-c, ABI) before sparks deploy.
   check-aarch64:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 30
@@ -82,9 +55,7 @@ jobs:
       - uses: ./.github/actions/setup-gate-tooling
       - name: Static analysis gate
         run: ./scripts/check.sh
-      # error, not ignore, for the same reason as the x86_64 leg: a
-      # failure before check.sh wrote the timings file must not upload
-      # nothing successfully.
+      # Use error (not ignore) like x86_64 so pre-check.sh failures cannot upload nothing cleanly.
       - name: Upload gate timings
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -96,31 +67,21 @@ jobs:
           overwrite: true
           retention-days: 7
 
-  # The sparks deploy as aarch64: README documents the cross-build against the
-  # vendored arm64 libfuse3, but nothing else here exercises that target, so a
-  # broken aarch64 compile would ship unnoticed. Compile-only gate: the runner
-  # has no /dev/fuse and no aarch64 runtime, so link success plus the ELF
-  # machine type is the whole assertion.
+  # Cross-compile gate for aarch64 sparks against vendored arm64 libfuse3 (compile + ELF check only;
+  # no /dev/fuse or aarch64 runtime on x86_64 runner).
   cross-aarch64:
     runs-on: ubuntu-24.04
     # Same hang guard as the check job.
     timeout-minutes: 30
     steps:
       - uses: ./.github/actions/checkout-zig
-      # ReleaseFast: the deployment build README documents, not Debug, so the
-      # gate exercises the codegen that actually ships. Same script
-      # scripts/ci.sh runs, so the flags cannot drift from a local pre-push.
-      # The script extracts the committed .deb files (hash-checked against
-      # .deps/fuse3-arm64/SHA256SUMS) before compiling; build.zig re-verifies
-      # those digests, so drifted vendored input fails rather than producing
-      # an unchecked binary.
+      # Shared with scripts/ci.sh (ReleaseFast): extracts and hash-verifies vendored .debs
+      # against .deps/fuse3-arm64/SHA256SUMS (re-verified by build.zig).
       - name: Cross-compile the spark-node binary
         run: ./scripts/cross_aarch64.sh
 
-  # The static single-file release builds are only exercised at tag time by
-  # the release workflow; this job runs the exact same recipe on every push
-  # and PR so a breakage (vendored-source drift, a link regression, an
-  # assert_static_elf gap) fails CI weeks before a release depends on it.
+  # Exercise the exact static musl release recipe on every push/PR so vendored-source drift,
+  # link regressions, or assert_static_elf gaps fail before tag time.
   static-linux:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
@@ -128,9 +89,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Each leg's runner is its own target's architecture, so a leg
-          # can execute the binary it just built. Add a cross leg here and
-          # this step needs a condition; today there is none to write.
+          # Native runner per target so each leg can execute its built binary directly.
           - target: x86_64-linux-musl
             runner: ubuntu-24.04
           - target: aarch64-linux-musl
@@ -138,10 +97,7 @@ jobs:
     steps:
       - uses: ./.github/actions/checkout-zig
       - name: Test native static release build
-        # Flags from lib.sh's static_test_flags (the same helper
-        # scripts/ci.sh and release.yml read), so the recipe cannot drift
-        # between jobs. A YAML run step is not sourced, so lib.sh is
-        # sourced here; it locates the root by walking up from its own path.
+        # Consume lib.sh's static_test_flags (shared with ci.sh and release.yml) to avoid drift.
         run: |
           # shellcheck disable=SC1091 # stdin lint cannot follow; lib.sh is in-tree
           source ./scripts/lib.sh
@@ -149,37 +105,21 @@ jobs:
           zig build test "${STATIC_TEST_FLAGS[@]}"
       - name: Build and verify the static single-file binary
         run: ./scripts/build_static.sh ${{ matrix.target }} --prefix .scratch/static
-      # assert_static_elf reads the program and dynamic headers, so it
-      # passes on a binary that links cleanly and then cannot start: a
-      # static-PIE relocation musl rejects at load, a musl init path that
-      # faults, a vendored libfuse3 constructor that runs before main.
-      # release.yml's publish job smoke-tests the x86_64 binary, but only
-      # at tag time, so nothing caught that between pushes. `version`
-      # exits 0 without touching /dev/fuse, the origin, or the network.
-      # The artifact name is modelfs-<arch>-linux-musl, which for both
-      # shipped targets is modelfs-<target>.
+      # Smoke-run `version` (no /dev/fuse, origin, or network) to catch startup faults (static-PIE
+      # relocations, musl init, libfuse3 ctors) that header-only assert_static_elf cannot see.
+      # Artifact name is modelfs-<arch>-linux-musl (equals modelfs-<target> for both targets).
       - name: Run the static single-file binary
         run: .scratch/static/modelfs-${{ matrix.target }} version
 
-  # Enforces what CONTRIBUTING promises under "Cutting a release": two
-  # ReleaseFast builds from differently named trees, with TZ/locale/
-  # SOURCE_DATE_EPOCH varied between them, must produce byte-identical
-  # binaries. scripts/repro_check.sh owns the recipe; this job only runs it,
-  # so local verification and CI cannot drift apart. It covers all four
-  # shipped recipes, including the aarch64 glibc spark binary the release
-  # attaches: the script extracts the vendored arm64 libfuse3 itself, so no
-  # extra setup step is needed here beyond the headers the host leg reads.
+  # Enforces CONTRIBUTING ("Cutting a release") via scripts/repro_check.sh across all four
+  # shipped recipes (two varied ReleaseFast builds per recipe must be byte-identical).
   reproducibility:
     runs-on: ubuntu-24.04
-    # Eight cold ReleaseFast builds (four shipped recipes, built twice each)
-    # plus checkout fit well inside the same hang guard every other job
-    # carries.
+    # Bound 8 cold ReleaseFast builds (4 recipes x 2) plus checkout.
     timeout-minutes: 45
     steps:
       - uses: ./.github/actions/checkout-zig
-      # The script builds against the system libfuse3 like the check job does;
-      # reproducibility is a property of our inputs, not of the headers' bytes
-      # being identical across the two build trees (they are only read).
+      # System libfuse3 headers are read-only inputs for the host-glibc leg.
       - name: Install libfuse3 development files
         run: ./scripts/install_libfuse3_dev.sh
 

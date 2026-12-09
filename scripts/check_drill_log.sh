@@ -1,21 +1,11 @@
 #!/usr/bin/env bash
-# Daily alarm for the monthly restore drill's artifact log. A green
-# sanoid.timer or a clone that never appended a line is not proof the
-# drill ran; this script fails when the newest UTC stamp in the log is
-# missing, unparseable, in the future of the host clock, or older than
-# MF_DRILL_LOG_MAX_AGE (default 35 days). Pair with the systemd unit in
-# scripts/nas/modelfs-drill-log.service so a missed month pages.
-#
-# The record is a drill line, not the last non-empty line. The installer
-# used to tell the operator to keep modelfs-backup-config's output in
-# this same file, and that output's last line is prose, not a UTC stamp.
-# Aging the newest non-empty line then fails every day until someone
-# edits the log, which is how an alarm that pages constantly gets
-# silenced. A line counts only when it is the stamp-plus-snapshot
-# " ok " record the drill appends, with the measured fields the drill
-# stamps beside it. A bare "stamp <anything> ok" is not counted: a
-# forged or stray note with that shape would silence the monthly alarm
-# for 35 days without any restore having run.
+# Daily alarm for the monthly restore-drill log (paired with
+# scripts/nas/modelfs-drill-log.service). Fails when the newest UTC stamp is
+# missing, unparseable, future-dated, or older than MF_DRILL_LOG_MAX_AGE
+# (default 35 days). Matches only full dr_restore_drill.sh records (UTC stamp,
+# snapshot, " ok ", and measured fields) so stray prose (e.g. old
+# modelfs-backup-config captures) or bare "stamp ... ok" notes cannot break or
+# silence the alarm.
 set -euo pipefail
 
 die() {
@@ -57,10 +47,8 @@ case "${MAX_AGE}" in
     *)
         ;;
 esac
-# Digit-only is not enough: bash [[ -gt ]] treats a leading 0 as octal
-# (MF_DRILL_LOG_MAX_AGE=08 aborts "value too great for base"; =010 means
-# 8 seconds). 10# forces decimal. 10 digits is ~317 years, above every
-# age knob here, and stays inside signed 64-bit $(( )).
+# 10# avoids bash octal parsing on leading zeros (08 errors, 010 == 8); 10 digits
+# (~317 years) fits signed 64-bit $(( )).
 if [[ "${#MAX_AGE}" -gt 10 ]]; then
     die "MF_DRILL_LOG_MAX_AGE must be a whole number of seconds, got '${MAX_AGE}'"
 fi
@@ -76,17 +64,10 @@ if [[ ! -s "${LOG_FILE}" ]]; then
     die "drill log ${LOG_FILE} is empty: the monthly restore drill has no successful run recorded"
 fi
 
-# Newest drill record, not newest line. An older install told the
-# operator to append backup_config.sh's capture here, and that capture
-# ends in prose; treating that line as the record makes the daily alarm
-# fail until an operator deletes it. A line counts only when it is the
-# record dr_restore_drill.sh appends: UTC stamp, snapshot name, " ok ",
-# and every measured field (snap_age_s=, clone_s=, drift=, sample=,
-# replica=). A bare stamp-plus-" ok " note matches none of the field
-# checks and cannot silence the alarm. Newest means the greatest stamp,
-# not the last line: a clock step back during an append can leave a
-# fresh record above an older one, and last-line aging then alarms on a
-# drill that ran an hour ago. Fixed-width stamps sort as strings.
+# Select the greatest UTC stamp (not the last line) among full drill records
+# (UTC stamp, snapshot, " ok ", snap_age_s=/clone_s=/drift=/sample=/replica=):
+# skips non-drill prose and bare "ok" notes, and survives clock steps back that
+# leave a fresher record above an older one (fixed-width stamps sort lexically).
 LINE="$(awk '
     NF && $1 ~ /^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]Z$/ \
         && $2 ~ /@/ && $3 == "ok" \
@@ -112,9 +93,8 @@ case "${STAMP}" in
         ;;
 esac
 
-# GNU date is required: BSD/macOS date uses -j -f instead of -d and rejects
-# %s. This host (Rocky/RHEL, Ubuntu CI) ships GNU date; probe early so a
-# different host fails with a named fix instead of a cryptic parse error.
+# Require GNU date (-d and %s, unlike BSD/macOS date -j -f); fail early with a
+# clear message on unsupported hosts.
 if ! date -u -d "1970-01-01T00:00:00Z" +%s >/dev/null 2>&1; then
     ver="$(date --version 2>/dev/null | head -1 || echo BSD date)"
     die "GNU date is required (need date -u -d and %s); this host has ${ver}"

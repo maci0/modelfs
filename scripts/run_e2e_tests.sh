@@ -35,8 +35,7 @@ CACHE_DIR_2="${TEMP_DIR}/cache2"
 PSK_FILE="${TEMP_DIR}/modelfs.psk"
 
 mkdir -p "${ORIGIN_DIR}" "${CACHE_DIR_1}" "${CACHE_DIR_2}"
-# Per-run random PSK: a committed, guessable string would authenticate
-# against any live cluster started with the same harness default.
+# Per-run random PSK avoids authenticating against any live cluster using a default.
 python3 -c 'import secrets,sys; sys.stdout.write(secrets.token_hex(32)+"\n")' > "${PSK_FILE}"
 chmod 600 "${PSK_FILE}"
 
@@ -81,8 +80,7 @@ if [[ -s "${HELP_ERR}" ]]; then
 fi
 echo "✓ Version command succeeded"
 
-# A failed stdout write must not look like success: monitors redirect
-# `status` onto a path, and /dev/full is ENOSPC the way a full disk is.
+# Stdout write failures (e.g. full disk via /dev/full) must exit 1.
 if [[ -e /dev/full ]]; then
     "${MODELFS_BIN}" version >/dev/full 2>/dev/null && RC=0 || RC=$?
     if [[ "${RC}" -ne 1 ]]; then
@@ -99,8 +97,7 @@ if [[ "${RC}" -ne 2 ]] || ! grep -q 'unknown command' "${HELP_ERR}" || [[ -s "${
 fi
 echo "✓ Unknown command exits 2"
 
-# A near miss names the command it was aiming at, so a mistyped subcommand is
-# actionable without a trip to the help text.
+# Near-miss subcommands suggest the closest valid command.
 "${MODELFS_BIN}" verifz >"${HELP_OUT}" 2>"${HELP_ERR}" && RC=0 || RC=$?
 if [[ "${RC}" -ne 2 ]] || ! grep -q 'did you mean verify' "${HELP_ERR}" || [[ -s "${HELP_OUT}" ]]; then
     echo "Error: expected exit 2 + a 'did you mean verify' suggestion (got rc=${RC})" >&2
@@ -116,9 +113,8 @@ if [[ "${RC}" -ne 2 ]] || ! grep -q 'unknown flag --hepl' "${HELP_ERR}" || [[ -s
 fi
 echo "✓ Mistyped leading flag exits 2 as a flag error"
 
-# Status on uninitialized cache must report 'not running' AND exit nonzero.
-# NB: status intentionally exits 1 here; capture instead of piping because
-# `set -o pipefail` would turn that expected exit into a failed check.
+# Uninitialized cache status must report 'not running' and exit 1; capture instead of
+# piping so pipefail does not abort on the expected nonzero exit.
 STATUS_OUT="$("${MODELFS_BIN}" status --cache "${CACHE_DIR_1}" 2>&1)" && RC=0 || RC=$?
 if [[ "${RC}" -eq 1 ]] && grep -q "not running" <<< "${STATUS_OUT}"; then
     echo "✓ Status on uninitialized cache reported correctly"
@@ -144,10 +140,8 @@ else
     exit 1
 fi
 
-# pins lists every pin marker sorted (the DR capture, docs/recovery.md A):
-# no origin needed, and an empty cache is an empty list, not an error.
-# Capture the text form explicitly: auto is JSON on a pipe (see -o in
-# `modelfs help`), so a bare `pins` here would compare JSON against text.
+# `pins` lists sorted pin markers with no origin needed (DR capture, docs/recovery.md A).
+# Pass `-o text` explicitly because auto mode switches to JSON on a pipe.
 "${MODELFS_BIN}" pin "gguf/big.gguf" --origin "${ORIGIN_DIR}" --cache "${CACHE_DIR_1}" --psk "${PSK_FILE}"
 PINS_OUT="$("${MODELFS_BIN}" -o text pins --cache "${CACHE_DIR_1}")"
 if [[ "${PINS_OUT}" == "gguf/big.gguf" ]]; then

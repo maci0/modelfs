@@ -1,30 +1,12 @@
-# Optional checks the gate enables. A glob of every scripts/**/*.sh
-# (what scripts/check.sh runs, via globstar) must match a local run of
-# the same glob; without this file it would skip every optional check
-# and pass scripts the gate rejects.
+# Optional checks enabled by scripts/check.sh (so local `shellcheck scripts/**/*.sh`
+# matches the gate). ShellCheck silently ignores unknown names, so check.sh verifies
+# every `enable=` name against `shellcheck --list-optional` (fail-closed; implicitly
+# requires ShellCheck 0.10+ via check-set-e-suppressed, see CONTRIBUTING.md).
 #
-# These are names, not numbers, and a shellcheck that never defined a name
-# drops it without a word, so scripts/check.sh requires every name below to
-# appear in `shellcheck --list-optional` before it lints anything. Adding a
-# name here means the local shellcheck must already know it.
-#
-# Defect-oriented extras: every case statement must handle an unmatched
-# input, bare [ $x ] conditions are ambiguous, which(1) is not portable,
-# variables stay quoted even where currently safe, a suppressed `set -e`
-# cannot silently downgrade error handling, an uppercase-looking
-# assignment is always set before use, a negated numeric comparison
-# ([ ! "$x" -eq 1 ]) is written as its direct operator (-ne), a return
-# value swallowed by command/process substitution must be propagated or
-# explicitly dismissed with || true, cat piped into a filter (which hides
-# cat's exit status) is written as a direct redirect, and a negated
-# comparison of any kind is written as its direct operator so a later
-# edit cannot hide a double negation. Note: check-set-e-suppressed
-# exists only in ShellCheck 0.10+; on an older shellcheck the name check
-# in check.sh fails closed (see CONTRIBUTING.md), so the floor there is
-# implicit in this list, not in a version pin.
-#
-# Style-only brace/double-bracket checks stay off: this tree does not
-# follow those conventions (require-double-brackets / require-variable-braces).
+# Defect-oriented checks only: exhaustive case defaults, direct comparisons,
+# non-nullary tests, portable command lookup, quoted variables, unsuppressed set -e,
+# assigned uppercase vars, unmasked substitution returns, no cat-to-filter pipes.
+# Style-only require-double-brackets and require-variable-braces stay off.
 enable=add-default-case
 enable=avoid-negated-conditions
 enable=avoid-nullary-conditions

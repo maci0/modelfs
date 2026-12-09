@@ -1,14 +1,11 @@
 #!/usr/bin/env python3
-"""Emit or verify the CycloneDX inventory of declared third-party inputs.
+"""Emit or verify the CycloneDX SBOM of declared third-party inputs (offline, stdlib only).
 
-Reads the dev dependency group in pyproject.toml, uv.lock,
-.deps/fuse3-arm64/SHA256SUMS, the vendored libfuse3 static source's
-SHA256SUMS, the SHA-pinned `uses:` in .github/workflows and
-.github/actions, the ZIG_TARBALL_SHA256 toolchain pin and the default
-apt snapshot date in scripts/lib.sh and scripts/install_libfuse3_dev.sh,
-the uv version CI installs in .github/actions/setup-gate-tooling and the
-Python pin in .python-version, and build.zig.zon.
-No network. Stdlib only.
+Reads pyproject.toml (dev group), uv.lock, .deps/fuse3-arm64/SHA256SUMS,
+vendored libfuse3 SHA256SUMS, SHA-pinned `uses:` in .github/{workflows,actions},
+ZIG_TARBALL_SHA256/ZIG_AARCH64_TARBALL_SHA256 (scripts/lib.sh), apt snapshot pin
+(scripts/install_libfuse3_dev.sh), uv pin (.github/actions/setup-gate-tooling),
+.python-version, and build.zig.zon.
 """
 
 from __future__ import annotations
@@ -27,18 +24,12 @@ from typing import TYPE_CHECKING, cast
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-# Sibling module (this directory is sys.path[0] when the script runs): the
-# capitalized-usage parser shared with run_benchmarks_and_plots.py.
+# Sibling module (sys.path[0]): shared capitalized-usage parser.
 import cli_parser
 
 
 class _Args(argparse.Namespace):
-    """The three mode flags, with the types argparse erases on its own.
-
-    Every attribute of a bare Namespace is Any, so reading one is an
-    unchecked expression; declaring the flags here gives the checks the
-    type store_true already assigns them.
-    """
+    """Typed CLI flags so ty checks argparse.Namespace attribute access."""
 
     write: bool
     check: bool
@@ -49,8 +40,7 @@ _SHA1_HEX_LEN = 40
 _SHA256_HEX_LEN = 64
 _HASH = re.compile(r"sha256:([0-9a-f]{64})")
 _HEX64 = re.compile(r"[0-9a-f]{64}")
-# Line-anchored, same as scripts/check.sh. An unanchored `\.version` also
-# matches `.minimum_zig_version` (it ends in `.version`).
+# Line-anchored (like check.sh) so \.version does not match .minimum_zig_version.
 _ZON_STRING = re.compile(r'^\s*\.([A-Za-z_][A-Za-z0-9_]*)\s*=\s*"([^"]+)"', re.MULTILINE)
 _EXACT = re.compile(r"^([A-Za-z0-9_.-]+)==([^\\\s,;]+)$")
 _PEP503_PUNCT = re.compile(r"[-_.]+")
@@ -61,41 +51,26 @@ _ACTION = re.compile(
 _LOCK_REL = "uv.lock"
 _BOUNDS_REL = "pyproject.toml"
 _LIB_REL = "scripts/lib.sh"
-# The compiler artifact's digest, defined once beside the scripts that
-# verify the download. Line-anchored and exactly 64 hex chars, so a
-# truncated or reflowed constant fails generation instead of emitting a
-# hash no consumer can match.
+# Line-anchored 64-hex Zig tarball digests in scripts/lib.sh.
 _ZIG_TARBALL = re.compile(r'^ZIG_TARBALL_SHA256="([0-9a-f]{64})"$', re.MULTILINE)
 _ZIG_AARCH64_TARBALL = re.compile(r'^ZIG_AARCH64_TARBALL_SHA256="([0-9a-f]{64})"$', re.MULTILINE)
-# The CI libfuse3 headers come from apt at a pinned snapshot date, not the
-# live archive: install_libfuse3_dev.sh's default is part of the recorded
-# input (a contributor's MF_APT_SNAPSHOT_DATE override is local-only and
-# never shipped). Line-anchored like the Zig pin.
+# Pinned CI apt libfuse3-dev version (version/purl) and default snapshot date
+# (CycloneDX property; local MF_APT_SNAPSHOT_DATE overrides are not inventoried).
 _APT_INSTALLER_REL = "scripts/install_libfuse3_dev.sh"
-# FUSE_DEV_VERSION in the same installer is the package version the snapshot
-# resolves to; the apt component carries it as version/purl (what vuln
-# scanners match on) and the snapshot date as a CycloneDX property.
 _FUSE_DEV_VERSION = re.compile(r'^FUSE_DEV_VERSION="([^"]+)"$', re.MULTILINE)
 _APT_SNAPSHOT = re.compile(
     r'^APT_SNAPSHOT_DATE="\$\{MF_APT_SNAPSHOT_DATE-([0-9]{8}T[0-9]{6}Z)\}"$',
     re.MULTILINE,
 )
-# CI installs uv at an exact version through setup-uv's `version` input
-# (pyproject.toml's [tool.uv] required-version is only a floor, so it
-# names a range, not the bytes CI runs). Indented and quoted like the
-# action input, so a ranged or reflowed pin fails generation instead of
-# inventoring a version nobody runs.
+# Exact CI uv version in setup-uv's `version` input (pyproject.toml [tool.uv] is only a floor).
 _SETUP_UV_ACTION_REL = ".github/actions/setup-gate-tooling/action.yml"
 _UV_VERSION = re.compile(r'^\s+version: "([0-9]+\.[0-9]+\.[0-9]+)"$', re.MULTILINE)
 _PYTHON_VERSION_REL = ".python-version"
 _PYTHON_VERSION = re.compile(r"^([0-9]+\.[0-9]+\.[0-9]+)$")
-# Vendored-tree provenance docs are inputs too: a refresh that rewrites the
-# arm64 README's URLs or the static README's tarball digest without touching
-# SHA256SUMS would otherwise edit the story the inventory tells unchecked.
+# Provenance docs hashed into arm64 libfuse3-dev so URL/grant edits fail --check.
 _ARM64_DEB_DIR = ".deps/fuse3-arm64"
 _ARM64_README_FILES = ("NOTICE", "copyright", "README.md")
-# The static-build input: libfuse3 source vendored under .deps/, whose
-# SHA256SUMS covers every file (README.md in that directory says so).
+# Vendored static libfuse3 source under .deps/; SHA256SUMS covers every file.
 _DEPS_DIR = ".deps"
 _VENDORED_GLOB = "libfuse3-*"
 _VENDORED_NAME = "libfuse3"
@@ -103,16 +78,10 @@ _VENDORED_VERSION = re.compile(r"^libfuse3-(\d+\.\d+\.\d+)$")
 _VENDORED_UPSTREAM = "libfuse/libfuse"
 _SUMS_NAME = "SHA256SUMS"
 
-# SPDX for every PyPI, deb, vendored source, GitHub Action, and toolchain
-# name this inventory emits. A new lock package, vendored .deb, vendored
-# source directory, or uses: pin without an entry fails generation instead of
-# shipping an unlicensed component. PyPI ids are License-Expression from the
-# pinned wheel METADATA (pathspec: the Trove classifier; it has no
-# License-Expression). Deb ids follow .deps/fuse3-arm64/NOTICE and
-# copyright. The vendored source id follows the license texts shipped beside
-# it (LGPL2.txt for lib/, GPL2.txt for the rest of the tree).
-# Action ids are LICENSE at the pinned commit. zig is MIT (ziglang/zig),
-# uv is MIT (astral-sh/uv), CPython is PSF-2.0.
+# Required SPDX IDs for all emitted components (missing entries fail generation).
+# Sources: PyPI wheel METADATA License-Expression (pathspec: Trove classifier),
+# .deps/fuse3-arm64/{NOTICE,copyright}, vendored libfuse3 {LGPL2,GPL2}.txt,
+# Action LICENSE at pinned commit, zig/uv MIT, CPython PSF-2.0.
 _SPDX: dict[str, str] = {
     "ty": "MIT OR Apache-2.0",
     "ruff": "MIT",
@@ -165,9 +134,7 @@ def project_root() -> Path:
 def zon_string(text: str, field: str) -> str:
     """Quoted string field in build.zig.zon, matched as a whole identifier."""
     for match in _ZON_STRING.finditer(text):
-        # typeshed types a str pattern's group() as `str | Any`, so comparing
-        # one against a str comes back `bool | Any`. The pattern's groups are
-        # literal strs; name the capture so the comparison is the bool it is.
+        # Narrow Match.group(1) from str | Any so equality is bool.
         name: str = match.group(1)
         if name == field:
             return match.group(2)
@@ -175,32 +142,18 @@ def zon_string(text: str, field: str) -> str:
 
 
 def zig_tarball_sha256(root: Path) -> str:
-    """The digest pinning the Zig tarball the tree builds with.
-
-    minimum_zig_version names a version, not the bytes behind it. This is
-    the recorded digest of the official tarball, so the zig component
-    carries an integrity value like every other one in the inventory.
-    """
+    """x86_64 Zig tarball SHA-256 from scripts/lib.sh."""
     text = (root / _LIB_REL).read_text(encoding="utf-8")
     match = _ZIG_TARBALL.search(text)
     if match is None:
         sys.exit(f"no ZIG_TARBALL_SHA256 in {_LIB_REL}")
-    # Same shape as zon_string: typeshed types a pattern's group() as
-    # `str | Any`, so the capture is named before it is returned.
+    # Narrow Match.group(1) from str | Any.
     digest: str = match.group(1)
     return digest
 
 
 def zig_aarch64_tarball_sha256(root: Path) -> str:
-    """The digest pinning the aarch64 Zig tarball the native gate builds with.
-
-    The native aarch64 CI job installs zig-aarch64-linux-*, not the
-    x86_64 tarball ZIG_TARBALL_SHA256 names, so that artifact needs its
-    own pin in the same lib.sh block; the zig component carries both
-    hashes (one per shipped toolchain tarball) so a minimum_zig_version
-    bump that updates only one fails --check instead of shipping the
-    other unverified.
-    """
+    """aarch64 Zig tarball SHA-256 from scripts/lib.sh (paired with x86_64 in zig component)."""
     text = (root / _LIB_REL).read_text(encoding="utf-8")
     match = _ZIG_AARCH64_TARBALL.search(text)
     if match is None:
@@ -210,12 +163,7 @@ def zig_aarch64_tarball_sha256(root: Path) -> str:
 
 
 def fuse_dev_version(root: Path) -> str:
-    """The libfuse3-dev version the apt snapshot resolves to, from the installer.
-
-    check.sh already gates installer/vendored parity for this pin; the
-    inventory carries it as the apt component's version so scanners can
-    match libfuse3-dev@<version> instead of a snapshot timestamp.
-    """
+    """FUSE_DEV_VERSION from scripts/install_libfuse3_dev.sh (apt component version/purl)."""
     text = (root / _APT_INSTALLER_REL).read_text(encoding="utf-8")
     match = _FUSE_DEV_VERSION.search(text)
     if match is None:
@@ -225,13 +173,7 @@ def fuse_dev_version(root: Path) -> str:
 
 
 def apt_snapshot_date(root: Path) -> str:
-    """The pinned apt snapshot the CI libfuse3-dev install resolves against.
-
-    fuse_dev_version names the package version; this date names the archive
-    it resolves from, so two CI runs a month apart install the same headers.
-    The MF_APT_SNAPSHOT_DATE override may empty it locally for contributors;
-    the recorded default is what CI ships, so only the default is inventoried.
-    """
+    """Default APT_SNAPSHOT_DATE from scripts/install_libfuse3_dev.sh (local overrides ignored)."""
     text = (root / _APT_INSTALLER_REL).read_text(encoding="utf-8")
     match = _APT_SNAPSHOT.search(text)
     if match is None:
@@ -241,14 +183,7 @@ def apt_snapshot_date(root: Path) -> str:
 
 
 def uv_version(root: Path) -> str:
-    """The exact uv version CI installs, from setup-uv's `version` input.
-
-    pyproject.toml's [tool.uv] required-version is a floor every clone
-    must meet, not a pin, so it cannot name the bytes CI runs; the
-    setup-uv input in .github/actions/setup-gate-tooling is the exact
-    pin. Exactly one quoted `version:` line must match: zero or two
-    would leave the inventoried version ambiguous.
-    """
+    """Single exact uv `version` pin from .github/actions/setup-gate-tooling/action.yml."""
     text = (root / _SETUP_UV_ACTION_REL).read_text(encoding="utf-8")
     found: list[str] = _UV_VERSION.findall(text)
     if len(found) != 1:
@@ -257,12 +192,7 @@ def uv_version(root: Path) -> str:
 
 
 def python_version(root: Path) -> str:
-    """The exact CPython patch the gate venv runs, from .python-version.
-
-    check.sh already refuses a venv on any other patch; inventoried
-    here so a scanner sees the interpreter the gate tooling ran under,
-    beside the zig and uv toolchains it ran alongside.
-    """
+    """Exact CPython X.Y.Z patch from .python-version."""
     text = (root / _PYTHON_VERSION_REL).read_text(encoding="utf-8").strip()
     match = _PYTHON_VERSION.fullmatch(text)
     if match is None:
@@ -401,13 +331,7 @@ def parse_tree_sums(text: str, source: str) -> list[tuple[str, str]]:
 
 
 def vendored_sources(root: Path) -> list[VendoredSource]:
-    """Vendored libfuse3 source trees, one per `.deps/libfuse3-<version>`.
-
-    This is the third-party code `-Dfuse-static` compiles into the shipped
-    binaries, so the inventory names it and carries its file digests. A tree
-    whose SHA256SUMS does not cover every file on disk fails instead of
-    describing only part of what ships.
-    """
+    """Vendored `.deps/libfuse3-<version>` trees (-Dfuse-static); requires full SHA256SUMS."""
     deps = root / _DEPS_DIR
     if not deps.is_dir():
         sys.exit(f"missing {_DEPS_DIR}")
@@ -485,10 +409,7 @@ def load_actions(root: Path) -> list[PinnedAction]:
     files = sorted(wf_dir.glob("*.yml")) + sorted(wf_dir.glob("*.yaml"))
     if not files:
         sys.exit("no GitHub Actions workflow files")
-    # A composite action pins third-party actions too, and a job that runs
-    # `uses: ./...` executes exactly what that file pins. Skip the local
-    # reference itself (parse_actions drops it) and read the file behind it,
-    # so moving a step into .github/actions does not drop it from the record.
+    # Also scan .github/actions/*/action.yml; parse_actions skips local `./` refs.
     action_dir = root / ".github" / "actions"
     files += sorted(action_dir.glob("*/action.yml")) + sorted(action_dir.glob("*/action.yaml"))
     actions: list[PinnedAction] = []
@@ -527,10 +448,7 @@ def github_purl(name: str, digest: str) -> str:
 
 
 def hashes_cdx(digests: list[str]) -> list[dict[str, str]]:
-    # One component, every wheel/sdist digest from the lock: scanners match any.
-    # dict.fromkeys is typed `dict[str, Any | None]` (the value arm is
-    # `Any | None` because the key may be absent); only the keys are read, so
-    # the value type is declared as the None the function actually inserts.
+    # Deduplicate digests preserving order; annotate value type as None for ty.
     unique: dict[str, None] = dict.fromkeys(digests)
     return [{"alg": "SHA-256", "content": digest} for digest in unique]
 
@@ -561,13 +479,9 @@ def licenses_cdx(name: str, *, required: bool) -> list[dict[str, object]]:
 def _deb_components(
     root: Path, deb_dir: Path, debs: list[tuple[str, str]]
 ) -> list[dict[str, object]]:
-    """Vendored arm64 .deb components, plus the apt-snapshot component.
-
-    NOTICE/copyright/README in the arm64 tree are provenance: fold their
-    digests into the libfuse3-dev component so a rewrite of the recorded
-    URLs/grants fails --check until regenerated. README.md is hashed but
-    not in SHA256SUMS, so extend coverage here, not in the digest gate.
-    Duplicate deb names (same package, two arches) stay distinct.
+    """Vendored arm64 .deb components (folding NOTICE/copyright/README.md provenance
+    digests into libfuse3-dev) plus the apt-snapshot component; duplicate deb names
+    across arches stay distinct.
     """
     hashes_by_file: dict[str, str] = {}
     for fname in _ARM64_README_FILES:
@@ -836,9 +750,7 @@ def _self_test_zig_tarball(root: Path) -> None:
         ):
             text.write_text(bad, encoding="utf-8")
             _must_exit(lambda: zig_tarball_sha256(Path(tmp)), "no ZIG_TARBALL_SHA256")
-        # The aarch64 tarball the native gate installs is pinned the same
-        # way: a missing or malformed digest fails generation, so a
-        # minimum_zig_version bump cannot leave it stale unchecked.
+        # Verify aarch64 tarball pin parsing and rejection.
         digest64 = "e" * _SHA256_HEX_LEN
         text.write_text(
             f'ZIG_TARBALL_SHA256="{digest}"\nZIG_AARCH64_TARBALL_SHA256="{digest64}"\n',
@@ -902,7 +814,7 @@ def _self_test_vendored(root: Path) -> None:
     _must_exit(lambda: parse_tree_sums("# none\n", "x"), "x has no entries")
     if vendored_purl("3.16.2") != "pkg:github/libfuse/libfuse@fuse-3.16.2":
         sys.exit("self-test failed: vendored_purl")
-    # The repo's own tree, so the real vendored source is exercised end to end.
+    # Exercise real vendored source tree.
     for src in vendored_sources(root):
         if src.name != _VENDORED_NAME or not src.digests:
             sys.exit(f"self-test failed: vendored_sources {src}")
@@ -1086,9 +998,7 @@ def _self_test_bom_apt_pins(root: Path, by_name: dict[str, dict[str, object]]) -
     debdev = by_name.get("libfuse3-dev")
     deb_hashes = debdev.get("hashes") if debdev is not None else None
     want_hashes = len(_ARM64_README_FILES)
-    # The hashes value is a list[object] by construction (see
-    # _deb_components); _array narrows it the same way _table/_array narrow
-    # the lock parse, so no ignore is needed to call len().
+    # Narrow hashes via _array for len() without a type ignore.
     if deb_hashes is None or len(_array(deb_hashes, "libfuse3-dev hashes")) < want_hashes:
         sys.exit("self-test failed: libfuse3-dev deb missing README/NOTICE digests")
 

@@ -1,17 +1,10 @@
-/* Translate-c shim for musl's <sys/statvfs.h>; mirrors the musl header
- * byte-for-byte in layout. build.zig puts this directory first on the
- * include path of the musl translate-c step only (musl targets, and for now
- * only that step), because musl pads struct statvfs with an ANONYMOUS
- * zero-width bitfield, which translate-c demotes to an opaque type -- and
- * the daemon must be able to declare one to answer FUSE statfs. The bitfield
- * expressions are zero-width on every LP64 target (8*(2*sizeof(int)-
- * sizeof(long)) == 0), so dropping them changes no offsets: the layout below
- * is what musl's own header produces. A big-endian port must re-derive this
- * shim before use, as src/c_musl.h already demands for struct timespec.
- *
- * The C side (the vendored libfuse3) never sees this shim: it compiles
- * against the real musl headers, where a native compiler handles the
- * bitfield fine -- and lands on the identical layout.
+/* Translate-c shim for musl's <sys/statvfs.h> (first on include path for
+ * build.zig's musl translate-c step only; vendored libfuse3 compiles against
+ * real musl headers and produces the identical layout). Musl pads struct
+ * statvfs with an anonymous zero-width bitfield that translate-c demotes to
+ * opaque, blocking FUSE statfs declarations. On LP64 little-endian targets
+ * (8*(2*sizeof(int)-sizeof(long)) == 0) omitting it preserves byte-for-byte
+ * layout; big-endian ports must re-derive it (as src/c_musl.h requires).
  */
 #ifndef _SYS_STATVFS_H
 #define _SYS_STATVFS_H

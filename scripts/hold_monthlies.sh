@@ -1,13 +1,9 @@
 #!/usr/bin/env bash
-# Hold every *_monthly snapshot of DATASET (and descendants) with tag
-# modelfs-dr so a recursive zfs destroy cannot take them without an
-# explicit zfs release.
-# Already-held is success (the previous pull tagged it). Any other hold
-# failure is an alarm: the pool-loss copy's fat-finger hold is missing.
-# Zero snapshots at all is also an alarm (a replica with nothing to
-# restore cannot survive destroy -r). Zero monthlies among other
-# snapshots is success: the first month has no *_monthly yet.
-# Invoked as ExecStartPost from scripts/nas/syncoid-models.service.
+# Tag every *_monthly snapshot of DATASET (and descendants) with modelfs-dr so
+# recursive zfs destroy requires explicit zfs release. Invoked as ExecStartPost
+# from scripts/nas/syncoid-models.service. Already-held or zero monthlies (with
+# other snapshots present) succeeds; zero snapshots total or any other hold
+# failure exits 1.
 set -euo pipefail
 
 die() {
@@ -41,9 +37,8 @@ command -v zfs >/dev/null 2>&1 || die "zfs not found; this runs on the replica h
 zfs list -H -o name "${DATASET}" >/dev/null 2>&1 \
     || die "dataset ${DATASET} does not exist on this host"
 
-# -r: sanoid recursive and syncoid --recursive cover child datasets
-# (a later zfs create tank/ai/gguf). Holds on the parent alone
-# would leave those monthlies destroyable without zfs release.
+# -r matches sanoid/syncoid recursion so child datasets (e.g. tank/ai/gguf)
+# also get holds.
 LIST="$(zfs list -H -t snapshot -r -o name "${DATASET}")" || die "cannot list snapshots of ${DATASET}"
 HELD=0
 SAW_ANY=0
@@ -52,8 +47,7 @@ while IFS= read -r snap; do
     SAW_ANY=1
     case "${snap}" in
         *_monthly)
-            # Tag already present is the rerun case (yesterday's
-            # ExecStartPost). Any other hold error is real.
+            # Already-tagged is a normal rerun; any other hold error fails.
             rc=0
             out="$(zfs hold "${TAG}" "${snap}" 2>&1)" || rc=$?
             if [[ "${rc}" -eq 0 ]]; then

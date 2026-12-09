@@ -1,15 +1,9 @@
 #!/usr/bin/env bash
-# Pool-loss restore from docs/recovery.md procedure C, as one runnable
-# artifact instead of a paste-from-docs procedure. Pulls tank/ai onto
-# DEST from the replica (syncoid, or zfs send | recv of a locally imported
-# copy), sets the export properties from operations.md, and appends the
-# timed log line that is the pool-loss RTO. Does not create the pool
-# (vdev layout is site-specific) and does not wipe node caches (those are
-# other hosts; the script prints the commands that must run before any
-# client remounts).
-#
-# Default is a dry-run (prints the plan, writes nothing), matching
-# install_nas_backup.sh. --execute performs the recv.
+# Pool-loss restore (docs/recovery.md procedure C): pulls tank/ai onto DEST from
+# the replica (syncoid or local zfs send|recv), sets operations.md export
+# properties, and logs timed pool-loss RTO. Does not create the pool or wipe
+# node caches (prints cache-wipe commands for other hosts). Dry-run by default;
+# pass --execute to run (matching install_nas_backup.sh).
 set -euo pipefail
 
 die() {
@@ -118,11 +112,8 @@ PARENT="${DEST%/*}"
 if [[ "${PARENT}" == "${DEST}" || -z "${PARENT}" ]]; then
     die "destination must be nested (pool/data), got ${DEST}"
 fi
-# These three land as positional arguments to zfs recv and syncoid (syncoid
-# uses Getopt::Long) in a script that runs as root with --force-delete, so a
-# leading '-' is read as an option, not a dataset. The CLI parser above
-# already rejects a dash-leading operand; the MF_RESTORE_* environment path
-# did not, and the failure would be a remote, destructive one.
+# Reject leading '-' on DEST/FROM/LOCAL_FROM (CLI rejects flags, but MF_RESTORE_*
+# env vars bypass it) so root zfs recv / syncoid --force-delete never parse them as options.
 for v in "${DEST}" "${FROM}" "${LOCAL_FROM}"; do
     case "${v}" in
         -*) die "dataset arguments must not start with '-', got ${v}" ;;
@@ -144,8 +135,7 @@ fi
 
 command -v zfs >/dev/null 2>&1 || die "zfs not found; this restore runs on the replacement NAS"
 
-# A recv onto a mounted dest is --force-delete of the live export.
-# Procedure C assumes a newly created pool where DEST does not exist yet.
+# Procedure C targets a fresh pool; refuse mounted DEST without --force to avoid replacing live export.
 if zfs list -H -o name "${DEST}" >/dev/null 2>&1; then
     DEST_MOUNTED="$(zfs get -H -o value mounted "${DEST}")" \
         || die "cannot read mounted property of ${DEST}"
@@ -154,9 +144,7 @@ if zfs list -H -o name "${DEST}" >/dev/null 2>&1; then
     fi
 fi
 
-# GNU find -quit gates the post-restore payload scan below (same
-# requirement check_offsite.sh enforces); without it a restore would
-# log itself ok having verified nothing.
+# Require GNU find -quit for post-restore payload verification (matching check_offsite.sh).
 if ! find / -maxdepth 0 -quit >/dev/null 2>&1; then
     die "GNU find is required for the post-restore payload check (need find -quit)"
 fi
@@ -210,18 +198,13 @@ print_cache_wipe() {
     echo "then remount clients (fstab from operations.md) and: modelfs status"
 }
 
-# CLOCK_BOOTTIME via /proc/uptime, not date +%s: an NTP step during a
-# multi-hour recv would otherwise log a negative or huge RTO. Suspend
-# time counts, which is what recovery.md's pool-loss RTO row wants.
+# Use CLOCK_BOOTTIME (/proc/uptime, not date +%s) so NTP steps cannot skew RTO
+# while suspend time still counts per recovery.md.
 T0="$(awk '{print $1}' /proc/uptime)"
 if [[ -n "${LOCAL_FROM}" ]]; then
-    # A second --execute must not `zfs recv -F` again: -F rolls DEST back to
-    # the stream and destroys snapshots taken after the first restore
-    # (including the monthlies this script just held). The snapshot name
-    # already on DEST means that stream landed. This is the name, not the
-    # ZFS guid, so a same-named snap from a different stream is treated as
-    # present; comparing `zfs get -H -o value guid` is the upgrade if that
-    # collision becomes real.
+    # Skip `zfs recv -F` on rerun if DEST@<snap> already exists (otherwise -F
+    # rolls DEST back and wipes post-restore snapshots/holds). Matches by name,
+    # not ZFS guid; compare `zfs get -H -o value guid` if name collisions arise.
     snap_short="${SEND_SNAP#*@}"
     dest_snap="${DEST}@${snap_short}"
     if [[ -z "${snap_short}" || "${snap_short}" == "${SEND_SNAP}" ]]; then
@@ -244,8 +227,7 @@ fi
 T1="$(awk '{print $1}' /proc/uptime)"
 ELAPSED="$(awk -v a="${T0}" -v b="${T1}" 'BEGIN { printf "%.1f", (b - a < 0) ? 0 : b - a }')"
 
-# Properties after the pull so they match operations.md regardless of
-# what the replica carried (it is not the NFS export).
+# Apply operations.md NFS export properties after pull (overriding replica settings).
 zfs set "mountpoint=${MOUNTPOINT}" compression=lz4 recordsize=1M \
     atime=off xattr=sa relatime=off \
     "sharenfs=${SHARENFS}" "${DEST}" \
@@ -257,13 +239,9 @@ if [[ "${GOT_MP}" != "${MOUNTPOINT}" ]]; then
     die "destination ${DEST} mountpoint is ${GOT_MP}, expected ${MOUNTPOINT}"
 fi
 
-# A recv can exit 0 and still leave DEST unmounted or empty (a syncoid
-# pull of an empty dataset, a mountpoint nobody mounted). The ok log
-# line below is the pool-loss RTO record recovery.md cites, so it may
-# only be appended once DEST is mounted and holds payload -- the same
-# two legs check_offsite.sh verifies on its copy. The mounted
-# property, not the mountpoint property: the latter is set at import
-# whether or not the filesystem is mounted.
+# Verify DEST is mounted (via `mounted`, not `mountpoint` which persists when
+# unmounted) and non-empty before logging the recovery.md RTO record (matching
+# check_offsite.sh).
 GOT_MOUNTED="$(zfs get -H -o value mounted "${DEST}")" \
     || die "cannot read mount state of ${DEST} after zfs set"
 if [[ "${GOT_MOUNTED}" != "yes" ]]; then
@@ -272,18 +250,14 @@ fi
 if [[ ! -d "${MOUNTPOINT}" ]]; then
     die "restore mountpoint ${MOUNTPOINT} for ${DEST} is not a directory; the recv landed but the export is not there"
 fi
-# .cluster leases republish every 10 s and are not the dataset; .zfs is
-# the snapshot directory. Counting either would let a lease-only
-# restore pass as the pool recovery.
+# Prune .cluster (10 s leases) and .zfs (snapdir) so a lease-only restore fails.
 FIRST_FILE="$(find "${MOUNTPOINT}" \( -name .cluster -o -name .zfs \) -prune -o -type f -print -quit)" \
     || die "find failed under ${MOUNTPOINT} after the restore"
 if [[ -z "${FIRST_FILE}" ]]; then
     die "restore of ${DEST} holds no files outside .cluster and .zfs at ${MOUNTPOINT}: the source was empty, so this restored nothing (docs/recovery.md sections 3 and 4D)"
 fi
 
-# Holds are local and do not travel with zfs send / syncoid. The replica
-# had them; the restored NAS needs them too or a fat-finger destroy -r
-# on the new primary has no tag to release first.
+# Re-apply monthly holds on DEST (holds do not travel with zfs send/syncoid).
 HOLD_BIN="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 if [[ -x "${HOLD_BIN}/hold_monthlies.sh" ]]; then
     HOLD_CMD="${HOLD_BIN}/hold_monthlies.sh"
@@ -297,13 +271,9 @@ fi
 
 STAMP="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 LOG_LINE="${STAMP} ${DEST} ok recv_s=${ELAPSED} source=${SOURCE_LABEL}"
-# A rerun of the same dest+source must not append a second line. A local
-# recv is skipped once that snapshot is already on DEST; syncoid is a pull;
-# zfs set converges. Stamp
-# and recv_s differ on every run, so the match is dest + source on one
-# line. Separate greps treat a prior restore of this dest and a prior
-# restore from this source as the same run, and a later restore from a
-# different snapshot is then missing from the RTO log.
+# Deduplicate reruns by matching both DEST " ok " and trailing source= on the
+# same line (stamp/recv_s vary per run; separate checks would suppress later
+# restores from a different snapshot).
 if awk -v dest="${DEST}" -v src="${SOURCE_LABEL}" '
     index($0, dest " ok ") {
         suffix = "source=" src

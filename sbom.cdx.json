@@ -55,7 +55,7 @@
       "hashes": [
         {
           "alg": "SHA-256",
-          "content": "6924a0ddea2bd31179cbdd5a5fe24c0b310a90a36394ace6cace09286b70002e"
+          "content": "7e2f221b4177ebc9a0f9c178eb5dfa907669875f9eb1e74f4a709347163ce5be"
         }
       ],
       "licenses": [
@@ -571,7 +571,7 @@
       ],
       "name": "modelfs",
       "type": "application",
-      "version": "0.28.0"
+      "version": "0.29.0"
     }
   },
   "specVersion": "1.5",

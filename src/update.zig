@@ -1,10 +1,7 @@
-//! `modelfs update`: compare this build with the latest GitHub release and,
-//! when asked to install, replace the running executable only after its bytes
-//! match the SHA-256 digest in `SHA256SUMS` published with the release.
-//!
-//! The decision (repo shape, exact version, asset name, checksum, trusted
-//! URL) is pure. Network requests and binary replacement are isolated so
-//! unit tests in `zig build test` run hermetically without network access.
+//! `modelfs update`: checks latest GitHub release and replaces the executable
+//! only after SHA-256 verification against the release's `SHA256SUMS` and ELF
+//! hardening verification. Pure decision logic is isolated from network/fs I/O
+//! so unit tests run hermetically.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -21,18 +18,12 @@ pub const max_json_bytes: usize = 1 << 20; // 1 MiB
 pub const max_sums_bytes: usize = 64 << 10; // 64 KiB
 pub const max_asset_bytes: usize = 100 << 20; // 100 MiB
 
-/// Wall budget for one `fetchUrl` request (`modelfs update`). `std.http.Client`
-/// has no timeout knob of its own in 0.17.1, so an unresponsive host would
-/// otherwise hang the CLI forever. 30 s matches the peer socket timeout
-/// (`peer.sock_timeout_ms` in src/peer.zig) and dwarfs a 1 MiB code search
-/// response; the 100 MiB asset fetch sizes its own budget from its cap
-/// (`assetFetchTimeout`), since a flat cap would kill a slow-but-healthy
-/// download the operator explicitly asked for.
+/// Base wall timeout for `fetchUrl` (30s, matching `peer.sock_timeout_ms` in
+/// `src/peer.zig`); `std.http.Client` has no built-in timeout in 0.17.1.
+/// Larger downloads scale via `assetFetchTimeout`.
 pub const fetch_timeout_ms: i64 = 30_000;
 
-/// Timeout for the asset download: the 30 s base grants the connection and
-/// headers, then 1 MiB/s of the cap keeps a large download from owning the
-/// CLI indefinitely while tolerating a slow link.
+/// Download timeout: 30s base plus 1s per MiB of `max_bytes`.
 pub fn assetFetchTimeout(max_bytes: usize) std.Io.Timeout {
     const mib = @divTrunc(max_bytes, 1024 * 1024);
     const ms = fetch_timeout_ms +| @as(i64, @intCast(mib)) *| 1_000;
@@ -41,11 +32,7 @@ pub fn assetFetchTimeout(max_bytes: usize) std.Io.Timeout {
 
 pub const Verdict = enum {
     current,
-    /// The running build is newer than the published tag. Nothing to
-    /// install: `latest` is behind, and installing it would downgrade the
-    /// binary underneath a live daemon. Distinct from `current` because the
-    /// operator reading the output is answering "am I up to date?", and
-    /// "you are ahead of the published release" is a different answer.
+    /// Running build is newer than `latest`; refuse to downgrade (distinct from `current`).
     ahead,
     unsupported_target,
     missing_asset,
@@ -88,29 +75,15 @@ pub fn sameRelease(running: []const u8, tag: []const u8) bool {
     return std.mem.eql(u8, running, bare);
 }
 
-/// The tag's version string: one leading `v` dropped, nothing else. The
-/// published tag is a string off GitHub's API, so the only spelling the
-/// release process does not emit is the bare form.
+/// Strips at most one leading `v` from `tag`.
 fn bareTag(tag: []const u8) []const u8 {
     return if (std.mem.startsWith(u8, tag, "v")) tag[1..] else tag;
 }
 
-/// True when `running` is strictly newer than `tag` by semver precedence.
-///
-/// The version model needs an order, not just equality. Equality alone
-/// makes every difference look like "an update is available", so a build
-/// ahead of the published release -- a development tree at `0.21.0`, a
-/// backported patch, a rebased branch -- answers "new release available"
-/// and then installs the *older* tag, downgrading the running binary while
-/// `modelfs update` reloads the daemon on top of it. Downgrade is not a
-/// state the release channel is meant to move in, so the check belongs in
-/// the version comparison rather than in the operator's judgement.
-///
-/// A version either side cannot parse does not answer: the caller keeps the
-/// previous behavior for a shape the release process has never published
-/// rather than guessing an order from partial strings. `build_options.
-/// version` is semver by construction (the `embedded version parses as
-/// semver` test in src/main.zig), so in practice only the tag can.
+/// True when `running` > `tag` by semver precedence, preventing accidental
+/// downgrade of dev/backport builds during `modelfs update`. Returns false if
+/// either side fails semver parsing (preserves legacy behavior on non-semver tags;
+/// `build_options.version` is verified semver in `src/main.zig`).
 pub fn runningIsNewer(running: []const u8, tag: []const u8) bool {
     const r = std.SemanticVersion.parse(running) catch return false;
     const t = std.SemanticVersion.parse(bareTag(tag)) catch return false;
@@ -232,10 +205,7 @@ pub fn checksumMatches(asset_bytes: []const u8, expected_hex: []const u8) bool {
 
 pub fn decide(in: Inputs) Verdict {
     if (sameRelease(in.running, in.tag)) return .current;
-    // Ordering before any download, for the same reason `current` is: a
-    // published tag behind the running build is not an update. Checking it
-    // here also keeps the caller from spending a 100 MiB asset fetch to
-    // reach the same answer.
+    // Check version order before downloading assets to prevent downgrades.
     if (runningIsNewer(in.running, in.tag)) return .ahead;
     const name = in.asset_name orelse return .unsupported_target;
     const a_url = in.asset_url orelse return .missing_asset;
@@ -253,10 +223,7 @@ pub fn formatCurrent(buf: []u8, tool: []const u8, running: []const u8, tag: []co
     return std.mem.print(buf, "{s} {s} is current (latest release: {s})", .{ tool, running, tag });
 }
 
-/// The running build is ahead of the published release, so there is nothing
-/// to install. Spelled out rather than reusing `formatCurrent`, because the
-/// two mean opposite things: `current` is "nothing to do because you are up
-/// to date", this is "nothing to do because the release is behind you".
+/// Message for `.ahead` (distinct from `formatCurrent`: release is behind running build).
 pub fn formatAhead(buf: []u8, tool: []const u8, running: []const u8, tag: []const u8) ![]const u8 {
     return std.mem.print(buf, "{s} {s} is newer than the latest release ({s}); not downgrading", .{ tool, running, tag });
 }
@@ -317,19 +284,12 @@ pub fn assetUrl(rel: Release, name: []const u8) ?[]const u8 {
     return null;
 }
 
-/// Cap on a `GITHUB_TOKEN`, the same bound `pull` holds a Hugging Face
-/// token to (`hf.max_token_bytes`). The value is one header on one
-/// request, so a longer one is a wrong value to name rather than a
-/// credential to send.
+/// `GITHUB_TOKEN` byte cap (matches `hf.max_token_bytes`).
 pub const max_token_bytes: usize = 4096;
 
-/// The `Bearer` header for `GITHUB_TOKEN`, or null when the operator set
-/// none (`pull`'s token loader draws the same line for a missing,
-/// whitespace-only, or empty value). A value the request cannot carry is
-/// an error, not a null: an oversized token silently became no token, and
-/// the operator then read the anonymous rate limit the API answered with
-/// as the endpoint being unreachable. Interior CR or LF would end the
-/// header early, so that is refused rather than trimmed away.
+/// Builds `Bearer <GITHUB_TOKEN>` or returns null if unset/whitespace-only.
+/// Errors on oversized or CR/LF-containing tokens rather than silently falling back
+/// to anonymous requests.
 pub fn githubBearer(buf: []u8, environ: ?*const std.process.Environ.Map) error{ TokenTooLarge, TokenNotHeaderSafe, NameTooLong }!?[]const u8 {
     const map = environ orelse return null;
     const raw = map.get(token_env) orelse return null;
@@ -342,14 +302,9 @@ pub fn githubBearer(buf: []u8, environ: ?*const std.process.Environ.Map) error{ 
     return std.mem.print(buf, "Bearer {s}", .{tok}) catch error.NameTooLong;
 }
 
-/// The failure one non-200 GitHub answer becomes. 401 and 403 are a
-/// credential the API would not take, 404 is a repository it does not
-/// publish (or will not show an anonymous caller), and 429 is the
-/// documented rate-limit answer; the three are what an operator can act
-/// on, so they are named rather than collapsed into one status error the
-/// way every other non-200 would be. `hf.listingError` / `hf.downloadError`
-/// (src/hf.zig) make the same split of a Hugging Face answer, so both CLI
-/// network paths classify an HTTP status identically.
+/// Maps non-200 GitHub HTTP statuses to actionable errors (401/403 -> `HttpDenied`,
+/// 404 -> `HttpNotFound`, 429 -> `HttpRateLimited`, else `HttpStatus`), matching
+/// `hf.listingError`/`hf.downloadError` (`src/hf.zig`).
 pub fn statusError(status: std.http.Status) error{ HttpDenied, HttpNotFound, HttpRateLimited, HttpStatus } {
     return switch (status) {
         .unauthorized, .forbidden => error.HttpDenied,
@@ -414,12 +369,8 @@ pub fn replaceVerifiedPath(io: std.Io, dest_path: []const u8, asset_bytes: []con
     var stage_buf: [sys.c.PATH_MAX]u8 = undefined;
     const staged = sys.appendExt(&stage_buf, dest_z_slice, ext) catch return error.NameTooLong;
 
-    // O_EXCL create on our own fd: the staged name sits in the
-    // destination directory, which a local writer can also reach on a
-    // permissive install. writeFileExec alone truncates a planted name
-    // (following a symlink past O_NOFOLLOW only for the final component);
-    // owning the fd from creation closes the unlink-swap window between
-    // write and verify/rename that a same-uid attacker could race.
+    // Create exclusively (`O_EXCL | O_NOFOLLOW`) so a pre-planted staged file
+    // cannot be truncated or swapped before verify/rename.
     const sfd = sys.open(staged, sys.c.O_WRONLY | sys.c.O_CREAT | sys.c.O_EXCL | sys.c.O_NOFOLLOW | sys.c.O_NONBLOCK, 0o755);
     if (sfd < 0) return error.WriteFailed;
     defer sys.close(sfd);
@@ -432,15 +383,9 @@ pub fn replaceVerifiedPath(io: std.Io, dest_path: []const u8, asset_bytes: []con
         _ = sys.unlink(staged);
         return error.WriteFailed;
     }
-    // Only a hardened ELF may take the running binary's place. The
-    // SHA256SUMS check in `decide` ties the bytes to the release, but
-    // that sidecar is fetched from the same release host, so a
-    // compromised release account can publish a matching pair for a
-    // malicious binary. Requiring the build-time hardening bar
-    // (`verifyHardenedElf`: PIE, full RELRO/BIND_NOW, RW GNU_STACK, no
-    // RPATH/RUNPATH) on the staged file blocks the common weakening
-    // payloads (non-PIE, exec-stack, RPATH loader hijack) and refuses
-    // non-ELF asset bytes outright, before the rename.
+    // Enforce build-time ELF hardening (`verifyHardenedElf`: PIE, full RELRO/BIND_NOW,
+    // RW GNU_STACK, no RPATH/RUNPATH) before rename, defending against compromised
+    // release artifacts or non-ELF payloads even with matching `SHA256SUMS`.
     const fd = sys.open(staged, sys.c.O_RDONLY | sys.c.O_NOFOLLOW, 0);
     if (fd < 0) {
         _ = sys.unlink(staged);
@@ -472,7 +417,7 @@ test "sameRelease compares tags accurately" {
     try std.testing.expect(!sameRelease("0.18.0", "v0.18.1"));
     try std.testing.expect(!sameRelease("0.18.1", "v0.18.10"));
     try std.testing.expect(!sameRelease("0.18.0", "v0.19.0"));
-    // Exactly one leading `v` comes off: a doubled prefix is a different tag.
+    // Strip at most one leading `v`.
     try std.testing.expect(!sameRelease("0.18.0", "vv0.18.0"));
 }
 
@@ -482,13 +427,12 @@ test "runningIsNewer orders versions, not just compares them" {
     try std.testing.expect(runningIsNewer("0.18.10", "v0.18.9"));
     try std.testing.expect(runningIsNewer("0.18.1", "v0.18.0"));
     try std.testing.expect(runningIsNewer("0.18.0", "v0.18.0-rc.1"));
-    // Not newer: older, or equal by precedence with a different spelling.
+    // Equal or older returns false.
     try std.testing.expect(!runningIsNewer("0.18.0", "v0.18.0"));
     try std.testing.expect(!runningIsNewer("0.18.0", "v0.18.0+build"));
     try std.testing.expect(!runningIsNewer("0.17.9", "v0.18.0"));
     try std.testing.expect(!runningIsNewer("0.18.0", "v0.18.10"));
-    // A shape either side cannot parse answers nothing, so an unpublished
-    // tag spelling keeps the old behavior instead of ordering by string.
+    // Non-semver inputs return false.
     try std.testing.expect(!runningIsNewer("0.18.0", "nightly"));
     try std.testing.expect(!runningIsNewer("dev", "v0.18.0"));
 }
@@ -502,13 +446,10 @@ test "releaseAssetName maps architecture and abi to correct asset" {
 }
 
 test "thisAssetName names the running target's release asset" {
-    // thisAssetName is the only path from `modelfs update` to the asset it
-    // downloads and replaces the binary with. A target mapping drift (e.g.
-    // aarch64/gnu returning the musl asset) would install the wrong binary
-    // and pass every checksum check, since SHA256SUMS names that asset too.
+    // Verify target-to-asset mapping stays exact (wrong ABI asset would still pass SHA256SUMS).
     const expected = releaseAssetName(@import("builtin").target.cpu.arch, @import("builtin").target.abi);
     try std.testing.expectEqual(expected, thisAssetName());
-    // On the supported Linux targets the name must exist and be trusted.
+    // Supported Linux targets must yield a trusted `modelfs-*` asset URL.
     if (expected) |name| {
         try std.testing.expect(std.mem.startsWith(u8, name, "modelfs-"));
         var url_buf: [256]u8 = undefined;
@@ -527,7 +468,7 @@ test "validRepo validates owner/name syntax" {
     try std.testing.expect(!validRepo("maci0/"));
     try std.testing.expect(!validRepo("./modelfs"));
     try std.testing.expect(!validRepo("maci0/.."));
-    // The 100-byte part cap is inclusive: 100 passes, 101 on either side fails.
+    // 100-byte per-part cap is inclusive.
     var part100: [100]u8 = @splat('a');
     try std.testing.expect(validRepo("maci0/" ++ &part100));
     try std.testing.expect(validRepo(&part100 ++ "/modelfs"));
@@ -551,10 +492,7 @@ test "trustedGithubUrl validates host and scheme" {
     try std.testing.expect(!trustedGithubUrl("https://github.com.attacker.com/fake"));
     try std.testing.expect(!trustedGithubUrl("https://evil@github.com/fake"));
     try std.testing.expect(!trustedGithubUrl("ftp://github.com/file"));
-    // Scheme and host compare case-insensitively; an explicit numeric port
-    // is stripped before the host check. A non-numeric or empty port, a
-    // backslash or space in the authority's tail, and an empty host all
-    // fail closed rather than falling through to the host match.
+    // Case-insensitive scheme/host; valid numeric port stripped; invalid ports/chars/empty host fail closed.
     try std.testing.expect(trustedGithubUrl("HTTPS://GitHub.COM/maci0/modelfs"));
     try std.testing.expect(trustedGithubUrl("https://github.com:443/maci0/modelfs"));
     try std.testing.expect(!trustedGithubUrl("https://github.com:abc/maci0/modelfs"));
@@ -581,9 +519,7 @@ test "parseChecksum extracts expected checksum line" {
         parseChecksum(sample, "modelfs-x86_64-linux-musl").?,
     );
     try std.testing.expect(parseChecksum(sample, "nonexistent") == null);
-    // Boundary, not just valid data: CRLF endings trim, a line whose hex
-    // field is short or non-hex never matches (even for the named asset),
-    // and a trailing suffix on the file name is a different asset.
+    // Boundary cases: CRLF trimmed, short/non-hex digests rejected, exact filename match required.
     try std.testing.expectEqualStrings(
         "6fbba5989fb5c29547732d963a69cfd60fa43137ed79658eceeb45b925b97c94",
         parseChecksum("6fbba5989fb5c29547732d963a69cfd60fa43137ed79658eceeb45b925b97c94  modelfs-aarch64-linux-gnu\r\n", "modelfs-aarch64-linux-gnu").?,
@@ -601,8 +537,7 @@ test "checksumMatches checks sha256 bytes" {
     try std.testing.expect(checksumMatches(data, expected));
     try std.testing.expect(checksumMatches(data, expected_upper));
     try std.testing.expect(!checksumMatches("wrong", expected));
-    // Length gate is exact: 63 and 65 hex chars never match, and a
-    // 64-char non-hex tail must not match by prefix.
+    // Exact 64-char hex length required.
     try std.testing.expect(!checksumMatches(data, expected[0..63]));
     try std.testing.expect(!checksumMatches(data, expected ++ "0"));
     try std.testing.expect(!checksumMatches(data, "short"));
@@ -670,10 +605,7 @@ test "decide evaluates release inputs correctly" {
         .asset_bytes = data,
         .sums_bytes = sums,
     }));
-    // The two sides of the sums gate and the asset-bytes gate: trusted
-    // asset URL but no sums URL, and trusted both URLs but no bytes yet.
-    // Each missing piece must keep its own verdict, not collapse into
-    // replaced or missing_asset.
+    // Missing sums URL, untrusted sums URL, missing asset bytes, and missing sums bytes keep distinct verdicts.
     try std.testing.expectEqual(Verdict.missing_checksums, decide(.{
         .running = "0.18.0",
         .tag = "v0.19.0",
@@ -708,17 +640,14 @@ test "decide evaluates release inputs correctly" {
 }
 
 test "decide refuses to downgrade a build ahead of the published release" {
-    // Every input here would otherwise reach .replaced: the asset and the
-    // sums are present, trusted, and the checksum matches. Only the version
-    // order says the release is older than what is running.
+    // Valid/verified inputs still return `.ahead` when running > tag.
     const data = "abc";
     const sums = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  modelfs-x86_64-linux-musl\n";
     const inputs = [_]struct { running: []const u8, tag: []const u8 }{
         .{ .running = "0.19.0", .tag = "v0.18.0" },
         .{ .running = "0.18.1", .tag = "v0.18.0" },
         .{ .running = "0.18.10", .tag = "v0.18.9" },
-        // A prerelease of the running line: v0.19.0-rc.1 is older than the
-        // 0.19.0 that built it.
+        // Prerelease is older than release.
         .{ .running = "0.19.0", .tag = "v0.19.0-rc.1" },
     };
     inline for (inputs) |in| {
@@ -732,8 +661,7 @@ test "decide refuses to downgrade a build ahead of the published release" {
             .sums_bytes = sums,
         }));
     }
-    // A tag the version model cannot parse answers nothing, so it keeps
-    // the pre-existing behavior rather than silently refusing to update.
+    // Unparseable tags fall through to `.replaced`.
     try std.testing.expectEqual(Verdict.replaced, decide(.{
         .running = "0.18.0",
         .tag = "nightly",
@@ -751,14 +679,12 @@ test "formatAhead says the release is behind, not that the build is current" {
         "modelfs 0.19.0 is newer than the latest release (v0.18.0); not downgrading",
         try formatAhead(&buf, tool_name, "0.19.0", "v0.18.0"),
     );
-    // The current line reads the other way round, and the two must not
-    // collapse into one message.
+    // Distinct from `formatAhead`.
     try std.testing.expectEqualStrings(
         "modelfs 0.19.0 is current (latest release: v0.19.0)",
         try formatCurrent(&buf, tool_name, "0.19.0", "v0.19.0"),
     );
-    // Argument order is the whole contract here: tag first, running second
-    // for the new-release line, and tag before path for the installed line.
+    // Verify argument order (tag before running; tag before path).
     try std.testing.expectEqualStrings(
         "New release: v0.19.0 (running 0.18.0)",
         try formatNewRelease(&buf, "v0.19.0", "0.18.0"),
@@ -813,15 +739,14 @@ test "githubBearer names a token the request cannot carry" {
     try environ.put(token_env, "  ghp_example  ");
     try std.testing.expectEqualStrings("Bearer ghp_example", (try githubBearer(&buf, &environ)).?);
 
-    // The two shapes that used to read as no token at all: the operator
-    // set a value and the request could not carry it.
+    // Unusable tokens must error rather than degrade to null.
     const over_max: [max_token_bytes + 1]u8 = @splat('x');
     try environ.put(token_env, &over_max);
     try std.testing.expectError(error.TokenTooLarge, githubBearer(&buf, &environ));
     try environ.put(token_env, "ghp_line\nbreak");
     try std.testing.expectError(error.TokenNotHeaderSafe, githubBearer(&buf, &environ));
 
-    // The maximum the cap admits still forms its header whole.
+    // Exact max length succeeds.
     const exact_max: *const [max_token_bytes]u8 = &@as([max_token_bytes]u8, @splat('x'));
     try environ.put(token_env, exact_max);
     try std.testing.expectEqualStrings("Bearer " ++ exact_max, (try githubBearer(&buf, &environ)).?);
@@ -832,28 +757,21 @@ test "statusError names the refusals an operator can act on" {
     try std.testing.expectEqual(error.HttpDenied, statusError(.forbidden));
     try std.testing.expectEqual(error.HttpNotFound, statusError(.not_found));
     try std.testing.expectEqual(error.HttpRateLimited, statusError(.too_many_requests));
-    // A 200 never reaches the mapping, and every other refusal stays the
-    // one unclassified status rather than borrowing another's name.
+    // Unclassified errors map to `HttpStatus`.
     try std.testing.expectEqual(error.HttpStatus, statusError(.internal_server_error));
     try std.testing.expectEqual(error.HttpStatus, statusError(.not_implemented));
     try std.testing.expectEqual(error.HttpStatus, statusError(.bad_gateway));
 }
 
 test "fetch timeouts scale with the read cap" {
-    // Small answers (release JSON, checksums) ride the flat base; the
-    // 100 MiB asset grants one extra second per MiB of cap so a slow link
-    // is tolerated without letting a stalled host own the CLI forever.
-    // 1 MiB of cap earns the first extra second over the flat base.
+    // 30s base + 1s/MiB cap: 1 MiB -> 31s, 100 MiB -> 130s.
     const small = assetFetchTimeout(max_json_bytes);
     try std.testing.expectEqual(@as(i64, 31_000), @divTrunc(small.duration.raw.nanoseconds, std.time.ns_per_ms));
     const asset = assetFetchTimeout(max_asset_bytes);
     try std.testing.expectEqual(@as(i64, 130_000), @divTrunc(asset.duration.raw.nanoseconds, std.time.ns_per_ms));
 }
 
-/// A minimal hardened-ELF asset (`verifyHardenedElf` must accept it):
-/// PIE dynamic, RELRO, RW GNU_STACK, BIND_NOW/DF_1_PIE, no RPATH (the
-/// fixture `elf_check`'s own tests build, spelled as header bytes here so
-/// `update` can pin its install gate without importing that test helper).
+/// Minimal hardened ELF fixture accepted by `verifyHardenedElf` (PIE, RELRO, RW stack, BIND_NOW/DF_1_PIE, no RPATH).
 fn hardenedAssetBytes(gpa: std.mem.Allocator) ![]u8 {
     const elf = std.elf;
     var phdrs: std.ArrayList(elf.Elf64.Phdr) = .empty;
@@ -923,9 +841,7 @@ test "replaceVerifiedPath refuses non-ELF and script asset bytes" {
 }
 
 test "replaceVerifiedPath refuses a pre-planted staged file" {
-    // A writer who plants `<dest>.tmp.<pid>` first must not have the
-    // update follow it: O_EXCL creation fails closed instead of
-    // truncating the planted name.
+    // Pre-existing `<dest>.tmp.<pid>` must fail closed via O_EXCL.
     const io = std.testing.io;
     var ob: [128]u8 = undefined;
     const dir = try sys.scratchDir(&ob, "modelfs-oexcl-stage");
@@ -934,19 +850,16 @@ test "replaceVerifiedPath refuses a pre-planted staged file" {
     const dest = try std.fmt.bufPrint(&dest_buf, "{s}/modelfs", .{dir});
     var dest_z: [256:0]u8 = undefined;
     const dest_zs = try sys.toZ(&dest_z, dest);
-    // Plant the staged name the update would create.
+    // Plant target staged path.
     var ext_buf: [32]u8 = undefined;
     const ext = try std.fmt.bufPrint(&ext_buf, ".tmp.{d}", .{sys.pidSelf()});
     var stage_buf: [256]u8 = undefined;
     const staged = try sys.appendExt(&stage_buf, dest_zs, ext);
     try std.testing.expectEqual(@as(i32, 0), sys.writeFileExec(staged, "planted"));
-    // Bytes are not a hardened ELF anyway, but creation must refuse
-    // before any verify/rename: the error is WriteFailed, not UnverifiedElf.
-    // (Use a valid-ish asset would also fail verify; the planted-name
-    // refusal is the closed door.)
+    // O_EXCL rejects at open (`WriteFailed`) before ELF verification (`UnverifiedElf`).
     const err = replaceVerifiedPath(io, dest, "x");
     try std.testing.expectError(error.WriteFailed, err);
-    // The planted file is untouched for the operator to inspect.
+    // Pre-planted file remains untouched.
     var st: sys.c.struct_stat = undefined;
     try std.testing.expectEqual(@as(i32, 0), sys.lstatPath(staged, &st));
 }

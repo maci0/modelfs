@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
-# Pins extract_fuse3_arm64.sh hermeticity: the committed .deb digests must
-# match SHA256SUMS, a previous extract's leftover files must not survive,
-# and the header/library layout scripts/cross_aarch64.sh consumes must exist.
+# Pin extract_fuse3_arm64.sh hermeticity: SHA256SUMS digests match, stale files do not
+# survive, and header/library layout for scripts/cross_aarch64.sh exists.
 set -euo pipefail
 export LC_ALL=C
 export TZ=UTC
@@ -34,9 +33,7 @@ echo stale >"${OUT}/root/leftover-from-previous-extract/STALE"
 [[ -f "${OUT}/root/usr/include/fuse3/fuse.h" ]] || fail "missing fuse.h after extract"
 [[ -L "${OUT}/lib/libfuse3.so" ]] || fail "missing libfuse3.so linker symlink"
 [[ -L "${OUT}/lib/libfuse3.so.3" ]] || fail "missing libfuse3.so.3 soname symlink"
-# -L is true for a dangling link; -e follows it. A hardcoded soname left
-# behind after a .deb refresh used to pass the extract suite and fail only
-# in the aarch64 job.
+# -e follows symlinks (-L accepts dangling links from stale soname targets).
 [[ -e "${OUT}/lib/libfuse3.so" ]] || fail "dangling libfuse3.so linker symlink"
 [[ -e "${OUT}/lib/libfuse3.so.3" ]] || fail "dangling libfuse3.so.3 soname symlink"
 
@@ -60,8 +57,7 @@ rm -rf "${tool_path}" "${missing_out}" "${OUT}/missing-tools.log"
 
 echo "=== extract_fuse3_arm64 hermetic extract ok ==="
 
-# Same ELF-machine gate scripts/cross_aarch64.sh runs after the link, so a
-# wording change in file(1) cannot silently replace the byte check.
+# Exercise assert_aarch64_elf (byte-level ELF machine gate used by cross_aarch64.sh).
 echo "=== aarch64 ELF header check ==="
 elf_ok="${OUT}/fake-aarch64"
 elf_x86="${OUT}/fake-x86_64"
@@ -81,19 +77,13 @@ assert_aarch64_elf "${elf_be}" 2>/dev/null && be_rc=0 || be_rc=$?
 [[ "${be_rc}" -ne 0 ]] || fail "assert_aarch64_elf accepted a big-endian ELF ident"
 echo "=== aarch64 ELF header check ok ==="
 
-# The static-release gate scripts/build_static.sh runs after the link.
-# A header that is ET_DYN, the right machine, RELRO, and no DT_NEEDED but
-# whose GNU_STACK is executable used to pass: the walk named PT_GNU_STACK
-# and then asserted nothing about it.
+# Exercise assert_static_elf (used by build_static.sh), including PT_GNU_STACK enforcement.
 echo "=== static ELF header check ==="
 static_dir="${OUT}/static-elf"
 mkdir -p "${static_dir}"
-# Minimal ELF64 images, written by python3: ET_DYN, EM_X86_64, DT_FLAGS
-# (DF_BIND_NOW) + DT_FLAGS_1 (DF_1_NOW|DF_1_PIE) + DT_NULL, PT_GNU_RELRO,
-# and a PT_GNU_STACK that is RW (good), RWE (ok), or absent (nostack).
-# nobindnow and nopie drop one eager-binding/PIE assertion each: the static
-# verifier must hold the same full-RELRO/PIE bar checkHardenedElf holds for
-# the host binary, or a lazy-binding static release ships unverified.
+# Synthetic ELF64 ET_DYN EM_X86_64 fixtures: good (RW stack + full RELRO/PIE), ok (RWE stack),
+# nostack (no PT_GNU_STACK), nobindnow (no BIND_NOW), nopie (no DF_1_PIE). Holds static
+# releases to checkHardenedElf's full-RELRO/PIE/NX-stack bar.
 python3 - "${static_dir}" <<'PY'
 import struct
 import sys

@@ -1,16 +1,9 @@
 #!/usr/bin/env bash
-# Point-in-time copy-back from docs/recovery.md procedure B, as one
-# runnable artifact instead of a paste-from-docs procedure. Clones a
-# KNOWN-GOOD snapshot onto a throwaway dataset, copies the named paths
-# back over the live export, and verifies each one byte for byte.
-#
-# The snapshot is always named by the operator. The newest snapshot is
-# the wrong default for a corruption or deletion incident: every snapshot
-# taken after the bad write preserves the damage too.
-#
-# Default is a dry-run (prints the plan, writes nothing), matching
-# install_nas_backup.sh and dr_pool_restore.sh. --execute performs the
-# copy-back.
+# Point-in-time copy-back (docs/recovery.md procedure B): clones a known-good
+# snapshot onto a throwaway dataset, copies named paths back over the live
+# export, and verifies them byte-for-byte. Operator must name the snapshot
+# explicitly (newest snapshot preserves post-incident corruption/deletion).
+# Dry-run by default; pass --execute to run (matching install_nas_backup.sh/dr_pool_restore.sh).
 set -euo pipefail
 
 die() {
@@ -113,9 +106,8 @@ done
 zfs list -H -t snapshot -o name "${SNAPSHOT}" >/dev/null 2>&1 \
     || die "snapshot ${SNAPSHOT} does not exist (docs/recovery.md procedure B lists the candidates first)"
 
-# Refuse a clone dataset or mountpoint that already exists: a leftover
-# from an earlier attempt is a restore point of its own, and reusing it
-# silently restores whatever it was cloned from.
+# Refuse pre-existing clone dataset or mountpoint so a leftover from an earlier
+# attempt is never silently reused.
 if zfs list -H -o name "${CLONE}" >/dev/null 2>&1; then
     die "clone dataset ${CLONE} already exists: inspect it and destroy it explicitly, do not reuse it (docs/recovery.md procedure B)"
 fi
@@ -124,8 +116,7 @@ if [[ -e "${CLONE_MP}" ]]; then
 fi
 [[ -d "${LIVE}" ]] || die "live export ${LIVE} is not a directory: is the origin mounted?"
 
-# Cloning onto (or inside) the live export would checksum production
-# against itself, the exact false pass the monthly drill refuses.
+# Refuse overlapping CLONE_MP and LIVE so restore cannot compare/shadow production.
 case "${CLONE_MP}" in
     "${LIVE}" | "${LIVE}/"*)
         die "clone mountpoint ${CLONE_MP} is the live export ${LIVE}: restore would compare the live tree against itself"
@@ -156,11 +147,8 @@ if [[ "${EXECUTE}" -ne 1 ]]; then
     exit 0
 fi
 
-# One restore at a time on this host: a manual rerun overlapping the
-# first run would snapshot twice and clone the same fixed names twice
-# (second clone fails, first run's cleanup is the operator's manual
-# destroy) where a lock refusal is clean. fd 9 is held to exit; the
-# lock file itself is inert and left in place.
+# Serialize restores via flock on fd 9 (held to exit; inert lock file remains)
+# so overlapping runs fail cleanly instead of racing fixed clone names.
 command -v flock >/dev/null 2>&1 || die "flock not found; this restore runs on the NAS (util-linux)"
 LOCK_DIR="$(dirname -- "${CLONE_MP}")"
 mkdir -p "${LOCK_DIR}" || die "cannot create lock directory ${LOCK_DIR}"
@@ -179,22 +167,11 @@ if [[ "${CLONE_MP}" == "${LIVE}" || "${LIVE}" == "${CLONE_MP}"/* ]]; then
     die "clone ${CLONE} mounted at ${CLONE_MP}, which shadows the live export ${LIVE}"
 fi
 
-# Every path is refused before the first copy runs, symlink component
-# included. A snapshot holding a symlink (at the copy path, or in a
-# directory above it) would otherwise make cp -a follow it out of the
-# clone and write the target's bytes over the live export; a live-tree
-# symlink at the destination does the same in reverse, overwriting the
-# link target outside LIVE. `-f` and `-d` follow links, so they never
-# saw either. Refusing links also matches the FUSE layer, which serves
-# regular files only (operations.md: hub-cache symlink farms refused).
-# -L on the destination file is a refusal, not a follow: cp -a replaces
-# a symlink destination only when dest is a plain name, and this is the
-# one name a planted link must never be allowed to resolve.
-# Directory components first: a symlink above the file in either tree
-# sends cp outside that tree even when the file itself is plain, and
-# the -f check below would follow it and call the target a file. The
-# rel was already refused if it escapes with ..; a link component
-# escapes without ever spelling one.
+# Validate all copy paths before copying, rejecting symlinks at the file or any
+# ancestor directory in both CLONE_MP and LIVE (`-f`/`-d` follow links; a link
+# in CLONE_MP or LIVE would escape into/out of LIVE, and FUSE serves regular
+# files only per operations.md). Check ancestor dirs first so links cannot
+# bypass the `..` check above.
 refuse_link_dirs() {
     local root="$1" where="$2" rel="$3"
     local rel_dir="${rel%/*}"

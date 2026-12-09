@@ -1,11 +1,7 @@
 #!/usr/bin/env python3
-"""argparse base that capitalizes the usage line, shared by the CLIs that use it.
+"""Shared argparse base capitalizing `Usage:` to match scripts/test_scripts_help.sh.
 
-scripts/test_scripts_help.sh pins every contributor command to a help line
-starting "Usage:", the way the shell scripts print theirs. argparse spells its
-own lowercase, so each CLI would otherwise carry the same two overrides and
-drift apart. Direct invocation is not a command: this file is imported by
-sbom.py and run_benchmarks_and_plots.py.
+Library module imported by sbom.py and run_benchmarks_and_plots.py (not standalone).
 """
 
 import argparse

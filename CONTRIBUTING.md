@@ -1,85 +1,36 @@
 # Contributing
 
-Everything here is the runnable path from a fresh clone. CI
-([.github/workflows/ci.yml](.github/workflows/ci.yml)) runs the same gate,
-plus the architecture and release checks listed below.
+Runnable path from a fresh clone. CI ([.github/workflows/ci.yml](.github/workflows/ci.yml)) runs the same gate plus architecture and release checks below.
 
 ## Setup, once per clone
 
-Every version below is pinned in a file CI also reads, so a bump updates
-both at once:
+Every tool below is pinned in a file CI also reads:
 
-| Tool | Floor | Pinned in |
+| Tool | Requirement | Pinned in |
 |---|---|---|
-| Zig | exactly 0.17.1 | `minimum_zig_version` in [build.zig.zon](build.zig.zon) (setup-zig reads it; the build rejects other versions) |
-| Python | exactly 3.12.16 | [.python-version](.python-version) (setup-uv reads it; check.sh pins the venv to this patch) |
-| uv | 0.12.13 or newer | `[tool.uv] required-version` in [pyproject.toml](pyproject.toml); CI installs 0.12.13 itself through setup-uv's `version` input |
+| Zig | exact `0.17.1` | `minimum_zig_version` in [build.zig.zon](build.zig.zon) (`setup-zig` reads it; build rejects others) |
+| Python | exact `3.12.16` | [.python-version](.python-version) (`setup-uv` reads it; `check.sh` pins venv patch) |
+| uv | `>= 0.12.13` | `[tool.uv] required-version` in [pyproject.toml](pyproject.toml); CI installs `0.12.13` via `setup-uv`'s `version` input |
 | ruff, ty | exact | `[dependency-groups] dev` in [pyproject.toml](pyproject.toml), hash-locked in [uv.lock](uv.lock) |
-| shellcheck | 0.10 or newer (the floor the `enable=` names in [.shellcheckrc](.shellcheckrc) imply) | [.shellcheckrc](.shellcheckrc): `check.sh` compares those names against `shellcheck --list-optional` and fails naming the PATH version on one it does not know |
+| shellcheck | `>= 0.10` | [.shellcheckrc](.shellcheckrc) `enable=` names; `check.sh` verifies every name against `shellcheck --list-optional` and fails naming PATH version on any unknown |
 
-shellcheck has no version pin because it is a distribution package and CI
-reads whatever the runner image ships. The name check covers the same gap
-from the other side: an older shellcheck that never defined an optional
-check ignores the name in `.shellcheckrc` without a warning, so the gate
-would otherwise pass having run fewer rules than CI does. In particular
-`check-set-e-suppressed` needs ShellCheck 0.10 or newer; older versions
-fail the name check here rather than silently running a weaker gate.
+`shellcheck` is unpinned because it is a distro package (CI uses the runner image copy). An older `shellcheck` silently ignores unknown optional names in `.shellcheckrc` (notably `check-set-e-suppressed`, requiring `>= 0.10`), so the name check prevents a weaker local gate.
 
-Install the unpinned tools from your package manager before the first
-gate run (Debian/Ubuntu names shown): `shellcheck`, `coreutils` (for
-`timeout`, `sha256sum`, `dd`, `cmp`, `od` — `check.sh` names whichever
-one is missing), and `uv` itself (no distro package is assumed: follow
-https://docs.astral.sh/uv/getting-started/installation/ and put the
-binary on `PATH` before `uv sync --frozen` below).
+Install host prerequisites before the first gate run (Debian/Ubuntu names):
+* `shellcheck`, `coreutils` (`timeout`, `sha256sum`, `dd`, `cmp`, `od`; `check.sh` names any missing), and `uv` (install per https://docs.astral.sh/uv/getting-started/installation/ onto `PATH`).
+* `libfuse3` headers (`libfuse3-dev` / `fuse3-devel`). On Debian/Ubuntu, `./scripts/install_libfuse3_dev.sh` runs CI's apt install (requires passwordless `sudo -n`); or pass `-Dfuse-include=<dir>` if `zig build` reports `"libfuse3 headers not found"`.
+* Arm64 `.deb` extraction tools (used by the gate on every host): `dpkg-deb` (`dpkg`), or `binutils` (`ar`) + GNU `tar` + `zstd` (GNU `tar --zstd` requires the `zstd` binary; BusyBox `tar` is rejected upfront by `require_gnu_tar` in `scripts/lib.sh`).
+* Zig `0.17.1` (`minimum_zig_version` in [build.zig.zon](build.zig.zon)) from https://ziglang.org/download/ on `PATH` (`require_zig` in [scripts/lib.sh](scripts/lib.sh) rejects other versions by name). Verify the tarball for your host against `ZIG_TARBALL_SHA256` (x86_64) or `ZIG_AARCH64_TARBALL_SHA256` (aarch64) in `scripts/lib.sh` before extracting (`run_vm_cluster_e2e.sh` checks the same x86_64 digest).
 
-Also needed from the package manager: libfuse3 headers (`libfuse3-dev` /
-`fuse3-devel`). The gate also extracts the vendored arm64
-packages on every host: install `dpkg-deb` (the `dpkg` package), or `binutils`
-(for `ar`), GNU `tar`, and `zstd`. GNU tar's `--zstd` flag still requires the
-`zstd` executable. BusyBox `tar` is not enough: `require_gnu_tar`
-(`scripts/lib.sh`) probes the GNU options the extract, release-packaging,
-and repro recipes need and names the missing dialect up front.
-
-Zig itself is not packaged here: install exactly `minimum_zig_version` from
-[build.zig.zon](build.zig.zon) (0.17.1) from https://ziglang.org/download/ and
-put it on `PATH`; `require_zig` in [scripts/lib.sh](scripts/lib.sh) rejects any
-other version by name. Verify the tarball for your host against
-`ZIG_TARBALL_SHA256` (x86_64) or `ZIG_AARCH64_TARBALL_SHA256` (aarch64)
-in `scripts/lib.sh` before extracting it — a version names a download, not
-the bytes behind it; `run_vm_cluster_e2e.sh` checks the same x86_64 digest.
-Then:
+Create the pinned Python venv:
 
 ```bash
 uv sync --frozen
 ```
 
-`uv sync` installs into this clone's `.venv` even when another virtual
-environment is active: it warns and ignores `VIRTUAL_ENV`.
+`uv sync` always installs into this clone's `.venv` (warns and ignores any active `VIRTUAL_ENV`). If `uv` lacks the interpreter, run `uv python install 3.12.16` first. Run manual `scripts/*.py` invocations (`sbom.py`, benchmark harness) with `.venv/bin/python3`, not bare `python3` (Python 3.11 lacks `tomllib`; newer versions drift from CI). `scripts/check.sh` prepends `.venv/bin` to `PATH` automatically and refuses non-locked `python3`, `ruff`, or `ty` (bare `uv venv` or OS copies fail).
 
-If uv cannot find an interpreter, run `uv python install 3.12.16` first
-(the version `.python-version` names). Use `.venv/bin/python3` — not a
-bare `python3` — for every manual `scripts/*.py` command below
-(`sbom.py`, the benchmark harness): a system python3.11 dies on the
-3.12-only `tomllib` import and a newer one silently runs a different
-interpreter than the gate pins.
-`scripts/check.sh` puts `.venv/bin` on PATH itself, so you never activate it,
-but it refuses anything other than that lock's `python3`, `ruff`, and `ty`:
-a bare `uv venv` or the OS copies disagree with CI and fail either here or
-only after push.
-
-If `zig build` stops with "libfuse3 headers not found", install the package it
-names, or point `-Dfuse-include=<dir>` at a non-default location. On
-Debian/Ubuntu `./scripts/install_libfuse3_dev.sh` runs that apt install exactly
-as CI does (needs passwordless `sudo -n`).
-
-The end-to-end suites want more: `/dev/fuse` and `fusermount3` (`fuse3` /
-`fuse`) for the FUSE ones, and libvirt + KVM + sudo for the 4-VM suite, which
-boots an NFS server and three clients to exercise a real origin and real
-network piece exchange.
-
-`./scripts/check.sh --help` lists every contributor command and `zig build --help`
-the `check`/`ci`/`fmt`/`test` steps; each script answers `--help` instead of
-starting work.
+E2E extras: `/dev/fuse` and `fusermount3` (`fuse3` / `fuse`) for FUSE suites; libvirt + KVM + sudo for the 4-VM suite (NFS server + 3 clients). `./scripts/check.sh --help` lists all contributor commands, `zig build --help` lists `check`/`ci`/`fmt`/`test`, and every script accepts `--help` without running work.
 
 ## The one command that matters
 
@@ -87,17 +38,9 @@ starting work.
 ./scripts/check.sh
 ```
 
-Formatting, CHANGELOG headings and tag links versus `build.zig.zon`, unit tests, the
-restore-drill stub suite, vendored libfuse3 digest and extract checks,
-contributor-script `--help` handlers, shellcheck (every `scripts/**/*.sh`
-plus the `run:` steps the workflows and composite actions execute), the
-harness policy checks
-(lib.sh sourcing, `mktemp` scratch scope, NAS unit and drop-in
-`Environment=`/`ExecStart`, `MF_` knob documentation), `ruff check`,
-`ruff format --check`, ty, and the CycloneDX inventory: exactly what
-the `check` CI job runs. CI also runs the native aarch64 gate, the aarch64
-cross-compile, both static musl smoke builds, and the reproducibility rebuild.
-Run the host gate, cross-compile, and reproducibility rebuild as one local step:
+Exact match for the CI `check` job: `zig fmt`, CHANGELOG headings/tag links vs `build.zig.zon`, unit tests, restore-drill stub suite, vendored libfuse3 digests/extract, contributor-script `--help` handlers, `shellcheck` (`scripts/**/*.sh` and CI workflow/composite-action `run:` steps), harness policy (`lib.sh` sourcing, `mktemp` scratch scope, NAS unit/drop-in `Environment=`/`ExecStart`, `MF_` knob docs), `ruff check`, `ruff format --check`, `ty`, and CycloneDX SBOM.
+
+CI also runs native `check-aarch64`, `cross-aarch64`, both `static-linux` musl smoke builds, and `reproducibility`. Run the host-runnable CI jobs locally in one command (gate, aarch64 cross-compile, this host's static leg, reproducibility rebuild):
 
 ```bash
 ./scripts/ci.sh
@@ -113,21 +56,11 @@ zig build fmt                          # apply zig fmt (check.sh only --checks)
 .venv/bin/ruff format                  # apply pinned ruff format (check.sh only --checks)
 ```
 
-Unit tests live next to the code they cover in `src/*.zig`. A new module's
-tests only run once that file is imported from [src/root.zig](src/root.zig).
-The filter matches test *names*, not file names: Zig collects tests from the
-whole import graph, so a filter only catches tests whose names contain it
-(`-Dtest-filter=relOk` catches the `relOk` tests; a module name alone would
-miss most of that module's tests). `zig build test` also links the shipped
-`modelfs` ELF and fails unless it is
-a PIE with full RELRO, BIND_NOW, a non-executable stack, and no
-DT_RPATH/DT_RUNPATH. `--watch` exits non-zero on the first failure.
+Unit tests live beside code in `src/*.zig`; a new file runs only after importing it in [src/root.zig](src/root.zig). `-Dtest-filter=` matches test *names* across the import graph, not file names (`-Dtest-filter=relOk` matches `relOk` tests; a module name misses most tests). `zig build test` also links `modelfs` and enforces PIE, full RELRO, `BIND_NOW`, non-executable stack, and no `DT_RPATH`/`DT_RUNPATH`. `--watch` exits non-zero on first failure.
 
 ## End-to-end suites
 
-Not in the gate. The FUSE suites need hardware CI does not have, and fault-tolerance
-checks need a live peer; the CLI/protocol suite needs neither. Every one
-answers `--help` without starting work.
+Outside the gate (FUSE suites need hardware CI lacks; fault-tolerance needs a live peer; CLI/protocol needs neither). Every script answers `--help`.
 
 ```bash
 ./scripts/run_e2e_tests.sh             # CLI and peer protocol; no FUSE mount needed
@@ -139,9 +72,7 @@ answers `--help` without starting work.
 
 ## Build and release checks
 
-`./scripts/ci.sh` runs the `static-linux` job's test, ELF, and smoke checks
-for this host's architecture, and skips it on any other machine. To run that
-job's checks by hand on an x86_64 Linux host:
+`./scripts/ci.sh` runs `static-linux` test, ELF, and smoke checks for this host's arch (skipped on other arches). Manual x86_64 commands:
 
 ```bash
 source ./scripts/lib.sh && static_test_flags x86_64-linux-musl && zig build test "${STATIC_TEST_FLAGS[@]}"
@@ -149,17 +80,9 @@ source ./scripts/lib.sh && static_test_flags x86_64-linux-musl && zig build test
 .scratch/static/modelfs-x86_64-linux-musl version
 ```
 
-On an aarch64 Linux host, use `aarch64-linux-musl` in all three commands.
-The tests execute the target binary, so use the host's architecture;
-`build_static.sh` alone can cross-compile but does not run the unit tests.
-The last command is the one the CI job adds: the ELF checks read program and
-dynamic headers, so a binary that links and then cannot start passes them.
-Each `static-linux` leg runs on a runner of its own target's architecture,
-which is what lets the job execute what it built.
-The separate prefix preserves the native development binary in `zig-out/`.
-These builds compile the vendored libfuse3 and do not need distro headers.
+On aarch64 Linux, use `aarch64-linux-musl` in all three. Tests execute the binary, so match host arch (`build_static.sh` alone cross-compiles without running tests); running `version` catches binaries that pass ELF header assertions but fail to start (CI runs each `static-linux` leg on a matching-arch runner). `--prefix .scratch/static` preserves `zig-out/`. Static builds compile vendored libfuse3 and need no distro headers.
 
-Other build checks:
+Other build and benchmark commands:
 
 ```bash
 ./scripts/cross_aarch64.sh             # aarch64 ReleaseFast against the vendored libfuse3
@@ -169,15 +92,11 @@ Other build checks:
 .venv/bin/python3 scripts/run_benchmarks_and_plots.py  # live benchmarks into .scratch/benchmarks/
 ```
 
-The benchmark script measures the machine it runs on and writes to gitignored
-`.scratch/benchmarks/`; `--update-docs` is what regenerates
-[docs/benchmarks.md](docs/benchmarks.md) and its figures, and should only be run
-on representative hardware.
+The benchmark script writes to gitignored `.scratch/benchmarks/`; `--update-docs` regenerates [docs/benchmarks.md](docs/benchmarks.md) and its figures (run only on representative hardware).
 
 ## NAS backup and restore scripts
 
-These run on the NAS or the replica host, not in a clone. [docs/recovery.md](docs/recovery.md)
-is the runbook they belong to.
+Run on the NAS or replica host, not in a clone; runbook: [docs/recovery.md](docs/recovery.md).
 
 ```bash
 ./scripts/install_nas_backup.sh        # copy snapshot/replica/drill units (dry-run; --install writes)
@@ -193,115 +112,40 @@ is the runbook they belong to.
 
 ## PR expectations
 
-The only blocking requirement is green CI: `./scripts/check.sh`, the
-native `check-aarch64` gate, the `cross-aarch64` compile job, the two
-`static-linux` musl builds (test recipe above), and the `reproducibility` job.
-`./scripts/ci.sh` runs the gate, the cross-compile, and the reproducibility
-rebuild locally. Run the static checks separately as shown above; the native
-aarch64 gate requires an aarch64 host. There is no sign-off gate.
+Sole blocking requirement: green CI (`./scripts/check.sh`, `check-aarch64`, `cross-aarch64`, both `static-linux` musl builds, `reproducibility`). No sign-off gate. `./scripts/ci.sh` runs the host-local equivalents (native `check-aarch64` requires an aarch64 host).
 
-**Behavior changes belong in [CHANGELOG.md](CHANGELOG.md)**, as a dated `###`
-section under `[Unreleased]`. Adding one is not itself gated, but the file's
-shape is: `## [Unreleased]` first, then dated semver versions in strictly
-descending order with one matching `build.zig.zon`, each with a `[name]:`
-footer link, and `v<version>` named in README.md, SECURITY.md, and
-docs/threat-model.md. `##` is reserved for those two forms, so history that
-shipped in a version nests as `###` under it: a sibling `## [Name] - date`
-reads as a release.
+**Behavior changes belong in [CHANGELOG.md](CHANGELOG.md)** as dated `###` sections under `## [Unreleased]`. Gated shape: `## [Unreleased]` first, strictly descending dated semver headings (one matching `build.zig.zon`), `[name]:` footer links for each, and `v<version>` named in `README.md`, `SECURITY.md`, and `docs/threat-model.md`. `##` is reserved for those two forms; shipped history nests as `###` so it is not read as a release.
 
-**Dependency changes carry inventory work.** [sbom.cdx.json](sbom.cdx.json) is
-the CycloneDX record and `.venv/bin/python3 scripts/sbom.py --check` holds the tree to it:
-
-* A `[dependency-groups] dev` edit in [pyproject.toml](pyproject.toml) must be
-  reflected in [uv.lock](uv.lock) (`uv lock`) and in the SBOM
-  (`.venv/bin/python3 scripts/sbom.py --write`). A new package also needs its SPDX id
-  in `_SPDX` in `scripts/sbom.py`, taken from the wheel's
-  `License-Expression`.
-* GitHub Actions in `.github/workflows` must be pinned to a 40- or 64-character
-  commit SHA and listed in `_SPDX` with the LICENSE at that commit. The
-  inventory records the digest as a hash and refuses a moving tag.
-* Zig's `minimum_zig_version` and a refresh of the vendored arm64 libfuse3
-  `.deb`s (which also regenerates `.deps/fuse3-arm64/SHA256SUMS`) go through
-  the same `--write`. The version names a download, so
-  `ZIG_TARBALL_SHA256` and `ZIG_AARCH64_TARBALL_SHA256` in `scripts/lib.sh`
-  record the sha256 of the `zig-x86_64-linux` and `zig-aarch64-linux`
-  tarballs for that version and are the `zig` component's hashes; bump both
-  with `minimum_zig_version`. The inventory refuses a constant that is not
-  64 lowercase hex characters.
-* The vendored static libfuse3 source under `.deps/libfuse3-<version>/` is a
-  required component: the release binaries compile it in, so its
-  `SHA256SUMS` digests are in the record and a file the sums do not list
-  fails generation.
+**Dependency changes require SBOM updates.** `.venv/bin/python3 scripts/sbom.py --check` enforces [sbom.cdx.json](sbom.cdx.json):
+* `[dependency-groups] dev` edits in [pyproject.toml](pyproject.toml): run `uv lock`, then `.venv/bin/python3 scripts/sbom.py --write`. New packages also require an SPDX entry in `_SPDX` (`scripts/sbom.py`) from the wheel's `License-Expression`.
+* GitHub Actions in `.github/workflows` must pin a 40- or 64-char commit SHA (moving tags refused) and appear in `_SPDX` matching the LICENSE at that commit.
+* `minimum_zig_version` bumps or vendored arm64 libfuse3 `.deb` refreshes (also regenerating `.deps/fuse3-arm64/SHA256SUMS`) require `--write`. Bump both `ZIG_TARBALL_SHA256` (`zig-x86_64-linux`) and `ZIG_AARCH64_TARBALL_SHA256` (`zig-aarch64-linux`) in `scripts/lib.sh` (64 lowercase hex chars required) with `minimum_zig_version`.
+* Vendored static libfuse3 source under `.deps/libfuse3-<version>/` is required; any file unlisted in its `SHA256SUMS` fails generation.
 
 ## Cutting a release
 
-`.version` in [build.zig.zon](build.zig.zon) is the single source the binary
-prints: `build.zig` extracts it into `build_options`, `modelfs version`
-prints it, and the "embedded version parses as semver" unit test rejects a
-malformed value. README.md, SECURITY.md, docs/threat-model.md, CHANGELOG
-headings, and the `v<version>` tag must name that same value;
-`scripts/check.sh` pins the headings, the compare/tag footer links, and
-that those three docs mention `v<version>`.
+`.version` in [build.zig.zon](build.zig.zon) is the single source (`build.zig` -> `build_options` -> `modelfs version`; `"embedded version parses as semver"` unit test rejects malformed values). `README.md`, `SECURITY.md`, `docs/threat-model.md`, CHANGELOG headings/footer links, and the `v<version>` tag must match it (`scripts/check.sh` enforces this).
 
-Choose the next version with SemVer against the last tag. This tree is still
-`0.y.z`: a change that breaks the CLI, peer HTTP, on-disk sidecar, or a
-default operators already rely on is a minor bump (`0.1.0` → `0.2.0`); a
-compatible feature is also a minor; a bugfix is a patch. Do not ship a
-break in a patch tag.
+SemVer for `0.y.z`: breaking change (CLI, peer HTTP, on-disk sidecar, or operator-relied default) or compatible feature -> minor (`0.1.0` -> `0.2.0`); bugfix -> patch; never ship a breaking change in a patch tag.
 
-A release is these steps, kept in sync:
+Release steps (keep in sync):
 
 1. Bump `.version` in [build.zig.zon](build.zig.zon).
-2. Regroup [CHANGELOG.md](CHANGELOG.md): every entry under `[Unreleased]` is
-   unreleased work (dated `###` sections sit there so they are not read as
-   versions); move the sections this release covers under a heading named
-   after the new version and today's date, leaving `[Unreleased]` empty at
-   the top of the file. Point the `[Unreleased]` compare link at the new
-   tag and add a `[x.y.z]` tag link beside it.
-3. Update the current-tag sentences in [README.md](README.md),
-   [SECURITY.md](SECURITY.md), and [docs/threat-model.md](docs/threat-model.md)
-   so they name the new `v<version>`.
-4. Tag `v<version>`, exactly matching the manifest (`v0.1.0` for
-   `.version = "0.1.0"`), so a checkout can be matched to a version.
-5. Confirm the built binary answers with the declared version before
-   announcing:
+2. Regroup [CHANGELOG.md](CHANGELOG.md): move covered `###` sections from `## [Unreleased]` under `## [x.y.z] - YYYY-MM-DD`, leaving `[Unreleased]` empty at top; update the `[Unreleased]` compare link to `v<x.y.z>` and add a `[x.y.z]` tag link.
+3. Update current-tag sentences in [README.md](README.md), [SECURITY.md](SECURITY.md), and [docs/threat-model.md](docs/threat-model.md) to `v<version>`.
+4. Tag `v<version>` matching `.version` (`v0.1.0` for `"0.1.0"`).
+5. Verify the built binary reports the declared version before announcing:
 
    ```bash
    zig build -Doptimize=fast && ./zig-out/bin/modelfs version
    ```
 
-Release artifacts are reproducible: non-Debug builds are stripped of the debug
-info that records absolute build paths, so building the same tree from a
-different directory, host, locale, or timezone produces identical bytes. CI
-enforces this on every PR with the `reproducibility` job; verify a release
-candidate locally the same way CI does:
+**Reproducibility:** non-Debug builds strip debug info containing absolute paths, producing byte-identical output across directory, host, locale, and timezone. Enforced by CI's `reproducibility` job and locally via:
 
 ```bash
 ./scripts/repro_check.sh    # builds twice (path/TZ/locale varied), diffs the bytes
 ```
 
-That covers all four recipes a release ships: the host glibc build, both musl
-static targets, and the `aarch64-linux-gnu` spark binary, whose flags come from
-`cross_aarch64_flags` in `scripts/lib.sh` so the proof cannot drift onto a
-near-miss of what `scripts/cross_aarch64.sh` builds. To check one recipe by
-hand, build it twice from two different paths and compare
-`sha256sum zig-out/bin/modelfs` output.
+Covers all four shipped recipes: host glibc, both musl static targets, and `aarch64-linux-gnu` spark (`cross_aarch64_flags` in `scripts/lib.sh` keeps it locked to `scripts/cross_aarch64.sh`). Manual single-recipe check: build twice from two paths and compare `sha256sum zig-out/bin/modelfs`.
 
-Publishing is the tag itself: pushing `v<version>` runs the `release`
-workflow (`.github/workflows/release.yml`), which builds the static
-single-file binaries for `x86_64-linux-musl` and `aarch64-linux-musl`
-(`scripts/build_static.sh`: vendored libfuse3 compiled in, no interpreter,
-no shared libraries), refuses a tag that does not name `build.zig.zon`'s
-version (`scripts/check_release_tag.sh`), takes the published release notes from the
-CHANGELOG.md section that tag names (`scripts/release_notes.sh`, which exits 1 when
-that section is missing or empty), and attaches the two musl static binaries, the
-`aarch64-linux-gnu` spark build (from `scripts/cross_aarch64.sh`), and
-`modelfs-licenses.tar.gz` containing the project license and both vendored
-libfuse variants' license texts and provenance. The asset arrangement, the
-license bundle, and the digest list are produced by
-`scripts/package_release.sh`, which normalizes the tar's entry order, mtimes,
-and ownership so the archive is byte-identical across runs. `SHA256SUMS`
-covers all four assets on the GitHub release named after the tag. Re-tagging buys nothing: the workflow fires on
-tag creation, and a mismatched tag fails the build. The repository itself
-stays the source of truth for package consumers (the Zig package tarball is
-whatever `.paths` lists) and for anyone building from the tagged commit.
+**Publishing:** pushing `v<version>` triggers `.github/workflows/release.yml`, which asserts tag parity with `build.zig.zon` (`scripts/check_release_tag.sh`), extracts CHANGELOG notes (`scripts/release_notes.sh`, exits 1 if missing/empty), builds `x86_64-linux-musl` and `aarch64-linux-musl` static binaries (`scripts/build_static.sh`: vendored libfuse3, no interpreter, no shared libs) plus `aarch64-linux-gnu` (`scripts/cross_aarch64.sh`), and uses `scripts/package_release.sh` to assemble those binaries, reproducible `modelfs-licenses.tar.gz` (project + both vendored libfuse licenses/provenance; normalized entry order, mtimes, ownership), and `SHA256SUMS` covering all four assets on the GitHub release. The workflow runs on tag creation (re-tagging buys nothing; mismatched tags fail). The repository remains source of truth for Zig package tarballs (`.paths`) and source builds.

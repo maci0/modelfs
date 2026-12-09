@@ -1,11 +1,7 @@
 #!/usr/bin/env bash
-# Pin the `modelfs update` contract on a live mount: the process image is
-# replaced without unmounting, an fd opened before the swap keeps reading
-# the right bytes across it, the peer port is never rebound, and a second
-# update works on the image the first one produced.
-#
-# Needs /dev/fuse and fusermount3, so it runs locally rather than in CI
-# (same reason run_cluster_e2e_9nodes.sh does).
+# Pin `modelfs update` on a live mount: in-place image swap without unmount, open fd keeps
+# reading valid bytes across the swap, peer port stays bound, and a second update succeeds.
+# Needs /dev/fuse and fusermount3 (local only, like run_cluster_e2e_9nodes.sh).
 set -euo pipefail
 shopt -s inherit_errexit
 export LC_ALL=C
@@ -62,21 +58,16 @@ require_zig
 command -v sha256sum >/dev/null 2>&1 || fail "sha256sum not found on PATH (coreutils)"
 require_gnu_dd
 
-# Own prefix, so a native harness run does not replace a cross-compiled
-# zig-out/ someone is holding on to. Distro libfuse3 returns -ENOTSUP for
-# fuse_session_custom_io (the kernel FUSE_INIT capture), so `modelfs update`
-# cannot replace that image; the vendored tree compiled in with -Dfuse-static
-# is the one that can.
+# Separate prefix avoids clobbering zig-out/. -Dfuse-static is required because distro
+# libfuse3 returns -ENOTSUP for fuse_session_custom_io (kernel FUSE_INIT capture).
 zig build --prefix "${W}/out" -Dfuse-static >/dev/null
 
 rm -rf "${W}/origin" "${W}/cache" "${MNT}"
 mkdir -p "${W}/origin/sub" "${W}/cache" "${MNT}"
-# Several pieces at the mount's piece size, so the held fd spans a piece
-# boundary and the read after the swap has to hydrate, not just replay.
+# Multi-piece file so the held fd crosses a piece boundary and must hydrate after swap.
 head -c 5000000 /dev/urandom > "${W}/origin/model.bin"
 echo hello > "${W}/origin/sub/note.txt"
-# Per-run random PSK: a committed, guessable string would authenticate
-# against any live cluster started with the same harness default.
+# Per-run random PSK avoids authenticating against any live cluster using a default.
 python3 -c 'import secrets,sys; sys.stdout.write(secrets.token_hex(32)+"\n")' > "${W}/psk"
 chmod 600 "${W}/psk"
 
@@ -92,9 +83,7 @@ mount_is_up() {
     grep -q " ${MNT} " /proc/self/mounts
 }
 
-# A leftover daemon from a killed previous run would serve the port and the
-# old mountpoint here and fail this run with a confusing wrong-byte error
-# well after start; name the stale state instead.
+# Fail fast on stale port/mount from a killed prior run.
 # shellcheck disable=SC2310 # port_open is a probe; its status is the answer
 if port_open; then
     fail "port ${PORT} is already in use (set MF_HOTRELOAD_PORT)"
@@ -126,8 +115,7 @@ dd if="${W}/origin/model.bin" bs=1M count=1 status=none | sha256sum | cut -d' ' 
 dd if="${W}/origin/model.bin" bs=1M skip=1 status=none | sha256sum | cut -d' ' -f1 > "${W}/want.after"
 
 rm -f "${W}/held.ready" "${W}/held.go" "${W}/held.before" "${W}/held.after"
-# An fd opened before the update and read after it: the whole point of the
-# handover is that this reader never sees an error or a wrong byte.
+# Hold fd open across update; post-swap reads must match origin without error.
 (
     exec 3< "${MNT}/model.bin"
     dd bs=1M count=1 <&3 status=none | sha256sum | cut -d' ' -f1 > "${W}/held.before"
@@ -166,8 +154,7 @@ kill -0 "${daemon_pid}" 2>/dev/null || fail "the daemon exited during the update
 pid_after="$(status_pid)"
 [[ "${pid_after}" == "${pid_before}" ]] || fail "pid changed across the update; the image was not replaced in place"
 grep -q "attached to the FUSE connection" "${LOG}" || fail "no replacement image attached (see ${LOG})"
-# ps has to keep naming the mount: an operator looking for the daemon after
-# an update finds a process whose argv still says which mount it serves.
+# Post-update /proc/<pid>/cmdline must still name the mountpoint for ps visibility.
 grep -qa -- "${MNT}" "/proc/${daemon_pid}/cmdline" || fail "post-update argv no longer names ${MNT}"
 # shellcheck disable=SC2310 # port_open is a probe; its status is the answer
 port_open || fail "peer port ${PORT} stopped accepting across the update"
@@ -184,17 +171,14 @@ body="$(< "${MNT}/after/g.txt")"
 rm "${MNT}/after/g.txt" || fail "unlink failed after the update"
 rmdir "${MNT}/after" || fail "rmdir failed after the update"
 
-# The second update runs against an image that was itself attached, so it
-# proves the captured FUSE_INIT survives the round trip through the state
-# blob rather than only the first exec.
+# Second update against the attached image proves captured FUSE_INIT survives round-trip.
 "${BIN}" update --reload --cache "${W}/cache" || fail "second modelfs update exited nonzero"
 note="$(< "${MNT}/sub/note.txt")"
 [[ "${note}" == "hello" ]] || fail "mount stopped serving after the second update"
 pid_after="$(status_pid)"
 [[ "${pid_after}" == "${pid_before}" ]] || fail "pid changed across the second update"
 
-# A replaced image never called fuse_session_mount, so its teardown rides on
-# the auto_unmount helper the original mount left behind.
+# Attached image relies on the original mount's auto_unmount helper on SIGTERM.
 kill -TERM "${daemon_pid}"
 for _ in $(seq 100); do
     if ! kill -0 "${daemon_pid}" 2>/dev/null; then

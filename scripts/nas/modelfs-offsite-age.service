@@ -4,26 +4,19 @@ Documentation=file:///usr/local/share/doc/modelfs/recovery.md
 OnFailure=notify-admin@%n.service
 After=zfs-import.target
 Requires=zfs-import.target
-# Weekly, not the monthly clone: a stopped disk rotation or hosted pull
-# never fails sanoid.service. Enable this timer only on a box that always
-# holds the copy (hosted ZFS). A rotated disk that is not always imported
-# should run modelfs-check-offsite by hand when the disk is attached.
-# Leave MF_OFFSITE_DATASET unset here and the unit fails closed: checking
-# the live tank/ai on the NAS would bless production as the offsite copy.
-# Requires=zfs-import.target matches the other ZFS units: a failed pool
-# import must not still start a oneshot that can only fail.
+# Weekly check: stopped disk rotation or hosted pull never fails sanoid.service.
+# Enable only on always-online offsite hosts (hosted ZFS); run modelfs-check-offsite
+# manually when attaching a rotated disk. Requires=zfs-import.target prevents
+# running after a failed pool import.
 
 [Service]
 Type=oneshot
-# Finite bound, not the Type=oneshot default: a wedged zfs list against a
-# hung pool would otherwise hold the weekly alarm forever with OnFailure=
-# never firing. The check lists snapshots and probes one file per dataset;
-# 5 min is past any healthy run. Drop-in overridable.
+# Finite bound (vs Type=oneshot default) so a hung pool still triggers OnFailure=;
+# 5 min exceeds any healthy zfs list + per-dataset file probe. Drop-in overridable.
 TimeoutStartSec=5min
-# Read-only zfs list. Keep /dev visible (/dev/zfs); do not set
-# PrivateDevices=yes. Set MF_OFFSITE_DATASET with `systemctl edit`
-# (a drop-in); --full is overwritten by --install. Leave it unset
-# here so a live-NAS default cannot bless production as the offsite copy.
+# Read-only zfs list; keep /dev visible (/dev/zfs, no PrivateDevices=yes).
+# Set MF_OFFSITE_DATASET via `systemctl edit` drop-in (`--full` is overwritten by
+# --install); kept unset so live NAS tank/ai fails closed instead of blessing itself.
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes

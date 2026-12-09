@@ -3,10 +3,8 @@ Description=Daily pull of tank/ai onto this replica host
 Documentation=file:///usr/local/share/doc/modelfs/recovery.md
 
 [Timer]
-# UTC calendar: the same instant on every replica host, and a DST
-# spring-forward cannot skip the local midnight this would otherwise
-# inherit from the host TZ. Persistent= catches a pull missed while
-# the replica was powered off.
+# 00:00 UTC across all replicas (avoids host TZ DST spring-forward skipping
+# local midnight). Persistent= catches pulls missed while powered off.
 OnCalendar=daily UTC
 Persistent=true
 RandomizedDelaySec=15min

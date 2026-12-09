@@ -1,17 +1,14 @@
-//! Piece arithmetic (count/offset/cover/trackedEnd) and the persisted cache bitfield
-//! codec, including pad-bit defenses against corrupt sidecars, the sidecar
-//! header piece-size reader (`sidecarPieceSize`), and piece-hash manifest
-//! overlap (`manifestOverlapPrepared`) used by `modelfs dupes`.
+//! Piece arithmetic (`count`/`offset`/`cover`/`trackedEnd`), persisted cache bitfield
+//! codec (with pad-bit defenses and `sidecarPieceSize`), and piece-hash manifest
+//! overlap (`manifestOverlapPrepared`) for `modelfs dupes`.
 const std = @import("std");
 const fuzzcorpus = @import("fuzzcorpus.zig");
 
 pub const default_size: u32 = 8 * 1024 * 1024;
 pub const magic = "MFS1";
 
-/// Piece size recorded in a sidecar header (`magic` then little-endian u32).
-/// Null when the blob is shorter than that prefix, the magic does not match,
-/// or the recorded size is 0 (`--piece 0` is refused at mount, so a zero on
-/// disk is unusable the same way a missing sidecar is).
+/// Reads piece size from a sidecar prefix (`magic` + LE u32); returns null if short,
+/// foreign magic, or 0 (`--piece 0` is refused at mount).
 pub fn sidecarPieceSize(blob: []const u8) ?u32 {
     if (blob.len < 8) return null;
     if (!std.mem.eql(u8, blob[0..4], magic)) return null;
@@ -19,20 +16,15 @@ pub fn sidecarPieceSize(blob: []const u8) ?u32 {
     return if (ps != 0) ps else null;
 }
 
-/// Piece count for a file, clamped at u32 max. piece_size 0 or an empty
-/// file is 0; a sparse truncate near i64 max must not panic or wrap the
-/// bitfield to a size too small to name the file.
+/// Piece count clamped to `u32` max (0 when `file_size == 0` or `piece_size == 0`).
+/// Prevents sparse truncates near `i64` max from panicking or wrapping the bitfield.
 pub fn count(file_size: u64, piece_size: u32) u32 {
     if (file_size == 0 or piece_size == 0) return 0;
-    // file_size can approach i64 max (a sparse truncate through the mount),
-    // so the quotient can exceed u32: clamp like indexAt instead of letting
-    // the cast panic (safe builds) or wrap (release builds) into a bitfield
-    // too small for the file, whose bits then persist via saveBits.
+    // Clamp like `indexAt` so sparse truncates near `i64` max never panic or wrap.
     return @intCast(@min(@divCeil(file_size, @as(u64, piece_size)), @as(u64, std.math.maxInt(u32))));
 }
 
-/// The pwrite address of piece `idx`. A u64 product of two u32 values cannot
-/// overflow, so no pow2 fast path is needed here (unlike indexAt's divide).
+/// pwrite byte offset for piece `idx` (`u64` product of `u32`s cannot overflow).
 pub fn offset(idx: u32, piece_size: u32) u64 {
     return @as(u64, idx) * piece_size;
 }
@@ -44,26 +36,20 @@ pub fn len(file_size: u64, idx: u32, piece_size: u32) u32 {
     return @intCast(@min(remain, piece_size));
 }
 
-/// Byte offset of bit `idx` in a packed little-endian bitfield. Floor
-/// division: bits 0..7 live in byte 0.
+/// Byte index of bit `idx` in a packed little-endian bitfield (`floor(idx / 8)`).
 fn bitByte(idx: u32) usize {
     return @divFloor(@as(usize, idx), 8);
 }
 
-/// Position of bit `idx` inside its byte (0..7). Floor remainder: bit 8 is
-/// position 0 of byte 1, the inverse of `bitByte`. Naming the rounding
-/// keeps set/clear/get from restating `idx % 8` and drifting if the pack
-/// ever changes.
+/// Bit offset (0..7) inside `bitByte(idx)` (`idx mod 8`, inverse of `bitByte`).
 fn bitInByte(idx: u32) u3 {
-    // Unsigned `%` is the floor remainder here (`idx` cannot be negative),
-    // so this is `idx - 8 * bitByte(idx)` written once.
+    // Equivalent to `idx - 8 * bitByte(idx)`.
     const byte_i: u32 = @intCast(bitByte(idx));
     return @intCast(idx -| byte_i * 8);
 }
 
-/// Whether bit `idx` is set in packed little-endian `bytes`. An index past
-/// the slice is unset. Shared by Bitfield.get and the /have wire bitmap so
-/// the two cannot disagree on the packing.
+/// True if bit `idx` is set in packed LE `bytes` (false past slice). Shared by
+/// `Bitfield.get` and `/have` wire bitmaps.
 pub fn bitIsSet(bytes: []const u8, idx: u32) bool {
     const byte_i = bitByte(idx);
     if (byte_i >= bytes.len) return false;
@@ -79,37 +65,29 @@ fn indexAt(file_off: u64, piece_size: u32) u32 {
     return @intCast(@min(idx, std.math.maxInt(u32)));
 }
 
-/// Valid-bit count at bit lo capped to span, null when the whole span is
-/// valid. Written as a saturating subtraction instead of `lo + span >
-/// nbits`: the final word of a max-clamped field (nbits = maxInt(u32),
-/// what count() returns for sparse truncates near i64 max) sits at
-/// lo = maxInt(u32) - span + 1, where the addition overflows u32, panicking
-/// safe builds and silently skipping the pad mask in ReleaseFast.
+/// Valid bit count in `[lo, lo+span)` below `nbits`, or null if all `span` bits
+/// are valid. Uses saturating sub instead of `lo + span > nbits` so max-clamped
+/// fields (`nbits = maxInt(u32)`) do not overflow u32 on the final word.
 fn tailValidBits(lo: u32, span: u32, nbits: u32) ?u6 {
     const v = nbits -| lo;
     if (v >= span) return null;
     return @intCast(v);
 }
 
-/// Exclusive end of the byte range the bitfield can name. `count` clamps at
-/// maxInt(u32), so a file whose true piece count would exceed that (piece
-/// size 1 past 4 GiB at piece size 1, or a sparse truncate near i64 max)
-/// has a tail no sidecar bit can mark. `cover` of that tail collapses to an
-/// empty span; callers must not treat that as "already filled".
+/// Exclusive byte end addressable by the u32-clamped bitfield (`maxInt(u32) * piece_size`).
+/// Bytes past this end have no sidecar bit; `cover` returns empty and callers must not
+/// treat that tail as filled.
 pub fn trackedEnd(file_size: u64, piece_size: u32) u64 {
     return @min(file_size, @as(u64, std.math.maxInt(u32)) * @as(u64, piece_size));
 }
 
-/// Byte window [off, off+len). Named fields so cover/fullCover/rangeTracked
-/// cannot swap the offset, length, and file size at the call site.
+/// Byte window `[off, off+len)` with named fields to prevent arg swaps.
 pub const Span = struct {
     off: u64,
     len: u64,
 };
 
-/// True when span against file_size lies entirely inside trackedEnd.
-/// Empty and past-EOF ranges are vacuously tracked: there are no bytes to
-/// serve from either tier.
+/// True when `span` lies within `trackedEnd` (empty/past-EOF spans are vacuously true).
 pub fn rangeTracked(span: Span, file_size: u64, piece_size: u32) bool {
     if (span.len == 0 or span.off >= file_size) return true;
     const end = @min(span.off +| span.len, file_size);
@@ -125,10 +103,8 @@ pub fn cover(span: Span, file_size: u64, piece_size: u32) struct { start: u32, e
     return .{ .start = start, .end = last +| 1 };
 }
 
-/// Inclusive start, exclusive end of pieces FULLY contained in span.
-/// Unlike cover, boundary pieces the range only partially covers are excluded:
-/// marking such a piece filled would let later reads serve hole zeros for the
-/// bytes the write never touched.
+/// Half-open `[start, end)` of pieces fully contained in `span` (excludes partial
+/// edge pieces so untouched bytes are never marked filled and served as hole zeros).
 pub fn fullCover(span: Span, piece_size: u32) struct { start: u32, end: u32 } {
     if (span.len == 0 or piece_size == 0) return .{ .start = 0, .end = 0 };
     const ps: u64 = piece_size;
@@ -150,8 +126,7 @@ pub const Bitfield = struct {
         return @divCeil(@as(usize, nbits), 8);
     }
 
-    /// Clears pad bits above nbits in the final byte so phantom pieces can
-    /// never inflate filled()/lastSet() or persist via encode.
+    /// Masks pad bits above `nbits` in the final byte so `filled()`/`lastSet()`/`encode` never see phantom bits.
     fn clearPadBits(bytes: []u8, nbits: u32) void {
         const rem = nbits % 8;
         if (rem != 0) bytes[bytesLen(nbits) - 1] &= (@as(u8, 1) << @intCast(rem)) - 1;
@@ -169,10 +144,8 @@ pub const Bitfield = struct {
         self.* = undefined;
     }
 
-    /// Grows or shrinks in place, keeping the first min(old, new) bits.
-    /// Grown capacity is zero-filled and pad bits past nbits are cleared,
-    /// so filled()/lastSet() never count phantom pieces. On allocation
-    /// failure the field is left untouched.
+    /// Resizes in place, keeping `min(old, new)` bits, zero-filling growth, and
+    /// clearing tail pad bits. Unchanged on allocation failure.
     pub fn resize(self: *Bitfield, gpa: std.mem.Allocator, nbits: u32) !void {
         if (nbits == self.nbits) return;
         const old_bytes = bytesLen(self.nbits);
@@ -191,10 +164,8 @@ pub const Bitfield = struct {
         return bitIsSet(self.bytes, i);
     }
 
-    /// True when every bit in [start, end) is set. An empty span is vacuously
-    /// filled; a span that runs past nbits is not (get() of those indices is
-    /// false). Word-at-a-time so a FUSE read covering many small pieces does
-    /// not walk each bit: rangeFilled used this per covered index.
+    /// True if all bits in `[start, end)` are set (empty is true; `end > nbits` is false).
+    /// Scans 64-bit words for fast multi-piece FUSE `rangeFilled` checks.
     pub fn allSet(self: Bitfield, start: u32, end: u32) bool {
         if (start >= end) return true;
         if (end > self.nbits) return false;
@@ -229,9 +200,7 @@ pub const Bitfield = struct {
         var total: u32 = 0;
         var i: usize = 0;
         while (i + 8 <= self.bytes.len) : (i += 8) {
-            // Same pad-bit defense as lastSet: a final word that is only
-            // partly valid (nbits not a multiple of 64) must not count its
-            // pad bits when they get set by corruption or a future writer.
+            // Mask trailing pad bits in case of corruption or an unmasked writer.
             const lo: u32 = @intCast(i * 8);
             var w = std.mem.readInt(u64, self.bytes[i..][0..8], .little);
             if (tailValidBits(lo, 64, self.nbits)) |valid| {
@@ -240,8 +209,7 @@ pub const Bitfield = struct {
             total += @popCount(w);
         }
         while (i < self.bytes.len) : (i += 1) {
-            // Same pad-bit defense as lastSet: writers keep them zero, but
-            // a corrupt field must not inflate the count.
+            // Mask trailing pad bits in the byte tail as well.
             const lo: u32 = @intCast(i * 8);
             var b = self.bytes[i];
             if (tailValidBits(lo, 8, self.nbits)) |valid|
@@ -252,17 +220,13 @@ pub const Bitfield = struct {
     }
 
     pub fn lastSet(self: Bitfield) ?u32 {
-        // Word-at-a-time backward scan: @clz names the top set bit of a full
-        // u64 in one instruction instead of walking every byte and bit. A
-        // 8 MiB piece size makes a 1 TiB model a 16 KiB field, so the old
-        // byte loop cost thousands of iterations per cull candidate.
+        // Backward 64-bit word scan via `@clz` (avoids per-byte scan on large fields).
         var end = self.bytes.len;
         while (end >= 8) {
             const lo: u32 = @intCast((end - 8) * 8);
             var w = std.mem.readInt(u64, self.bytes[end - 8 ..][0..8], .little);
             if (tailValidBits(lo, 64, self.nbits)) |valid| {
-                // Trim pad bits above nbits (writers keep them zero; this
-                // keeps that invariant local to the reader).
+                // Mask pad bits above `nbits` locally on read.
                 w &= (@as(u64, 1) << valid) - 1;
             }
             if (w != 0) return lo + @as(u32, 63 - @clz(w));
@@ -285,9 +249,7 @@ pub const Bitfield = struct {
         return null;
     }
 
-    /// Lowest set piece index `>= from`, or `null` if none remain below
-    /// `self.nbits`. Word-at-a-time forward scan using `@ctz` (mirroring
-    /// `lastSet`) so sparse bitfields skip empty 64-bit words in O(1).
+    /// Lowest set index `>= from` below `self.nbits`, or null; 64-bit forward `@ctz` scan.
     pub fn nextSet(self: Bitfield, from: u32) ?u32 {
         if (from >= self.nbits) return null;
         var byte_i: usize = bitByte(from);
@@ -321,9 +283,7 @@ pub const Bitfield = struct {
         return magic.len + 12 + self.bytes.len;
     }
 
-    /// Writes the sidecar into `out` without allocating. saveBits uses this
-    /// against a stack buffer so a piece fill does not heap-allocate a
-    /// copy of bits it already holds.
+    /// Encodes sidecar into caller-provided `out` without allocating (`saveBits` uses stack buf).
     pub fn encodeTo(self: Bitfield, piece_size: u32, file_size: u64, out: []u8) ![]u8 {
         const need = self.encodedLen();
         if (out.len < need) return error.NoSpaceLeft;
@@ -349,12 +309,8 @@ pub const Bitfield = struct {
             // stale sidecar: empty field, caller will refill
             return bf;
         }
-        // body_len above is the blob's own geometry. The caller's geometry
-        // can be smaller, and the length check still passes, so the bytes
-        // past this field are not a complete identity trailer. Refuse that
-        // shape: a caller that reads the trailer at 16 + bf.bytes.len (the
-        // sidecar loader) would otherwise decode bit bytes as an identity
-        // and keep the field.
+        // Also check length against caller's geometry so extra bit bytes from a
+        // larger blob are not misread as an identity trailer at `16 + bf.bytes.len`.
         if (blob.len != 16 + bf.bytes.len and blob.len != 16 + bf.bytes.len + manifest_identity_len and blob.len != 16 + bf.bytes.len + manifest_identity_len_v2) {
             bf.deinit(gpa);
             return error.BadBitfield;
@@ -366,11 +322,7 @@ pub const Bitfield = struct {
     }
 };
 
-/// Content identity: the blake3 digest of one piece's bytes. Every piece
-/// that lands in the cache is hashed at admit; the digest is the trust
-/// reference peer fills verify against and the unit of at-rest integrity.
-/// blake3 (not SHA-256): fast enough to hash an 8 MiB
-/// piece on the fill path, and std ships it.
+/// BLAKE3 digest length (32B): fast piece-fill integrity/trust reference (chosen over SHA-256).
 pub const digest_len: usize = 32;
 
 pub fn digest(data: []const u8, out: *[digest_len]u8) void {
@@ -388,49 +340,34 @@ pub const ManifestEntry = struct {
     hash: [digest_len]u8,
 };
 
-/// Optional origin-identity trailer after the entry table, v1 form:
-/// mtime_sec, mtime_nsec, ino (little-endian i64/i64/u64), the layout
-/// `store.OriginId.readV1` decodes. Older manifests carry only these
-/// 24 bytes or none; they decode under the mtime-only rules.
+/// v1 origin-identity trailer: LE `mtime_sec: i64, mtime_nsec: i64, ino: u64` (`store.OriginId.readV1`).
 pub const manifest_identity_len: usize = 24;
 
-/// v2 identity trailer: the v1 fields plus ctime_sec/ctime_nsec appended.
-/// ctime moves on every content or metadata change and cannot be set back
-/// by utimensat, so it catches a same-size rewrite whose mtime was
-/// preserved (cp -a, rsync -t, an NFS restore) -- bytes the mtime-only
-/// identity provably missed. Publishers write v2; decoders accept v1 (no
-/// ctime stamp) and v2, so a mixed-version fleet degrades to the v1 rules
-/// instead of refusing each other's manifests.
+/// v2 origin-identity trailer: v1 + LE `ctime_sec/ctime_nsec` (catches same-size
+/// rewrites with preserved mtime, e.g. `cp -a`/`rsync -t`). Publishers write v2;
+/// decoders accept both v1 and v2 for mixed-version fleets.
 pub const manifest_identity_len_v2: usize = 40;
 
-/// A decoded piece-hash manifest from shared storage (untrusted input, like
-/// lease JSON): the grid its hashes index against, the file size those
-/// pieces belong to, and the entries in strictly ascending idx order.
-/// `identity` is the optional origin mtime/ino(/ctime) trailer; null when
-/// the blob predates that field. `entries` is owned by the caller (gpa.free). The
-/// blob is NOT owned.
+/// Decoded piece-hash manifest from untrusted shared storage: grid geometry,
+/// strictly ascending `entries` (caller frees with `gpa.free`), and optional
+/// origin-identity trailer (zero-padded to v2 width when v1; blob not owned).
 pub const Manifest = struct {
     piece_size: u32,
     file_size: u64,
     entries: []ManifestEntry,
-    /// Identity trailer bytes (`identity_len` of them; 24 is v1 without
-    /// ctime, 40 is v2). Null when the blob predates the field.
+    /// Optional identity trailer (`identity_len` valid bytes: 24=v1, 40=v2).
     identity: ?[manifest_identity_len_v2]u8 = null,
     identity_len: usize = 0,
 };
 
 const manifest_magic = "MFSM";
 
-/// Serialized length of a manifest with n entries, without the identity
-/// trailer. A published blob is this, this plus `manifest_identity_len`
-/// (v1), or this plus `manifest_identity_len_v2` (v2).
+/// Serialized manifest byte length without identity trailer (published blobs add 0, 24, or 40B).
 pub fn manifestLen(n: usize) usize {
     return 4 + 4 + 8 + 4 + n * (4 + digest_len);
 }
 
-/// Encodes a manifest. `entries` must already be sorted by idx ascending:
-/// the codec's own invariant, which decode enforces, so a manifest round
-/// trip always re-decodes.
+/// Encodes a manifest; `entries` must already be sorted strictly ascending by `idx`.
 pub fn manifestEncode(piece_size: u32, file_size: u64, entries: []const ManifestEntry, out: []u8) ![]u8 {
     const need = manifestLen(entries.len);
     if (out.len < need) return error.NoSpaceLeft;
@@ -447,17 +384,11 @@ pub fn manifestEncode(piece_size: u32, file_size: u64, entries: []const Manifest
     return out[0..need];
 }
 
-/// Decodes a manifest blob. null when the magic is absent (the name is not
-/// a manifest, e.g. a deleted or pre-upgrade artifact); error.BadManifest
-/// for a present-but-corrupt blob. Every structural claim the blob makes
-/// (length, count, ordering, index range) is validated: this parser is the
-/// gate between shared storage and the trust decisions downstream, and it
-/// is fuzzed like the other shared-storage codecs.
+/// Decodes an untrusted manifest blob (fuzzed). Returns null if magic is absent,
+/// `error.BadManifest` on structural corruption (length, zero piece size, ordering,
+/// or out-of-grid indices).
 pub fn manifestDecode(gpa: std.mem.Allocator, blob: []const u8) !?Manifest {
-    // Magic first: anything that does not name a manifest (an absent artifact
-    // read as a short or foreign blob) is "not a manifest", while a present
-    // magic with a torn body is corruption. The two readings drive different
-    // caller behavior (no verification vs. distrust the artifact).
+    // Missing/foreign magic -> null (not a manifest); present magic + bad body -> corruption.
     if (blob.len < 4) return null;
     if (!std.mem.eql(u8, blob[0..4], manifest_magic)) return null;
     if (blob.len < 20) return error.BadManifest;
@@ -465,12 +396,7 @@ pub fn manifestDecode(gpa: std.mem.Allocator, blob: []const u8) !?Manifest {
     const fs = std.mem.readInt(u64, blob[8..16], .little);
     const n = std.mem.readInt(u32, blob[16..20], .little);
     if (ps == 0) return error.BadManifest;
-    // Exact length: a torn write (crash mid-publish) or a hostile blob must
-    // not decode half its entries. Three legal sizes: the entry table alone
-    // (older publishers), the table plus a legacy 24-byte trailer, or the
-    // table plus the current 40-byte ctime-bearing trailer. A legacy trailer
-    // is zero-padded to the current width in `identity` with its length
-    // recorded, so the loader decodes it under the mtime-only v1 rules.
+    // Require exact length: bare body, +v1 (24B), or +v2 (40B); reject torn writes.
     const body = manifestLen(n);
     const id_len = if (blob.len == body)
         0
@@ -489,13 +415,11 @@ pub fn manifestDecode(gpa: std.mem.Allocator, blob: []const u8) !?Manifest {
         e.idx = std.mem.readInt(u32, blob[o..][0..4], .little);
         @memcpy(&e.hash, blob[o + 4 ..][0..digest_len]);
         o += 4 + digest_len;
-        // Strictly ascending: duplicate or out-of-order indices are corrupt
-        // (publish sorts; a reader must not trust a blob violating the
-        // codec's own invariant).
+        // Enforce strictly ascending `idx`.
         if (prev) |p| {
             if (e.idx <= p) return error.BadManifest;
         }
-        // An index the grid cannot name names bytes that do not exist.
+        // Reject indices outside the file's piece grid.
         if (e.idx >= max_idx) return error.BadManifest;
         prev = e.idx;
     }
@@ -507,11 +431,8 @@ pub fn manifestDecode(gpa: std.mem.Allocator, blob: []const u8) !?Manifest {
     return .{ .piece_size = ps, .file_size = fs, .entries = entries, .identity = identity, .identity_len = id_len };
 }
 
-/// Deterministic origin manifest name for a rel: lowercase hex of
-/// blake3(rel). Flat (no slashes), fixed length, collision-free, so the
-/// manifest needs no nested directories on the origin and cannot escape
-/// `.cluster/manifests/` no matter what rel names. `modelfs verify` and the
-/// daemon derive the same name from the same rel, so they always agree.
+/// Deterministic flat manifest filename (`hex(blake3(rel))`) under `.cluster/manifests/`,
+/// shared by daemon and `modelfs verify` (no slashes, cannot escape dir).
 pub fn manifestName(rel: []const u8, out: *[2 * digest_len]u8) []const u8 {
     var h: [digest_len]u8 = undefined;
     digest(rel, &h);
@@ -522,19 +443,13 @@ pub fn manifestName(rel: []const u8, out: *[2 * digest_len]u8) []const u8 {
 
 /// Shared-content summary between two manifests.
 pub const Overlap = struct {
-    /// Piece indexes both files hash identically (same idx, same digest):
-    /// what a same-size re-export would share under the fixed grid.
+    /// Same-index, same-digest piece pairs (requires matching `piece_size`).
     aligned: u64 = 0,
-    /// Distinct digests present in both files, whatever the index: content
-    /// shared somewhere in the file.
+    /// Distinct digests present in both files at any index.
     shared: u64 = 0,
     shifted: u64 = 0,
-    /// True when the files have the same size and every piece matches:
-    /// an outright duplicate (same bytes, possibly different path). Both
-    /// manifests must run the same grid and cover every piece the size
-    /// implies; a partial manifest (a crash cut hashing short) compares
-    /// as not-identical against anything, itself included, because two
-    /// matching partial views do not prove the tails match.
+    /// True only when both manifests share `piece_size`/`file_size`, cover the full
+    /// tracked file (no partial manifests), and match at every piece index.
     identical: bool = false,
 };
 
@@ -589,20 +504,15 @@ fn digestLess(_: void, x: ManifestEntry, y: ManifestEntry) bool {
     };
 }
 
-/// Owned digest-sorted copy of `entries`. A pair scan sorts each manifest
-/// once and reuses the copy across every pair, instead of duplicating and
-/// sorting both entry arrays per pair (2K² allocs and sorts for K manifests).
+/// Owned copy of `entries` sorted by `(hash, idx)` for reuse across pair scans.
 pub fn digestSorted(gpa: std.mem.Allocator, entries: []const ManifestEntry) ![]ManifestEntry {
     const copy = try gpa.dupe(ManifestEntry, entries);
     std.mem.sort(ManifestEntry, copy, {}, digestLess);
     return copy;
 }
 
-/// Compares two manifests' entries (both sorted by idx, as decode
-/// guarantees). Aligned counts same-index same-digest pairs; shared counts
-/// distinct digests in both (a merge over the caller's digest-sorted copies
-/// `a_dig`/`b_dig`, built once per manifest); identical is same file size
-/// plus every piece matching.
+/// Computes aligned, shared-distinct, shifted, and identical overlap via a single
+/// merge over pre-sorted `(hash, idx)` copies `a_dig`/`b_dig`.
 pub fn manifestOverlapPrepared(
     a: Manifest,
     b: Manifest,
@@ -610,9 +520,7 @@ pub fn manifestOverlapPrepared(
     b_dig: []const ManifestEntry,
 ) Overlap {
     var ov = Overlap{};
-    // Single merge pass over the digest-sorted copies (each equal-digest run is
-    // sorted ascending by idx via digestSorted): counts shared distinct digests,
-    // aligned same-index same-digest pairs, and shifted digests in one pass.
+    // Single merge over digest-sorted copies (equal-digest runs sorted by `idx`).
     var i: usize = 0;
     var j: usize = 0;
     while (i < a_dig.len and j < b_dig.len) {
@@ -620,9 +528,7 @@ pub fn manifestOverlapPrepared(
             .lt => i += 1,
             .gt => j += 1,
             .eq => {
-                // One increment per distinct digest: a file that repeats
-                // the same piece hash (padding, duplicated tensors) must
-                // not inflate "shared digest(s)" once per occurrence.
+                // Count each distinct digest once even if repeated in either file.
                 ov.shared += 1;
                 const h = &a_dig[i].hash;
                 var ai = i;
@@ -692,8 +598,7 @@ test "manifestOverlapPrepared counts aligned, shared, and identical content" {
     try std.testing.expectEqual(@as(u64, 1), ab.aligned);
     try std.testing.expectEqual(@as(u64, 1), ab.shared);
     try std.testing.expect(!ab.identical);
-    // The same content at a shifted index: shared but not aligned (only
-    // CDC could recover this -- the telemetry Level 3 waits on).
+    // Shifted index: shared but not aligned.
     const C = Manifest{ .piece_size = 16, .file_size = 48, .entries = &c_entries };
     const ac = try overlap.of(A, C);
     try std.testing.expectEqual(@as(u64, 0), ac.aligned);
@@ -704,8 +609,7 @@ test "manifestOverlapPrepared counts aligned, shared, and identical content" {
     try std.testing.expectEqual(@as(u64, 2), ad.aligned);
     try std.testing.expectEqual(@as(u64, 2), ad.shared);
     try std.testing.expect(ad.identical);
-    // Repeated digest in both files is one distinct shared digest, not
-    // one per occurrence (the report names "shared digest(s)").
+    // Repeated digest counts once as one distinct shared digest.
     var d_entries = [_]ManifestEntry{
         .{ .idx = 0, .hash = h0 },
         .{ .idx = 1, .hash = h0 },
@@ -805,11 +709,7 @@ const fuzz_ps_corpus = [_][]const u8{
     &seed_ps_trailing,
 };
 
-/// `modelfs verify` sizes its grid from this 8-byte header on a cache
-/// sidecar anyone with the cache dir can plant. The harness asserts the
-/// published contract, not just crash-freedom: null on a short, foreign,
-/// or zero-size blob; the little-endian u32 otherwise, ignoring bytes
-/// past the prefix; and a decoded size re-encodes to the same header.
+/// Fuzzes `sidecarPieceSize` against an independent 8-byte oracle and round-trip check.
 fn fuzzSidecarPieceSizeOne(_: void, smith: *std.testing.Smith) anyerror!void {
     var buf: [32]u8 = undefined;
     const blob = buf[0..smith.slice(&buf)];
@@ -962,9 +862,7 @@ test "manifestName is flat, fixed-length, and deterministic" {
 
 test "tailValidBits survives the max-clamped final word" {
     const max = std.math.maxInt(u32);
-    // The final word of a max-clamped field: `lo + 64 > nbits`, the form
-    // this helper replaced, overflows u32 exactly here (panic in safe
-    // builds, skipped mask in ReleaseFast). 63 of 64 bits stay valid.
+    // Final word of max-clamped field (`lo + 64` would overflow u32); 63 of 64 bits valid.
     try std.testing.expectEqual(@as(?u6, 63), tailValidBits(max - 63, 64, max));
     // Same boundary in the byte tail: 7 of 8 bits valid.
     try std.testing.expectEqual(@as(?u6, 7), tailValidBits(max - 7, 8, max));
@@ -989,8 +887,7 @@ test "ceil division stays exact at u64 limits" {
 
 test "count clamps instead of overflowing u32" {
     const ps: u32 = 16 * 1024 * 1024;
-    // A sparse truncate near i64 max (user-controlled through mf_truncate)
-    // must clamp, not panic the cast or wrap in release builds.
+    // Sparse truncate near `i64` max clamps instead of panicking or wrapping.
     try std.testing.expectEqual(@as(u32, std.math.maxInt(u32)), count(std.math.maxInt(i64), ps));
     // Largest length whose true piece count still fits stays exact.
     const fit: u64 = @as(u64, ps) * std.math.maxInt(u32);
@@ -1066,8 +963,7 @@ test "bitfield set get persist" {
 }
 
 test "bitByte and bitInByte round-trip every index" {
-    // bitInByte is the floor remainder of bitByte: the pair must agree at
-    // every byte boundary so set/get/nextSet cannot drift apart.
+    // `bitInByte` is the floor remainder of `bitByte` across every byte boundary.
     var idx: u32 = 0;
     while (idx < 130) : (idx += 1) {
         try std.testing.expectEqual(idx / 8, bitByte(idx));
@@ -1090,22 +986,16 @@ test "bitfield decode rejects truncated bodies and incomplete identity trailers"
     for (1..manifest_identity_len) |n| {
         try std.testing.expectError(error.BadBitfield, Bitfield.decode(gpa, buf[0 .. body.len + n], 4096, 40960));
     }
-    // The legacy 24-byte trailer still decodes (zero-padded); only widths
-    // between it and the current 40 are incomplete.
+    // v1 (24B) decodes; lengths strictly between 24 and 40 are invalid.
     for (manifest_identity_len + 1..manifest_identity_len_v2) |n| {
         try std.testing.expectError(error.BadBitfield, Bitfield.decode(gpa, buf[0 .. body.len + n], 4096, 40960));
     }
     try std.testing.expectError(error.BadBitfield, Bitfield.decode(gpa, buf[0 .. body.len + manifest_identity_len_v2 + 1], 4096, 40960));
-    // A blob whose own geometry is larger than the caller's is a different
-    // length class: its body (here one extra byte, the field for 17 pieces)
-    // is neither the caller's body nor that body plus a full identity
-    // trailer, so it must be refused rather than decoded with the tail
-    // dropped. A loader that then reads an identity at the caller's body
-    // length would take those dropped bit bytes for one.
+    // Blob valid for its own larger geometry (25 pieces -> body+1) must fail caller's geometry
+    // so trailing bit bytes cannot be mistaken for an identity trailer.
     var wider: [64]u8 = @splat(0);
     @memcpy(wider[0..body.len], body);
-    // 25 pieces at this grid: three body bytes, so body+1 names that blob's
-    // own geometry exactly and only the caller's geometry rejects it.
+    // 25 pieces = 3 body bytes (`body+1`); rejected by caller's 10-piece geometry.
     std.mem.writeInt(u64, wider[8..16], 25 * 4096, .little);
     wider[body.len] = 0x01;
     try std.testing.expectError(error.BadBitfield, Bitfield.decode(gpa, wider[0 .. body.len + 1], 4096, 40960));
@@ -1152,10 +1042,7 @@ test "stale bitfield size resets" {
 
 test "filled masks pad bits inside a full trailing word" {
     const gpa = std.testing.allocator;
-    // nbits=60: bytesLen=8, so the whole field is one full-width u64 word
-    // whose top four bits (60..63) are pad. Regression: the word loop counted
-    // them unmasked, so a corrupt field inflated filled() (cull accounting)
-    // while lastSet (which reapIdle uses for emptiness) ignored the same bits.
+    // nbits=60 (8B word, 4 pad bits): word loop must mask pad bits just like `lastSet`.
     var bf = try Bitfield.init(gpa, 60);
     defer bf.deinit(gpa);
     bf.set(0);
@@ -1208,8 +1095,7 @@ test "lastSet scans words and tolerates pad bits" {
     bf.set(64);
     bf.set(69);
     try std.testing.expectEqual(@as(u32, 69), bf.lastSet().?);
-    // Writers never set pad bits above nbits; forcing them must not make the
-    // word-wise scan report a phantom piece.
+    // Corrupt pad bits above `nbits` must not report a phantom piece.
     bf.bytes[8] |= 0b11000000;
     try std.testing.expectEqual(@as(u32, 69), bf.lastSet().?);
 
@@ -1266,9 +1152,7 @@ test "fullCover only claims pieces the range fully spans" {
     fc = fullCover(.{ .off = ps, .len = 2 * ps }, ps);
     try std.testing.expectEqual(@as(u32, 1), fc.start);
     try std.testing.expectEqual(@as(u32, 3), fc.end);
-    // partial write inside one piece fills nothing (regression: cover() was
-    // used here and marked the whole boundary piece, serving hole zeros for
-    // the untouched tail)
+    // Partial write inside one piece fills nothing (never marks untouched tail filled).
     fc = fullCover(.{ .off = 100, .len = 200 }, ps);
     try std.testing.expectEqual(@as(u32, 0), fc.start);
     try std.testing.expectEqual(@as(u32, 0), fc.end);
@@ -1304,10 +1188,8 @@ test "trackedEnd matches file_size until the u32 piece count clamps" {
     try std.testing.expect(rangeTracked(.{ .off = 100, .len = 8 }, 100, ps));
     try std.testing.expect(rangeTracked(.{ .off = 50, .len = 0 }, 100, ps));
 
-    // piece size 1: the bitfield names bytes 0..maxInt(u32)-1; a 5 GiB
-    // sparse file's tail has no piece index that fits u32. Concrete miss:
-    // offset maxInt(u32) used to make cover() empty, rangeFilled vacuously
-    // true, and a FUSE/peer read served hole zeros instead of origin bytes.
+    // Piece size 1 clamps at `maxInt(u32)` bytes; reads in the untracked tail
+    // produce empty `cover()` and must fail `rangeTracked` (never look filled).
     const ps1: u32 = 1;
     const tail_off: u64 = std.math.maxInt(u32);
     const huge: u64 = tail_off + 100;
@@ -1318,17 +1200,14 @@ test "trackedEnd matches file_size until the u32 piece count clamps" {
     const empty = cover(.{ .off = tail_off, .len = 8 }, huge, ps1);
     try std.testing.expectEqual(empty.start, empty.end);
 
-    // Default 8 MiB pieces clamp at 32 PiB, well below i64 max; a read in
-    // the untracked tail must not look filled.
+    // Default 8 MiB pieces clamp at 32 PiB (< `i64` max); tail reads are untracked.
     const clamp_off = offset(std.math.maxInt(u32), ps);
     try std.testing.expect(clamp_off < std.math.maxInt(i64));
     try std.testing.expect(!rangeTracked(.{ .off = clamp_off, .len = 1 }, std.math.maxInt(i64), ps));
     try std.testing.expect(rangeTracked(.{ .off = 0, .len = ps }, std.math.maxInt(i64), ps));
 }
 
-/// One sidecar blob as it lands on shared storage, wrapped in the corpus
-/// framing the decode harness reads: u32 length prefix, blob bytes, then the
-/// u64 geometry selector drawn after the blob.
+/// Corpus entry for `fuzzBitfieldDecodeOne`: LE u32 len + `blob` + LE u64 `geo` selector.
 fn decodeEntry(comptime blob: []const u8, comptime geo: u64) [4 + blob.len + 8]u8 {
     var out: [4 + blob.len + 8]u8 = undefined;
     std.mem.writeInt(u32, out[0..4], @intCast(blob.len), .little);
@@ -1337,8 +1216,7 @@ fn decodeEntry(comptime blob: []const u8, comptime geo: u64) [4 + blob.len + 8]u
     return out;
 }
 
-/// A well-formed sidecar body: MFS1 magic, little-endian piece size and file
-/// size, then the raw bit bytes.
+/// Well-formed sidecar body (`MFS1` + LE `ps` + LE `fs` + `bits`).
 fn sidecarBody(comptime ps: u32, comptime fs: u64, comptime bits: []const u8) [16 + bits.len]u8 {
     var b: [16 + bits.len]u8 = undefined;
     @memcpy(b[0..4], magic);
@@ -1348,9 +1226,7 @@ fn sidecarBody(comptime ps: u32, comptime fs: u64, comptime bits: []const u8) [1
     return b;
 }
 
-// Caller-side geometries the harness draws from: small enough that decode's
-// allocation stays tiny, yet covering pow2, odd, zero-file, and the unit
-// tests' canonical shape. Indices appear in the seeds below.
+// Small caller geometries (pow2, odd, empty, canonical) indexed by seeds below.
 const decode_geos = [_]struct { ps: u32, fs: u64 }{
     .{ .ps = 1, .fs = 0 }, // empty field
     .{ .ps = 1, .fs = 512 }, // largest field the harness allows
@@ -1378,12 +1254,8 @@ const fuzz_decode_corpus = [_][]const u8{
     &seed_sidecar_empty,
 };
 
-/// Sidecars ride on shared storage where crashes and co-tenants corrupt
-/// them; every pad-bit regression this module fixed came through decode.
-/// The harness asserts a complete oracle, not just crash-freedom: the field
-/// shape follows the caller's geometry (never the blob's claims), an exact
-/// header match reproduces the stored bits up to the copied region with pad
-/// bits masked, and anything else comes back empty rather than half-applied.
+/// Fuzzes `Bitfield.decode` against a full oracle: caller geometry governs shape,
+/// matching header restores bits with pad bits masked, mismatches reset empty.
 fn fuzzBitfieldDecodeOne(_: void, smith: *std.testing.Smith) anyerror!void {
     const gpa = std.testing.allocator;
     var blob_buf: [96]u8 = undefined;
@@ -1396,10 +1268,7 @@ fn fuzzBitfieldDecodeOne(_: void, smith: *std.testing.Smith) anyerror!void {
         const ps = std.mem.readInt(u32, blob[4..8], .little);
         const fs = std.mem.readInt(u64, blob[8..16], .little);
         if (ps == 0) break :blk false;
-        // Both geometries must name an exact body or an exact body plus one
-        // identity trailer. The blob's own geometry passing is not enough:
-        // a caller-geometry field shorter than the blob's body would leave
-        // a tail that is neither empty nor a full trailer.
+        // Both recorded and caller geometries must match body (+ optional v1/v2 trailer).
         const recorded_n = @min(@divCeil(fs, @as(u64, ps)), std.math.maxInt(u32));
         const recorded_body = 16 + Bitfield.bytesLen(@intCast(recorded_n));
         if (blob.len != recorded_body and blob.len != recorded_body + manifest_identity_len and blob.len != recorded_body + manifest_identity_len_v2) break :blk false;
@@ -1439,8 +1308,7 @@ test "fuzz bitfield sidecar decode matches stored bits or resets empty" {
     try std.testing.fuzz({}, fuzzBitfieldDecodeOne, .{ .corpus = &fuzz_decode_corpus });
 }
 
-/// One op sequence as a corpus entry; each byte's low 2 bits pick
-/// set/clear/grow/shrink, the rest carry the index.
+/// Op-sequence corpus seeds: low 2 bits pick set/clear/grow/shrink, high bits carry index.
 const seed_ops_sets = fuzzcorpus.entry(&.{ 0x08, 0x10, 0x18, 0xff });
 const seed_ops_grow_set = fuzzcorpus.entry(&.{ 0x22, 0x2a, 0x06 });
 const seed_ops_shrink = fuzzcorpus.entry(&.{ 0x23, 0x2f, 0x37, 0x03 });
@@ -1457,14 +1325,8 @@ const fuzz_persist_corpus = [_][]const u8{
     &seed_ops_shrink_underflow,
 };
 
-/// The sidecar is a persistence pair, not just a parser: writers build the
-/// field through set/clear/resize and encode, readers take decode at the
-/// stored geometry. Every pad-bit regression this module fixed lived in the
-/// gap between those halves, invisible to a decode-only harness. This drives
-/// random op sequences against a shadow model and asserts, after the
-/// encode/decode round trip through shared-storage framing, that filled(),
-/// lastSet(), and every get() reproduce the model exactly -- while a stale
-/// geometry still resets empty rather than half-applying old bits.
+/// Fuzzes `set`/`clear`/`resize`/`encodeTo`/`decode` against a shadow model; verifies
+/// exact round-trip of `get`/`filled`/`lastSet` and empty reset on stale geometry.
 fn fuzzBitfieldPersistOne(_: void, smith: *std.testing.Smith) anyerror!void {
     const gpa = std.testing.allocator;
     const bits_cap: u32 = 128;
@@ -1514,8 +1376,7 @@ fn fuzzBitfieldPersistOne(_: void, smith: *std.testing.Smith) anyerror!void {
     try std.testing.expectEqual(want_filled, bf.filled());
     try std.testing.expectEqual(want_last, bf.lastSet());
 
-    // Persist with the caller's geometry (piece size 1 keeps count() equal to
-    // the file size) and read it back exactly.
+    // Persist at `piece_size = 1` (`count == nbits`) and verify exact decode.
     const persist = try gpa.alloc(u8, bf.encodedLen());
     defer gpa.free(persist);
     const blob = try bf.encodeTo(1, nbits, persist);
@@ -1527,8 +1388,7 @@ fn fuzzBitfieldPersistOne(_: void, smith: *std.testing.Smith) anyerror!void {
     try std.testing.expectEqual(want_filled, back.filled());
     try std.testing.expectEqual(want_last, back.lastSet());
 
-    // A reader with any other geometry must see an empty field, never a
-    // half-applied one sized from the blob's stale header claims.
+    // Mismatched geometry must reset empty.
     var stale = try Bitfield.decode(gpa, blob, 1, nbits + 1);
     defer stale.deinit(gpa);
     try std.testing.expectEqual(count(nbits + 1, 1), stale.nbits);
@@ -1603,14 +1463,9 @@ const fuzz_manifest_corpus = [_][]const u8{
     &seed_manifest_with_id,
 };
 
-/// Manifests ride on shared storage like sidecars, and a corrupt or hostile
-/// one must never yield a trust reference: the harness asserts the codec's
-/// full oracle -- null for a non-manifest, BadManifest for structural
-/// corruption, and, for a clean decode, strictly ascending in-grid indices
-/// with an exact-length body (or body plus identity trailer) that re-encodes
-/// identically -- not just crash-freedom. Seeds go through fuzzcorpus.entry
-/// so Smith.slice feeds the codec bytes rather than treating the MFSM magic
-/// as a length prefix, which would skip every well-formed manifest.
+/// Fuzzes `manifestDecode` against full codec oracle (null on foreign magic,
+/// `BadManifest` on corruption, ascending in-grid indices, exact round-trip re-encode).
+/// Seeds use `fuzzcorpus.entry` so `Smith.slice` reads the framed blob verbatim.
 fn fuzzManifestDecodeOne(_: void, smith: *std.testing.Smith) anyerror!void {
     const gpa = std.testing.allocator;
     var blob_buf: [160]u8 = undefined;
@@ -1636,8 +1491,7 @@ fn fuzzManifestDecodeOne(_: void, smith: *std.testing.Smith) anyerror!void {
         prev = e.idx;
     }
 
-    // Persistence pair: a decoded blob must re-encode to the same bytes
-    // the origin reader just trusted, identity trailer included.
+    // Re-encode (including identity trailer) must match input bytes verbatim.
     var out_buf: [160]u8 = undefined;
     const enc = try manifestEncode(m.?.piece_size, m.?.file_size, m.?.entries, out_buf[0..body]);
     if (m.?.identity) |id| {
@@ -1703,8 +1557,7 @@ test "digestEql SIMD compare matches std.mem.eql across all 32 lanes" {
     try std.testing.expect(digestEql(&zero, &zero));
     try std.testing.expect(digestEql(&ones, &ones));
 
-    // Flip a single bit in each of the 32 lanes individually (covers both
-    // 16-byte SSE2/NEON halves and verifies @reduce(.And) vs .Or).
+    // Flip one bit per lane (checks both 16B SSE2/NEON halves and `.And` reduce).
     for (0..digest_len) |lane| {
         var mutated = base;
         mutated[lane] ^= 0x01;

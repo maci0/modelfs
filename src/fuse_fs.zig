@@ -20,15 +20,10 @@ pub const State = struct {
     catalog: discover.Catalog,
     server: peer.Server,
     direct_io: bool,
-    /// suspend-inclusive monotonic stamp of daemon start; uptime_s in
-    /// status.json. Not the awake clock: a suspended host resumes with
-    /// uptime_s unchanged, which is not what an operator reads it as.
+    /// Suspend-inclusive monotonic (`CLOCK_BOOTTIME`) start stamp for `uptime_s` in `status.json`.
     start_secs: i64,
     running: std.atomic.Value(bool) = .init(true),
-    /// Background workers, spawned by ll_init: libfuse daemonizes with fork()
-    /// before init runs, and fork keeps only the calling thread, so anything
-    /// spawned earlier dies with the parent and a detached mount would
-    /// silently lose its peer server, discovery, and culling.
+    /// Background workers spawned in `ll_init` (post-`fork` daemonization; earlier threads die on fork).
     workers: std.ArrayList(std.Thread) = .empty,
     mountpoint: []const u8 = "",
     allow_other: bool = false,
@@ -36,35 +31,23 @@ pub const State = struct {
     log_level: std.log.Level = .info,
     listen_port: u16 = 0,
     fuse_fd: c_int = -1,
-    /// Wakes `ioRead` from a blocking FUSE read when SIGUSR2 asks for a
-    /// handover (`fuse_session_exit` only sets a flag). CLOEXEC; not inherited.
+    /// Self-pipe waking `ioRead` on SIGUSR2 handover (`fuse_session_exit` only sets a flag). CLOEXEC.
     wakeup_r: c_int = -1,
     wakeup_w: c_int = -1,
-    /// True when `serve` flipped `fuse_fd` to `O_NONBLOCK` so `ioRead` can
-    /// read directly in 1 syscall when requests are queued and only fall back
-    /// to `poll(&pfds, 2, -1)` on `EAGAIN`.
+    /// True when `fuse_fd` is `O_NONBLOCK` so `ioRead` reads in 1 syscall and polls only on `EAGAIN`.
     fuse_nonblock: bool = false,
-    /// Set by SIGUSR2: the session loop exits without unmounting so
-    /// `execHandover` can hand the FUSE and listen fds to a new image.
+    /// Set by SIGUSR2: exit session loop without unmounting for `execHandover`.
     handover_asked: std.atomic.Value(bool) = .init(false),
-    /// The FUSE_INIT request the kernel opened this connection with, kept
-    /// verbatim off the wire (`captureInit`) and replayed by a replacement
-    /// image (`replayInit`). Written once, before any thread that reads it.
+    /// Verbatim kernel `FUSE_INIT` wire payload (`captureInit`), replayed on handover (`replayInit`).
+    /// Written once before any reader thread observes `init_len != 0`.
     init_raw: [handover.init_max]u8 = undefined,
     init_len: std.atomic.Value(usize) = .init(0),
     /// Set by `ll_init`: proof that a replayed INIT was accepted.
     init_seen: std.atomic.Value(bool) = .init(false),
-    /// Set while the synthetic INIT of a handover is being processed: the
-    /// kernel already has its INIT reply, so libfuse's must be dropped
-    /// instead of written back onto the connection.
+    /// Set during synthetic handover `FUSE_INIT` replay to drop libfuse's duplicate reply.
     swallow_reply: std.atomic.Value(bool) = .init(false),
-    /// The mount namespace this daemon owns: `nodes`/`paths` map the inode
-    /// numbers the kernel holds to mount-relative paths, `opens` maps open
-    /// file handles, and `nlookup` counts the kernel's outstanding lookup
-    /// references per inode (FORGET decrements; zero drops the node). The
-    /// high-level libfuse API keeps this table privately, which is exactly
-    /// why the daemon speaks the low-level API: only a table we own can be
-    /// carried across a process-image handover.
+    /// Owned low-level mount tables (`nodes`/`paths`: ino <-> mount-relative path with
+    /// `nlookup` refcount; `opens`: fh -> path). Owned here so handover can serialize them.
     nodes_mu: std.Io.Mutex = .init,
     nodes: std.AutoHashMapUnmanaged(u64, Node) = .empty,
     paths: std.StringHashMapUnmanaged(u64) = .empty,
@@ -73,25 +56,18 @@ pub const State = struct {
     next_fh: u64 = 1,
     /// Handshake token from `update.req`, acked once the new image serves.
     update_token: ?[]const u8 = null,
-    /// Reply buffers for FUSE reads, claimed per request (`claimReadBuf`)
-    /// so the read path never allocates. `read_taken` is the claim bitmask;
-    /// a set bit means the matching `read_bufs` slot is owned by one
-    /// handler, which is what lets the lazy fill below be race-free.
+    /// Reusable FUSE read reply slots (`claimReadBuf`); `read_taken` bitmask owns each slot
+    /// for race-free lazy allocation.
     read_taken: std.atomic.Value(u16) = .init(0),
     read_bufs: [read_slots]?[]u8 = @splat(null),
-    /// Set by `deinit` when a stuck peer handler outlived the drain and
-    /// sub-structures were intentionally leaked, so `teardownMount` does not
-    /// free `State` even if that handler exits right after `deinit` returns.
+    /// Set by `deinit` if a stuck peer handler outlived the drain so `teardownMount` does not free `State`.
     leaked: bool = false,
 
     /// `path` is owned here and aliased as the `paths` key.
     const Node = struct { path: []u8, nlookup: u64 };
 
-    /// One constructor for the daemon composition: cache, membership, and
-    /// peer HTTP share this object, and Server.store must alias the Store
-    /// field rather than a copy. Callers (mount wiring, tests) never poke
-    /// that pointer themselves. Pair with `deinit`; heap callers then
-    /// `gpa.destroy` only when no peer handler is still inflight.
+    /// Initializes `Store`, `Catalog`, and `peer.Server` (aliasing `self.store`).
+    /// Pair with `deinit`; heap callers `gpa.destroy` only when `!self.leaked`.
     pub fn init(
         self: *State,
         gpa: std.mem.Allocator,
@@ -124,9 +100,7 @@ pub const State = struct {
         self.store.water = water;
     }
 
-    /// Restores the captured FUSE_INIT request in an image that inherited
-    /// the connection. Refuses an empty or oversized one: without a request
-    /// to replay the session answers every op with EIO.
+    /// Installs the captured `FUSE_INIT` request for an inherited connection; refuses empty/oversized payloads.
     pub fn setInitRequest(self: *State, msg: []const u8) !void {
         if (msg.len == 0 or msg.len > self.init_raw.len) return error.BadInitRequest;
         @memcpy(self.init_raw[0..msg.len], msg);
@@ -157,9 +131,7 @@ pub const State = struct {
     }
 
     fn spawnWorkers(self: *State) void {
-        // Reserve before spawning: an append failure after a spawn used to
-        // detach that worker beyond the workers-list joins, letting it run
-        // unsupervised against State after deinit's drain gave up waiting.
+        // Reserve before spawning so an append OOM cannot strand a worker unjoined.
         self.workers.ensureTotalCapacity(self.gpa, 3) catch {
             std.log.err("cannot allocate worker registry; peer http, discovery, and culling disabled", .{});
             return;
@@ -175,25 +147,17 @@ pub const State = struct {
             std.log.err("spawn {s} thread: {t}", .{ what, err });
             return;
         };
-        // Capacity was reserved for every worker up front, so this cannot
-        // fail and strand a spawned thread detached from shutdown joins.
+        // Capacity pre-reserved above, so append cannot fail.
         self.workers.appendAssumeCapacity(t);
     }
 
-    /// Single shutdown path: signal workers, stop accepting, join background
-    /// loops, drain in-flight connection handlers, and only then release
-    /// what they reference. A leftover detach-then-sleep teardown used to
-    /// free State while a detached thread was still inside it. When a
-    /// handler outlives the drain, store and catalog stay allocated (the
-    /// same stuck-handler policy as Store.deinit) and the caller must not
-    /// free `self`.
+    /// Shutdown sequence: stop workers/acceptors, join background threads, drain
+    /// in-flight handlers (up to 40s), then free resources. If a handler outlives
+    /// the drain, sets `leaked = true` and leaks `State` (matching `Store.deinit`).
     pub fn deinit(self: *State) void {
         self.running.store(false, .release);
         self.server.stop();
-        // Joining the HTTP thread retires its accept loops: past this point
-        // no new connection handler can start, so the drain below cannot
-        // race a fresh accept. Handlers get 30s socket timeouts; allow a
-        // little more.
+        // Joining HTTP accept threads prevents new handlers before draining (handlers have 30s timeouts).
         for (self.workers.items) |t| t.join();
         self.workers.deinit(self.gpa);
         var waited: u32 = 0;
@@ -201,12 +165,7 @@ pub const State = struct {
             sys.sleepMs(self.io, 100);
         }
         if (self.server.isBusy()) {
-            // A detached handler or worker outlived the drain (stalled peer sink
-            // resets its 30s send timeout on every chunk; an NFS-hung
-            // originPread never returns). Freeing State here hands that
-            // thread freed memory the moment its current syscall unwinds.
-            // Leak the whole tree instead, mirroring Store.deinit's
-            // stuck-handler policy; process exit reclaims it.
+            // Stuck handler (e.g. stalled peer sink or hung NFS): leak state until process exit.
             self.leaked = true;
             std.log.warn("shutdown: peer handler still inflight after drain; leaking mount state", .{});
             return;
@@ -231,9 +190,7 @@ pub const State = struct {
     }
 };
 
-/// The State the request being served belongs to. Set once per low-level
-/// op from `fuse_req_userdata`, so the path handlers below stay free of
-/// libfuse request types and remain callable from tests.
+/// Active request's `State` (set per low-level op from `fuse_req_userdata`) so `mf_*` stay testable.
 threadlocal var tls_state: ?*State = null;
 
 fn statePtr() *State {
@@ -245,9 +202,7 @@ fn cPath(p: [*c]const u8) []const u8 {
     return std.mem.span(p);
 }
 
-/// "" and "/" name the mount root itself; everything else must be a clean
-/// relative path once the leading slash is stripped. Null when the path
-/// fails relOk after that strip.
+/// Maps `""`/`"/"` to `""`; strips leading `'/'` and validates via `proto.relOk`, else null.
 fn relFromFuse(path: []const u8) ?[]const u8 {
     if (path.len == 0 or std.mem.eql(u8, path, "/")) return "";
     const rel = if (path[0] == '/') path[1..] else path;
@@ -259,35 +214,23 @@ fn isCluster(path: []const u8) bool {
     return proto.relIsCluster(rel);
 }
 
-/// One path policy for every handler: cluster control files are invisible
-/// (ENOENT for lookup-shaped ops, EPERM for mutation-shaped ops), traversal
-/// or absolute paths get EPERM. Returns 0 with rel set, else the errno.
-/// Every op must go through here; handlers that skipped the cluster check
-/// let truncate/chmod/read reach the lease files create/unlink already deny.
+/// Unified handler path gate: denies `.cluster` with `cluster_rc` (ENOENT for lookup,
+/// EPERM for mutation) and invalid/traversal paths with `-EPERM`. Returns 0 with `rel` set.
 fn resolveRel(p: []const u8, cluster_rc: c_int, rel: *[]const u8) c_int {
     if (isCluster(p)) return cluster_rc;
     rel.* = relFromFuse(p) orelse return -sys.c.EPERM;
     return 0;
 }
 
-/// Client-supplied create/mkdir/chmod modes carry permission bits only. The
-/// FUSE authority transition makes the daemon the owner of everything created
-/// through the mount, and Linux honors S_ISUID/S_ISGID in open(2)/mkdir(2)
-/// create modes just as it does in a later chmod(2) on those daemon-owned
-/// files, so passing the caller's mode verbatim would let any writer to a
-/// mount directory plant a setuid/setgid executable owned by the daemon uid
-/// -- root on an allow_other root mount. Nothing this filesystem stores
-/// (model weights, cache artifacts) has a use for special bits.
+/// Strips setuid/setgid/sticky bits from client create/mkdir/chmod modes so mount
+/// writers cannot plant privileged executables owned by the daemon uid.
 fn clientCreateMode(mode: fuse.mode_t) fuse.mode_t {
     return mode & 0o777;
 }
 
 test "mf_create honors O_EXCL at the origin and keeps the legacy truncate" {
-    // The caller's O_EXCL used to be dropped, so an exclusive creator racing
-    // another node's file O_TRUNC'd it out of existence instead of failing
-    // EEXIST. Flags reach the origin open through fiFlags (offset 0 of the
-    // opaque fuse_file_info head, the same raw-access contract as the
-    // bitfield and fh accessors above).
+    // Caller `O_EXCL` reaches origin via `fiFlags` (offset 0 of `fuse_file_info`),
+    // returning EEXIST instead of truncating an existing file.
     const gpa = std.testing.allocator;
     var ob: [128]u8 = undefined;
     var cb: [128]u8 = undefined;
@@ -309,16 +252,11 @@ test "mf_create honors O_EXCL at the origin and keeps the legacy truncate" {
     tls_state = &st;
     defer tls_state = null;
 
-    // Handlers take mount-relative C strings (libfuse hands them over
-    // NUL-terminated; cPath spans to the terminator, so the buffer must be
-    // sentinel-terminated like the real thing): relFromFuse strips the
-    // leading slash and originPath resolves the rest under the origin.
+    // Mount-relative NUL-terminated path (`relFromFuse` strips leading `/`).
     var rel_buf: [64:0]u8 = undefined;
     const rel = try std.mem.printSentinel(&rel_buf, "/excl.bin", .{}, 0);
 
-    // fuse_file_info is opaque to translate-c, so the test speaks the same
-    // raw dialect as the accessors: a zeroed byte buffer whose first int32
-    // is the flags word.
+    // Opaque `fuse_file_info`: first int32 is the `flags` field.
     var fi_buf: [64]u8 align(8) = undefined;
     const fi: ?*fuse.fuse_file_info = @ptrCast(&fi_buf);
 
@@ -366,12 +304,8 @@ test "mf_create honors O_EXCL at the origin and keeps the legacy truncate" {
 }
 
 test "mf_create replayed without intervening bytes keeps the one-create entry" {
-    // FUSE can replay a create whose reply was lost. The replay must end
-    // where the first create did: same live cache entry, same generations,
-    // instead of a second detach-and-distrust that unlinks data/meta again.
-    // A distinct create after bytes landed is not a replay -- it still
-    // truncates the origin and replaces the entry, exactly as one
-    // non-exclusive create always did.
+    // FUSE create replay on an unchanged empty file keeps the live entry and generations;
+    // a create after intervening writes still truncates and replaces the entry.
     const gpa = std.testing.allocator;
     var ob: [128]u8 = undefined;
     var cb: [128]u8 = undefined;
@@ -421,9 +355,7 @@ test "mf_create replayed without intervening bytes keeps the one-create entry" {
     try std.testing.expectEqual(@as(u64, 0), second.size);
     second.mu.unlock(std.testing.io);
 
-    // A write through the cache moves write_seq, so the next create is a
-    // distinct create even where origin stamps cannot tell: it truncates
-    // and replaces the entry instead of keeping it.
+    // Cache write bumps `write_seq`, so next create truncates and replaces the entry.
     {
         const base = st.store.snapshotWriteBase("twice.bin");
         defer if (base.file) |bf| st.store.releaseFile(bf);
@@ -436,12 +368,7 @@ test "mf_create replayed without intervening bytes keeps the one-create entry" {
         try std.testing.expectEqual(@as(u64, 0), replaced.size);
     }
 
-    // A distinct create still truncates: bytes landed on the origin since
-    // the first create do not survive it, and the live entry answers at
-    // size 0 either way. (The origin write goes around the mount, as
-    // another node's would; on a coarse-stamp filesystem the identity may
-    // not have moved enough to tell, so assert the truncated state, not
-    // which entry object serves it.)
+    // Direct origin write (bypassing mount) is still truncated to 0 by the next create.
     var zb: [256]u8 = undefined;
     var pb: [256]u8 = undefined;
     const zp = try sys.toZ(&zb, try std.mem.print(&pb, "{s}/twice.bin", .{origin_d}));
@@ -456,10 +383,7 @@ test "mf_create replayed without intervening bytes keeps the one-create entry" {
 }
 
 test "mf_statfs answers the origin filesystem in statvfs shape" {
-    // The reply is hand-mapped from struct statfs onto libfuse's statvfs, so
-    // every field is checked against the kernel's own statfs of the same
-    // name: a field copied from the wrong source, or the f_favail/f_namemax
-    // derivations dropped, would otherwise reach `df` as plausible numbers.
+    // Verify hand-mapped `statfs` -> `statvfs` fields (including `f_favail`/`f_namemax`/`f_fsid`).
     const gpa = std.testing.allocator;
     var ob: [128]u8 = undefined;
     var cb: [128]u8 = undefined;
@@ -506,13 +430,10 @@ test "mf_statfs answers the origin filesystem in statvfs shape" {
         std.mem.asBytes(&out.f_fsid)[0..8],
     );
 
-    // A null stbuf is the "count only" call: the statfs still runs and the
-    // handlers behind it still answer, so a transport error is not masked.
+    // Null `stbuf` still runs `statfs` so transport errors are not masked.
     try std.testing.expectEqual(@as(c_int, 0), mf_statfs("/model.bin", null));
 
-    // Denials keep the shape the rest of the mount uses: no such name, a
-    // planted symlink (ELOOP, so `df` of a link to / cannot report the host
-    // root), and the hidden cluster directory.
+    // Denials: ENOENT for missing/`.cluster`, ELOOP for planted symlink.
     try std.testing.expectEqual(@as(c_int, -sys.c.ENOENT), mf_statfs("/missing.bin", &out));
     var lb: [sys.c.PATH_MAX]u8 = undefined;
     try std.testing.expectEqual(
@@ -615,9 +536,7 @@ test "truncate invalidates cached bytes and succeeds even when origin close fail
         const entry = st.store.lookupRef(rel);
         if (entry) |file| st.store.releaseFile(file);
         try std.testing.expectEqual(live, entry != null);
-        // The truncate landed on the origin before close; reporting the
-        // close errno would invite a blind retry that re-wipes the cache.
-        // Success with the landed size applied is the idempotent answer.
+        // Origin truncate landed before close; returning 0 prevents blind retries from re-wiping cache.
         try std.testing.expectEqual(@as(c_int, 0), truncateWithClose("/model.bin", 4, null, Close.fail));
         if (st.store.lookupRef(rel)) |file| {
             defer st.store.releaseFile(file);
@@ -647,9 +566,7 @@ test "truncate invalidates cached bytes and succeeds even when origin close fail
 }
 
 test "truncate to a larger size records the new size while a read holds xfer" {
-    // The truncateWithClose comment above explains why the size must follow
-    // the origin even when the bitfield reallocation is deferred; this pins
-    // it: the grown bytes have to read back at their real offset.
+    // Verify grown `file.size` follows origin while `bits.bytes` reallocation is deferred under `xfer`.
     const gpa = std.testing.allocator;
     var ob: [128]u8 = undefined;
     var cb: [128]u8 = undefined;
@@ -676,11 +593,8 @@ test "truncate to a larger size records the new size while a read holds xfer" {
     const file = st.store.lookupRef(rel) orelse return error.TestUnexpectedResult;
     defer st.store.releaseFile(file);
 
-    // Hold xfer across the truncate, as a concurrent peer /data sendfile or
-    // FUSE read does, so truncateWithClose takes its in-place arm. Grow across
-    // an 8-piece byte boundary (16 -> 160 bytes = 1 -> 10 pieces = 1 -> 2
-    // bitfield bytes) to prove truncateWithClose does not realloc bits.bytes
-    // under the active transfer.
+    // Hold `xfer` across grow (16 -> 160 B, 1 -> 10 pieces) to verify `file.size` updates
+    // in place without reallocating `bits.bytes`.
     st.store.beginXfer(file);
     const old_bits_ptr = file.bits.bytes.ptr;
     const old_nbits = file.bits.nbits;
@@ -798,14 +712,8 @@ const fuzz_path_corpus = [_][]const u8{
     &seed_path_unicode,
 };
 
-/// Every FUSE operation hands this gate a path any local process chose, so
-/// the harness treats it as untrusted wire input. Asserts the gate's
-/// published contract end to end: cluster control paths are denied under
-/// both handler shapes (lookup ENOENT, mutation EPERM) whatever rides
-/// behind them; results are deterministic across repeated calls; and the
-/// one invariant every downstream handler leans on holds -- an accepted rel
-/// is either the mount root itself or relOk-clean, so its join with
-/// the origin/cache roots cannot escape either directory.
+/// Fuzzes `relFromFuse`/`resolveRel`/`isCluster`: `.cluster` always returns caller's
+/// `cluster_rc`, results are deterministic, and every accepted `rel` is `""` or `relOk`.
 fn fuzzPathGateOne(_: void, smith: *std.testing.Smith) anyerror!void {
     var buf: [512]u8 = undefined;
     const p = buf[0..smith.slice(&buf)];
@@ -897,9 +805,7 @@ test "readdir resume splits a large listing without duplicates or gaps" {
         try std.testing.expectEqualStrings("1:.,2:..,3:one,4:two,5:three,6:four,7:five,", sink.out.items);
     }
 
-    // The old all-zero-offset shape made every full-buffer break restart
-    // the directory: chunked calls must instead continue after the last
-    // emitted ordinal, and the concatenation must equal the single call.
+    // Chunked resume continues past the last ordinal; concatenation matches a single call.
     var joined: std.ArrayList(u8) = .empty;
     defer joined.deinit(gpa);
     {
@@ -949,10 +855,7 @@ test "readdir resume splits a large listing without duplicates or gaps" {
 }
 
 test "readdir omits names relOk would refuse" {
-    // Origin filenames are bytes: a co-tenant can plant `a\nERROR.bin` or
-    // `model\u{200b}.bin`. open/getattr already EPERM those via relOk; the
-    // listing must not emit them either, or `ls /models` splits / spoofs.
-    // NFC/NFD spellings and non-UTF-8 names stay visible (byte-exact identity).
+    // Filter names rejected by `relOk` (control/invisible chars) while preserving NFC/NFD and raw non-UTF-8.
     const gpa = std.testing.allocator;
     var db: [128]u8 = undefined;
     const scratch = try sys.scratchDir(&db, "modelfs-readdir-ctl");
@@ -1010,11 +913,7 @@ test "readdir omits names relOk would refuse" {
 }
 
 test "rename flag passthrough keeps NOREPLACE and EXCHANGE semantics" {
-    // The flags libfuse forwards ride unchanged into the origin's
-    // renameat2: NOREPLACE must refuse an existing destination instead of
-    // silently overwriting it, and EXCHANGE must swap two names in place.
-    // This pins the translated call surface mf_rename hands the flags to,
-    // argument order included.
+    // `mf_rename` forwards `renameat2` flags (`RENAME_NOREPLACE`, `RENAME_EXCHANGE`) verbatim.
     const io = std.testing.io;
     var db: [128]u8 = undefined;
     const scratch = try sys.scratchDir(&db, "modelfs-rename-flags");
@@ -1087,8 +986,7 @@ fn mf_open(path: [*c]const u8, fi: ?*fuse.fuse_file_info) callconv(.c) c_int {
         const base = st.store.snapshotWriteBase(rel);
         defer if (base.file) |bf| st.store.releaseFile(bf);
         var ost: sys.c.struct_stat = undefined;
-        // Return the captured errno, like getattr/read do: re-reading errno here
-        // would report whatever ran between the failed stat and this return.
+        // Return the captured `statOrigin` errno directly (not a later thread errno).
         const rc = st.store.statOrigin(rel, &ost);
         if (rc != 0) {
             countMetaErr(st, rc);
@@ -1098,19 +996,13 @@ fn mf_open(path: [*c]const u8, fi: ?*fuse.fuse_file_info) callconv(.c) c_int {
         if ((ost.st_mode & sys.c.S_IFMT) != sys.c.S_IFREG) return 0;
         if ((fiFlags(fi) & sys.c.O_TRUNC) != 0) return mf_truncate(path, 0, fi);
         const size = sys.sizeFromStat(ost.st_size) orelse {
-            // The read path counts this same unusable origin size as
-            // reads_err; without the count here an origin handing back a
-            // size the daemon cannot read fails every open with EIO and
-            // moves no counter, so the tick line stays silent.
+            // Count unusable origin size in `opens_err` (matching `reads_err` on read).
             _ = st.store.stats.opens_err.fetchAdd(1, .monotonic);
             std.log.warn("origin size unusable for {s}; failing open", .{rel});
             return -sys.c.EIO;
         };
         const opened = st.store.getIdentifiedGuarded(base, rel, size, store_mod.OriginId.fromStat(ost), sys.monoSec(st.io)) catch |err| {
-            // Every read of this file traverses this open, so an entry that
-            // cannot be built is a mount-wide stall the client sees as
-            // ENOMEM on the first open. Counted like fileForRead counts the
-            // identical failure on the read path.
+            // Count cache-entry alloc failures in `opens_err` (matching `fileForRead`).
             _ = st.store.stats.opens_err.fetchAdd(1, .monotonic);
             std.log.warn("cache entry open failed for {s} ({t}); failing open", .{ rel, err });
             return -sys.c.ENOMEM;
@@ -1119,21 +1011,14 @@ fn mf_open(path: [*c]const u8, fi: ?*fuse.fuse_file_info) callconv(.c) c_int {
             .entry => |f| f,
             .raced => {
                 if (attempt + 1 < store_mod.Store.raced_attempts_max) continue;
-                // Concurrent mutation persisted across retries: the origin
-                // file exists, so succeed open without applying a stale stat
-                // or inserting a zombie entry (next read/open observes the
-                // settled state).
+                // Persistent mutation race: origin exists, so succeed open without inserting stale state.
                 return 0;
             },
         };
         defer st.store.releaseFile(file);
         const fd = st.store.openCache(file);
         if (fd < 0) {
-            // Same best-effort warmup mf_create already uses: the origin
-            // file is there, and mf_read falls back to origin when the
-            // cache cannot land a fill. Failing open here turned a full or
-            // broken cache disk into a total outage -- engines never reach
-            // the read path that already degrades.
+            // Best-effort cache warmup: origin exists and `mf_read` falls back to origin on cache failure.
             std.log.warn("cache open failed for {s} (errno {d}); reads will use origin until the cache recovers", .{ rel, -fd });
         }
         return 0;
@@ -1148,33 +1033,19 @@ fn mf_create(path: [*c]const u8, mode: fuse.mode_t, fi: ?*fuse.fuse_file_info) c
     if (rerr != 0) return rerr;
     var buf: [sys.c.PATH_MAX]u8 = undefined;
     const op = st.store.originPath(&buf, rel) catch return -sys.c.ENAMETOOLONG;
-    // O_NOFOLLOW like every daemon write into a tree someone else can plant
-    // names in: a symlink staged at this name on the shared origin must not
-    // turn the create's O_TRUNC into a truncate of the link's target.
-    // O_NONBLOCK: an existing FIFO at the name must not hang this handler.
-    // O_EXCL from the caller reaches the origin instead of being dropped:
-    // on a shared write authority, an exclusive creator racing another
-    // node's file must fail EEXIST, not O_TRUNC it out of existence.
+    // O_NOFOLLOW blocks symlink truncation; O_NONBLOCK avoids FIFO hang; forward caller O_EXCL.
     const excl = (fiFlags(fi) & sys.c.O_EXCL) != 0;
     const cflags: c_int = sys.c.O_CREAT | sys.c.O_RDWR | sys.c.O_NOFOLLOW | sys.c.O_NONBLOCK |
         (if (excl) sys.c.O_EXCL else @as(c_int, 0));
     const fd = sys.open(op, cflags, clientCreateMode(mode));
     if (fd < 0) {
-        // A refusal here (no space, read-only export, permissions) is the
-        // only thing in the daemon that says the origin stopped accepting
-        // new model files; noteOriginIo names the path and errno once
-        // instead of leaving the client to carry it. ENOENT/EEXIST/EISDIR
-        // stay silent there, as every other path-level answer does.
+        // Record origin I/O outages via `noteOriginIo` (ENOENT/EEXIST/EISDIR stay silent).
         const rc = sys.negErrno();
         st.store.noteOriginIo(rel, rc, "create");
         return rc;
     }
-    // FUSE replay of a create whose reply was lost: opening without O_TRUNC
-    // when !excl avoids bumping mtime/ctime on filesystems (e.g. btrfs)
-    // where O_TRUNC on an already-empty file updates inode timestamps. If
-    // the file is non-empty we ftruncate(fd, 0) below; if it is already
-    // empty and its identity + generations match, keep the live entry
-    // instead of detaching it and unlinking its data/meta a second time.
+    // Avoid O_TRUNC on open (btrfs bumps mtime/ctime even on empty files); ftruncate
+    // non-empty files instead so FUSE create replays on unchanged empty files keep the live entry.
     var fst: sys.c.struct_stat = undefined;
     const fstat_ok = sys.fstat(fd, &fst) == 0;
     const is_reg = fstat_ok and (fst.st_mode & sys.c.S_IFMT) == sys.c.S_IFREG;
@@ -1194,16 +1065,10 @@ fn mf_create(path: [*c]const u8, mode: fuse.mode_t, fi: ?*fuse.fuse_file_info) c
         if (cr != 0) return cr;
         return 0;
     }
-    // O_TRUNC replaced the origin bytes at this path. Detach any pre-existing
-    // live entry and unlink data/ + meta/ (preserving pin/) so a closeWrite
-    // error or warmup failure can never leave a stale pre-create file.size in
-    // RAM and detached entries stay isolated on unlinked orphan inodes.
+    // Detach prior live entry and unlink data/+meta/ (keeping pin/) before returning `cr`.
     st.store.detachAndDistrust(rel);
     if (cr != 0) return cr;
-    // The origin create above already landed: failing the syscall here (entry
-    // warmup OOM) would tell the caller the create failed over a file that
-    // exists and was possibly truncated. Warmup samples the real post-create
-    // origin stat and backs off on any concurrent write/open/unlink race.
+    // Origin create already landed; best-effort warmup never fails the syscall.
     st.store.warmupCreated(rel, sys.monoSec(st.io)) catch |err| {
         _ = st.store.stats.create_warmup_err.fetchAdd(1, .monotonic);
         std.log.warn("cache entry warmup failed for {s} ({t}); rebuilding on next open", .{ rel, err });
@@ -1216,9 +1081,7 @@ fn originFillBuf(st: *State, file: *store_mod.Store.Cached, idx: u32, buf: []u8,
     if (n == @as(isize, @intCast(buf.len))) return 0;
     st.store.abortFill(file, idx, sys.monoSec(st.io));
     _ = st.store.stats.fill_err_origin.fetchAdd(1, .monotonic);
-    // The reader sees EIO and nothing else names the cause; keep the
-    // same sender-side trace serveData's hydration branch does,
-    // distinguishing a real errno from a short read.
+    // Log errno vs short read (matching `serveData`) before surfacing EIO to reader.
     if (n < 0)
         std.log.warn("origin fill failed for {s} piece {d} (errno {d}); failing read", .{ file.rel, idx, -n })
     else
@@ -1228,16 +1091,9 @@ fn originFillBuf(st: *State, file: *store_mod.Store.Cached, idx: u32, buf: []u8,
 }
 
 fn hydratePiece(st: *State, file: *store_mod.Store.Cached, idx: u32, scratch: []u8, origin_fd: c_int) i32 {
-    // piece.len() never exceeds piece_size, even when a concurrent append
-    // grows the tail piece after cover() was computed, so the caller's
-    // piece-size scratch always fits. An allocation failure claiming the
-    // piece must fail this read with ENOMEM rather than hang: beginFill
-    // surfaces claim OOM instead of retrying it forever.
-    // Claim and completion are separate clock samples on purpose: a slow
-    // fill must land a fresh recency stamp (finishPiece), not the claim's
-    // pre-transfer one, or a piece that filled for minutes is born punchable.
-    // Miss latency is claim-to-cache-write: exactly the stall the reader
-    // eats for this piece. Failed fills keep their error counts and no time.
+    // `piece.len()` <= `piece_size` fits `scratch`; claim OOM fails with `-ENOMEM`.
+    // Claim and completion sample separate clocks so slow fills get fresh recency.
+    // Latency measures claim-to-cache-write; failed fills record only error counts.
     const fill_t0 = sys.monoNs(st.io);
     var from_peer = false;
     var prefer_origin = st.store.wroteLocally(file);
@@ -1250,13 +1106,8 @@ fn hydratePiece(st: *State, file: *store_mod.Store.Cached, idx: u32, scratch: []
             return -sys.c.ENOMEM;
         };
         piece_len = switch (cl) {
-            // Filled by someone else; the entry was forgotten, or a truncate
-            // shrank the file below the piece between claim and sample (the
-            // claim was dropped unmarked):
-            // report success either way -- the bounds-checked read below then
-            // returns a short count against the new size. Passing an empty
-            // buffer onward would underflow fillFromPeers' range end computation
-            // (out.len - 1) and abort the daemon.
+            // Filled concurrently, forgotten, or truncated past EOF (zero-len dropped as `.raced`).
+            // Return 0 so the bounds-checked read returns a short count without underflowing `out.len - 1`.
             .filled, .raced => return 0,
             .len => |n| n,
         };
@@ -1268,22 +1119,14 @@ fn hydratePiece(st: *State, file: *store_mod.Store.Cached, idx: u32, scratch: []
         from_peer = !prefer_origin;
         var expect: ?[piece.digest_len]u8 = null;
         if (from_peer) {
-            // R2: a peer fill is only admissible when a trusted digest exists
-            // to verify it against (learned from the origin manifest, a prior
-            // origin fill, or this node's own write-through). Without one the
-            // bytes are unverifiable, so the piece hydrates from origin -- the
-            // trust root -- instead of accepting peer bytes blindly. expectedHash
-            // loads the manifest lazily (one origin read per entry size), so a
-            // cold entry can verify peer fills from the start.
+            // R2: peer fills require a trusted digest (manifest, prior origin fill, or local write-through);
+            // fall back to origin when absent. `expectedHash` loads the manifest lazily.
             expect = st.store.expectedHash(file, idx, sys.monoMs(st.io));
             if (expect == null) from_peer = false;
         }
         if (from_peer) {
             peer.fillFromPeers(st.gpa, st.server.psk, &st.catalog, file.rel, idx, st.store.piece_size, buf, &st.store.stats) catch |err| {
-                // NoPeer is the expected fleet-wide miss (already warned per
-                // candidate inside fetchFromCands); anything else -- an
-                // allocation failure while probing, say -- must not read as
-                // a healthy fallback.
+                // Log non-`NoPeer` failures (e.g. probe OOM); `NoPeer` already warned per candidate.
                 if (err != error.NoPeer)
                     std.log.warn("peer fill failed for {s} piece {d} ({t}); refilling from origin", .{ file.rel, idx, err });
                 from_peer = false;
@@ -1291,11 +1134,7 @@ fn hydratePiece(st: *State, file: *store_mod.Store.Cached, idx: u32, scratch: []
         }
         var filled_digest: [piece.digest_len]u8 = undefined;
         if (from_peer) {
-            // Verify before admit: the fetched bytes must match the trusted
-            // digest or they are discarded unmarked (a hostile peer, an
-            // on-path rewriter, or a peer serving its own corrupt cache), and
-            // the piece refills from origin -- whose bytes are authoritative
-            // and get a fresh digest recorded at admit.
+            // Verify before admit; digest mismatch discards peer bytes and refills from origin.
             piece.digest(buf, &filled_digest);
             const exp = expect.?;
             if (!std.mem.eql(u8, &filled_digest, &exp)) {
@@ -1307,35 +1146,22 @@ fn hydratePiece(st: *State, file: *store_mod.Store.Cached, idx: u32, scratch: []
         if (!from_peer) {
             const oe = originFillBuf(st, file, idx, buf, origin_fd);
             if (oe != 0) return oe;
-            // Origin bytes are the trust root: their digest is the trusted
-            // reference for every later fill of this piece, recorded at admit
-            // with the bit. Not compared against `expect` -- a rewrite with
-            // the same size legitimately changes bytes, and origin wins.
+            // Origin is trust root: record fresh digest at admit (never reject against stale `expect`).
             piece.digest(buf, &filled_digest);
         }
         var marked = false;
         const rc = st.store.completeFillMarked(file, idx, buf, filled_digest, sys.monoSec(st.io), &marked);
         if (rc != 0) {
-            // Cache-write refusal leaves the piece unmarked. serveHydrated
-            // tries the origin before returning this errno to the reader.
-            // Failed fills keep their error counts but contribute no time,
-            // fill count, or byte totals to the tick line's averages.
+            // Cache write failed; piece stays unmarked (`serveHydrated` falls back to origin).
             _ = st.store.stats.fill_err_cache.fetchAdd(1, .monotonic);
             std.log.warn("cache write refused {s} piece {d} (errno {d}); piece unmarked", .{ file.rel, idx, -rc });
             return rc;
         }
         if (marked) break;
-        // Entry died or was invalidated under active `xfer` while this fill
-        // was in flight: return 0 immediately so `readServedClaimed` falls
-        // back to origin instead of stalling 2 ms or returning spurious -EIO.
+        // Entry died or invalidated under `xfer`: return 0 immediately for origin fallback.
         if (file.dead.load(.acquire) or file.invalPending()) return 0;
-        // A local write-through discarded this fill (peer bytes would have
-        // overwritten it). One origin retry is the intended recovery; looping
-        // past that would stall this FUSE worker for as long as writers keep
-        // bumping the generation, and returning 0 unmarked would serve hole
-        // zeros. Fail the read so the client retries.
-        // One origin retry after a discard: a second discard fails the read
-        // instead of spinning this worker while writers keep landing.
+        // Local write-through discarded this fill: retry once from origin, then fail `-EIO`
+        // (returning 0 unmarked would serve hole zeros; unbounded retries stall the FUSE worker).
         if (discard_retries >= 1) {
             std.log.warn("fill discarded for {s} piece {d} after origin retry; piece unmarked", .{ file.rel, idx });
             return -sys.c.EIO;
@@ -1345,9 +1171,7 @@ fn hydratePiece(st: *State, file: *store_mod.Store.Cached, idx: u32, scratch: []
         from_peer = false;
         sys.sleepMs(st.io, 2);
     }
-    // Counted per fill instead of logged: a single model read covers hundreds
-    // of pieces, and the totals land in status.json and the discovery tick's
-    // summary line. Failures keep their own warns at the failure sites.
+    // Aggregate per-fill stats (claim-to-cache-write latency) for `status.json` and tick logs.
     const s = &st.store.stats;
     // Sampled after the cache write lands: the published average is the full
     // claim-to-cache-write stall the reader ate for this piece.
@@ -1364,26 +1188,17 @@ fn hydratePiece(st: *State, file: *store_mod.Store.Cached, idx: u32, scratch: []
     return 0;
 }
 
-/// `file_size` must be a size sample taken under file.mu by the caller (the
-/// same sample that bounded `span`): cover() then agrees with the bounds
-/// check instead of racing a concurrent truncate on an unlocked file.size
-/// read.
+/// `file_size` must come from the caller's `file.mu` sample so `cover()` matches bounds checks.
 fn ensureRange(st: *State, file: *store_mod.Store.Cached, span: piece.Span, file_size: u64) i32 {
     if (file.dead.load(.acquire) or file.invalPending()) return 0;
-    // Ranges extending past `piece.trackedEnd` bypass the cache in
-    // `readServedClaimed` and read directly from origin; do not hydrate
-    // prefix pieces that the read will ignore.
+    // Ranges past `piece.trackedEnd` bypass cache in `readServedClaimed`; skip hydration.
     if (!piece.rangeTracked(span, file_size, st.store.piece_size)) return 0;
     const cov = piece.cover(span, file_size, st.store.piece_size);
     if (cov.start >= cov.end) return 0;
-    // One reusable piece-sized buffer from the store's byte-budgeted pool,
-    // claimed lazily only when some covered piece actually lacks its bit.
+    // Claim one pooled hydration buffer and one origin fd lazily on first missing piece.
     var hbuf: ?store_mod.Store.HydrateBuf = null;
     defer if (hbuf) |hb| hb.release();
-    // One origin open for the whole span: a cold read covering hundreds
-    // of pieces previously paid an NFS open/close per piece. Peer fills
-    // never touch this fd; a negative value is never opened (all pieces
-    // peer-filled) and origin fills surface it as their open errno.
+    // Shared origin fd across the span (opened only if hydration runs).
     var origin_fd: c_int = -sys.c.EIO;
     var origin_opened = false;
     defer if (origin_opened and origin_fd >= 0) sys.close(origin_fd);
@@ -1393,9 +1208,7 @@ fn ensureRange(st: *State, file: *store_mod.Store.Cached, span: piece.Span, file
         if (st.store.bitSet(file, i)) continue;
         if (hbuf == null) {
             hbuf = st.store.claimHydrateBuf() orelse {
-                // Same operator-trace contract as hydratePiece's claim OOM
-                // and serveData's hydration-buffer OOM: the reader sees
-                // ENOMEM and reads_err moves, so the journal must name why.
+                // Log hydration-buffer OOM (matches `hydratePiece` and `serveData`).
                 std.log.warn("hydration buffer alloc failed for {s}; failing read", .{file.rel});
                 return -sys.c.ENOMEM;
             };
@@ -1408,14 +1221,9 @@ fn ensureRange(st: *State, file: *store_mod.Store.Cached, span: piece.Span, file
     return 0;
 }
 
-/// Serve `buf` at `span.off` after hydrating any missing pieces. A failed
-/// fill (dead/full cache, discarded claim) must not black-hole a healthy
-/// origin: `readServed` already degrades a failed cache pread, and this is
-/// the matching miss-path policy. Returning the hydration errno without
-/// the origin read turned a cache-disk failure into a total read outage.
-/// Origin-down fails here too: `originPread` returns the same class of
-/// error, and the caller publishes the hydration errno so the first
-/// failure stays named.
+/// Hydrates missing pieces (if `!ready`) and reads `buf` at `span.off`. On hydration
+/// failure, degrades to `originPread` so cache-disk outages do not fail reads of a healthy origin;
+/// if origin also fails, returns the hydration errno.
 fn serveHydrated(
     st: *State,
     file: *store_mod.Store.Cached,
@@ -1430,11 +1238,8 @@ fn serveHydrated(
     const rc = if (ready) 0 else ensureRange(st, file, span, file_size);
     if (rc == 0) {
         var cache_hit = false;
-        // Both arms already hold xfer (mf_read's beginXfer). The warm path
-        // also keeps file.mu held into readServedHeld; the miss path unlocked
-        // before ensureRange so it takes file.mu via readServedClaimed without
-        // a redundant xfer fetchAdd/fetchSub and samples a fresh monotonic
-        // second AFTER hydration completes.
+        // Both arms hold `xfer` (`mf_read`); `ready` keeps `file.mu` held (`readServedHeld`),
+        // miss path re-acquires `file.mu` (`readServedClaimed`) with a post-hydration timestamp.
         const got = if (ready)
             st.store.readServedHeld(file, buf, span.off, now_sec, &cache_hit)
         else
@@ -1450,14 +1255,9 @@ fn serveHydrated(
     return rc;
 }
 
-/// Live cache entry for a FUSE read, or an errno. A referenced entry is
-/// returned without restatting origin: open and getattr already sampled it,
-/// and a getattr RTT on every 128 KiB read would make the warm NVMe path
-/// pay NFS. Size changes through the mount update the entry in place
-/// (`Store.cacheFillIdentified`, `mf_truncate`); an external origin rewrite
-/// is visible on the next open, matching NFS close-to-open. A cold path (no
-/// live entry) still stats origin so the first read of an unopened file, and
-/// every read after reapIdle dropped the entry, keep their previous errno.
+/// Returns a referenced live cache entry without restatting origin (NFS close-to-open:
+/// mount writes update in place, external rewrites appear on next open). Cold paths stat
+/// origin and guard insertion with `snapshotWriteBase`; sustained races return `.bypass`.
 fn fileForRead(st: *State, rel: []const u8) union(enum) { err: c_int, bypass, file: *store_mod.Store.Cached } {
     var attempt: u32 = 0;
     while (true) : (attempt += 1) {
@@ -1478,13 +1278,9 @@ fn fileForRead(st: *State, rel: []const u8) union(enum) { err: c_int, bypass, fi
         // into EISDIR would send readers hunting for a directory that is not there.
         var ost: sys.c.struct_stat = undefined;
         const rc_stat = st.store.statOrigin(rel, &ost);
-        // Edge-triggered origin_down lives in statOrigin: path-level answers
-        // (ENOENT, ELOOP, ...) stay counted here but do not raise the flag
-        // (see Store.originIoOutage).
+        // `statOrigin` tracks `origin_down` for outage errnos; count every failed cold read here.
         if (rc_stat != 0) {
-            // An origin outage fails every uncached read here before any tier
-            // runs; without this count reads_err stays flat while clients see
-            // an EIO storm.
+            // Count origin-outage cold-read failures in `reads_err`.
             _ = st.store.stats.reads_err.fetchAdd(1, .monotonic);
             return .{ .err = rc_stat };
         }
@@ -1504,9 +1300,7 @@ fn fileForRead(st: *State, rel: []const u8) union(enum) { err: c_int, bypass, fi
             .raced => {
                 if (st.store.lookupRef(rel)) |live| return .{ .file = live };
                 if (attempt + 1 < store_mod.Store.raced_attempts_max) continue;
-                // Sustained concurrent mutation on this path: bypass cache
-                // insertion and let mf_read serve directly from originPread
-                // rather than returning non-POSIX -EAGAIN on a regular file.
+                // Sustained concurrent mutation: bypass cache to `originPread` (avoid non-POSIX `-EAGAIN`).
                 return .bypass;
             },
         }
@@ -1516,11 +1310,7 @@ fn fileForRead(st: *State, rel: []const u8) union(enum) { err: c_int, bypass, fi
 fn mf_read(path: [*c]const u8, buf: [*c]u8, size: usize, off: fuse.off_t, _: ?*fuse.fuse_file_info) callconv(.c) c_int {
     if (buf == null) return -sys.c.EFAULT;
     const st = statePtr();
-    // Latency covers the whole handler: warm reads too, so the tick line's
-    // average tracks real reader-perceived latency, not just miss stalls.
-    // monoNs is one clock_gettime per FUSE read; the recency stamp below
-    // reuses this sample's seconds instead of paying a second syscall per
-    // read on the warm path.
+    // Single `monoNs` sample times the whole read and supplies warm-path recency seconds.
     const rd_t0 = sys.monoNs(st.io);
     defer {
         _ = st.store.stats.read_nanos.fetchAdd(@intCast(@max(sys.monoNs(st.io) - rd_t0, 0)), .monotonic);
@@ -1551,23 +1341,13 @@ fn mf_read(path: [*c]const u8, buf: [*c]u8, size: usize, off: fuse.off_t, _: ?*f
     const want = @min(size, @as(usize, std.math.maxInt(c_int)));
     if (off < 0) return -sys.c.EINVAL;
     const uoff: u64 = @intCast(off);
-    // Hold xfer from the bit sample through the cache pread: recency
-    // stamping alone cannot cover a straddling read whose next piece
-    // hydrates past recency_secs, or a FUSE worker descheduled between
-    // rangeFilled and readCache. punchPiece and copyIntoCache both refuse (WriteFailed from the fixed writer)
-    // the cache fd while this is nonzero.
+    // Pin `xfer` from bit check through pread so `punchPiece`/`copyIntoCache` cannot race.
     const xfer_ep = st.store.beginXferEpoch(file);
     defer st.store.endXferEpoch(file, xfer_ep);
-    // One size sample under file.mu: truncate/reconcile shrink it
-    // concurrently, and reading it twice unlocked can pass the bounds check
-    // on the old value then underflow the subtraction on the new one.
+    // Sample `file.size` under `file.mu` once to avoid TOCTOU against concurrent truncate.
     file.mu.lockUncancelable(st.io);
     const fsize = file.size;
-    // Checking the covered bits in this same window lets a fully-cached
-    // range skip ensureRange's per-piece lock (hasPiece stamps and
-    // re-checks what we already know). last_access still feeds LRU; the
-    // seconds come from rd_t0's sample (truncated, as monoSec does), not
-    // a second clock read per FUSE read.
+    // Warm check under the same `file.mu` window; reuse `rd_t0` seconds for LRU `touch`.
     const rd_sec: i64 = @intCast(@divTrunc(rd_t0, std.time.ns_per_s));
     file.touch(rd_sec);
     if (uoff >= fsize) {
@@ -1577,16 +1357,11 @@ fn mf_read(path: [*c]const u8, buf: [*c]u8, size: usize, off: fuse.off_t, _: ?*f
     }
     const n = @min(want, @as(usize, @intCast(fsize - uoff)));
     const ready = store_mod.Store.rangeFilled(file, .{ .off = uoff, .len = @as(u64, n) }, fsize, st.store.piece_size);
-    // ready keeps the held lock: serveHydrated's cache pread reuses it
-    // (readServedHeld). A miss drops it before ensureRange, which takes
-    // the lock itself per fill, and serveHydrated samples a post-hydration
-    // instant before readServed.
+    // `ready` keeps `file.mu` held into `readServedHeld`; miss unlocks for `ensureRange`.
     if (!ready) file.mu.unlock(st.io);
     const got = serveHydrated(st, file, rel, buf[0..n], .{ .off = uoff, .len = n }, fsize, ready, rd_sec);
     if (got < 0) {
-        // The failing tier kept its own fill_err_* count; the op-level
-        // counter must still see the read fail, or error-rate alerts keying
-        // on reads_err miss exactly the EIO storms users feel.
+        // Count op-level read failures alongside tier `fill_err_*` counters.
         _ = st.store.stats.reads_err.fetchAdd(1, .monotonic);
     } else {
         _ = st.store.stats.reads_ok.fetchAdd(1, .monotonic);
@@ -1613,9 +1388,7 @@ fn mf_write(path: [*c]const u8, buf: [*c]const u8, size: usize, off: fuse.off_t,
     const want = @min(size, @as(usize, std.math.maxInt(c_int)));
     if (off < 0) return -sys.c.EINVAL;
     const uoff: u64 = @intCast(off);
-    // Snapshot the pre-write entry/generation/purge_epoch before originPwrite
-    // so a concurrent unlink/rename/truncate/O_TRUNC cannot be resurrected or
-    // diverged from origin by our post-write cache update.
+    // Snapshot entry/generation/purge_epoch before `originPwrite` so concurrent unlink/rename/truncate cannot race.
     const write_base = st.store.snapshotWriteBase(rel);
     defer if (write_base.file) |bf| st.store.releaseFile(bf);
     const n = st.store.originPwrite(rel, buf[0..want], uoff);
@@ -1642,9 +1415,7 @@ fn mf_write(path: [*c]const u8, buf: [*c]const u8, size: usize, off: fuse.off_t,
 fn mf_fsync(path: [*c]const u8, datasync: c_int, _: ?*fuse.fuse_file_info) callconv(.c) c_int {
     const st = statePtr();
     var rel: []const u8 = "";
-    // Lookup-shaped denial: open/write on /.cluster already fail ENOENT,
-    // so fsync must not leak that the control dir exists, and must not
-    // COMMIT lease files a FUSE client cannot see.
+    // Lookup-shaped denial: keep `.cluster` hidden and never fsync lease files.
     const rerr = resolveRel(cPath(path), -sys.c.ENOENT, &rel);
     if (rerr != 0) return rerr;
     const t0 = sys.monoNs(st.io);
@@ -1670,11 +1441,7 @@ fn mf_release(path: [*c]const u8, _: ?*fuse.fuse_file_info) callconv(.c) c_int {
     if (rerr != 0 or rel.len == 0) return 0;
     if (st.store.lookupRef(rel)) |file| {
         defer st.store.releaseFile(file);
-        // Close-to-open: the close of a file this node wrote
-        // or filled is the natural moment to publish the piece-hash manifest
-        // that makes the fleet's peer fills verifiable. publishManifest
-        // no-ops unless hashes changed since the last publish; read-only
-        // releases and unchanged entries cost one lock + map-count probe.
+        // Close-to-open: publish piece-hash manifest if hashes changed since last publish.
         st.store.publishManifest(file);
     }
     return 0;
@@ -1695,29 +1462,19 @@ fn truncateWithClose(path: [*c]const u8, size: fuse.off_t, _: ?*fuse.fuse_file_i
     const new_size: u64 = @intCast(size);
     var buf: [sys.c.PATH_MAX]u8 = undefined;
     const op = st.store.originPath(&buf, rel) catch return -sys.c.ENAMETOOLONG;
-    // Snapshot the pre-truncate entry/generation/sequence before ftruncate so
-    // a concurrent write, truncate, or unlink+create+write cannot have its
-    // live Cached.size clobbered by a stale new_size.
+    // Snapshot entry/generation/sequence before `ftruncate` so stale `new_size` cannot clobber concurrent writes.
     const base = st.store.snapshotWriteBase(rel);
     defer if (base.file) |bf| st.store.releaseFile(bf);
-    // O_NOFOLLOW: the ftruncate below must land on the named origin file,
-    // never on a planted symlink's target (arbitrary daemon-writable file).
-    // O_NONBLOCK: a FIFO at the name must not hang this handler.
+    // O_NOFOLLOW blocks symlink targets; O_NONBLOCK avoids FIFO hang.
     const fd = sys.open(op, sys.c.O_WRONLY | sys.c.O_NOFOLLOW | sys.c.O_NONBLOCK, 0);
     if (fd < 0) {
-        // Same reasoning as mf_create: an origin refusal on this direct
-        // open/truncate pair is journaled once with its errno, so a
-        // truncated write that the client cannot explain is answerable.
+        // Journal origin open/truncate refusals once via `noteOriginIo`.
         const rc = sys.negErrno();
         st.store.noteOriginIo(rel, rc, "truncate");
         return rc;
     }
     const origin_tr = sys.ftruncate(fd, new_size);
-    // A close failure after the truncate landed must not turn a completed
-    // truncate into a reported failure the caller retries blindly: the
-    // reply is lost either way, and `applyTruncate` below converges a
-    // replay of this same truncate as a no-op. Surfacing the close errno
-    // instead would make the retry re-wipe a cache refilled in between.
+    // If `ftruncate` succeeded, ignore close errors so callers do not blindly retry and re-wipe cache.
     const cr: c_int = if (origin_tr == 0) 0 else closeWrite(fd);
     if (origin_tr != 0) {
         st.store.noteOriginIo(rel, origin_tr, "truncate");
@@ -1769,12 +1526,7 @@ fn mf_rename(old: [*c]const u8, new: [*c]const u8, flags: c_uint) callconv(.c) c
     if (oerr != 0) return oerr;
     const nerr = resolveRel(cPath(new), -sys.c.EPERM, &nrel);
     if (nerr != 0) return nerr;
-    // Namespace ops present the origin's own rename semantics, flags
-    // included: the kernel routes RENAME_NOREPLACE/EXCHANGE through FUSE's
-    // rename2 and libfuse forwards them here. Dropping them would silently
-    // overwrite a destination the caller asked to keep (mv -n, cp -n) or
-    // move instead of swap (renameat2 EXCHANGE). Cache drop on both names,
-    // including when the origin rename returns ENOENT, is Store.renameOrigin.
+    // Forward `renameat2` flags (`RENAME_NOREPLACE`/`EXCHANGE`) verbatim; `Store.renameOrigin` drops both cache names.
     return st.store.renameOrigin(orel, nrel, flags);
 }
 
@@ -1785,35 +1537,16 @@ fn mf_chmod(path: [*c]const u8, mode: fuse.mode_t, _: ?*fuse.fuse_file_info) cal
     // though create/unlink deny the same paths.
     const rerr = resolveRel(cPath(path), -sys.c.EPERM, &rel);
     if (rerr != 0) return rerr;
-    // Same mask as create/mkdir (see clientCreateMode): chmod(2) honors
-    // S_ISUID/S_ISGID on the daemon-owned origin file exactly like the
-    // create modes do, so an unmasked mode here would let a mount writer
-    // plant the special bit one step after a masked create.
     var buf: [sys.c.PATH_MAX]u8 = undefined;
     const op = st.store.originPath(&buf, rel) catch return -sys.c.ENAMETOOLONG;
-    // sys.chmod opens O_NOFOLLOW then fchmods the fd: a planted origin
-    // symlink (or a racer swapping the name after a lstat) must not route
-    // the daemon's chmod onto the link's target. ELOOP matches O_NOFOLLOW.
+    // Mask special bits (`clientCreateMode`) and use `sys.chmod` (`O_NOFOLLOW` + `fchmod`).
     return sys.chmod(op, clientCreateMode(mode));
 }
 
-/// A READDIR contract has two valid modes: ignore the offset and stamp
-/// every entry zero (only legal when the whole listing fits one reply), or
-/// track offsets and resume where the kernel asks. This walk implements the
-/// second: a listing of a models directory past one reply (~32-128 KiB of
-/// fuse_dirent records) used to stamp every entry offset 0, so the kernel's
-/// next READDIR resumed at 0 and re-received the head of the directory
-/// forever -- duplicates without end in ls/readdir(3). Entries carry stable
-/// 1-based ordinals (".", "..", then origin order); entries at or below the
-/// incoming offset are skipped and emitted entries carry their ordinal,
-/// which is exactly the value the kernel returns to resume after them.
-/// Ordinals are positions over the listing as sampled, so an origin add or
-/// remove between two READDIR calls of one large directory shifts the tail:
-/// a resumed read can then repeat or skip an entry, the accepted tradeoff
-/// of offset-based resume for read-mostly model directories (stable-name
-/// offsets would need a snapshot the path-identity design does not keep).
-/// Separate from ll_readdir so the resume contract is drivable in tests
-/// without mounting.
+/// Offset-resumable READDIR walk emitting 1-based ordinals (".", "..", then origin entries).
+/// Skips ordinals `<= off` so multi-reply directories resume without loops; concurrent
+/// add/remove between replies can shift tail ordinals (accepted for read-mostly model dirs).
+/// Kept separate from `ll_readdir` for unit testing.
 fn readdirResume(names: anytype, emit: anytype, off: fuse.off_t) void {
     var pos: fuse.off_t = 0;
     inline for ([_][]const u8{ ".", ".." }) |dot| {
@@ -1829,12 +1562,8 @@ fn readdirResume(names: anytype, emit: anytype, off: fuse.off_t) void {
     }
 }
 
-/// The origin-side entry stream of an ll_readdir walk: everything invisible
-/// to the mount (dot entries, the control dir at the root, and names
-/// `relOk` would refuse) is filtered here, so the resume ordinals
-/// count only emittable names. A planted origin file `a\nERROR.bin` or
-/// `model\u{200b}.bin` cannot be opened through the mount (resolveRel
-/// returns EPERM); listing it would still inject into `ls` / readdir(3).
+/// Filters `ll_readdir` entries (skips `.`, `..`, root `.cluster`, and non-`relOk` names)
+/// so resume ordinals count only visible names.
 const OriginDirNames = struct {
     dir: *anyopaque,
     hide_cluster: bool,
@@ -1863,19 +1592,8 @@ fn mf_statfs(path: [*c]const u8, stbuf: ?*fuse.struct_statvfs) callconv(.c) c_in
     const rc = st.store.originStatfs(rel, &vs);
     if (rc != 0) return rc;
     if (stbuf) |out| {
-        // libfuse's answer type is POSIX statvfs-shaped (fuse.h includes
-        // <sys/statvfs.h>) while the origin supplies statfs; every counter
-        // the reply names comes from the same kernel call. The libcs sign
-        // statfs's word fields differently (glibc __fsword_t is signed,
-        // musl's is not), so every value goes through sys.fsCount, which
-        // reinterprets the bits: an @intCast of a signed count past 2^63
-        // panics in safe builds and is UB-adjacent in fast ones, and the
-        // f_bsize/f_frsize fields take the same path for the same reason
-        // even though a block size never legitimately reaches that far.
-        // f_fsid is the one spelling trap: glibc's statfs types it struct
-        // __fsid_t while glibc's statvfs holds one unsigned long, and musl
-        // is the mirror image (statfs word, statvfs struct). Same 8 bytes
-        // in all four spellings on LP64, so it moves as bytes.
+        // Map `struct statfs` -> `struct statvfs` via `sys.fsCount` (handles glibc signed
+        // vs musl unsigned `__fsword_t`); copy 8-byte `f_fsid` raw across LP64 libc layouts.
         out.f_bsize = @intCast(sys.fsCount(vs.f_bsize));
         out.f_frsize = @intCast(sys.fsCount(vs.f_frsize));
         out.f_blocks = @intCast(sys.fsCount(vs.f_blocks));
@@ -1914,12 +1632,8 @@ export fn ll_destroy(ud: ?*anyopaque) callconv(.c) void {
     tls_state = null;
 }
 
-/// One discovery-tick origin sample: publish then refresh, then feed the
-/// combined errno into origin_down / lease_err. An idle node never getattr's,
-/// so without this the origin health gauge stays 0 until the first client
-/// I/O even though the tick already wrote the origin. Mount startup uses
-/// the same helper so a dead NFS is visible in status.json before the
-/// first FUSE op.
+/// Runs one publish+refresh tick and feeds the combined errno into `lease_err` and `origin_down`
+/// (shared with mount startup so idle nodes still detect a dead origin).
 pub fn tickCluster(st: *State, now: i64) void {
     st.catalog.publish(now);
     st.catalog.refresh(now);
@@ -1943,25 +1657,16 @@ fn napMs(st: *State, ms: u32) void {
 
 fn cullLoop(st: *State) void {
     var culling = false;
-    // statfs failure reads as "100% free" downstream, i.e. culling off.
-    // Without this line a broken cache mount silently suspends culling until
-    // the disk fills; log each failure run once instead of every 2s tick.
+    // Edge-trigger cache `statfs` errors so a broken cache mount warns once instead of every 2s.
     var statfs_failing = false;
     // Last phase a journal line named, so the driver logs each edge once.
     var logged_phase: cull.Phase = .run;
-    // In-memory per-file state (map entries, open cache fds) is reaped on a
-    // slow cadence: entries idle this long with nothing cached are freed, so
-    // nodes churning through many model paths stay bounded without unlinks.
+    // Reap idle uncached entries every 30s (after 300s idle) to bound map/fd footprint.
     const reap_every_secs: i64 = 30;
     const reap_idle_secs: i64 = 300;
     var last_reap = sys.monoSec(st.io);
     while (st.running.load(.acquire)) {
-        // One monotonic instant per round: the reap gate, reapIdle's cutoff,
-        // its reschedule stamp, and every cullBatch recency decision below run
-        // on this sample instead of four reads drifting across the round.
-        // punchPiece/cullBatch/reapIdle take the instant in precisely so their
-        // decisions stay pure functions of state plus one clock sample
-        // (see store.zig), which only holds if the driver samples once.
+        // Single monotonic sample per round for `reapIdle` and `cullBatch` recency checks.
         const now = sys.monoSec(st.io);
         if (now -| last_reap >= reap_every_secs) {
             st.store.reapIdle(now, reap_idle_secs);
@@ -1973,17 +1678,11 @@ fn cullLoop(st: *State) void {
             napMs(st, 2000);
             continue;
         };
-        // Closure for the suspension line above: without it a suspended
-        // stretch reads as permanent -- nothing in the journal ever says
-        // culling came back after the cache fs healed or was remounted.
+        // Log recovery edge when cache `statfs` resumes.
         if (statfs_failing) std.log.info("cache statfs recovered on {s}; culling resumed", .{st.store.cache});
         statfs_failing = false;
         const ph = cull.phase(free_pct, st.store.water, culling);
-        // One line per phase edge, and this is the only journal signal for
-        // disk pressure: pieces_culled rides the tick line, but a cache
-        // filling toward bcull that has nothing punchable yet moves no
-        // counter at all, so the operator watching the journal sees nothing
-        // until the floor. cull.phase hysteresis keeps the edges rare.
+        // Log cull phase transitions once per edge (`cull.phase` hysteresis prevents chatter).
         if (ph != logged_phase) {
             var lbuf: [256]u8 = undefined;
             const line = formatCullPhase(ph, free_pct, st.store.water, st.store.cache, &lbuf);
@@ -2000,11 +1699,8 @@ fn cullLoop(st: *State) void {
     }
 }
 
-/// The journal line for one cull phase edge. The caller logs it at warn for
-/// .cull and .stop and at info for the .run recovery. Pure so the wording is
-/// pinned by a test instead of only reachable by filling a real cache to a
-/// watermark. A path too long for `buf` yields the truncated fallback rather
-/// than dropping the line.
+/// Formats one cull phase edge message (warn for `.cull`/`.stop`, info for `.run`),
+/// falling back to a truncated literal if `buf` is too small.
 fn formatCullPhase(ph: cull.Phase, free_pct: u32, w: cull.Water, cache: []const u8, buf: []u8) []const u8 {
     var out = std.Io.Writer.fixed(buf);
     switch (ph) {
@@ -2041,15 +1737,11 @@ fn discLoop(st: *State) void {
     var last_stats = st.store.stats.snap();
     var last_peers: u32 = 0;
     while (st.running.load(.acquire)) {
-        // One wall-clock instant per tick: publish and refresh's expiry
-        // filter decide against the same sample instead of two reads
-        // drifting across the tick.
+        // Single wall-clock sample per tick shared by `publish` and `refresh`.
         const now = sys.nowSec(st.io);
         tickCluster(st, now);
         st.catalog.sweepLeases();
-        // Membership is a gauge, not a counter, so it never moves the tick
-        // line. An idle node that loses every peer would otherwise stay
-        // silent until the next fill fell through to NFS.
+        // Log peer-count gauge transitions (idle nodes do not emit tick lines).
         const npeers = st.catalog.peerCount();
         if (npeers != last_peers) {
             std.log.info("cluster peers {d} -> {d}", .{ last_peers, npeers });
@@ -2061,30 +1753,15 @@ fn discLoop(st: *State) void {
     }
 }
 
-/// Mean of `total` time in `unit` ticks per op. Widens before dividing so
-/// `count * unit` cannot overflow u64 (debug panic / wrapped average) and so
-/// the quotient is the true integer mean: dividing by `unit` first truncates
-/// every average below one displayed unit to 0, so a read averaging 1500 ns
-/// published `rd_us=0` while status.json's raw counter showed the latency.
-/// Equivalent to `total / (count * unit)` for positive integers.
+/// Integer mean `total / (count * unit)` using `u128` to prevent `count * unit`
+/// overflow and pre-division truncation of sub-unit averages.
 fn meanPerOp(total: u64, count: u64, unit: u64) u64 {
     if (count == 0 or unit == 0) return 0;
     return @intCast(@divTrunc(@as(u128, total), @as(u128, count) * @as(u128, unit)));
 }
 
-/// One summary line per discovery tick, and only when some counter moved:
-/// the daemon's activity heartbeat. Per-event logging at piece granularity
-/// would flood the journal (one model read covers hundreds of pieces), so
-/// steady-state work is aggregated here while failures keep their own
-/// immediate warns. Deltas name the last interval, so a stalled ingest or a
-/// read storm is visible straight from the journal; rd_us/wr_us and the
-/// fill_ms pair and http_us are per-op averages over those deltas, the
-/// latency signals this daemon publishes. The two gauges ride the same
-/// line: they are levels, not deltas, and status.json alone left a journal
-/// reader unable to say whether the cache was filling up or the peer
-/// listener was saturated. A node whose only activity is culling still
-/// moves `culled`, so the line keeps firing exactly when the free space
-/// matters.
+/// Emits one delta summary line per discovery tick when any `Stats.Snap` counter moved,
+/// including per-op latency means and `cache_free_pct`/`inflight` saturation gauges.
 fn logStatsTick(st: *State, prev: *store_mod.Stats.Snap) void {
     const cur = st.store.stats.snap();
     defer prev.* = cur;
@@ -2112,22 +1789,11 @@ fn formatStatsTick(d: store_mod.Stats.Snap, free_pct: i32, inflight: u64, buf: [
     const fill_peer_ms = meanPerOp(d.fill_peer_nanos, d.fills_peer, std.time.ns_per_ms);
     const fill_origin_ms = meanPerOp(d.fill_origin_nanos, d.fills_origin, std.time.ns_per_ms);
     const http_us = meanPerOp(d.http_nanos, d.http_completed, std.time.ns_per_us);
-    // Total, not a mean: the metadata handlers count wall time but not calls,
-    // and a tick fires on any counter moving. Without this field a
-    // metadata-only interval logs a line of zeros.
-    // Saturating, for the reason meanPerOp documents: this figure is the sum of
-    // three counters that nothing bounds individually, so a plain `+` panics a
-    // safe build and wraps to a nonsense microsecond count in ReleaseFast,
-    // taking the whole tick line down with it.
+    // Total metadata latency (saturating sum prevents u64 overflow) so metadata-only ticks are non-zero.
     const md_us = @divTrunc(d.getattr_nanos +| d.open_nanos +| d.statfs_nanos, std.time.ns_per_us);
-    // Format into a buffer then log one string: std.log.info is capped at
-    // 32 format args, and the tick already named more Snap fields than that.
+    // Stage into a buffer because `std.log.info` caps format arguments at 32.
     var w = std.Io.Writer.fixed(buf);
-    // Every key here comes from Stats.Snap, the set status.json publishes,
-    // so the journal line and the machine artifact name the same counter.
-    // The line shortens the byte, nanosecond, and http_ fields to keep the
-    // tick readable; no key names two different counters ("err" once named
-    // both read and write failures).
+    // Keys align with `Stats.Snap`/`status.json` (unambiguous names, shortened units).
     try w.print(
         "tick: reads_ok={d} reads_err={d} reads_warm={d} read_mib={d} rd_us={d} opens_err={d} create_warmup_err={d}" ++
             " writes_ok={d} writes_err={d} write_mib={d} wr_us={d}" ++
@@ -2184,9 +1850,7 @@ fn formatStatsTick(d: store_mod.Stats.Snap, free_pct: i32, inflight: u64, buf: [
         d.fsync_completed,
         meanPerOp(d.fsync_nanos, d.fsync_completed, std.time.ns_per_us),
     });
-    // Saturation gauges, named as status.json names them: cache_free_pct is
-    // -1 when the cache filesystem could not be stat'ed (culling suspended),
-    // and inflight is the peer HTTP server's current handler count.
+    // Saturation gauges matching `status.json` (`cache_free_pct` = -1 on statfs error).
     try w.print(" cache_free_pct={d} inflight={d}", .{ free_pct, inflight });
     return w.buffered();
 }
@@ -2197,9 +1861,7 @@ fn writeStatus(st: *State) void {
     statusJson(st) catch |err| std.log.warn("status.json update failed: {t}", .{err});
 }
 
-/// The scalars status.json carries beside its stats object. One struct so
-/// the renderer takes the document whole and the widest-possible-document
-/// test drives the same format string the daemon publishes through.
+/// Top-level `status.json` fields paired with `Stats.Snap` (shared by daemon and widest-doc test).
 const StatusFields = struct {
     id: []const u8,
     pid: i64,
@@ -2215,10 +1877,7 @@ const StatusFields = struct {
     stats: store_mod.Stats.Snap,
 };
 
-// Widest decimal rendering of an integer of type `T`, sign included.
-// The shift below materializes 2^bits in a u128, so a 128-bit type has no
-// room for the sentinel: refuse it at compile time rather than wrap in
-// ReleaseFast or panic in safe builds when a new counter widens past 64 bits.
+// Max decimal digits (including sign) for `< 128`-bit integer `T`.
 fn widestDigits(comptime T: type) usize {
     @setEvalBranchQuota(4000);
     const info = @typeInfo(T).int;
@@ -2241,18 +1900,8 @@ fn widestMember(name: []const u8, comptime T: type) usize {
     return 1 + name.len + 2 + widestDigits(T) + 1;
 }
 
-/// Upper bound on one status document: every counter and stamp at its widest
-/// decimal, the longest id `discover.validId` accepts, and the punctuation
-/// around them. Derived from the field list rather than guessed, because an
-/// overflow here is not a truncated line: the writer errors, status.json
-/// stops being rewritten, and the daemon reads as not running to every
-/// monitor keying on it. `status doc fits its buffer` fails if the two ever
-/// disagree.
-///
-/// Also the cap every reader of the artifact uses (`liveDaemon` in
-/// src/main.zig), so a document the daemon can publish is one `modelfs
-/// status` and `modelfs update` can still read: a reader cap below this
-/// turns a healthy wide document into "not running" on a live mount.
+/// Exact byte ceiling for one `status.json` line (max-width counters + `discover.max_id_bytes`).
+/// Shared by `statusJson` and readers (`liveDaemon` in `src/main.zig`); verified by test.
 pub const status_doc_max_bytes: usize = blk: {
     var n: usize = 2; // the document's braces
     const status_info = @typeInfo(StatusFields).@"struct";
@@ -2271,10 +1920,7 @@ pub const status_doc_max_bytes: usize = blk: {
     break :blk n;
 };
 
-/// Renders the single-line document. The stats object is emitted from
-/// Stats.Snap's fields (the same list logStatsTick diffs), so a new counter
-/// publishes here by construction instead of by remembering to edit this
-/// document's format string.
+/// Renders one `status.json` line, reflecting `Stats.Snap` fields automatically.
 fn writeStatusDoc(w: *std.Io.Writer, f: StatusFields) !void {
     try w.print("{{\"id\":\"{s}\",\"pid\":{d},\"uptime_s\":{d},\"peers\":{d},\"piece\":{d},\"inflight\":{d},\"cache_free_pct\":{d},\"origin_down\":{d},\"now_s\":{d},\"mono_s\":{d},\"boot_s\":{d},\"stats\":{{", .{
         f.id,
@@ -2302,16 +1948,8 @@ fn statusJson(st: *State) !void {
     // -1 means the cache filesystem could not be stat'ed (culling suspended).
     const cache_free_pct: i32 = if (st.store.freePercentChecked()) |pct| @intCast(pct) else -1;
     const origin_down: i32 = if (st.store.origin_io_down.load(.monotonic)) 1 else 0;
-    // Single line like every other machine-read artifact here: consumers
-    // tail/grep it and a multi-line document would break line-oriented
-    // parsing (journalctl, jq -line, watch loops).
-    // One pair of samples for the whole document: uptime_s and boot_s share
-    // the suspend-inclusive monotonic instant, mono_s is the awake one, and
-    // now_s is the matching wall-clock read.
-    // boot_s is the wedge gate (same-machine CLOCK_BOOTTIME, immune to NTP
-    // steps and to a host that spent an hour suspended); mono_s keeps the
-    // awake clock for readers that already key on it; now_s stays the
-    // human/monitor wall stamp.
+    // Single-line JSON for line-oriented consumers. `boot_s`/`uptime_s` use CLOCK_BOOTTIME
+    // (wedge gate, suspend-inclusive), `mono_s` uses CLOCK_MONOTONIC, `now_s` uses wall clock.
     const now_mono = sys.monoSec(st.io);
     const now_boot = sys.bootSec(st.io);
     var w = std.Io.Writer.fixed(&buf);
@@ -2334,12 +1972,9 @@ fn statusJson(st: *State) !void {
     const p = try store_mod.Store.cacheStatusPath(st.store.cache, &pbuf);
     var tbuf: [sys.c.PATH_MAX]u8 = undefined;
     const tp = try sys.appendExt(&tbuf, p, ".tmp");
-    // Atomic swap: a torn half-written status.json would make `modelfs status`
-    // print garbage; readers see either the old or the new file. O_NOFOLLOW
-    // on the staging write keeps a planted symlink from redirecting it.
+    // Atomic swap via `O_NOFOLLOW` owner-only `.tmp` + rename.
     if (sys.writeFileOwnerOnly(tp, json) != 0) {
-        // Staging file may exist from a partial write; leave none behind.
-        // A retry every tick would refresh mtime, so no sweeper ages it out.
+        // Unlink partial staging file on failure.
         _ = sys.unlink(tp);
         return error.StatusWriteFailed;
     }
@@ -2349,25 +1984,12 @@ fn statusJson(st: *State) !void {
     }
 }
 
-// The low-level session below owns the mount's inode namespace. libfuse's
-// high-level API keeps that table privately and aborts the process on an
-// inode it does not know, which is exactly what a replacement image would
-// inherit from the kernel after `modelfs update`; owning the table is what
-// makes the handover possible. The path handlers above stay unchanged and
-// are reached through the ino/fh resolution here.
+// Low-level session owns the inode/handle tables so handover can serialize them
+// across `execve`; path handlers above are reached via ino/fh resolution.
 
-// libfuse's `struct fuse_file_info` carries bitfields, so translate-c
-// renders it opaque and the daemon reaches its head by offset. That head
-// is identical on libfuse 3.14 (the vendored arm64 build) and 3.18: int32
-// `flags` at 0, the bitfield word at 4 with `direct_io` at bit 1 and
-// `keep_cache` at bit 2, then the 8-byte-aligned uint64 `fh` at 16.
-// The offsets and the accessors below hold that head only where the layout
-// is LP64 little-endian. A 32-bit ABI aligns the uint64 `fh` on 4 bytes,
-// landing it at 12, and a big-endian target stores the int32 head
-// byte-swapped, so on either the accessors would hand back another open's
-// flags and handle without failing anything. Refuse the build instead, the
-// same way src/c_musl.h refuses a musl target whose struct timespec it
-// cannot reproduce.
+// `struct fuse_file_info` is opaque to translate-c due to bitfields. On LP64
+// little-endian (libfuse 3.14..3.18): `i32 flags` at 0, bitfields at 4 (`direct_io`
+// bit 1, `keep_cache` bit 2), `u64 fh` at 16. Refuse other ABIs at compile time.
 comptime {
     if (@import("builtin").target.cpu.arch.endian() != .little or @sizeOf(usize) != 8) {
         @compileError("fuse_file_info is reached by LP64 little-endian offset; " ++
@@ -2399,9 +2021,7 @@ fn setFiFh(fi: ?*fuse.fuse_file_info, fh: u64) void {
     std.mem.writeInt(u64, bytes[fi_fh_off..][0..8], fh, .little);
 }
 
-/// The kernel page cache is UMA RAM shared with the GPU, so it stays off
-/// under direct_io (the default). `--kernel-cache` clears direct_io to
-/// permit mmap and keeps cached pages across opens of the same file.
+/// Sets `direct_io` (default, avoids UMA RAM duplication) or `keep_cache` (`--kernel-cache`, allows mmap).
 fn setFiCaching(st: *State, fi: ?*fuse.fuse_file_info) void {
     const p = fi orelse return;
     const bytes: [*]u8 = @ptrCast(p);
@@ -2412,18 +2032,13 @@ fn setFiCaching(st: *State, fi: ?*fuse.fuse_file_info) void {
     std.mem.writeInt(u32, bytes[fi_bits_off..][0..4], bits, .little);
 }
 
-/// Attribute and entry lifetime the kernel may cache before revalidating.
-/// Negative lookups get a plain ENOENT and no caching at all, so a name
-/// that appears on the origin is visible at the next access.
+/// Kernel attribute/entry cache TTL (negative lookups return uncached ENOENT).
 const cache_timeout_s: f64 = 1.0;
 
 /// The mount root. Fixed by the FUSE protocol, never in `State.nodes`.
 const root_ino: u64 = 1;
 
-/// The path an inode names, copied and NUL-terminated into `buf` so low-level
-/// handlers can hand `.ptr` directly to `mf_*` without a second 4 KiB stack
-/// buffer and `sys.toZ` copy. A borrowed slice would be freed under the caller
-/// by a concurrent FORGET the moment the table lock is dropped.
+/// Copies `ino`'s path (NUL-terminated) into `buf` under `nodes_mu` so concurrent FORGET cannot UAF.
 fn pathForIno(st: *State, ino: u64, buf: *[sys.c.PATH_MAX]u8) ?[:0]const u8 {
     if (ino == root_ino) {
         buf[0] = '/';
@@ -2439,10 +2054,7 @@ fn pathForIno(st: *State, ino: u64, buf: *[sys.c.PATH_MAX]u8) ?[:0]const u8 {
     return buf[0..node.path.len :0];
 }
 
-/// The path an open file handle names, NUL-terminated in `buf`. Preferred over
-/// the inode's own path wherever both are available: a rename between open and
-/// I/O moves the handle with the name, and both tables are kept in step by
-/// `renameNodes`.
+/// Copies `fh`'s path (NUL-terminated) into `buf`; preferred over `pathForIno` across renames.
 fn pathForFh(st: *State, fh: u64, buf: *[sys.c.PATH_MAX]u8) ?[:0]const u8 {
     if (fh == 0) return null;
     st.nodes_mu.lockUncancelable(st.io);
@@ -2459,9 +2071,7 @@ fn pathForOp(st: *State, ino: u64, fi: ?*fuse.fuse_file_info, buf: *[sys.c.PATH_
     return pathForIno(st, ino, buf);
 }
 
-/// The inode number for `path`, minting one if the kernel has not seen the
-/// name yet. Every reply_entry/reply_create hands the kernel one lookup
-/// reference, which it returns through FORGET.
+/// Returns `path`'s inode (minting if unseen) and increments `nlookup` for kernel FORGET tracking.
 fn internPath(st: *State, path: []const u8) !u64 {
     if (std.mem.eql(u8, path, "/")) return root_ino;
     st.nodes_mu.lockUncancelable(st.io);
@@ -2470,18 +2080,11 @@ fn internPath(st: *State, path: []const u8) !u64 {
         // getPtr cannot be null here: paths and nodes are only ever written
         // together under this lock.
         const node = st.nodes.getPtr(ino).?;
-        // Saturate, never wrap: a wrapped nlookup reads as a fresh node
-        // after FORGET, and maxInt is unreachable in practice (2^64
-        // lookups of one name) so saturation only pins the count.
+        // Saturate `nlookup` instead of wrapping to avoid premature eviction on FORGET.
         node.nlookup +|= 1;
         return ino;
     }
-    // Never mint 0 or the root: 0 is the "no record" sentinel every
-    // handler falls back from, 1 is the root fixed by the protocol. A
-    // handover blob can carry either at the counter top (next_ino ==
-    // maxInt(u64) mints maxInt, then wraps to 0), so refuse the mint
-    // instead of aliasing a second path onto the root or the sentinel.
-    // Unreachable without a crafted blob: 2^64 live lookups first.
+    // Never mint 0 (no-record sentinel), `root_ino` (1), or wrap past `maxInt(u64)`.
     if (st.next_ino == 0 or st.next_ino == root_ino or st.next_ino == std.math.maxInt(u64)) return error.OutOfInodes;
     const owned = try st.gpa.dupe(u8, path);
     errdefer st.gpa.free(owned);
@@ -2494,9 +2097,7 @@ fn internPath(st: *State, path: []const u8) !u64 {
     return ino;
 }
 
-/// FORGET: the kernel dropped `n` of its references to `ino`. At zero the
-/// node goes; its number is never reused, so a stale request naming it can
-/// only ever answer ENOENT, never a different file.
+/// Decrements `nlookup` by `n` and drops `ino` at 0 (numbers are never reused).
 fn dropLookupLocked(st: *State, ino: u64, n: u64) void {
     if (ino == root_ino) return;
     const node = st.nodes.getPtr(ino) orelse return;
@@ -2505,9 +2106,7 @@ fn dropLookupLocked(st: *State, ino: u64, n: u64) void {
         return;
     }
     const path = node.path;
-    // Only unmap the name when it still resolves here: a rename onto this
-    // name has already pointed it at the other inode, and that mapping must
-    // survive this node's last forget.
+    // Only unmap `path` if it still points to `ino` (a rename onto `path` may have replaced it).
     if (st.paths.get(path)) |mapped| {
         if (mapped == ino) _ = st.paths.remove(path);
     }
@@ -2522,9 +2121,7 @@ fn dropLookup(st: *State, ino: u64, n: u64) void {
     dropLookupLocked(st, ino, n);
 }
 
-/// `path` rewritten for a rename of `old` to `new`, or null when the rename
-/// does not cover it. A directory rename moves its whole subtree, so a
-/// prefix match counts as long as it ends on a component boundary.
+/// Rewrites `path` under rename `old` -> `new` (exact or component-boundary subtree), else null.
 fn renamedPath(gpa: std.mem.Allocator, old: []const u8, new: []const u8, path: []const u8) !?[]u8 {
     const covered = std.mem.eql(u8, path, old) or
         (path.len > old.len and std.mem.startsWith(u8, path, old) and path[old.len] == '/');
@@ -2536,12 +2133,8 @@ fn renamedPath(gpa: std.mem.Allocator, old: []const u8, new: []const u8, path: [
     return out;
 }
 
-/// Re-points the inode and open-handle tables after a successful rename.
-/// The kernel keeps the inode numbers across a rename, so without this an
-/// inode it still holds would keep resolving to the name it had before the
-/// move. A node whose new path cannot be allocated is dropped rather than
-/// left pointing at the old name: later requests naming it answer ENOENT
-/// instead of reaching a different file.
+/// Updates `nodes`, `paths`, and `opens` after a rename (kernel keeps inode numbers).
+/// Displaced destinations stay reachable only by open handles until forgotten; OOM warns.
 fn renameNodes(st: *State, old: []const u8, new: []const u8) void {
     st.nodes_mu.lockUncancelable(st.io);
     defer st.nodes_mu.unlock(st.io);
@@ -2556,9 +2149,7 @@ fn renameNodes(st: *State, old: []const u8, new: []const u8) void {
         if (st.paths.get(e.value_ptr.path)) |mapped| {
             if (mapped == ino) _ = st.paths.remove(e.value_ptr.path);
         }
-        // Drop any node the destination name already had: the name is ours
-        // now, and the displaced inode stays reachable only through handles
-        // the kernel already holds until it forgets them.
+        // Displace any existing destination mapping (survives only via open handles until FORGET).
         _ = st.paths.remove(moved);
         st.gpa.free(e.value_ptr.path);
         e.value_ptr.path = moved;
@@ -2578,13 +2169,9 @@ fn renameNodes(st: *State, old: []const u8, new: []const u8) void {
     if (stale) std.log.warn("rename bookkeeping ran out of memory; some cached inodes now answer ENOENT", .{});
 }
 
-/// Records an open file so later reads, writes, and the release can find
-/// the name even after a rename. Looks up `ino`'s current path atomically
-/// under `nodes_mu` (falling back to `fallback` for bare `rememberOpen` or a
-/// forgotten inode) so a concurrent `ll_rename` between `pathForIno` and
-/// `ll_open`/`ll_create`'s handle registration cannot leave `st.opens[fh]`
-/// pinned to the stale pre-rename path. A zero handle means "no record kept";
-/// the inode's own path answers those requests.
+/// Registers an open file handle, reading `ino`'s current path atomically under `nodes_mu`
+/// (or `fallback` when `ino == 0`/forgotten) so concurrent `ll_rename` cannot leave `opens[fh]` stale.
+/// Returns 0 ("no record kept") on OOM or counter exhaustion.
 fn rememberOpenForIno(st: *State, ino: fuse.fuse_ino_t, fallback: []const u8) u64 {
     st.nodes_mu.lockUncancelable(st.io);
     defer st.nodes_mu.unlock(st.io);
@@ -2594,21 +2181,13 @@ fn rememberOpenForIno(st: *State, ino: fuse.fuse_ino_t, fallback: []const u8) u6
         if (st.nodes.get(ino)) |n| n.path else fallback
     else
         fallback;
-    // fh 0 is the "no record kept" sentinel every handler falls back
-    // from, so it must never be minted as a real handle: a handover blob
-    // carrying next_fh at the wrap point would otherwise alias the next
-    // open onto the sentinel (and the one after onto live handle 1).
-    // Returning 0 here is the existing no-record path, so callers need
-    // no new error arm. Unreachable without a crafted blob.
+    // Never mint fh 0 (no-record sentinel) or wrap `maxInt(u64)`; degrade to 0.
     if (st.next_fh == 0 or st.next_fh == std.math.maxInt(u64)) {
         std.log.warn("open handle for {s} not recorded (handle counter exhausted); requests use the inode path", .{proto.displayName(cur_path)});
         return 0;
     }
     const owned = st.gpa.dupe(u8, cur_path) catch {
-        // No handle record: requests fall back to the inode's own path, so
-        // a wrong-path answer is possible only until that fallback itself
-        // resolves (rename between the two); say so instead of a bare fh 0
-        // that reads exactly like the handled ino==0/fallback cases.
+        // Degrade to fh 0 (inode path fallback) and warn.
         std.log.warn("open handle for {s} not recorded (out of memory); requests use the inode path", .{proto.displayName(cur_path)});
         return 0;
     };
@@ -2633,9 +2212,7 @@ fn forgetOpen(st: *State, fh: u64) void {
     if (st.opens.fetchRemove(fh)) |kv| st.gpa.free(kv.value);
 }
 
-/// `parent` joined with one component, NUL-terminated in `buf`. The root is
-/// spelled "/", so its children are built from an empty stem rather than
-/// doubling the slash.
+/// Joins `parent` + `name` NUL-terminated in `buf` without doubling leading `/`.
 fn childPath(buf: *[sys.c.PATH_MAX]u8, parent: []const u8, name: []const u8) ?[:0]const u8 {
     const stem: []const u8 = if (std.mem.eql(u8, parent, "/")) "" else parent;
     const total = stem.len + 1 + name.len;
@@ -2692,9 +2269,7 @@ export fn ll_forget(req: fuse.fuse_req_t, ino: fuse.fuse_ino_t, nlookup: u64) ca
 
 export fn ll_forget_multi(req: fuse.fuse_req_t, count: usize, forgets: [*c]fuse.fuse_forget_data) callconv(.c) void {
     const st = llEnter(req);
-    // Amortize `nodes_mu` over bounded chunks of 64 entries so large kernel
-    // FUSE_BATCH_FORGET bursts avoid per-inode lock churn without starving
-    // concurrent read/write/getattr lookups.
+    // Batch up to 64 forgets per `nodes_mu` hold to avoid lock churn without starving lookups.
     var i: usize = 0;
     while (i < count) {
         const end = @min(i + 64, count);
@@ -2716,20 +2291,14 @@ export fn ll_getattr(req: fuse.fuse_req_t, ino: fuse.fuse_ino_t, fi: ?*fuse.fuse
     _ = fuse.fuse_reply_attr(req, &attr, cache_timeout_s);
 }
 
-/// The attribute bits the mount can actually apply. Ownership and
-/// timestamps have no handler, exactly as they had none under the
-/// high-level ops table. Supported subsets apply mode then size; the
-/// unsupported bits are refused before anything is applied.
+/// Supported `ll_setattr` bits (mode and size only); unsupported bits fail `-ENOSYS` before any change.
 const settable_attrs: c_int = fuse.FUSE_SET_ATTR_MODE | fuse.FUSE_SET_ATTR_SIZE;
 
 export fn ll_setattr(req: fuse.fuse_req_t, ino: fuse.fuse_ino_t, attr: [*c]fuse.struct_stat, to_set: c_int, fi: ?*fuse.fuse_file_info) callconv(.c) void {
     const st = llEnter(req);
     var pbuf: [sys.c.PATH_MAX]u8 = undefined;
     const p = pathForOp(st, ino, fi, &pbuf) orelse return replyErr(req, sys.c.ENOENT);
-    // Refuse the unsupported bits before applying anything: answering ENOSYS
-    // after the supported subset landed made a chown+chmod (or
-    // truncate+utimes) report an error whose mode/size change stuck, and
-    // retry loops would repeat it forever.
+    // Reject unsupported bits up front so partial mode/size changes never land before ENOSYS.
     if ((to_set & ~settable_attrs) != 0) return replyErr(req, sys.c.ENOSYS);
     if ((to_set & fuse.FUSE_SET_ATTR_MODE) != 0) {
         const rc = mf_chmod(p.ptr, attr.*.st_mode, fi);
@@ -2754,9 +2323,7 @@ export fn ll_open(req: fuse.fuse_req_t, ino: fuse.fuse_ino_t, fi: ?*fuse.fuse_fi
     if (rc != 0) return replyErr(req, rc);
     setFiFh(fi, rememberOpenForIno(st, ino, p));
     setFiCaching(st, fi);
-    // -ENOENT means the request was interrupted and the reply discarded: no
-    // release will come for this handle (fuse_lowlevel.h), so the record
-    // just taken is rolled back here, like libfuse's own open path.
+    // `-ENOENT` means the request was interrupted; roll back the handle (no release will arrive).
     if (fuse.fuse_reply_open(req, fi) == -sys.c.ENOENT) forgetOpen(st, fiFh(fi));
 }
 
@@ -2773,34 +2340,21 @@ export fn ll_create(req: fuse.fuse_req_t, parent: fuse.fuse_ino_t, name: [*c]con
     if (erc != 0) return replyErr(req, erc);
     setFiFh(fi, rememberOpenForIno(st, e.ino, child));
     setFiCaching(st, fi);
-    // -ENOENT means the request was interrupted and the reply discarded: the
-    // kernel will neither send FORGET for this entry nor release the handle
-    // (fuse_lowlevel.h), so both acquisitions are rolled back here, like
-    // libfuse's own create path.
+    // `-ENOENT` means interrupted request: roll back both open handle and lookup ref.
     if (fuse.fuse_reply_create(req, &e, fi) == -sys.c.ENOENT) {
         forgetOpen(st, fiFh(fi));
         dropLookup(st, e.ino, 1);
     }
 }
 
-/// One FUSE read reply buffer. The kernel asks for at most
-/// `max_pages * PAGE_SIZE`, which libfuse caps at 1 MiB on the default
-/// negotiation; measured against this tree, a `direct_io` read arrives as
-/// exactly 1 MiB and a page-cache read at 512 KiB or less. A slot that size
-/// therefore never forces a short reply, which on the page-cache path the
-/// kernel would read as a hole.
+/// 1 MiB FUSE read reply slot (matches libfuse max_pages default so replies never short-read).
 const read_slot_bytes: usize = 1 << 20;
 
-/// Mirrors `peer.Server.max_inflight`, the concurrency this daemon already
-/// bounds on its other serving path. Slots fill on first use, so an idle
-/// mount holds no buffers and a single reader holds one; a burst past the
-/// last slot falls back to the allocator rather than blocking a reader.
+/// Matches `peer.Server.max_inflight`; lazy-allocated slots with heap fallback on overflow.
 const read_slots: usize = 16;
 
 comptime {
-    // `State.read_taken` is the claim bitmask, so the pool cannot outgrow
-    // its bits. Compile time, because the shift would otherwise be a safe
-    // -build panic on the read path and a silent wrap in ReleaseFast.
+    // `read_slots` must fit `State.read_taken`'s bit width.
     const Mask = @typeInfo(@FieldType(State, "read_taken")).@"struct".field_types[0];
     std.debug.assert(read_slots <= @bitSizeOf(Mask));
 }
@@ -2831,9 +2385,7 @@ fn claimReadBuf(st: *State, want: usize) ?ReadBuf {
             if (free_bits == 0) break;
             const i: usize = @ctz(free_bits);
             const bit = @as(u16, 1) << @intCast(i);
-            // The CAS is the claim: the thread that observes the bit
-            // clear owns the slot until it releases, so the lazy fill below
-            // cannot race another handler.
+            // Winning CAS grants exclusive ownership of slot `i` until release (race-free lazy alloc).
             if (st.read_taken.cmpxchgWeak(cur, cur | bit, .acq_rel, .monotonic)) |actual| {
                 cur = actual;
                 continue;
@@ -2857,9 +2409,7 @@ export fn ll_read(req: fuse.fuse_req_t, ino: fuse.fuse_ino_t, size: usize, off: 
     const p = pathForOp(st, ino, fi, &pbuf) orelse return replyErr(req, sys.c.ENOENT);
     const want = @min(size, @as(usize, std.math.maxInt(c_int)));
     const buf = claimReadBuf(st, want) orelse {
-        // Counted like any other service-side read failure, so a mount
-        // dropping reads under memory pressure moves the tick line rather
-        // than failing silently.
+        // Count buffer-claim OOM in `reads_err` so memory pressure surfaces in tick logs.
         _ = st.store.stats.reads_err.fetchAdd(1, .monotonic);
         return replyErr(req, sys.c.ENOMEM);
     };
@@ -2938,10 +2488,8 @@ export fn ll_rename(req: fuse.fuse_req_t, parent: fuse.fuse_ino_t, name: [*c]con
     const new = childPath(&ncbuf, new_parent, cPath(newname)) orelse return replyErr(req, sys.c.ENAMETOOLONG);
     const rc = mf_rename(old.ptr, new.ptr, flags);
     if (rc != 0) return replyErr(req, rc);
-    // RENAME_EXCHANGE leaves both names in place and swaps what they hold.
-    // Inode identity here is the path, and every handler resolves through
-    // it, so the tables already describe the post-exchange mount and only a
-    // plain rename (where the old name is gone) needs re-pointing.
+    // `RENAME_EXCHANGE` keeps both paths in place (path-identity inodes stay valid);
+    // only plain renames re-point `nodes`/`opens`.
     if ((flags & sys.c.RENAME_EXCHANGE) == 0) renameNodes(st, old, new);
     _ = fuse.fuse_reply_err(req, 0);
 }
@@ -2956,22 +2504,13 @@ export fn ll_statfs(req: fuse.fuse_req_t, ino: fuse.fuse_ino_t) callconv(.c) voi
     _ = fuse.fuse_reply_statfs(req, &vs);
 }
 
-/// Largest READDIR reply the daemon stages before handing it back. The
-/// kernel asks for at most one page-cache page's worth per round today;
-/// anything it asks beyond this simply resumes on the next request.
+/// Max READDIR reply buffer staged per call (larger listings resume on subsequent requests).
 const readdir_reply_max: usize = 64 * 1024;
 
-/// Entries the mount does not resolve to an inode report this number, the
-/// same placeholder libfuse's high-level readdir used with `use_ino` off.
-/// Zero would make glibc's readdir(3) skip the entry as deleted.
+/// Placeholder `st_ino` for unresolved READDIR entries (0 makes glibc `readdir(3)` skip them).
 const unknown_dir_ino: u64 = 0xffff_ffff;
 
-/// Stages planned entries into one READDIR reply. False ends the walk when
-/// the next entry no longer fits, and the kernel resumes from the last
-/// ordinal actually emitted. An entry longer than the staging buffer is
-/// skipped instead: Linux NAME_MAX caps directory components at 255 bytes
-/// and namez holds 256, so that branch is defense against a hostile origin
-/// filesystem, not a state the walk can reach on a real one.
+/// Emits READDIR entries into `buf`, returning false when full (names `>= 256` B skipped defensively).
 const dir_entry_attr: sys.c.struct_stat = blk: {
     var attr = std.mem.zeroes(sys.c.struct_stat);
     attr.st_ino = unknown_dir_ino;
@@ -3008,10 +2547,7 @@ export fn ll_readdir(req: fuse.fuse_req_t, ino: fuse.fuse_ino_t, size: usize, of
     if (rerr != 0) return replyErr(req, rerr);
     var opbuf: [sys.c.PATH_MAX]u8 = undefined;
     const op = st.store.originPath(&opbuf, rel) catch return replyErr(req, sys.c.ENAMETOOLONG);
-    // A planted directory symlink must not have the daemon list its
-    // target's (client-local) contents into this mount. Open O_NOFOLLOW
-    // rather than lstat-then-opendir: a racer swapping the name to a link
-    // in that window would otherwise list the target.
+    // O_NOFOLLOW blocks listing a planted directory symlink's target (no TOCTOU window).
     const dir = sys.opendirNoFollow(op) orelse {
         const rc = sys.negErrno();
         countMetaErr(st, rc);
@@ -3054,10 +2590,8 @@ fn llOps() fuse.fuse_lowlevel_ops {
 
 const mount_opts_max: usize = 192;
 
-/// `auto_unmount` also carries the teardown of a handed-over mount: the
-/// fusermount3 helper it leaves behind holds a socket this process keeps
-/// across exec, so the mount comes down when the replacement image exits,
-/// even though that image never called `fuse_session_mount`.
+/// Builds mount options. `auto_unmount` keeps a `fusermount3` socket across `execve`
+/// so handed-over mounts still unmount when the replacement image exits.
 fn mountOpts(buf: *[mount_opts_max]u8, allow_other: bool) ![:0]u8 {
     return std.mem.printSentinel(buf, "default_permissions,auto_unmount,fsname=modelfs,subtype=modelfs{s}", .{
         if (allow_other) ",allow_other" else "",
@@ -3072,10 +2606,8 @@ fn newSession(args: *fuse.fuse_args, o: *const fuse.fuse_lowlevel_ops, st: *Stat
     return fuse.fuse_session_new(args, o, @sizeOf(fuse.fuse_lowlevel_ops), st);
 }
 
-/// Mounts `st.mountpoint` and serves it. Returns libfuse's status code; the
-/// caller then `deinit`s the same State. Lives here so the CLI does not
-/// speak libfuse types. On SIGUSR2 the loop exits without unmounting and
-/// the process image is replaced in place.
+/// Mounts and serves `st.mountpoint` (exits without unmounting on SIGUSR2 handover).
+/// Caller calls `st.deinit()`.
 pub fn run(st: *State) c_int {
     return serve(st, null);
 }
@@ -3110,11 +2642,8 @@ fn serve(st: *State, inherit_fd: ?c_int) c_int {
         if (fuse.fuse_session_mount(se, mz) != 0) return 1;
         st.fuse_fd = fuse.fuse_session_fd(se);
     }
-    // Custom io on both paths, not only the inherited one: the read hook is
-    // what keeps the kernel's FUSE_INIT request, and only a verbatim copy of
-    // that request lets a later image take this connection over. A libfuse
-    // that refuses it on an already-mounted session costs `modelfs update`,
-    // not the mount, so say so and keep serving.
+    // Install custom I/O on both mount and attach paths so `ioRead` captures `FUSE_INIT`
+    // verbatim for future `modelfs update` handovers. On fresh mount, failure degrades gracefully.
     var io = std.mem.zeroes(fuse.fuse_custom_io);
     io.read = ioRead;
     io.writev = ioWritev;
@@ -3159,20 +2688,15 @@ fn serve(st: *State, inherit_fd: ?c_int) c_int {
 
     _ = fuse.fuse_set_signal_handlers(se);
     installHandoverSignal(st, se);
-    // The replacement is serving from here: requests are answered as soon
-    // as the loop below picks them up, so this is the honest point to tell
-    // the waiting `modelfs update` that the swap took.
+    // New image is about to serve; ack `modelfs update` now.
     if (st.update_token) |tok| writeAck(st, tok);
     const rc = fuse.fuse_session_loop_mt_31(se, 0);
     fuse.fuse_remove_signal_handlers(se);
-    // fuse_remove_signal_handlers only resets HUP/INT/TERM/PIPE. SIGUSR2 is
-    // ours; clearing live_* without restoring SIG_DFL leaves onUsr2 armed.
+    // `fuse_remove_signal_handlers` only resets HUP/INT/TERM/PIPE; restore SIGUSR2 too.
     removeHandoverSignal();
 
     if (st.handover_asked.load(.acquire)) {
-        // Neither unmount nor destroy: destroy closes the FUSE fd, and the
-        // whole point is to hand that connection to the next image. execve
-        // does not come back, so reaching the return means it failed.
+        // Skip unmount/destroy to preserve `fuse_fd` across `execve`; reaching return means exec failed.
         keep_session = true;
         _ = sys.setNonblocking(st.fuse_fd, false);
         execHandover(st) catch |err| {
@@ -3201,19 +2725,13 @@ fn ioRead(fd: c_int, buf: ?*anyopaque, size: usize, userdata: ?*anyopaque) callc
     const st: *State = @ptrCast(@alignCast(userdata.?));
     while (true) {
         if (st.handover_asked.load(.acquire)) {
-            // `fuse_custom_io.read` follows `read(2)` C-ABI semantics: return
-            // -1 with `errno = EINTR`, not `-EINTR`, so libfuse takes its
-            // error branch even if `fuse_session_exit`'s non-atomic write is
-            // not yet visible on this worker.
+            // `fuse_custom_io.read` follows `read(2)` ABI: return -1 with `errno = EINTR`.
             std.c._errno().* = sys.c.EINTR;
             return -1;
         }
         if (st.fuse_nonblock) {
-            // Nonblocking `/dev/fuse`: read directly in 1 syscall when a
-            // request is already queued, and only park in `poll` on `EAGAIN`.
-            // Also prevents a multi-worker thundering-herd wakeup from
-            // parking losing workers in a blocking `read` where `wakeup_w`
-            // cannot wake them during `SIGUSR2` handover.
+            // Nonblocking `/dev/fuse`: 1-syscall read when queued, `poll` on `EAGAIN`
+            // (prevents thundering-herd workers from blocking in `read` past SIGUSR2 wakeup).
             const n = sys.c.read(fd, buf, size);
             if (n > 0) {
                 const bytes: [*]const u8 = @ptrCast(buf.?);
@@ -3261,11 +2779,8 @@ fn ioRead(fd: c_int, buf: ?*anyopaque, size: usize, userdata: ?*anyopaque) callc
     }
 }
 
-/// Keeps the connection's FUSE_INIT request verbatim the one time it comes
-/// past. Nothing derived from it survives the round trip: libfuse's
-/// `fuse_conn_info` drops wire bits such as FUSE_MAX_PAGES, and a replay
-/// missing that one leaves the kernel writing 1 MiB requests into a 128 KiB
-/// buffer, which the connection reports as EINVAL on every read.
+/// Captures the first `FUSE_INIT` wire payload verbatim (libfuse's `fuse_conn_info` drops
+/// wire bits like `FUSE_MAX_PAGES`, which would break 1 MiB reads after handover).
 fn captureInit(st: *State, msg: []const u8) void {
     if (st.init_len.load(.acquire) != 0) return;
     if (msg.len < @sizeOf(FuseInHeader)) return;
@@ -3282,9 +2797,7 @@ fn captureInit(st: *State, msg: []const u8) void {
 fn ioWritev(fd: c_int, iov: ?*sys.c.iovec, count: c_int, userdata: ?*anyopaque) callconv(.c) isize {
     const st: *State = @ptrCast(@alignCast(userdata.?));
     if (!st.swallow_reply.load(.acquire)) return sys.c.writev(fd, iov, @intCast(count));
-    // The synthetic INIT of a handover: the kernel already holds its INIT
-    // reply from the previous image and is not waiting for another one, so
-    // report the write as done without putting it on the connection.
+    // Synthetic handover INIT: kernel already got its reply, so report success without writing.
     var total: isize = 0;
     var i: usize = 0;
     const vec: [*]const sys.c.iovec = @ptrCast(iov.?);
@@ -3308,12 +2821,8 @@ const FuseInHeader = extern struct {
     padding: u16,
 };
 
-/// The kernel sends FUSE_INIT once per connection and libfuse answers every
-/// request with EIO until it has seen one, so an inherited connection needs
-/// the negotiation replayed: hand libfuse the exact request the kernel sent
-/// the previous image, and drop the reply it produces (the kernel already
-/// has one). libfuse lands on the same connection terms and calls
-/// `ll_init`, whose arrival is the proof the replay took.
+/// Replays the captured `FUSE_INIT` into libfuse with replies swallowed (kernel already
+/// negotiated once). Verifies acceptance via `st.init_seen` set by `ll_init`.
 fn replayInit(st: *State, se: *fuse.fuse_session) bool {
     const len = st.init_len.load(.acquire);
     if (len == 0) {
@@ -3335,17 +2844,11 @@ fn replayInit(st: *State, se: *fuse.fuse_session) bool {
 
 var live_session: std.atomic.Value(?*fuse.fuse_session) = .init(null);
 var live_state: std.atomic.Value(?*State) = .init(null);
-/// Number of active `onUsr2` signal-handler invocations. `removeHandoverSignal`
-/// restores SIGUSR2 to SIG_DFL first, clears `live_*`, and then waits for this
-/// count to drain to zero before `serve` destroys the libfuse session.
+/// Active `onUsr2` handler count; `removeHandoverSignal` drains to 0 before session destroy.
 var usr2_inflight: std.atomic.Value(u32) = .init(0);
 
-/// SIGUSR2 asks for a handover. Refused, silently and without leaving the
-/// loop, when this session has no FUSE_INIT request to pass on: exiting
-/// would end the only thing serving the mount, and the exec that followed
-/// could not bring it back. `modelfs update` then reports its timeout,
-/// which is the honest outcome. Signal context, so nothing here allocates,
-/// locks, or logs.
+/// Async-signal-safe SIGUSR2 handover trigger. Ignores signal if no `FUSE_INIT` was
+/// captured or `update.req` is absent (no alloc/lock/log).
 fn onUsr2(_: c_int) callconv(.c) void {
     // seq_cst Dekker pair with removeHandoverSignal: either this increment is
     // visible before removeHandoverSignal checks usr2_inflight, or this load
@@ -3358,9 +2861,7 @@ fn onUsr2(_: c_int) callconv(.c) void {
         _ = sys.c.write(2, msg.ptr, msg.len);
         return;
     }
-    // USR2 is a wakeup. The request file is the authorization: tearing the
-    // session down because a stray USR2 beat `modelfs update`'s write leaves
-    // the mount unserved. open is async-signal-safe.
+    // `update.req` authorizes handover so a stray SIGUSR2 cannot drop the mount (`open` is async-signal-safe).
     var pbuf: [sys.c.PATH_MAX]u8 = undefined;
     const req_path = sys.joinZ(&pbuf, st.store.cache, handover.req_file) catch return;
     const fd = sys.open(req_path, sys.c.O_RDONLY | sys.c.O_NOFOLLOW | sys.c.O_NONBLOCK, 0);
@@ -3382,13 +2883,8 @@ fn installHandoverSignal(st: *State, se: *fuse.fuse_session) void {
     _ = sys.setSignalHandler(sys.c.SIGUSR2, onUsr2, sys.c.SA_RESTART);
 }
 
-/// Inverse of installHandoverSignal: restore SIGUSR2 to SIG_DFL first so no
-/// new handler invocation can enter, then drop live_* with seq_cst and wait for
-/// any already-running handler on another thread to finish before the caller
-/// destroys the session. Idempotent — a second call is a no-op on an
-/// already-cleared slot. musl's SIG_DFL macro is `((void (*)(int)) 0)` which
-/// zig translate-c cannot emit, so use null (same bits) instead of
-/// `sys.c.SIG_DFL`.
+/// Restores SIGUSR2 to `SIG_DFL` (using `null` since musl `SIG_DFL` fails translate-c),
+/// clears `live_*` with `seq_cst`, and spins until `usr2_inflight == 0`. Idempotent.
 fn removeHandoverSignal() void {
     _ = sys.setSignalHandler(sys.c.SIGUSR2, null, 0);
     live_state.store(null, .seq_cst);
@@ -3397,9 +2893,7 @@ fn removeHandoverSignal() void {
 }
 
 test "removeHandoverSignal clears live_* and restores SIGUSR2 to SIG_DFL" {
-    // Dispose-the-registration: installHandoverSignal is the effect;
-    // removeHandoverSignal is its inverse. A fake session pointer is enough —
-    // install only stores it; onUsr2 is never invoked here.
+    // `removeHandoverSignal` is the inverse of `installHandoverSignal` (fake session ptr suffices).
     var st: State = undefined;
     var se_slot: usize = 0;
     const se: *fuse.fuse_session = @ptrCast(@alignCast(&se_slot));
@@ -3434,13 +2928,8 @@ test "removeHandoverSignal clears live_* and restores SIGUSR2 to SIG_DFL" {
     try std.testing.expect(handler == null);
 }
 
-/// Snapshot the inode table for the handover blob, sorted by ino. Hash-map
-/// iteration order must not leak into the blob: two images with the same
-/// tables should produce byte-identical state, so a replay or digest
-/// comparison of two runs is not confounded by Zig's per-process hash seed.
-/// Caller frees the returned slice with `gpa`. The `path` fields are
-/// borrowed from the inode table and stay valid only until it is torn down,
-/// so the caller must encode them before releasing the mount.
+/// Snapshots `st.nodes` sorted by `ino` for deterministic handover blobs.
+/// Caller frees returned slice; `path` slices borrow from `st.nodes` until teardown.
 fn snapNodes(st: *State, gpa: std.mem.Allocator) ![]handover.NodeSnap {
     st.nodes_mu.lockUncancelable(st.io);
     defer st.nodes_mu.unlock(st.io);
@@ -3458,9 +2947,7 @@ fn snapNodes(st: *State, gpa: std.mem.Allocator) ![]handover.NodeSnap {
     return list.toOwnedSlice(gpa);
 }
 
-/// Snapshot the open-handle table for the handover blob, sorted by fh for
-/// the same byte-for-byte determinism snapNodes gives the inode table.
-/// Caller frees the returned slice with `gpa`.
+/// Snapshots `st.opens` sorted by `fh` for deterministic handover blobs. Caller frees returned slice.
 fn snapOpens(st: *State, gpa: std.mem.Allocator) ![]handover.OpenSnap {
     st.nodes_mu.lockUncancelable(st.io);
     defer st.nodes_mu.unlock(st.io);
@@ -3478,9 +2965,7 @@ fn snapOpens(st: *State, gpa: std.mem.Allocator) ![]handover.OpenSnap {
     return list.toOwnedSlice(gpa);
 }
 
-/// Rebuilds the inode and open-handle tables in a replacement image from
-/// the snapshot the previous one took, before a single request is served:
-/// the kernel keeps handing back the inode numbers it already holds.
+/// Rebuilds `nodes`, `paths`, `opens`, and counters from handover snapshot before serving.
 pub fn restoreMaps(st: *State, owned: *const handover.Owned) !void {
     st.nodes_mu.lockUncancelable(st.io);
     defer st.nodes_mu.unlock(st.io);
@@ -3499,11 +2984,8 @@ pub fn restoreMaps(st: *State, owned: *const handover.Owned) !void {
     }
 }
 
-/// Replaces this process image with the binary `update.req` names, handing
-/// it the FUSE connection, the peer listen sockets, and everything needed
-/// to keep serving them. Only returns on failure: execve does not come
-/// back, and by then the mount and the port are already this image's to
-/// lose.
+/// Replaces this process image via `execve` with the binary named in `update.req`,
+/// passing `fuse_fd`, listen fds, and a sealed memfd state blob. Returns only on error.
 fn execHandover(st: *State) !void {
     const gpa = st.gpa;
     var pbuf: [sys.c.PATH_MAX]u8 = undefined;
@@ -3526,10 +3008,7 @@ fn execHandover(st: *State) !void {
             };
         }
     };
-    // The name is planted in the cache root, whose mode the operator picks,
-    // so read access is not evidence that the operator asked for this exec.
-    // The uid is the one on the fd just read, not a path-stat: a co-tenant
-    // that swaps the name after the open must not pass as the operator.
+    // Check uid on the opened fd (not path stat) to reject co-tenant swaps in cache dir.
     if (!handover.reqOwnerOk(req_owner, sys.euidSelf())) {
         std.log.err("handover: {s} is owned by uid {d}, not this daemon (uid {d} or root); refusing to exec", .{ req_path, req_owner, sys.euidSelf() });
         return error.ForeignRequest;
@@ -3571,12 +3050,7 @@ fn execHandover(st: *State) !void {
         gpa.free(blob);
     }
     const state_fd = try handover.writeStateFd(blob);
-    // Every exit below execve leaves this image running, so the memfd has to
-    // close on each of them: the Cloexec failures, and the execve itself
-    // when it fails. execve does not return on success, where the fd has to
-    // stay open for the next image. Past the point the flag is cleared the
-    // fd is no longer close-on-exec, so an unclosed one would also leave the
-    // cluster PSK live in a descriptor any later fork inherits.
+    // Close sealed memfd (contains PSK) on any failure before/at `execve`.
     errdefer sys.close(state_fd);
     // Everything the next image must find has to survive execve; the sealed
     // memfd carries the secret, so the fd number is all argv needs.
@@ -3589,13 +3063,7 @@ fn execHandover(st: *State) !void {
     const argv_z = try handover.execArgvZ(gpa, bin, state_fd, st.mountpoint);
     // Only reached when execve fails: on success this image is gone.
     defer handover.freeExecArgvZ(gpa, argv_z);
-    // The last line this image writes. An exec leaves no other trace in the
-    // journal, so without it an operator reading the log after `modelfs
-    // update` sees one mount line and a silent discontinuity with no way to
-    // tell a handover from a daemon that died and was restarted. The binary
-    // path comes from the request file and goes through proto.displayName,
-    // never verbatim, so it cannot forge a following line or inject
-    // terminal escapes.
+    // Log handover discontinuity with sanitized `bin` path (`proto.displayName`).
     std.log.info("handover: execing into {s} to serve {s} (listen :{d})", .{
         proto.displayName(bin),
         st.mountpoint,
@@ -3605,10 +3073,7 @@ fn execHandover(st: *State) !void {
     return error.ExecFailed;
 }
 
-/// Tells the waiting `modelfs update` that this image is the one serving.
-/// Failure is logged with the cache path: the waiter otherwise only sees a
-/// 30 s timeout, and the operator cannot tell a failed ack write from a
-/// replacement image that never served.
+/// Writes `update.ack` so `modelfs update` knows the new image is serving; warns on failure.
 fn writeAck(st: *State, token: []const u8) void {
     const gpa = st.gpa;
     const blob = handover.encodeAck(gpa, token) catch |err| {
@@ -3627,10 +3092,7 @@ fn writeAck(st: *State, token: []const u8) void {
     }
 }
 
-/// A State with only the fields the inode and handle tables touch. The
-/// tables are pure bookkeeping over `gpa` and `io`, so they are drivable
-/// without a mount, an origin, or a peer server; `deinit` on a full State
-/// would tear down workers that were never started.
+/// Minimal `State` for testing inode/handle tables without mount/origin/server (`freeTables` tears down).
 fn tableFixture(gpa: std.mem.Allocator) State {
     return .{
         .gpa = gpa,
@@ -3752,9 +3214,7 @@ test "internPath mints once, counts lookups, and forgets at zero" {
     try std.testing.expectEqual(@as(?[:0]const u8, null), pathForIno(&st, b, &buf));
     dropLookup(&st, root_ino, 1);
     try std.testing.expectEqualStrings("/", pathForIno(&st, root_ino, &buf).?);
-    // Counter-top blobs must not mint the sentinel (0), the root (1), or
-    // wrap: each refusal leaves the tables untouched instead of aliasing
-    // a second path onto a live inode number.
+    // Counter exhaustion refuses to mint 0, `root_ino` (1), or wrap `maxInt(u64)`.
     st.nodes_mu.lockUncancelable(st.io);
     st.next_ino = std.math.maxInt(u64);
     st.nodes_mu.unlock(st.io);
@@ -3852,9 +3312,7 @@ test "renameNodes moves a subtree and its open handles, and lets the destination
     try std.testing.expectEqual(child, st.paths.get("/moved/sub/f.txt").?);
     try std.testing.expect(!st.paths.contains("/d/sub/f.txt"));
 
-    // Rename onto a live name: the destination inode keeps its number and
-    // its path, but the name now resolves to the mover. Forgetting the
-    // displaced node must not unmap the name from under the winner.
+    // Displaced destination loses path mapping; forgetting it must not unmap the winner.
     const victim = try internPath(&st, "/victim");
     renameNodes(&st, "/keep", "/victim");
     try std.testing.expectEqual(other, st.paths.get("/victim").?);
@@ -3919,12 +3377,7 @@ test "restoreMaps rebuilds the tables a handover snapshot carried" {
 
 test "handover snapshot bytes do not carry hash-map iteration order" {
     const gpa = std.testing.allocator;
-    // Two tables holding the same inode/handle set, built so the second map
-    // lands in a different internal layout: extra entries churned in and
-    // removed shift slots without changing the surviving set. The snapshots
-    // must be identical bytes anyway, so a replayed handover blob is a
-    // function of the state alone and a diff against a divergent replay
-    // names the first state that differs.
+    // Churn `st2` maps to alter internal hash slots; encoded handover blobs must remain byte-equal.
     var st = tableFixture(gpa);
     defer freeTables(&st);
     const a = try internPath(&st, "/gguf/a.bin");
@@ -3947,9 +3400,7 @@ test "handover snapshot bytes do not carry hash-map iteration order" {
     try std.testing.expectEqual(dir, dir2);
     try std.testing.expectEqual(fh_a, fh_a2);
     try std.testing.expectEqual(fh_b, fh_b2);
-    // Layout churn: insert and fully forget extra names so st2's maps carry
-    // tombstone-shifted slots the first fixture never sees. The surviving
-    // set is unchanged, so any snapshot difference would be iteration order.
+    // Insert/forget churn alters `st2` hash-table layout without changing the surviving set.
     var churn: u64 = 0;
     while (churn < 24) : (churn += 1) {
         var nbuf: [32]u8 = undefined;
@@ -3989,10 +3440,7 @@ test "handover snapshot bytes do not carry hash-map iteration order" {
         .next_ino = st.next_ino,
         .next_fh = st.next_fh,
     };
-    // Identical inputs to the real serialization: the churn advanced st2's
-    // counters, but those are carried fields, not table state, so both
-    // blobs take the same ones. Byte-equal blobs mean the encoded snapshot
-    // is a function of the surviving tables alone.
+    // Compare blobs with identical counters so only table snapshot order is tested.
     const blob = try handover.encode(gpa, knobs);
     defer gpa.free(blob);
     var knobs2 = knobs;
@@ -4017,10 +3465,7 @@ test "handover snapshot bytes do not carry hash-map iteration order" {
 
 test "fuse operations wire every supported handler" {
     const o = llOps();
-    // A null entry makes libfuse answer that operation with a default
-    // behavior instead of going through the store: e.g. a dropped setattr
-    // wiring would silently corrupt cache/origin size agreement. Identity,
-    // not mere non-null: swapping two handlers would still pass a null check.
+    // Verify exact handler identity (not just non-null) so dropped/swapped ops fail.
     try std.testing.expectEqual(&ll_init, o.init);
     try std.testing.expectEqual(&ll_destroy, o.destroy);
     try std.testing.expectEqual(&ll_lookup, o.lookup);
@@ -4060,10 +3505,7 @@ test "fuse operations wire every supported handler" {
 
 test "status doc fits its buffer at the widest id and every counter" {
     const gpa = std.testing.allocator;
-    // The bound is a promise about the renderer, so render through the
-    // renderer: a new counter, a renamed key, or a longer id that outgrows
-    // it fails here rather than in production, where the overflow drops the
-    // error, stops the rewrite, and the daemon reads as not running.
+    // Render worst-case `status.json` (max id + widest counters) through `writeStatusDoc`.
     var id: [discover.max_id_bytes]u8 = undefined;
     @memset(&id, 'i');
     try std.testing.expect(discover.validId(&id));
@@ -4170,17 +3612,11 @@ test "statusJson publishes parseable liveness atomically and replaces in place" 
     try std.testing.expectEqual(@as(u64, 0), doc.value.stats.http_nanos);
     try std.testing.expectEqual(@as(u64, 0), doc.value.stats.lease_err);
     try std.testing.expectEqual(@as(u64, 0), doc.value.stats.meta_err);
-    // now_s is a current epoch second (operators/monitors); mono_s is the
-    // same-machine monotonic instant and boot_s the suspend-inclusive one
-    // the wedge gate compares against. Zero or a swapped pair would make
-    // `status` misread a live node.
+    // `now_s` (epoch), `mono_s` (awake), and `boot_s` (wedge gate, `>= mono_s`).
     try std.testing.expect(doc.value.now_s >= sys.nowSec(st.io) - 5);
     try std.testing.expect(doc.value.mono_s >= sys.monoSec(st.io) - 5);
     try std.testing.expect(doc.value.boot_s >= sys.bootSec(st.io) - 5);
-    // CLOCK_BOOTTIME never runs behind CLOCK_MONOTONIC: they coincide
-    // while the host stays awake and boottime accumulates the suspend time
-    // the awake clock skips. A boot_s below mono_s means the two samples
-    // came from different clocks.
+    // `CLOCK_BOOTTIME` >= `CLOCK_MONOTONIC` (accumulates suspend time).
     try std.testing.expect(doc.value.boot_s >= doc.value.mono_s);
     // Counters ride along with the liveness fields: an operator answers
     // "is it serving, from where, is it failing" from one artifact.
@@ -4226,10 +3662,7 @@ test "statusJson publishes parseable liveness atomically and replaces in place" 
     try std.testing.expectEqual(@as(u64, 4000), doc2.value.stats.open_nanos);
     try std.testing.expectEqual(@as(u64, 8000), doc2.value.stats.statfs_nanos);
 
-    // A leftover world-readable status.json (older daemon, or a 0644 tmp
-    // that was renamed in) is tightened on the next publish: O_CREAT's
-    // mode is ignored when the name exists, so writeFileOwnerOnly fchmods
-    // the staging fd before the rename.
+    // Existing world-readable `status.json` is tightened to 0600 via `writeFileOwnerOnly`.
     try std.testing.expectEqual(@as(i32, 0), sys.c.chmod(fp, 0o644));
     try statusJson(&st);
     try std.testing.expectEqual(@as(i32, 0), sys.statPath(fp, &stbuf));
@@ -4248,9 +3681,7 @@ test "statusJson unlinks the staging file when rename fails" {
 
     var pbuf: [sys.c.PATH_MAX]u8 = undefined;
     const fp = try store_mod.Store.cacheStatusPath(st.store.cache, &pbuf);
-    // Destination is a directory: rename(status.json.tmp, status.json) fails
-    // and must not leave the staging file (a retry every tick would refresh
-    // mtime with no sweeper to age it out).
+    // Directory at destination fails rename; `.tmp` must be unlinked.
     try std.testing.expectEqual(@as(i32, 0), sys.mkdirAll(std.mem.span(fp), 0o755));
     try std.testing.expectError(error.StatusRenameFailed, statusJson(&st));
 
@@ -4324,18 +3755,13 @@ test "FUSE fsync publishes origin outcomes and latency without counting rejected
     try std.testing.expectEqualDeep(stats, doc.value.stats);
     var line_buf: [1536]u8 = undefined;
     const line = try formatStatsTick(stats, 37, 2, &line_buf);
-    // Wall time makes fsync_us itself unknowable; everything else on this
-    // interval is fixed. Pinning the fields on both sides of the mean stops
-    // a formatter that drops fsync_err or counts the two successes as the
-    // divisor from still matching the fragment.
+    // Exact fields around `fsync_us` (wall time varies); verify trailing saturation gauges.
     const fsync_at = std.mem.find(u8, line, " fsync_ok=2 fsync_err=1 fsync_completed=3 fsync_us=") orelse return error.TestUnexpectedResult;
     const us_at = fsync_at + " fsync_ok=2 fsync_err=1 fsync_completed=3 fsync_us=".len;
     const us_end = std.mem.findScalarPos(u8, line, us_at, ' ') orelse line.len;
     const fsync_us = try std.fmt.parseInt(u64, line[us_at..us_end], 10);
     try std.testing.expect(fsync_us > 0);
-    // cache_free_pct is this host's real statfs reading and inflight is the
-    // listener depth, so neither has a fixed value here; both must still be
-    // the fields that close the line.
+    // Verify trailing saturation gauges (`cache_free_pct`, `inflight`) parse cleanly.
     const tail = line[us_end..];
     try std.testing.expect(std.mem.startsWith(u8, tail, " cache_free_pct="));
     const inf_at = std.mem.find(u8, tail, " inflight=") orelse return error.TestUnexpectedResult;
@@ -4354,12 +3780,7 @@ test "formatStatsTick divides latency by all timed completions" {
         .fsync_completed = 2,
         .fsync_nanos = 8000,
     }, -1, 0, &buf);
-    // Exact line, not a substring scan: a mean that divides by the success
-    // counter (reads_ok=1) instead of the timed completions (4) still
-    // contains "rd_us=" and "reads_completed=4", so the fragments above
-    // would keep passing while the journal reports 8us/read instead of 2.
-    // 8000ns/4ops = 2us read, 9000ns/3ops = 3us write, 8000ns/2ops = 4us
-    // fsync; every other counter of this snap is zero.
+    // Exact line check: ensures means divide by `*_completed` (2/3/4 us), not `*_ok`.
     try std.testing.expectEqualStrings(
         "tick: reads_ok=1 reads_err=0 reads_warm=0 read_mib=0 rd_us=2 opens_err=0 create_warmup_err=0" ++
             " writes_ok=0 writes_err=0 write_mib=0 wr_us=3" ++
@@ -4373,10 +3794,7 @@ test "formatStatsTick divides latency by all timed completions" {
 }
 
 test "tick line fits its buffer at every counter's widest value" {
-    // Same contract as `status doc fits its buffer`: an over-wide line makes
-    // formatStatsTick's fixed writer fail, and logStatsTick's `catch return`
-    // then drops the whole heartbeat. A counter added past this bound fails
-    // here instead of silently ending the tick line in production.
+    // Widest possible tick line must fit `buf` (overflow causes `logStatsTick` to drop the tick).
     var stats: store_mod.Stats.Snap = .{};
     const snap_info = @typeInfo(store_mod.Stats.Snap).@"struct";
     inline for (snap_info.field_names, snap_info.field_types) |name, T| {
@@ -4387,10 +3805,7 @@ test "tick line fits its buffer at every counter's widest value" {
         return error.TestUnexpectedResult;
     };
     try std.testing.expect(std.mem.endsWith(u8, line, " cache_free_pct=-2147483648 inflight=18446744073709551615"));
-    // A buffer one byte shorter than the widest line must refuse
-    // (WriteFailed) rather than truncate, because logStatsTick drops the
-    // whole heartbeat on that error. Pin the exact widest length so a
-    // widening format string fails here, not silently in production.
+    // One byte short must return `WriteFailed`, not truncate.
     try std.testing.expect(line.len < buf.len);
     var tight_buf: [1536]u8 = undefined;
     const tight = tight_buf[0 .. line.len - 1];
@@ -4428,10 +3843,7 @@ test "open-side failure counters reach the tick line and stay quiet on success" 
     try std.testing.expectEqual(@as(u64, 0), snap.opens_err);
     try std.testing.expectEqual(@as(u64, 0), snap.create_warmup_err);
 
-    // A failed open (here: a missing origin file) counts as an origin stat
-    // failure, not an open-side entry failure, so opens_err stays 0 -- the
-    // counter is scoped to the service-side entry failures, matching the
-    // read-side reads_err split.
+    // Missing origin file is an origin stat error, not a service-side `opens_err`.
     try std.testing.expectEqual(@as(c_int, -sys.c.ENOENT), mf_open("absent.bin", fi));
     snap = st.store.stats.snap();
     try std.testing.expectEqual(@as(u64, 0), snap.opens_err);
@@ -4454,9 +3866,7 @@ test "meanPerOp does not overflow the per-op divisor" {
     try std.testing.expectEqual(@as(u64, 1), meanPerOp(2500, 2, 1000));
     try std.testing.expectEqual(@as(u64, 0), meanPerOp(100, 0, 1000));
     try std.testing.expectEqual(@as(u64, 0), meanPerOp(100, 1, 0));
-    // 1500 ns per op is 0 us when the unit divides first (1500/1000 = 1,
-    // then 1/4 = 0) and 1 us as one division. The tick's rd_us must not
-    // read as idle while reads are taking microseconds.
+    // 1500 ns/op must round to 1 us (single division), not 0 us (pre-divided).
     try std.testing.expectEqual(@as(u64, 1), meanPerOp(1500 * 4, 4, std.time.ns_per_us));
     try std.testing.expectEqual(@as(u64, 0), meanPerOp(499, 1, std.time.ns_per_us));
 }
@@ -4473,11 +3883,7 @@ test "logStatsTick summarizes deltas and stays silent when idle" {
 
     var prev = st.store.stats.snap();
 
-    // Idle tick: no movement since the snapshot, no log line. The summary
-    // must stay quiet on an idle node or it is exactly the noise it exists
-    // to prevent. A stale prev that is *ahead* of current would also yield
-    // a zero saturating delta; the snapshot still has to catch up or a
-    // later real increment is swallowed as 0 forever.
+    // Idle tick stays quiet; even a stale `prev` ahead of current must catch up.
     prev.fills_origin = 99;
     logStatsTick(&st, &prev);
     try std.testing.expectEqual(@as(u64, 0), prev.fills_origin);
@@ -4500,18 +3906,14 @@ test "logStatsTick summarizes deltas and stays silent when idle" {
     try std.testing.expectEqual(@as(u64, 1), prev.http_ok);
     try std.testing.expectEqual(@as(u64, 1000), prev.http_nanos);
 
-    // Metadata-only and 405-only intervals must still advance prev: they
-    // are Snap fields, so a tick that only moved those cannot leave the
-    // snapshot behind (the next real increment would then look like 0).
+    // Metadata-only and 405-only deltas must still advance `prev`.
     _ = st.store.stats.getattr_nanos.fetchAdd(2000, .monotonic);
     _ = st.store.stats.http_405.fetchAdd(2, .monotonic);
     logStatsTick(&st, &prev);
     try std.testing.expectEqual(@as(u64, 2000), prev.getattr_nanos);
     try std.testing.expectEqual(@as(u64, 2), prev.http_405);
 
-    // lease_err and meta_err are Snap fields too: an idle origin outage or
-    // a getattr EIO storm must advance prev or the next real increment is
-    // swallowed as 0.
+    // `lease_err` and `meta_err` deltas must also advance `prev`.
     _ = st.store.stats.lease_err.fetchAdd(1, .monotonic);
     _ = st.store.stats.meta_err.fetchAdd(4, .monotonic);
     logStatsTick(&st, &prev);
@@ -4577,9 +3979,7 @@ test "tickCluster counts lease_err when refresh encounters an unreadable cluster
     try std.testing.expectEqual(@as(u64, 0), st.store.stats.lease_err.load(.monotonic));
     try std.testing.expectEqual(@as(i32, 0), st.catalog.originErrno());
 
-    // Make .cluster write-and-search only (0o300, -wx------): file creation/rename
-    // (publish) succeeds, but directory readdir (refresh walk) fails EACCES (.io_err).
-    // tickCluster must increment lease_err.
+    // `0o300` on `.cluster`: publish succeeds, refresh `opendir` fails EACCES -> `lease_err`.
     var cbuf: [160]u8 = undefined;
     const cluster_d = try std.mem.print(&cbuf, "{s}/.cluster", .{origin_d});
     var zbuf: [sys.c.PATH_MAX]u8 = undefined;
@@ -4599,10 +3999,7 @@ test "tickCluster counts lease_err when refresh encounters an unreadable cluster
 }
 
 test "hydratePiece fails closed when write generation keeps discarding fills" {
-    // A local write-through that races every completeFill used to retry
-    // unbounded and stall the FUSE worker. One origin retry is recovery;
-    // a second discard is EIO so the client retries instead of hanging
-    // (and instead of returning 0 unmarked, which would serve hole zeros).
+    // Repeated write-through discards retry once from origin, then fail `-EIO` (never spin or return 0 unmarked).
     const gpa = std.testing.allocator;
     var ob: [128]u8 = undefined;
     var cb: [128]u8 = undefined;
@@ -4630,9 +4027,7 @@ test "hydratePiece fails closed when write generation keeps discarding fills" {
 
     var scratch: [16]u8 = undefined;
     var rc: i32 = 0;
-    // Hold content_mu so completeFill blocks after beginFill claims. Bump
-    // writes, then release so the claim is dropped unmarked. Repeat once
-    // during the origin-retry sleep; the second discard must be EIO.
+    // Hold `content_mu` so `completeFill` blocks after claim; bump `writes` twice to trigger `-EIO`.
     file.content_mu.lockUncancelable(st.io);
     var holding_content = true;
     const hydrator = try std.Thread.spawn(.{}, struct {
@@ -4648,19 +4043,10 @@ test "hydratePiece fails closed when write generation keeps discarding fills" {
     defer if (!joined) hydrator.join();
     defer if (holding_content) file.content_mu.unlock(st.io);
 
-    // Each claim records file.writes; discard #1 is the claim stamped 0 and
-    // discard #2 the retry's claim stamped 1. Polling "piece 0 is claimed"
-    // cannot tell them apart, so the old wait raced the retry's 2 ms sleep
-    // and read a lost race as a missing claim.
+    // Match `file.filling` generation (`0`, then `1`) to distinguish initial claim from retry.
     var gen: u64 = 0;
     while (gen < 2) {
-        // Bounded by wall clock, not by an iteration count: the wait is a
-        // two-thread handshake, and a spin budget measures how fast the
-        // scheduler retires sched_yield on this box rather than whether the
-        // hydrator made progress. Under load the old counter expired while
-        // the hydrator was still parked, failing on timing alone. A 30 s
-        // deadline is the same "the test is wedged" signal, expressed in
-        // the unit the failure actually is.
+        // Wall-clock deadline (30 s) rather than spin count to avoid load-induced flakes.
         const deadline = sys.monoNs(st.io) + 30 * std.time.ns_per_s;
         while (true) {
             file.mu.lockUncancelable(st.io);
@@ -4668,23 +4054,14 @@ test "hydratePiece fails closed when write generation keeps discarding fills" {
             file.mu.unlock(st.io);
             if (claim) |g| {
                 if (g == gen) break;
-                // The hydrator is parked in completeFill on the content_mu
-                // held here with the previous claim still recorded: it needs
-                // that lock to discard and claim again. Hold the unlocked
-                // window open with a real sleep, not a yield alone: under
-                // full-suite load a bare yield can re-take the exclusive lock
-                // before the parked shared lock is scheduled, and 30 s of
-                // unlock/relock churn starves it (the reported timeout).
+                // Hydrator still holds prior claim in `completeFill`; sleep 1 ms unlocked to avoid starving it.
                 file.content_mu.unlock(st.io);
                 holding_content = false;
                 sys.sleepMs(st.io, 1);
                 file.content_mu.lockUncancelable(st.io);
                 holding_content = true;
             } else {
-                // Sleeping between the discard and the retry's claim. Keep
-                // content_mu so the retry parks instead of filling. A yield
-                // the kernel refuses is a busy spin the deadline below
-                // still bounds, so it is swallowed rather than fatal.
+                // Between discard and retry claim: keep `content_mu` held and yield.
                 std.Thread.yield() catch {};
             }
             if (sys.monoNs(st.io) > deadline) {
@@ -4712,12 +4089,7 @@ test "hydratePiece fails closed when write generation keeps discarding fills" {
 }
 
 test "serveHydrated falls back to origin when the cache cannot land a fill" {
-    // A directory planted at the cache data path refuses openCache (EISDIR),
-    // so hydratePiece cannot pwrite the piece. The FUSE read must still
-    // return origin bytes: failing that read was a total outage while the
-    // origin stayed healthy, the miss-path twin of readServed's warm
-    // fallback. Regression: ensureRange's errno used to be the syscall
-    // result, so engines saw EIO over a perfectly readable origin file.
+    // Directory at cache data path breaks `openCache` (EISDIR); `serveHydrated` must still serve origin bytes.
     const gpa = std.testing.allocator;
     var ob: [128]u8 = undefined;
     var cb: [128]u8 = undefined;
@@ -4844,9 +4216,7 @@ test "fileForRead uses a live entry without restatting origin" {
     const file = try st.store.get("warm.bin", pattern.len, sys.monoSec(st.io));
     st.store.releaseFile(file);
 
-    // Origin gone: a restat would fail ENOENT. A live entry must still
-    // answer so a warm sequential read does not pay NFS getattr, and so
-    // origin-down does not black-hole a fully cached file.
+    // Unlink origin: live entry must still answer without restatting origin.
     try std.testing.expectEqual(@as(i32, 0), sys.unlink(origin_z));
     const live = fileForRead(&st, "warm.bin");
     try std.testing.expect(std.meta.activeTag(live) == .file);

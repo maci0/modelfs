@@ -4,20 +4,16 @@ Documentation=file:///usr/local/share/doc/modelfs/recovery.md
 OnFailure=notify-admin@%n.service
 After=zfs-import.target
 Requires=zfs-import.target
-# Hourly, not the monthly clone: a disabled sanoid.timer never fails the
-# sanoid.service unit (OnFailure never fires), so snapshot age is the
-# alarm. --age-only does not append the drill log.
+# Hourly alarm: a disabled sanoid.timer never triggers sanoid.service OnFailure=.
+# --age-only skips appending the drill log.
 
 [Service]
 Type=oneshot
-# Finite bound, not the Type=oneshot default: a wedged zfs list against a
-# hung pool would otherwise hold the hourly alarm forever with OnFailure=
-# never firing. The check is a read-only list; 5 min is past any healthy
-# list. Drop-in overridable.
+# Finite bound (vs Type=oneshot default) so a hung pool still triggers OnFailure=;
+# 5 min exceeds any healthy read-only zfs list. Drop-in overridable.
 TimeoutStartSec=5min
-# Read-only zfs list. Keep /dev visible (/dev/zfs); do not set
-# PrivateDevices=yes. Override MF_DRILL_DATASET / MF_DRILL_REPLICA with
-# `systemctl edit` (a drop-in); --full is overwritten by --install.
+# Read-only zfs list; keep /dev visible (/dev/zfs, no PrivateDevices=yes).
+# Override MF_DRILL_DATASET / MF_DRILL_REPLICA via `systemctl edit` drop-in (`--full` is overwritten by --install).
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes

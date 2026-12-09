@@ -1,18 +1,10 @@
 #!/usr/bin/env bash
-# Print the backup stack's effective configuration: the Environment= each
-# installed unit would run with, unit file plus drop-in, and whether its
-# timer is enabled. The dataset a backup points at (MF_SYNCOID_SRC,
-# MF_DRILL_REPLICA, MF_OFFSITE_DATASET) is set on the host with
-# `systemctl edit` and lives nowhere else: a replica or offsite host lost
-# and rebuilt from this repo comes back with the shipped placeholders, and
-# the pull then names a host nobody chose. Capture this output with the
-# monthly drill, in their own file (/var/log/modelfs-backup-config.log,
-# not the drill log: check_drill_log.sh ages drill records there, and
-# this output's last line is not one).
-#
-# Read-only: it opens no pool, writes no file, and never starts a unit.
-# ROOT is the tree holding etc/systemd/system and etc/sanoid (default /,
-# or a staged tree from install_nas_backup.sh --install).
+# Print the backup stack's effective systemd config (unit + drop-in Environment=
+# and timer enablement). Site values (MF_SYNCOID_SRC, MF_DRILL_REPLICA,
+# MF_OFFSITE_DATASET) live only in host drop-ins (`systemctl edit`) and would
+# revert to placeholders on rebuild. Capture alongside the monthly drill in
+# /var/log/modelfs-backup-config.log (not the drill log). Read-only; ROOT
+# defaults to / (or a staged install_nas_backup.sh tree).
 set -euo pipefail
 shopt -s inherit_errexit
 
@@ -59,9 +51,8 @@ SANOID_CONF="${ROOT}/etc/sanoid/sanoid.conf"
 
 [[ -d "${UNIT_DIR}" ]] || die "no unit directory at ${UNIT_DIR} (pass the root holding etc/systemd/system)"
 
-# The placeholder syncoid-models.service ships. A pull still carrying it
-# names no host: the unit would resolve "nas" from the replica's own ssh
-# config, or fail, either way without recording which machine was chosen.
+# Shipped syncoid-models.service placeholder; leaving it relies on implicit ssh
+# config or fails without recording the chosen NAS host.
 PLACEHOLDERS="nas:tank/ai"
 
 UNITS=(
@@ -74,10 +65,8 @@ UNITS=(
     modelfs-offsite-age.service
 )
 
-# Environment= lines in systemd order: the unit file first, then each
-# drop-in file sorted by name, a later assignment overriding an earlier
-# one. Nothing is quoted out of the value; an unquoted value with a space
-# is one systemd would split itself, and this prints what it reads.
+# Collect Environment= in systemd order (unit file, then sorted drop-ins; later
+# wins). Preserves raw unquoted values exactly as systemd parses them.
 effective_env() {
     local unit="$1" file line key
     local -A value=()
@@ -104,9 +93,7 @@ effective_env() {
     done
 }
 
-# systemctl can only answer for this host; a staged tree has no systemd
-# manager, so the enablement of a unit that was never started is unknown
-# rather than reported as disabled.
+# Staged ROOTs have no systemd manager, so report unknown rather than disabled.
 timer_state() {
     local timer="$1"
     if [[ "${ROOT}" != "/" ]] || ! command -v systemctl >/dev/null 2>&1; then
@@ -136,10 +123,8 @@ for unit in "${UNITS[@]}"; do
     fi
     while IFS= read -r line; do
         [[ -n "${line}" ]] || continue
-        # Exact value, not a suffix: MF_DRILL_REPLICA=tank/ai-backup ends
-        # in a placeholder-shaped suffix but is a chosen dataset, and a
-        # capture that flags it sends the operator to re-edit a value
-        # that was never a placeholder.
+        # Match exact value, not suffix, so chosen names like tank/ai-backup are not
+        # misflagged as placeholders.
         if [[ "${line#*=}" == "${PLACEHOLDERS}" ]]; then
             echo "  ${line} PLACEHOLDER: not a site value; set it with 'systemctl edit ${unit}' (docs/recovery.md section 3)"
         else
@@ -150,9 +135,8 @@ done
 
 if [[ -r "${SANOID_CONF}" ]]; then
     echo "sanoid.conf ${SANOID_CONF}"
-    # Dataset headers and the retention knobs beside them: the policy a
-    # host's snapshots are actually taken under, which a re-install
-    # preserves only because the installer never overwrites this file.
+    # Show dataset headers and retention knobs (preserved across reinstalls since
+    # install_nas_backup.sh never overwrites sanoid.conf).
     awk '
         /^[[:space:]]*\[/ { section = $0 }
         /^[[:space:]]*(hourly|daily|weekly|monthly|recursive|autosnap|autoprune|use_template)[[:space:]]*=/ { print "  " section " " $0 }

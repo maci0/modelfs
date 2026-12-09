@@ -1,43 +1,27 @@
 # Static analysis configuration and tooling pins for the Python under scripts/.
 
-# Floor for the uv a clone may set itself up with: uv refuses every command
-# in a project directory when it does not hold, so an exact pin here made
-# `uv sync` (the documented setup) fail on any contributor whose uv
-# differed by a patch, and the fix it suggested was a global self-update to
-# a version, not a project-local step. CI keeps the exact version it
-# installs in the `version` input of the setup-uv step in
-# .github/actions/setup-gate-tooling/action.yml, which is where an exact uv
-# actually has to be the same on every run.
+# Minimum uv floor for local clones (an exact pin breaks patch-newer local uv).
+# CI pins the exact version in .github/actions/setup-gate-tooling/action.yml.
 [tool.uv]
 required-version = ">=0.12.13"
 
-# The gate's Python tooling (scripts/check.sh: ruff, ty). The Zig code has
-# no third-party dependencies; zig (0.17) and shellcheck come from the system
-# and are intentionally not listed. Exact pins: a range would let `uv lock`
-# float a newer ruff/ty without a diff here. Bump a pin, run `uv lock`,
-# then `.venv/bin/python3 scripts/sbom.py --write`. uv.lock carries every artifact's
-# sha256 and `uv sync --frozen` installs exactly that.
+# Gate Python tools only (exact pins so `uv lock` cannot float; zig/shellcheck
+# are system tools). On bump: `uv lock`, then `.venv/bin/python3 scripts/sbom.py --write`.
+# uv.lock pins artifact SHA-256s for `uv sync --frozen`.
 [dependency-groups]
 dev = ["ty==1.3.0", "ruff==0.17.6"]
 
 [tool.ruff]
 line-length = 100
-# Matches .python-version and the CI interpreter: the only runtimes these
-# scripts are ever installed and run under.
+# Matches .python-version and CI interpreter.
 target-version = "py312"
-# Same pin as [dependency-groups] and uv.lock: a bare ruff outside the
-# pinned venv with different semantics must refuse to run instead of
-# silently disagreeing with the CI gate.
+# Matches [dependency-groups] and uv.lock so a mismatched bare ruff fails closed.
 required-version = "==0.17.6"
 
 [tool.ruff.lint]
-# Every group, including preview: a new prefix that lands in the pinned
-# 0.16 line starts failing this gate instead of staying off by not being
-# listed. Formatter preview stays off (it would reformat dict literals).
-# Ignores are only the exceptions this tree does not pass, each named.
-# Selectors are rule names, not codes, so preview rule-codes-in-selectors
-# cannot hide on pyproject.toml (scripts/check.sh runs a pathless
-# `ruff check`, which includes this file).
+# Enable all lint rules + preview (formatter preview stays off). Use rule names,
+# not codes, to satisfy rule-codes-in-selectors (pathless `ruff check` lints
+# pyproject.toml).
 preview = true
 select = ["ALL"]
 ignore = [
@@ -45,39 +29,29 @@ ignore = [
     "print",
     # Conflicts with ruff format (the formatter owns trailing commas).
     "missing-trailing-comma",
-    # Internal scripts, not a published library: no pydocstyle,
-    # pydoclint, or copyright-header convention.
+    # Internal scripts, not a published library: skip pydocstyle/pydoclint/copyright.
     "D",
     "DOC",
     "CPY",
 ]
 
 [tool.ruff.lint.per-file-ignores]
-# Preview: import of subprocess is the documented spawn path
-# (subprocess-without-shell-equals-true still flags each call; each one
-# carries an inline `ruff: ignore` naming the reason). The SVG writer
-# also holds preview nits the whole gate must not lose: repeated
-# list.append pairs each element with
-# a next-line label, and the chart functions hold one locals frame per
-# figure layout.
+# Documented subprocess spawn (calls still carry inline ignores) + SVG chart
+# layout/append helpers.
 "scripts/run_benchmarks_and_plots.py" = [
     "suspicious-subprocess-import",
     "repeated-append",
     "too-many-locals",
 ]
-# The verifier sweeps every piece from one scope: the per-piece target node,
-# port, request, and bitfield checks are locals of main(), and splitting them
-# out would only move the same frame into helpers.
+# Single-scope piece sweep in main().
 "scripts/cluster_verify.py" = ["too-many-locals"]
 
-# Flag typing-only imports even when a runtime sibling from the same
-# module exists; the scripts already pass this.
+# Flag typing-only imports even beside runtime siblings from the same module.
 [tool.ruff.lint.flake8-type-checking]
 strict = true
 
 [tool.ruff.format]
-# Formatter also normalizes Python snippets inside docstrings, so examples
-# cannot drift below the same bar as real code.
+# Normalize Python snippets inside docstrings.
 docstring-code-format = true
 
 [tool.ty.environment]

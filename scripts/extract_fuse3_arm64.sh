@@ -1,13 +1,7 @@
 #!/usr/bin/env bash
-# Single extractor for the vendored arm64 libfuse3 tree, used by
-# scripts/cross_aarch64.sh (and so by CI's cross-aarch64 job and
-# scripts/ci.sh): verifies the committed .deb digests, wipes the output
-# directory, then unpacks. Output is .scratch/fuse3-arm64 by default so a
-# previous extract cannot leave stale headers or mutate .deps/.
-#
-# The extractor prefers dpkg-deb (Debian-family). Other distros: a .deb is
-# an ar archive whose data.tar.zst holds the filesystem, unpacked with
-# binutils ar plus GNU tar (require_gnu_tar) and zstd.
+# Verify vendored arm64 libfuse3 .deb digests (SHA256SUMS), wipe target dir, and unpack into
+# .scratch/fuse3-arm64 by default (used by cross_aarch64.sh / ci.sh / CI) without mutating .deps/.
+# Prefers dpkg-deb; falls back to binutils ar + GNU tar (require_gnu_tar) + zstd on data.tar.zst.
 set -euo pipefail
 export LC_ALL=C
 export TZ=UTC
@@ -78,16 +72,12 @@ extract_one() {
         return 0
     fi
     if command -v ar >/dev/null 2>&1 && command -v tar >/dev/null 2>&1; then
-        # A .deb is an ar archive whose data.tar.zst holds the filesystem.
-        # Unpack in scratch, not next to the tracked .deb files: ar writes
-        # members into cwd, and a killed extract used to leave a committable
-        # data.tar.zst under .deps/fuse3-arm64/.
+        # Unpack data.tar.zst in scratch, not .deps/fuse3-arm64/, so an interrupted `ar x`
+        # cannot leave untracked files under .deps/.
         local data_tar="data.tar.zst" tmp
         mkdir -p "${SCRATCH_DIR}"
         tmp="$(mktemp -d "${SCRATCH_DIR}/deb-XXXXXX")"
-        # --no-same-owner/-permissions: dpkg-deb -x above already drops
-        # archive uid/gid and mode bits, so tar honoring them here would make
-        # the two extract paths disagree. No member may escape ${OUT}/root.
+        # Match dpkg-deb -x by dropping archive uid/gid/mode; members stay under ${OUT}/root.
         if ! (
             cd "${tmp}"
             ar x "${deb_path}" "${data_tar}"
@@ -102,9 +92,7 @@ extract_one() {
     fail "need dpkg-deb, or binutils ar plus tar and zstd, to extract $1"
 }
 
-# Wipe first: overlaying a new extract onto a previous tree would keep
-# headers and examples the newer .deb no longer ships. ${OUT:?} so an
-# empty expansion cannot become rm -rf /lib.
+# Wipe first so stale headers/examples cannot survive; ${OUT:?} guards against empty expansion.
 rm -rf "${OUT:?}/root" "${OUT:?}/lib"
 mkdir -p "${OUT}/root" "${OUT}/lib"
 
@@ -119,13 +107,9 @@ while IFS= read -r filename; do
 done <<<"${names}"
 [[ "${extracted}" -gt 0 ]] || fail "${SUMS} lists no files"
 
-# Convenience symlinks so -Dfuse-lib resolves libfuse3.so (-n replaces an
-# existing link, so a re-run after a refresh cannot fail on it). The
-# soname target is whatever the .deb unpacked, not a version string
-# copied here: a SHA256SUMS bump used to leave libfuse3.so.3 dangling.
-# The loop takes the first match of a shell glob, so the LC_ALL=C export
-# above is what makes the choice a byte-order one rather than a function
-# of the extracting user's collation; the .deb ships exactly one.
+# Symlinks for -Dfuse-lib (-n replaces existing links on re-run). Derive soname target from
+# the unpacked .deb instead of hardcoding a version; LC_ALL=C makes glob order deterministic
+# (the .deb ships one libfuse3.so.3.*).
 ln -sfn libfuse3.so.3 "${OUT}/lib/libfuse3.so"
 so_real=""
 for cand in "${OUT}/root/lib/aarch64-linux-gnu"/libfuse3.so.3.*; do

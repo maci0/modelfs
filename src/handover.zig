@@ -1,7 +1,5 @@
-//! Process-image handover for `modelfs update`: encode/decode of mount knobs
-//! and the cluster PSK on a sealed memfd (never argv), exec argv that names
-//! only fd numbers, and the cache-dir request/ack the CLI uses to ask a live
-//! daemon to replace itself.
+//! Process-image handover for `modelfs update`: sealed-memfd knob/PSK codec (never
+//! on argv), fd-only exec argv, and cache-dir `update.req`/`update.ack` handshake.
 const std = @import("std");
 const proto = @import("proto.zig");
 const sys = @import("sys.zig");
@@ -15,37 +13,21 @@ pub const req_file = "update.req";
 pub const ack_file = "update.ack";
 pub const token_bytes: usize = 16;
 
-/// Whether a request file whose owner is `file_uid` may drive this daemon
-/// (running as `euid`) into replacing its own image. The cache root is
-/// operator-controlled and is not forced to 0700, so on a root that is
-/// group- or world-writable any local uid can create a name there; a request
-/// owned by such a co-tenant names an arbitrary binary, which the daemon
-/// execs with the cluster PSK in the sealed state blob. Root counts as the
-/// operator: `sudo modelfs update` against a daemon started by an init
-/// system is the normal case.
+/// Admits requests owned by the daemon's own `euid` or root (`0`, e.g. `sudo modelfs update`),
+/// blocking co-tenants on shared/writable cache roots from triggering exec with the cluster PSK.
 pub fn reqOwnerOk(file_uid: u32, euid: u32) bool {
     return file_uid == euid or file_uid == 0;
 }
 
-/// Cap on `update.req` and `update.ack` as either side reads them. One
-/// binary path (PATH_MAX once JSON-escaped) plus the token, with room for
-/// the knobs the request carries. The writer and both readers use this one
-/// value: a reader with a smaller cap than the writer silently adopts no
-/// token, writes no ack, and leaves the CLI to report a timeout for an exec
-/// that already swapped the mount.
+/// Shared size cap for `update.req` and `update.ack` (covers JSON-escaped `PATH_MAX` + token);
+/// writer and readers must agree so neither silently drops an ack.
 pub const req_max_bytes: usize = 64 * 1024;
 
-/// Cap on the captured FUSE_INIT request. Today's wire form is a 40-byte
-/// header plus a 64-byte payload; the slack covers a protocol that grows
-/// the payload without needing a new handover format. Sized past one
-/// libfuse receive (the kernel can coalesce INIT with the next request
-/// into a single read).
+/// Cap on captured `FUSE_INIT` request (currently 40B header + 64B payload; sized
+/// for future payload growth and kernel coalescing).
 pub const init_max: usize = 4096;
 
-/// Cap on the sealed state blob a replacement image reads back. The knobs
-/// are a few hundred bytes plus one path per cached inode and open handle;
-/// a megabyte is far past any live mount and bounds what a planted fd can
-/// make the new image allocate.
+/// Cap on sealed state blob read by replacement image (bounds allocation from a planted fd).
 const max_state_bytes: usize = 1 << 20;
 
 /// Serializable serving identity. Strings are borrowed from the caller on
@@ -66,10 +48,8 @@ pub const Knobs = struct {
     seeds: []const proto.LeaseAddr,
     psk: []const u8,
     log_level: std.log.Level = .info,
-    /// The FUSE_INIT request the kernel sent, verbatim. The kernel sends it
-    /// once per connection, so an image that inherits the connection has to
-    /// replay it rather than negotiate; every derived form drops wire bits
-    /// (FUSE_MAX_PAGES among them) the connection still runs on.
+    /// Verbatim kernel `FUSE_INIT` request replayed by the replacement image (sent once
+    /// per connection; preserves all negotiated wire flags including `FUSE_MAX_PAGES`).
     init: []const u8 = &.{},
     nodes: []const NodeSnap = &.{},
     opens: []const OpenSnap = &.{},
@@ -80,11 +60,8 @@ pub const Knobs = struct {
 pub const NodeSnap = struct { ino: u64, path: []const u8, nlookup: u64 };
 pub const OpenSnap = struct { fh: u64, path: []const u8 };
 
-/// The previous daemon's PSK, already length-gated by `loadPsk` when that
-/// daemon started. `encode`/`decode` re-check the floor
-/// (`proto.min_psk_bytes`) so a blob carrying a shorter secret is refused
-/// at the memfd read instead of serving a brute-forceable bearer after a
-/// routine update.
+/// Owned decoded handover state (`deinit` wipes `psk` before freeing arena).
+/// Both `encode` and `decode` enforce `proto.min_psk_bytes` (mirroring `loadPsk`).
 pub const Owned = struct {
     origin: []u8,
     cache: []u8,
@@ -143,23 +120,12 @@ fn utf8Knob(s: []const u8) !void {
     if (!std.unicode.utf8ValidateSlice(s)) return error.NonUtf8Knob;
 }
 
-/// The mount-knob subset every blob must satisfy at decode, mirrored from
-/// what `cmdMount`/`parseArgs` refuse before a daemon ever encodes one:
-/// a piece of zero reaches the cache geometry check only after layout, a
-/// listen port of zero publishes an undialable lease, and an id failing
-/// `discover.validId` partitions its node out of discovery while the
-/// handover itself reports success. `discover` is not imported for one
-/// predicate (its lease walk is not handover's business); the accept set
-/// is restated here and pinned by the encode/decode tests beside the
-/// knob values below. Advertise/seed addresses must be dialable dotted
-/// quads with a nonzero port, the same gate `buildSeeds` applies.
+/// Validates mount knobs at decode (mirroring `cmdMount`/`parseArgs`, `discover.validId`,
+/// and `buildSeeds`): nonzero `piece`/`listen`, valid `next_ino`/`next_fh`, valid node `id`
+/// (inlined to avoid importing `discover`), and dialable IPv4/nonzero-port advertise/seed addrs.
 fn checkKnobs(d: JsonDoc) !void {
     if (d.piece == 0 or d.listen == 0) return error.BadKnob;
-    // Counter tops: next_ino 0/1 aliases the sentinel/root and maxInt(u64)
-    // wraps the next mint onto 0; next_fh 0/maxInt mint the no-record
-    // sentinel or wrap onto live handle 1. A blob the previous image
-    // encoded never carries them (internPath/rememberOpenForIno refuse
-    // the mint first), so refuse the blob instead of each mint site.
+    // Reject sentinel/overflow counter values (`next_ino` <= 1 or max; `next_fh` == 0 or max).
     if (d.next_ino <= 1 or d.next_ino == std.math.maxInt(u64)) return error.BadKnob;
     if (d.next_fh == 0 or d.next_fh == std.math.maxInt(u64)) return error.BadKnob;
     if (d.id.len == 0 or d.id.len > sys.c.NAME_MAX - ".json.tmp".len or d.id[0] == '.') return error.BadKnob;
@@ -298,13 +264,9 @@ pub fn decode(gpa: std.mem.Allocator, blob: []const u8) !Owned {
     return out;
 }
 
-/// NUL-terminated argv for execve of the replacement image:
-/// `bin _handover --state-fd N <mountpoint>`. Only the fd number and the
-/// mountpoint travel here; the knobs and the PSK are on the memfd that
-/// number names, because argv is world-readable through /proc. The
-/// mountpoint is repeated from the state blob so `ps` keeps naming the
-/// mount this process serves, and `cmdHandover` refuses a pair that
-/// disagrees. Caller releases the result with `freeExecArgvZ`.
+/// Builds NUL-terminated `execve` argv: `bin _handover --state-fd N <mountpoint>`.
+/// Keeps knobs/PSK off world-readable `/proc/<pid>/cmdline`; repeats `<mountpoint>`
+/// for `ps` visibility (verified against state blob in `cmdHandover`). Free via `freeExecArgvZ`.
 pub fn execArgvZ(gpa: std.mem.Allocator, bin: []const u8, state_fd: i32, mount: []const u8) ![:null]?[*:0]const u8 {
     const fd_tmp = try gpa.print("{d}", .{state_fd});
     defer gpa.free(fd_tmp);
@@ -336,10 +298,7 @@ pub fn writeStateFd(blob: []const u8) !c_int {
 /// `Owned.deinit` on the result. Does not close `fd`.
 pub fn readStateFd(gpa: std.mem.Allocator, fd: c_int) !Owned {
     const blob = try sys.readAllFdAlloc(gpa, fd, max_state_bytes);
-    // The blob's tail is the raw PSK: wipe before the free so the secret
-    // does not linger in the allocator's recycle pool, like every other
-    // PSK-holding buffer in the daemon. Defers run LIFO, so the wipe is
-    // declared second and executes first.
+    // Tail holds raw PSK: LIFO defers wipe before free.
     defer gpa.free(blob);
     defer std.crypto.secureZero(u8, blob);
     return decode(gpa, blob);
@@ -357,14 +316,8 @@ pub fn encodeReq(gpa: std.mem.Allocator, bin: []const u8, token: []const u8) ![]
     return gpa.print("{s}\n", .{json});
 }
 
-/// Caller calls `.deinit()` on the parsed value; its strings are owned by it.
-/// Same leniency as `decodeAck` and `parseLease`: the writer is whatever
-/// `modelfs update` binary the operator just installed, and `modelfs update`
-/// is the one path where a request is written by a build the reading daemon
-/// predates. A field that build added must not turn a valid handshake into
-/// `error.BadRequest` and refuse the update. Unknown fields carry no meaning
-/// here, and every field that does is validated by the reader that acts on
-/// it (the binary path and the token).
+/// Decodes `update.req` (caller calls `.deinit()`). Ignores unknown fields (like
+/// `decodeAck`/`parseLease`) so a newer `modelfs update` binary can hand off to an older daemon.
 pub fn decodeReq(gpa: std.mem.Allocator, blob: []const u8) !std.json.Parsed(Req) {
     return std.json.parseFromSlice(Req, gpa, std.mem.trim(u8, blob, " \t\r\n"), .{ .ignore_unknown_fields = true });
 }
@@ -382,9 +335,7 @@ pub fn decodeAck(gpa: std.mem.Allocator, blob: []const u8) !std.json.Parsed(Ack)
     return std.json.parseFromSlice(Ack, gpa, std.mem.trim(u8, blob, " \t\r\n"), .{ .ignore_unknown_fields = true });
 }
 
-/// Hex handshake nonce matching one `update.req` to its `update.ack`. Fails
-/// rather than falling back to anything derivable: a pid-shaped token would
-/// let a same-uid racer ack an update it did not request.
+/// Hex nonce pairing `update.req` to `update.ack`; fails closed rather than falling back to derivable values.
 pub fn randomToken(io: std.Io, out: *[token_bytes * 2]u8) !void {
     var raw: [token_bytes]u8 = undefined;
     io.randomSecure(&raw) catch return error.NoRandom;
@@ -455,8 +406,7 @@ test "handover encode/decode round-trips knobs and keeps the PSK off argv" {
     try std.testing.expectEqual(@as(u16, 19091), got.seeds[0].port);
     try std.testing.expectEqual(@as(u32, 10000), got.seeds[0].mbps);
     try std.testing.expectEqualStrings(psk, got.psk);
-    // The kernel sends FUSE_INIT once per connection: losing those bytes
-    // would leave the replacement image unable to replay the negotiation.
+    // Preserve verbatim `FUSE_INIT` bytes for replay.
     try std.testing.expectEqualSlices(u8, knobs.init, got.init);
     try std.testing.expectEqual(@as(usize, 1), got.nodes.len);
     try std.testing.expectEqual(@as(u64, 5), got.nodes[0].ino);
@@ -474,9 +424,9 @@ test "handover encode/decode round-trips knobs and keeps the PSK off argv" {
     try std.testing.expectEqualStrings(internal_cmd, std.mem.span(argv_z[1].?));
     try std.testing.expectEqualStrings(state_fd_flag, std.mem.span(argv_z[2].?));
     try std.testing.expectEqualStrings("9", std.mem.span(argv_z[3].?));
-    // ps must keep naming the mount a replaced image is serving.
+    // Mountpoint stays visible in `ps`.
     try std.testing.expectEqualStrings(knobs.mount, std.mem.span(argv_z[4].?));
-    // The whole point of the memfd: /proc/<pid>/cmdline is world-readable.
+    // PSK must never appear in world-readable argv.
     var w: usize = 0;
     while (argv_z[w]) |word| : (w += 1) {
         try std.testing.expect(std.mem.find(u8, std.mem.span(word), psk) == null);
@@ -553,10 +503,7 @@ test "handover decode owns arena blocks allocated for snapshot paths" {
 
 test "handover JSON escapes control bytes so odd argv paths still round-trip" {
     const gpa = std.testing.allocator;
-    // A raw C0 byte in a mountpoint or binary path used to publish a
-    // document std.json refuses: the replacement image's decode failed and,
-    // with the req-decode failure swallowed, `modelfs update` of that mount
-    // silently timed out forever.
+    // Control bytes in paths must be JSON-escaped so decode succeeds on update.
     const knobs = Knobs{
         .origin = "/nas/mo\"dels",
         .cache = "/var/cache/m\todelfs",
@@ -666,9 +613,7 @@ test "parseHandoffArgs takes only the form execArgvZ writes" {
 }
 
 test "reqOwnerOk admits the operator's own request and root's, not a co-tenant's" {
-    // The cache root's mode is the operator's choice, so a co-tenant that can
-    // write the name must not be able to make the daemon exec a binary of its
-    // choosing with the PSK in the handover blob.
+    // Allow same-uid and root only; block co-tenant uids.
     try std.testing.expect(reqOwnerOk(1000, 1000));
     try std.testing.expect(reqOwnerOk(0, 1000));
     try std.testing.expect(!reqOwnerOk(1001, 1000));
@@ -680,8 +625,7 @@ test "update req/ack carry a token the client can match" {
     const gpa = std.testing.allocator;
     var tok: [token_bytes * 2]u8 = undefined;
     try randomToken(std.testing.io, &tok);
-    // Two tokens in a row must differ, or a stale ack would match the next
-    // request; a constant fallback used to make that possible.
+    // Consecutive tokens must differ so stale acks cannot match.
     var again: [token_bytes * 2]u8 = undefined;
     try randomToken(std.testing.io, &again);
     try std.testing.expect(!std.mem.eql(u8, &tok, &again));
@@ -706,10 +650,7 @@ test "update req/ack carry a token the client can match" {
 
 test "update req and ack survive a field the reading build does not know" {
     const gpa = std.testing.allocator;
-    // `modelfs update` writes the request with the newly installed binary and
-    // the running daemon reads it, so either side may be the newer one. A
-    // strict parse on one direction only refuses the handshake on a routine
-    // upgrade.
+    // Ignore unknown fields in both directions for mixed-version upgrades.
     const newer_req = "{\"bin\":\"/opt/modelfs\",\"token\":\"deadbeef\",\"require_seal\":true}\n";
     const req = try decodeReq(gpa, newer_req);
     defer req.deinit();
@@ -721,7 +662,7 @@ test "update req and ack survive a field the reading build does not know" {
     defer ack.deinit();
     try std.testing.expectEqualStrings("deadbeef", ack.value.token);
 
-    // The fields that carry the handshake are still required.
+    // Required handshake fields remain mandatory.
     try std.testing.expectError(error.MissingField, decodeReq(gpa, "{\"token\":\"t\"}\n"));
     try std.testing.expectError(error.MissingField, decodeReq(gpa, "{\"bin\":\"/b\"}\n"));
 }
@@ -871,9 +812,7 @@ test "handover encode and decode refuse PSK with line breaks" {
 
 test "handover decode refuses a PSK below the mount floor" {
     const gpa = std.testing.allocator;
-    // `loadPsk` refuses a secret under `proto.min_psk_bytes` at mount; a
-    // blob carrying a shorter one (tampered memfd, or an encoder that
-    // skipped the gate) must not become the live bearer after update.
+    // Enforce `proto.min_psk_bytes` floor on both encode and decode.
     const short_psk = "short-secret";
     const short_blob = try blobFor(gpa, .{
         .origin = "/o",
@@ -941,9 +880,7 @@ test "handover decode refuses knobs no mount would encode" {
     };
     const good = try encode(gpa, knobs);
     defer gpa.free(good);
-    // A zero piece, a zero listen port, and an id discovery would skip are
-    // all refused at decode, so a tampered or future-buggy blob fails at
-    // the memfd read instead of after layout on an unusable mount.
+    // Reject zero piece/listen, invalid node id, and undialable seed at decode.
     const base_json = good[magic.len..std.mem.findScalarPos(u8, good, magic.len, '\n').?];
     var parsed = try std.json.parseFromSlice(JsonDoc, gpa, base_json, .{});
     defer parsed.deinit();
@@ -972,8 +909,7 @@ test "handover decode refuses knobs no mount would encode" {
     const bs_blob = try blobFor(gpa, bad_seed, knobs.psk);
     defer gpa.free(bs_blob);
     try std.testing.expectError(error.BadKnob, decode(gpa, bs_blob));
-    // Counter tops alias the fh sentinel (0), the root inode (1), or wrap
-    // the next mint onto them; no encoded blob carries them.
+    // Reject sentinel/overflow inode and fh counters.
     var ino_top = parsed.value;
     ino_top.next_ino = std.math.maxInt(u64);
     const it_blob = try blobFor(gpa, ino_top, knobs.psk);
@@ -1040,9 +976,7 @@ const fuzz_handover_corpus = [_][]const u8{
     &seed_handover_ack,
 };
 
-/// decode consumes untrusted handover state blobs. It must fail closed on
-/// invalid magic, truncated headers, mismatched PSK lengths, or non-hex
-/// init data, bound all allocations, and be deterministic across re-reads.
+/// Fuzzes `decode`/`decodeReq`/`decodeAck`: fail-closed, bounded, deterministic.
 fn fuzzHandoverDecodeOne(_: void, smith: *std.testing.Smith) anyerror!void {
     const gpa = std.testing.allocator;
     var blob_buf: [2048]u8 = undefined;

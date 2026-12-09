@@ -2,20 +2,16 @@
 Description=Record that %i failed (backup, replica, or restore drill)
 Documentation=file:///usr/local/share/doc/modelfs/recovery.md
 
-# Instantiated as notify-admin@<failed-unit>.service via OnFailure=.
-# Ships as a journal/syslog line so a missed snapshot is not silent even
-# when no mailer is configured. Replace ExecStart with the site notifier
-# (mail, webhook) when one exists; keep the logger line or the replacement
-# still has to fail loudly.
+# Instantiated via OnFailure= as notify-admin@<failed-unit>.service. Logs to
+# journal/syslog so failures stay visible without a mailer; if replacing ExecStart
+# with mail/webhook, keep logger or ensure the replacement fails loudly.
 
 [Service]
 Type=oneshot
-# Finite bound, not the Type=oneshot default: a hung logger (no syslog
-# socket) must not wedge the OnFailure= path itself. A single logger call
-# finishes in seconds when healthy. Drop-in overridable.
+# Finite bound (vs Type=oneshot default) so a hung logger (missing syslog socket)
+# cannot wedge OnFailure=. Drop-in overridable.
 TimeoutStartSec=1min
-# logger only needs the journal/syslog socket. Keep /dev visible
-# (/dev/log); do not set PrivateDevices=yes.
+# Needs /dev/log; keep /dev visible (no PrivateDevices=yes).
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes

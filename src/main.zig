@@ -1,20 +1,13 @@
-//! CLI entry point: argument parsing, command dispatch (mount/status/peers/
-//! pin/unpin/verify/dupes/config/pull/update/schema, plus help and version), and
-//! mount wiring into State.init / fuse_fs.run.
+//! CLI entry point: arg parsing, command dispatch, and mount wiring into State.init / fuse_fs.run.
 const std = @import("std");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
 
-/// The effective log ceiling, moved by MODELFS_LOG (parseArgs) before any
-/// command runs. Default info keeps the steady-state daemon quiet while the
-/// mount/tick/pin lines stay answerable from the journal.
+/// Runtime log ceiling set by MODELFS_LOG/--log in parseArgs (default info).
 var active_log_level: std.log.Level = .info;
 
 pub const std_options: std.Options = .{
-    // The compile-time gate stays fully open so every level reaches
-    // logFilter; the runtime ceiling above decides what actually prints.
-    // Without the indirection, raising or lowering verbosity would need a
-    // rebuild instead of an environment variable.
+    // Keep compile-time gate open so active_log_level controls verbosity at runtime.
     .log_level = .debug,
     .logFn = logFilter,
 };
@@ -175,8 +168,7 @@ pub fn main(init: std.process.Init) !u8 {
     return cli(init.io, gpa, init.environ_map, argv.items, &init);
 }
 
-/// `init` is null when a test drives the entry point without a process
-/// Init. mount and the internal handover need the real one.
+/// `init` is null in tests; mount and handover require a real process Init.
 fn cli(
     io: std.Io,
     gpa: std.mem.Allocator,
@@ -185,16 +177,11 @@ fn cli(
     init: ?*const std.process.Init,
 ) !u8 {
     clispec.bindIo(io);
-    // JSON error mode from the start: a bare invocation and a malformed
-    // leading -o are already structured errors when stdout is piped, so
-    // they cannot wait for peelOutput to succeed before the mode is set.
+    // Enable auto error mode upfront so bare invocations and bad leading -o emit JSON when piped.
     clispec.setErrorMode(.auto);
     defer clispec.errors_as_json = false;
     if (args.len == 0) {
-        // Same one-line usage channel as a missing operand or unknown
-        // command: dumping the help blob here made `modelfs` with no args
-        // the only usage error that printed the full text instead of
-        // naming what was missing.
+        // Use the standard one-line usage channel instead of dumping full help.
         diagUsage("missing command (want {s})\n", .{commandList()});
         return 2;
     }
@@ -204,11 +191,7 @@ fn cli(
         diagUsage("missing command (want {s})\n", .{commandList()});
         return 2;
     }
-    // Bare global forms live at position 0, where parseArgs sees a command
-    // name, so they are answered here alongside their subcommand spellings.
-    // Extra arguments are refused unless they are themselves those global
-    // flags: `modelfs version --help` must match the documented "every
-    // command also accepts -h/--help" instead of dying as a positional error.
+    // Handle bare global help/version forms at argv[0]; allow extra global flags (e.g. `version --help`).
     if (std.mem.eql(u8, peeled.args[0], handover.internal_cmd)) {
         const real = init orelse {
             diagFailed("modelfs: handover is only available from a running process\n", .{});
@@ -238,11 +221,7 @@ fn cli(
     const parsed = parseArgs(gpa, environ, peeled.args) catch |err| switch (err) {
         error.Help => return if (printOut(io, gpa, usage, .{proto.default_port})) 0 else 1,
         error.Version => return if (printOut(io, gpa, "modelfs {s}\n", .{build_options.version})) 0 else 1,
-        // Usage errors exit 2, like every other bad invocation in this CLI
-        // (missing subcommand argument, unknown command). Each one is named
-        // at its own flag site inside parseArgs. Allocation failure is not a
-        // bad invocation: monitors treat exit 2 as "fix the flags", so OOM
-        // must not look like a usage error.
+        // Usage errors (already reported by parseArgs) exit 2; OOM exits 1 so monitors do not treat it as bad flags.
         else => {
             if (err == error.OutOfMemory) {
                 diagFailed("out of memory parsing arguments\n", .{});
@@ -255,9 +234,7 @@ fn cli(
     var opts = parsed.opts;
     if (!opts.output_set) opts.output = peeled.output;
     clispec.setErrorMode(opts.output);
-    // Positional shapes follow the Usage lines exactly; extra arguments were
-    // silently dropped before, so e.g. `status junk` and `mount a b` both
-    // looked like they succeeded with the extras meaning something.
+    // Enforce exact positional counts per command; never silently drop extras.
     if (std.mem.eql(u8, parsed.cmd, "mount")) {
         if (parsed.rest.len != 1) {
             diagUsage("mount takes exactly one directory argument (see 'modelfs help')\n", .{});
@@ -346,9 +323,7 @@ fn cli(
         }
         return cmdSchema(io, gpa, if (parsed.rest.len == 1) parsed.rest[0] else null);
     }
-    // parseArgs refuses anything outside the commands dispatched above, so
-    // this point is unreachable unless the knownCommand list and this
-    // dispatch drift apart; failing loudly here surfaces that immediately.
+    // Unreachable unless knownCommand and this dispatch drift apart.
     unreachable;
 }
 
@@ -397,17 +372,11 @@ fn peelOutput(args: []const []const u8) !struct { output: clispec.Output, args: 
     return .{ .output = output, .args = args[i..] };
 }
 
-/// Data output (help text, status JSON, lease listings, pin confirmations)
-/// goes to stdout so pipes and redirections see only results; diagnostics
-/// stay on stderr via std.log/std.debug.print. False means the write
-/// failed: the runtime ignores SIGPIPE, so a closed pipe, a full disk,
-/// and EIO all surface as WriteFailed. Callers exit 1 so a monitor that
-/// redirected `status` onto a full filesystem cannot read the command as
-/// healthy after the JSON never landed.
+/// Writes data output to stdout (diagnostics stay on stderr). Returns false
+/// on WriteFailed (e.g. closed pipe with ignored SIGPIPE, ENOSPC, EIO) so
+/// callers exit 1 instead of reporting success on lost output.
 fn writeOut(io: std.Io, bytes: []const u8) bool {
-    // Under test, stdout is the runner's IPC channel (--listen=-): raw data
-    // written there corrupts the protocol and wedges the run. A test that
-    // needs the operator-facing bytes installs a buffer on captured_stdout.
+    // In tests, stdout is the runner's IPC channel (--listen=-); capture via captured_stdout.
     if (builtin.is_test) {
         if (captured_stdout) |buf| {
             buf.appendSlice(std.testing.allocator, bytes) catch return false;
@@ -421,20 +390,14 @@ fn writeOut(io: std.Io, bytes: []const u8) bool {
 var captured_stdout: ?*std.ArrayList(u8) = null;
 var captured_stderr: ?*std.ArrayList(u8) = null;
 
-/// Writes one operator-facing line to stderr, truncated to 512 bytes on a
-/// stack buffer: a rendered line longer than that is printed unformatted
-/// instead, so no diagnostic is lost to a length cap. Under test the bytes
-/// go to `captured_stderr`; an append failure there is swallowed, because
-/// that buffer belongs to the installing test and the line it drops is a
-/// stderr diagnostic no assertion reads.
+/// Writes one operator line to stderr (512B stack buffer, unformatted fallback
+/// if longer; routed to `captured_stderr` in tests, ignoring append failure).
 fn printErr(comptime fmt: []const u8, args: anytype) void {
     diagKind("failed", "", fmt, args);
 }
 
-/// Usage diagnostic. Text mode is the human line. JSON mode (explicit, or
-/// auto when stdout is not a terminal) writes one error object and nothing
-/// else, so that object is the last stderr line. Under test the bytes go to
-/// `captured_stderr` and stay off the runner's log.
+/// Emits a text line or single JSON error object (last stderr line) to stderr,
+/// or to `captured_stderr` under test.
 fn diagKind(kind: []const u8, hint: []const u8, comptime fmt: []const u8, args: anytype) void {
     var buf: [512]u8 = undefined;
     const line = std.mem.print(&buf, fmt, args) catch {
@@ -466,17 +429,13 @@ fn diagFailed(comptime fmt: []const u8, args: anytype) void {
     diagKind("failed", "", fmt, args);
 }
 
-/// Failure with an actionable hint. Text mode stays the one human line
-/// (hint folded in by the caller when it matters there); JSON mode carries
-/// the hint in its own field so the structured error stays one object.
+/// Failure diagnostic carrying a separate `hint` field in JSON mode (text mode folds it in).
 fn diagFailedHint(hint: []const u8, comptime fmt: []const u8, args: anytype) void {
     diagKind("failed", hint, fmt, args);
 }
 
-/// True when `message` survives std.json encoding as valid UTF-8 JSON.
-/// Stringify copies bytes verbatim (including invalid UTF-8 such as a raw
-/// 0xFF from argv), which strict JSON consumers reject outright; an
-/// invalid message degrades to the fixed fallback below instead.
+/// True when `message` is valid UTF-8 for std.json (Stringify copies invalid
+/// bytes verbatim; callers fall back to a fixed error string otherwise).
 fn jsonMessageClean(message: []const u8) bool {
     return std.unicode.utf8ValidateSlice(message);
 }
@@ -521,10 +480,8 @@ fn writeErrorJson(kind: []const u8, message: []const u8, hint: []const u8) void 
     std.debug.print("{s}", .{bytes});
 }
 
-/// JSON string form of arbitrary path bytes: valid UTF-8 passes through
-/// with only JSON-required escapes (via std.json), invalid bytes become
-/// \u00XX escapes so the output stays a string a strict parser accepts
-/// instead of std.json's byte-array degradation for `[]const u8`.
+/// Encodes arbitrary path bytes as a JSON string: valid UTF-8 via std.json,
+/// invalid bytes as `\u00XX` so strict parsers see a string (not a byte array).
 fn jsonStringBytes(gpa: std.mem.Allocator, s: []const u8) ![]u8 {
     if (std.unicode.utf8ValidateSlice(s)) {
         return std.json.Stringify.valueAlloc(gpa, s, .{});
@@ -548,10 +505,7 @@ fn jsonStringBytes(gpa: std.mem.Allocator, s: []const u8) ![]u8 {
                 try out.append(gpa, hex[b & 0x0f]);
             },
             else => {
-                // Only reached for invalid UTF-8 input (the valid case
-                // returns above), so any byte >= 0x80 is part of a broken
-                // sequence: escape it as \u00XX so no raw invalid UTF-8
-                // reaches the wire. ASCII neighbours stay literal.
+                // Invalid UTF-8 path only: escape bytes >= 0x80 as \u00XX; keep ASCII literal.
                 if (b >= 0x80) {
                     try out.appendSlice(gpa, "\\u00");
                     try out.append(gpa, hex[b >> 4]);
@@ -573,10 +527,8 @@ fn writeJson(io: std.Io, gpa: std.mem.Allocator, value: anytype) bool {
     return writeOut(io, "\n");
 }
 
-/// Writes one JSON line whose string fields may carry arbitrary path
-/// bytes: the string values are emitted through jsonStringBytes instead
-/// of Stringify's byte-array form. `parts` alternates literal JSON text
-/// and string values; numbers and booleans ride in the literals.
+/// Writes one JSON line where odd `parts` are path-byte strings encoded via
+/// jsonStringBytes and even `parts` are literal JSON fragments.
 fn writeJsonParts(io: std.Io, gpa: std.mem.Allocator, parts: []const []const u8) bool {
     for (parts, 0..) |part, i| {
         if (i % 2 == 0) {
@@ -593,10 +545,7 @@ fn writeJsonParts(io: std.Io, gpa: std.mem.Allocator, parts: []const []const u8)
 fn printOut(io: std.Io, gpa: std.mem.Allocator, comptime fmt: []const u8, args: anytype) bool {
     var buf: [4096]u8 = undefined;
     const line = std.mem.print(&buf, fmt, args) catch {
-        // A rendered line can outgrow the stack buffer: a lease id comes off
-        // other nodes' JSON bounded by the read cap, not by validId, and a
-        // pin relpath is whatever argv carried. Dropping the line would hide
-        // a real result behind exit 0, so fall back to the heap instead.
+        // Fall back to heap when unbounded lease ids or argv paths outgrow 4 KiB.
         const heap = gpa.print(fmt, args) catch return false;
         defer gpa.free(heap);
         return writeOut(io, heap);
@@ -607,19 +556,15 @@ fn printOut(io: std.Io, gpa: std.mem.Allocator, comptime fmt: []const u8, args: 
 const Opts = struct {
     origin: ?[]const u8 = null,
     cache: []const u8 = "/var/cache/modelfs",
-    /// Resolved by `-o` / `--output`. auto keeps each command's historical
-    /// bytes under `zig build test` and follows the terminal at runtime.
+    /// `-o`/`--output`: auto keeps legacy bytes in tests and follows tty at runtime.
     output: clispec.Output = .auto,
     output_set: bool = false,
-    /// dupes-only: scan every manifest under origin/.cluster/manifests
-    /// instead of a positional rel list (aggregate duplicate telemetry).
+    /// dupes-only: scan all manifests under origin/.cluster/manifests.
     all: bool = false,
-    /// pull-only: the Hugging Face ref to pull, and where under the origin
-    /// its files land (default: the repo id itself).
+    /// pull-only: HF ref and destination relpath under origin (default: repo id).
     revision: []const u8 = hf.default_revision,
     dest: ?[]const u8 = null,
-    /// update-only: check for updates without installing, target repo override,
-    /// or skip release check to request daemon process-image handover directly.
+    /// update-only: check without installing, repo override, or direct handover reload.
     update_check: bool = false,
     update_repo: ?[]const u8 = null,
     update_reload: bool = false,
@@ -635,17 +580,12 @@ const Opts = struct {
     listen_port: ?u16 = null,
     advertise: std.ArrayList(proto.AdvertiseAddr) = .empty,
     seed: std.ArrayList([]const u8) = .empty,
-    /// Which knobs the environment filled, and which an explicit flag
-    /// supplied. The value alone cannot say: a resolved origin looks the
-    /// same whether it came from MODELFS_ORIGIN, --origin, or the default,
-    /// and "an explicit flag wins" is only checkable if the winner is
-    /// named. `config` reports it; nothing else reads these.
+    /// Tracks env vs flag provenance for `config` (unused elsewhere).
     from_env: KnobSet = .{},
     from_flag: KnobSet = .{},
 };
 
-/// One bit per knob `config` reports. A knob has exactly three sources, in
-/// precedence order: an explicit flag, its MODELFS_ variable, the default.
+/// Per-knob source bits for `config` (precedence: flag > MODELFS_* > default).
 const KnobSet = packed struct {
     origin: bool = false,
     cache: bool = false,
@@ -665,28 +605,17 @@ const KnobSet = packed struct {
     seed: bool = false,
 };
 
-/// The source a resolved knob came from, in the documented precedence order:
-/// the flag first, then the variable, then the default. A flag and its
-/// variable can both be set (the flag wins), and only this order reports
-/// that correctly. `env_field` is null for the mount-only knobs, which have
-/// no variable: nothing reads from_env for them, so a name would only
-/// advertise a knob that does not exist. The variable's name comes from
-/// env_knobs, the one list the parser applies and the refusal accepts, so
-/// `config` cannot name a variable the daemon does not read.
+/// Resolves knob provenance (flag > env_knobs variable > default).
+/// `env_field` is null for mount-only knobs with no env variable.
 fn knobSource(env_field: ?EnvField, from_flag: bool, flag_name: []const u8) []const u8 {
     if (from_flag) return flag_name;
     if (env_field) |f| return envName(f);
     return "default";
 }
 
-/// "--listen [IP:]PORT": only the port is consumed (binding is always
-/// wildcard), so a bare numeric value is a port and any HOST:PORT form is
-/// honored for its explicit port. A bare word or empty value names no port
-/// at all; defaulting it would silently mount on 18080 while the caller
-/// believes their spec took effect, so it is refused where the flag is
-/// parsed, like every other malformed flag value. Port 0 would bind an
-/// ephemeral kernel port while the lease still advertised 0, so peers
-/// could never dial this node: refused here instead of at first fetch.
+/// Parses "--listen [IP:]PORT" (host ignored; socket binds wildcard). Refuses
+/// bare words, empty values, and port 0 (which would bind ephemeral while
+/// advertising 0 in the lease).
 fn listenPort(spec: []const u8) !u16 {
     const port = if (std.mem.findScalarLast(u8, spec, ':')) |i|
         try proto.parseStrictUint(u16, spec[i + 1 ..])
@@ -696,10 +625,7 @@ fn listenPort(spec: []const u8) !u16 {
     return port;
 }
 
-/// CLI size values ("16M", "512", "3 MB") for --piece: plain byte counts or
-/// a 1024-based K/M/G suffix. Exactly one unit character may remain;
-/// anything else is trailing garbage ("16Mi", "1KB2") that must fail, not
-/// silently parse as the prefix's value.
+/// Parses `--piece` byte counts or 1024-based K/M/G[B] suffixes; rejects trailing garbage.
 fn parseSize(s: []const u8) !u64 {
     if (s.len == 0) return error.BadSize;
     var i: usize = 0;
@@ -723,9 +649,7 @@ fn parseSize(s: []const u8) !u64 {
     return std.math.mul(u64, n, mul) catch return error.BadSize;
 }
 
-/// GNU long-option attached values: `--origin=/nas/models` is the same as
-/// `--origin /nas/models`. Short flags (`-f`, `-h`, `-V`) have no attached
-/// form here, so `-f=x` stays a single unknown token.
+/// Splits `--name=VALUE` long options; short flags (`-f`, `-h`, `-V`) stay unsplit.
 fn splitFlag(a: []const u8) struct { name: []const u8, value: ?[]const u8 } {
     if (a.len >= 3 and a[0] == '-' and a[1] == '-') {
         if (std.mem.findScalar(u8, a, '=')) |eq| {
@@ -742,8 +666,7 @@ fn rejectInlineValue(flag: []const u8, inline_val: ?[]const u8) !void {
     }
 }
 
-/// Consumes the value after a flag, or the attached `--name=VALUE` payload.
-/// Names the flag when a separate value is missing.
+/// Consumes attached `--name=VALUE` or next argv token; reports missing value.
 fn takeValue(args: []const []const u8, flag: []const u8, i: *usize, inline_val: ?[]const u8) ![]const u8 {
     if (inline_val) |v| return v;
     i.* += 1;
@@ -754,12 +677,8 @@ fn takeValue(args: []const []const u8, flag: []const u8, i: *usize, inline_val: 
     return args[i.*];
 }
 
-/// Empty --origin/--cache/--psk would otherwise surface later as a confusing
-/// "not reachable" or open-failed path. Same named missing-value refusal as
-/// a flag with no argument at all. Surrounding whitespace is not trimmed:
-/// it is part of the argv value as typed, and a whitespace-only path is as
-/// unusable as an empty one, so it takes the same refusal instead of
-/// reaching `config` (or a later realpath) as a usable path.
+/// Refuses empty or whitespace-only flag values (without trimming real values)
+/// so bad --origin/--cache/--psk fail at parse time.
 fn refuseEmpty(flag: []const u8, value: []const u8) !void {
     if (std.mem.trim(u8, value, " \t\r\n").len == 0) {
         diagUsage("{s} needs a value (see 'modelfs help')\n", .{flag});
@@ -779,14 +698,9 @@ fn isVersionTok(s: []const u8) bool {
         std.mem.eql(u8, s, "--version");
 }
 
-/// help/version (and their flag spellings) are answered before parseArgs.
-/// Extra arguments are refused unless they are themselves those global flags,
-/// so `modelfs version --help` shows help instead of dying as a positional
-/// error, matching the documented "every command also accepts -h/--help".
-/// `-o`/`--output` is the other documented global ("before or after the
-/// command"), so a trailing copy is consumed here too, value validated
-/// like peelOutput's; a bad or missing value is `bad_output`, not `bad`,
-/// so the refusal names the output value instead of the meta command.
+/// Pre-parseArgs classifier for help/version and their flag spellings. Allows
+/// extra help/version flags, `help <known-cmd>`, and trailing `-o`/`--output`
+/// (returning `.bad_output` on bad/missing output value, `.bad` on other extras).
 fn classifyMeta(args: []const []const u8) enum { none, help, version, bad, bad_output } {
     if (args.len == 0) return .none;
     const first_help = isHelpTok(args[0]);
@@ -800,10 +714,7 @@ fn classifyMeta(args: []const []const u8) enum { none, help, version, bad, bad_o
             help = true;
             continue;
         }
-        // `help <command>` names the topic of the one help document:
-        // every command's usage line lives there, so a known command
-        // word is consumed like the global flags. An unknown word is
-        // still a bad extra, named by the caller as a usage error.
+        // Allow `help <known-cmd>` as a help topic; unknown words stay `.bad`.
         if (first_help and knownCommand(a)) continue;
         if (isVersionTok(a)) continue;
         if (std.mem.eql(u8, a, "-o") or std.mem.eql(u8, a, "--output")) {
@@ -823,9 +734,7 @@ fn classifyMeta(args: []const []const u8) enum { none, help, version, bad, bad_o
     return if (help) .help else .version;
 }
 
-/// The offending trailing `--output` on a `bad_output` meta invocation:
-/// the raw value when one was supplied and rejected, otherwise the flag
-/// token itself when its value is missing, so cli can name either refusal.
+/// Returns the rejected value or missing-value flag token for `.bad_output`.
 fn metaBadOutput(args: []const []const u8) []const u8 {
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
@@ -845,26 +754,16 @@ fn metaBadOutput(args: []const []const u8) []const u8 {
     return "";
 }
 
-/// An exported-but-empty variable ("export MODELFS_CACHE=" left behind by a
-/// script, a systemd Environment= line with no value) names no configuration:
-/// it falls through to the default like an unset variable instead of
-/// replacing a usable path with "" or bricking every mount with BadId on a
-/// value that never appears anywhere. Explicit empty flags keep their
-/// meaning -- `--id ""` is still refused. Surrounding whitespace is not
-/// part of the value (EnvironmentFile trailing space, a copied path with a
-/// newline): trimmed first, and a whitespace-only remainder counts as unset
-/// the same way. MODELFS_PSK_VALUE is the exception -- a whitespace-only
-/// secret still reaches loadPsk so it can refuse EmptyPsk rather than
-/// falling through to the PSK file.
+/// Reads an env var, trimming surrounding whitespace; empty/whitespace-only
+/// counts as unset (defaults apply). Explicit flags and MODELFS_PSK_VALUE
+/// handle emptiness separately (MODELFS_PSK_VALUE must still fail EmptyPsk).
 fn envValue(environ: *const std.process.Environ.Map, name: []const u8) ?[]const u8 {
     const v = environ.get(name) orelse return null;
     const trimmed = std.mem.trim(u8, v, " \t\r\n");
     return if (trimmed.len == 0) null else trimmed;
 }
 
-/// MODELFS_LOG / --log values name a std.log.Level exactly; anything else
-/// ("Info", "warning", "verbose") is refused by the caller instead of
-/// silently leaving the default ceiling in force.
+/// Exact std.log.Level tag parser; callers refuse mismatches.
 fn parseLogLevel(s: []const u8) ?std.log.Level {
     inline for (std.enums.values(std.log.Level)) |v| {
         if (std.mem.eql(u8, s, @tagName(v))) return v;
@@ -872,9 +771,7 @@ fn parseLogLevel(s: []const u8) ?std.log.Level {
     return null;
 }
 
-/// Named refusal for a log-ceiling value that parseLogLevel rejects.
-/// `source` is `--log` or `MODELFS_LOG` so the operator sees which knob
-/// was wrong.
+/// Parses a log level or emits a refusal naming `source` (`--log` / `MODELFS_LOG`).
 fn takeLogLevel(source: []const u8, raw: []const u8) !std.log.Level {
     return parseLogLevel(raw) orelse {
         diagUsage("{s} {s}: want err, warn, info, or debug\n", .{ source, proto.displayName(raw) });
@@ -882,14 +779,8 @@ fn takeLogLevel(source: []const u8, raw: []const u8) !std.log.Level {
     };
 }
 
-/// Refusal line for a MODELFS_-prefixed variable no flag answers to. The
-/// name goes through proto.displayName, never verbatim: like MODELFS_ID,
-/// it arrives from whatever composed this process's environment (a systemd
-/// Environment= line, CI wrapper, remote shell), and a name holding ESC,
-/// CR/LF, or their UTF-8 C1 spellings must refuse without injecting terminal
-/// escapes or forging log lines. Names longer than the staging buffer render
-/// as the generic line; the refusal itself is the point and stays
-/// unconditional either way.
+/// Formats the refusal for an unknown `MODELFS_*` var through `proto.displayName`
+/// to block terminal/log injection; falls back to a generic line on overflow.
 fn unknownEnvLine(buf: []u8, name: []const u8) []const u8 {
     return std.mem.print(buf, "unknown environment variable {s} (see 'modelfs help')\n", .{proto.displayName(name)}) catch "unknown environment variable (see 'modelfs help')\n";
 }
@@ -897,11 +788,8 @@ fn unknownEnvLine(buf: []u8, name: []const u8) []const u8 {
 /// Which `Opts` field an environment knob feeds.
 const EnvField = enum { origin, cache, psk_file, psk_value, id, log };
 
-/// The whole `MODELFS_` namespace, in one list. `checkKnownEnv` refuses
-/// every name outside it and `parseArgs` applies every name in it, so an
-/// accepted variable can never go unread: a name listed but never applied
-/// would be silently ignored, which is the misspelling failure the refusal
-/// exists to prevent. Adding a knob is one entry here plus one switch arm.
+/// Sole `MODELFS_` namespace table: `checkKnownEnv` accepts and `parseArgs`
+/// applies every entry (add a knob here plus one switch arm).
 const env_knobs = [_]struct { name: []const u8, field: EnvField }{
     .{ .name = "MODELFS_ORIGIN", .field = .origin },
     .{ .name = "MODELFS_CACHE", .field = .cache },
@@ -919,9 +807,7 @@ fn envName(field: EnvField) []const u8 {
     unreachable;
 }
 
-/// First unknown `MODELFS_*` name in the environment, or null. The name
-/// aliases the map. HashMap iteration must not choose which typo is
-/// reported when several exist: the refusal is a function of the name set.
+/// Lexicographically first unknown `MODELFS_*` name (aliases `environ`), deterministic across map order.
 fn unknownEnvName(environ: *const std.process.Environ.Map) ?[]const u8 {
     var best: ?[]const u8 = null;
     var it = environ.iterator();
@@ -937,10 +823,7 @@ fn unknownEnvName(environ: *const std.process.Environ.Map) ?[]const u8 {
     return best;
 }
 
-/// The MODELFS_ prefix is this CLI's environment namespace; anything under
-/// it that no flag answers to is a misspelling, not a foreign variable.
-/// Variables outside the namespace are never this binary's business and
-/// pass untouched.
+/// Refuses unrecognized `MODELFS_*` env vars as typos; ignores other namespaces.
 fn checkKnownEnv(environ: *const std.process.Environ.Map) !void {
     const name = unknownEnvName(environ) orelse return;
     var lbuf: [512]u8 = undefined;
@@ -948,44 +831,28 @@ fn checkKnownEnv(environ: *const std.process.Environ.Map) !void {
     return error.UnknownEnv;
 }
 
-/// True when sub lies beneath dir (component-wise). Both sides are
-/// realpaths, so a leading run of components is containment: "/a/bc" does
-/// not start with "/a/b/" and stays outside, while everything sits within
-/// "/" (the one realpath that ends in a slash).
+/// Component-wise containment for realpaths (handles `/` as the sole trailing-slash root).
 fn pathWithin(sub: []const u8, dir: []const u8) bool {
     if (!std.mem.startsWith(u8, sub, dir)) return false;
     if (dir.len > 0 and dir[dir.len - 1] == '/') return true;
     return sub.len > dir.len and sub[dir.len] == '/';
 }
 
-/// Equal or one contains the other. Any such pair between the mountpoint
-/// and its origin or cache makes the daemon serve or fill through its own
-/// mount, so cmdMount refuses it before any socket is bound.
+/// True when equal or one contains the other; used by cmdMount to prevent self-recursion/overlap.
 fn pathsOverlap(a: []const u8, b: []const u8) bool {
     return std.mem.eql(u8, a, b) or pathWithin(a, b) or pathWithin(b, a);
 }
 
-/// True when the (already realpathed) path names an existing directory.
-/// Every --origin consumer gates on this right after their reachability
-/// check: a regular file realpaths fine, but leases can never live under
-/// it (.cluster creation fails every tick) and joined relpath reads all
-/// die ENOTDIR behind the NFS fallback, so accepting it would trade one
-/// named refusal now for a silently dead origin (or, for dupes --all, an
-/// empty scan that exits 0).
+/// True when a realpathed path is an existing directory (gates `--origin` so files fail fast instead of ENOTDIR/empty scans).
 fn pathIsDir(zp: [*:0]const u8) bool {
     var st: sys.c.struct_stat = undefined;
     return sys.statPath(zp, &st) == 0 and (st.st_mode & sys.c.S_IFMT) == sys.c.S_IFDIR;
 }
 
-/// Realpath of an --origin that exists as a directory. Unreachable paths
-/// and regular files fail with the same named messages mount already used,
-/// so peers/verify/dupes cannot read a typo or a file as an empty cluster
-/// or an empty duplicate scan.
+/// Resolves `--origin` to a realpath directory; fails with named diagnostics on missing or non-dir paths.
 fn resolveOriginDir(io: std.Io, gpa: std.mem.Allocator, origin: []const u8) ![]u8 {
     const real = sys.realpathAlloc(io, gpa, origin) catch {
-        // Scriptable commands must end on the structured error in JSON
-        // mode, so this goes through diagFailed like cmdPeers' lease walk,
-        // never std.log (which prefixes bare text even when piped).
+        // Route through diagFailed (not std.log) so JSON mode emits a structured error.
         diagFailed("origin {s} is not reachable\n", .{origin});
         return error.BadPath;
     };
@@ -998,14 +865,7 @@ fn resolveOriginDir(io: std.Io, gpa: std.mem.Allocator, origin: []const u8) ![]u
     return real;
 }
 
-/// Refuses mount-only knobs on the other commands, as the help text promises
-/// (the non-mount commands "take only the flags shown on their Usage line
-/// plus the shared --origin/--cache/--psk/--log values"):
-/// accepted-and-ignored they would silently do nothing (a `status --detach`,
-/// a `pin --piece 4M` that changes no piece grid), leaving the caller to
-/// believe an option took effect.
-/// A flag only one non-mount command understands. Accepted-and-ignored is
-/// the failure to avoid: it reads as a working knob.
+/// Refuses a single-command flag outside `want` (never accept-and-ignore).
 fn rejectOutsideCommand(cmd: []const u8, want: []const u8, flag: []const u8) !void {
     if (!std.mem.eql(u8, cmd, want)) {
         diagUsage("{s} only applies to modelfs {s}\n", .{ flag, want });
@@ -1020,36 +880,23 @@ fn rejectOutsideMount(cmd: []const u8, flag: []const u8) !void {
     }
 }
 
-/// True for the commands whose configuration is the mount's: mount itself,
-/// and config, which reports exactly the knobs a mount would run with and
-/// therefore accepts and resolves the same mount options. Everywhere else a
-/// mount-only option is refused rather than read and ignored.
+/// True for `mount` and `config` (which resolves and reports mount knobs); mount-only flags fail elsewhere.
 fn mountScope(cmd: []const u8) bool {
     return std.mem.eql(u8, cmd, "mount") or std.mem.eql(u8, cmd, "config");
 }
 
-/// Refusal line for an --id/MODELFS_ID value failing discover.validId. The
-/// offending text goes through proto.displayName, never verbatim: the id
-/// can arrive from the environment (a systemd Environment= line, CI wrapper,
-/// remote shell), and this is the same echo policy discover.hostname answers
-/// to -- an id holding ESC, CR/LF, or their UTF-8 C1 spellings must refuse
-/// without injecting terminal escapes or forging log lines. Ids longer than
-/// the staging buffer render as the generic line; the refusal itself is the
-/// point and stays unconditional either way.
+/// Formats `--id`/`MODELFS_ID` refusal through `proto.displayName` (blocks terminal/log injection); generic fallback on overflow.
 fn badIdLine(buf: []u8, id: []const u8) []const u8 {
     return std.mem.print(buf, "--id \"{s}\": must be 1..{d} bytes of printable ASCII without / \\ \" or a leading dot\n", .{ proto.displayName(id), discover.max_id_bytes }) catch "--id unusable as cluster id (see 'modelfs help')\n";
 }
 
-/// Watermark percentages: parse failures name the flag instead of surfacing
-/// as a bare InvalidCharacter.
+/// Parses watermark percentage (0..100), naming `flag` on failure.
 fn parsePercent(flag: []const u8, raw: []const u8) !u32 {
     const pct = proto.parseStrictUint(u32, raw) catch {
         diagUsage("{s} {s}: not a percentage\n", .{ flag, raw });
         return error.BadWatermark;
     };
-    // freePercent clamps to 0..100, so an out-of-range watermark would pin
-    // the phase decision permanently (bstop=101 culls hard on every tick no
-    // matter how full the cache fs is) instead of tracking it.
+    // freePercent clamps to 0..100, so >100 would pin cull phase permanently.
     if (pct > 100) {
         diagUsage("{s} {s}: percentage must be 0..100\n", .{ flag, raw });
         return error.BadWatermark;
@@ -1057,10 +904,7 @@ fn parsePercent(flag: []const u8, raw: []const u8) !u32 {
     return pct;
 }
 
-/// The command words main() dispatches on, plus the two bare global forms,
-/// in the order the unknown-command diagnostic lists them. knownCommand reads
-/// the dispatched subset, and every "want ..." message renders this list, so
-/// one list keeps the refusal and its help text from drifting.
+/// Dispatched commands plus bare `version`/`help`, in refusal-list order (single source for knownCommand and commandList).
 const all_commands = [_][]const u8{
     "mount", "status", "peers",  "pin",    "pins",   "unpin",   "verify",
     "dupes", "pull",   "update", "config", "schema", "version", "help",
@@ -1068,10 +912,7 @@ const all_commands = [_][]const u8{
 
 const dispatched_commands = all_commands[0 .. all_commands.len - 2];
 
-/// The command words main() dispatches on; the bare help/version forms are
-/// answered before parseArgs ever runs. Keeping one list means a newly added
-/// command missing from it fails loudly everywhere instead of slipping past
-/// this gate into the help answer below.
+/// True for commands dispatched after parseArgs (excludes pre-dispatched help/version).
 fn knownCommand(cmd: []const u8) bool {
     for (dispatched_commands) |c| {
         if (std.mem.eql(u8, cmd, c)) return true;
@@ -1079,9 +920,7 @@ fn knownCommand(cmd: []const u8) bool {
     return false;
 }
 
-/// The `want a, b, c ...` tail shared by every missing/unknown-command line.
-/// Derived from `all_commands` at comptime so a new command cannot be
-/// dispatched but absent from its own refusal line.
+/// Comptime comma-separated `all_commands` string for missing/unknown-command messages.
 fn commandList() []const u8 {
     const total = comptime blk: {
         var n: usize = 0;
@@ -1109,27 +948,20 @@ fn commandList() []const u8 {
     return &buf;
 }
 
-/// The one command word within a typo of `typed`, or null when nothing is
-/// close enough to be worth naming. A truncated word is a typo before an edit
-/// is: `modelfs stat` is two edits from `status` but unambiguously meant it,
-/// and edit distance alone answers neither it nor `modelfs verif`.
+/// Closest command suggestion for `typed` (exact match, >=3-char prefix, then Levenshtein within max(len/3, 1)).
 fn closestCommand(typed: []const u8) ?[]const u8 {
     if (typed.len == 0) return null;
-    // An exact command word resolves to itself before the prefix rule,
-    // which would otherwise answer `pin` with `pins` (pin is a prefix of
-    // pins and comes first in the list).
+    // Check exact match before prefix so `pin` does not suggest `pins`.
     for (all_commands) |c| {
         if (std.mem.eql(u8, c, typed)) return c;
     }
-    // Three characters is the shortest prefix that cannot be a word of its
-    // own here, so a short word never drags the suggestion to one command.
+    // Require >=3 chars for prefix matches so short inputs do not over-match.
     if (typed.len >= 3) {
         for (all_commands) |c| {
             if (c.len > typed.len and std.mem.startsWith(u8, c, typed)) return c;
         }
     }
-    // One edit per three typed characters, floor 1: a short word needs an
-    // exact-length neighbour, a longer one still absorbs a slip.
+    // Budget: 1 edit per 3 typed chars (min 1).
     const budget = @max(typed.len / 3, 1);
     var best: ?[]const u8 = null;
     var best_d: usize = std.math.maxInt(usize);
@@ -1143,8 +975,7 @@ fn closestCommand(typed: []const u8) ?[]const u8 {
     return best;
 }
 
-/// Levenshtein distance over bytes, with unit cost for insert, delete, and
-/// substitute. Two rows, so a long typo costs no more stack than a short one.
+/// Unit-cost byte Levenshtein distance using two 64-entry stack rows.
 fn editDistance(a: []const u8, b: []const u8) usize {
     if (a.len == 0) return b.len;
     if (b.len == 0) return a.len;
@@ -1163,19 +994,13 @@ fn editDistance(a: []const u8, b: []const u8) usize {
     return prev[b.len];
 }
 
-/// The unknown-command diagnostic. One line on stderr, exit 2, naming the
-/// word that was typed; a leading '-' means the operator typed a flag where
-/// the command goes, and saying "unknown flag" is what they can act on, and
-/// a bare "--" is the end-of-flags marker with no command behind it.
+/// Emits one-line stderr usage error for unknown command, misplaced flag (`-...`), or bare `--`.
 fn reportUnknownCommand(cmd: []const u8) void {
     if (std.mem.eql(u8, cmd, "--")) {
         diagUsage("missing command (want {s})\n", .{commandList()});
         return;
     }
-    // The typed word goes through the displayName echo gate, never verbatim:
-    // a command word carrying \n or terminal escapes would otherwise forge
-    // a second diagnostic line, and one carrying invisible format controls
-    // would spoof the displayed identity.
+    // Gate via displayName to prevent newline/terminal-escape/bidi spoofing.
     const shown = proto.displayName(cmd);
     if (cmd.len > 1 and cmd[0] == '-') {
         diagUsage("unknown flag {s} (see 'modelfs help')\n", .{shown});
@@ -1191,36 +1016,18 @@ fn reportUnknownCommand(cmd: []const u8) void {
 fn parseArgs(gpa: std.mem.Allocator, environ: *const std.process.Environ.Map, args: []const []const u8) !struct { cmd: []const u8, opts: Opts, rest: []const []const u8 } {
     if (args.len == 0) return error.Help;
     const cmd = args[0];
-    // Refuse an unknown command word before any flag scanning: otherwise
-    // `modelfs typo-cmd -h` answered with the help text and exit 0, because
-    // -h preempted dispatch, so a script's misspelled invocation read as a
-    // success. Same verdict as the post-parse refusal this replaces, just
-    // reached before -h/-V get their turn.
+    // Validate command before flag scanning so `typo -h` fails instead of printing help with exit 0.
     if (!knownCommand(cmd)) {
         reportUnknownCommand(cmd);
         return error.UnknownCommand;
     }
     var opts = Opts{};
-    // Schema prints the document with no config read: an ambient typo'd
-    // MODELFS_* line or a bad MODELFS_LOG must not keep the document from
-    // a consumer that has no daemon configuration at all (the flag forms
-    // below still validate). Every other command keeps the strict gate.
+    // `schema` reads no ambient env (explicit flags still validate).
     const read_env = !std.mem.eql(u8, cmd, "schema");
-    // A MODELFS_* variable outside the documented set is a typo'd knob
-    // (MODELFS_CACHEE, MODELFS_ORIGN): applied-and-ignored it would silently
-    // drop the operator's setting (mount onto /var/cache/modelfs instead of
-    // the intended cache, wrong origin) and surface only as a later
-    // incident. Refused here like every unknown flag.
+    // Reject unknown MODELFS_* vars as typos instead of silently dropping them.
     if (read_env) try checkKnownEnv(environ);
-    // Environment variables are only reachable via the main function's
-    // process.Init; the map is threaded in instead of reading global environ.
-    // Every knob comes from env_knobs, the same list checkKnownEnv accepts
-    // above, so a name inside the namespace can neither be refused as a typo
-    // nor accepted and left unread.
-    //
-    // An explicit file source (env or --psk) plus MODELFS_PSK_VALUE would
-    // otherwise silently prefer the inline secret in loadPsk; tracked so
-    // mount can refuse the pair instead of picking one.
+    // Apply all env_knobs from the threaded environ map; track explicit PSK file
+    // source so mount/config can refuse combining it with MODELFS_PSK_VALUE.
     var psk_file_set = false;
     for (env_knobs) |knob| {
         if (!read_env) continue;
@@ -1238,40 +1045,23 @@ fn parseArgs(gpa: std.mem.Allocator, environ: *const std.process.Environ.Map, ar
                 opts.from_env.psk_file = true;
                 psk_file_set = true;
             },
-            // The only inline-secret spelling: no flag carries the secret,
-            // because argv is world-readable through /proc/<pid>/cmdline
-            // while the environment block is readable only by the process
-            // owner and root. For scripted mounts that cannot place a PSK
-            // file. Trimmed like the file form, but a whitespace-only value
-            // stays set so loadPsk can refuse EmptyPsk instead of envValue
-            // treating it as unset and falling through to /etc/modelfs.psk.
+            // Sole inline PSK source (never a flag: argv is world-readable via /proc).
+            // Keep whitespace-only values set so loadPsk refuses EmptyPsk instead of
+            // falling back to /etc/modelfs.psk.
             .psk_value => if (environ.get(knob.name)) |raw| {
                 if (raw.len != 0) {
                     opts.psk_value = std.mem.trim(u8, raw, " \t\r\n");
                     opts.from_env.psk_value = true;
                 }
             },
-            // MODELFS_ID follows the --id flag's mount-only scope:
-            // status/peers/pin/unpin never read the id, so an ambient
-            // shell-wide variable must neither leak into them nor fail them
-            // with BadId the way the explicit flag is refused by
-            // rejectOutsideMount. config is mount's own view of the knobs
-            // it would run with, so it reads the id too.
+            // Scope MODELFS_ID to mount/config like --id so an ambient value never leaks into or fails other commands.
             .id => if (mountScope(cmd)) {
                 if (envValue(environ, knob.name)) |v| {
                     opts.id = v;
                     opts.from_env.id = true;
                 }
             },
-            // The journal is the only configuration observability this
-            // daemon has, so the ceiling is movable per environment:
-            // MODELFS_LOG=err quiets a cron'd status loop, debug aids a
-            // misbehaving mount. Applied after the flag scan below, on every
-            // command, so an explicit --log wins even over an invalid
-            // environment value; a value outside the documented set is
-            // refused there like any other malformed knob, because silently
-            // keeping the default would leave the operator believing
-            // verbosity changed.
+            // Applied after flag scan so explicit --log wins even over an invalid MODELFS_LOG.
             .log => {},
         }
     }
@@ -1279,8 +1069,7 @@ fn parseArgs(gpa: std.mem.Allocator, environ: *const std.process.Environ.Map, ar
 
     var i: usize = 1;
     var rest: std.ArrayList([]const u8) = .empty;
-    // Callers only reach their cleanup defer on success (the result struct
-    // never gets assigned on error), so parseArgs must release its own lists.
+    // Release lists on error since callers only run freeParsed on success.
     errdefer {
         rest.deinit(gpa);
         opts.advertise.deinit(gpa);
@@ -1288,10 +1077,7 @@ fn parseArgs(gpa: std.mem.Allocator, environ: *const std.process.Environ.Map, ar
     }
     while (i < args.len) : (i += 1) {
         const a = args[i];
-        // POSIX end-of-options: everything after "--" is positional, so
-        // pin/unpin relpaths and mount dirs that begin with "-" stay
-        // reachable instead of dying as unknown flags. Checked before
-        // --name=VALUE splitting so a literal "--" cannot be an attached form.
+        // POSIX `--`: remaining args are literal positionals (checked before splitFlag).
         if (std.mem.eql(u8, a, "--")) {
             try rest.appendSlice(gpa, args[i + 1 ..]);
             break;
@@ -1337,8 +1123,7 @@ fn parseArgs(gpa: std.mem.Allocator, environ: *const std.process.Environ.Map, ar
             opts.cache = try takeValue(args, flag, &i, inline_val);
             opts.from_flag.cache = true;
         } else if (std.mem.eql(u8, flag, "--all")) {
-            // dupes-only: the other commands have no whole-store scan, and
-            // an accepted-and-ignored --all would read as a working knob.
+            // dupes-only: never accept-and-ignore on other commands.
             try rejectOutsideCommand(cmd, "dupes", flag);
             try rejectInlineValue(flag, inline_val);
             opts.all = true;
@@ -1378,8 +1163,7 @@ fn parseArgs(gpa: std.mem.Allocator, environ: *const std.process.Environ.Map, ar
                 diagUsage("--piece {s}: too large (max 4294967295)\n", .{raw});
                 return error.ValueTooLarge;
             }
-            // A zero piece makes piece.cover() empty: reads would serve hole
-            // zeros forever and nothing would ever hydrate.
+            // Piece size 0 makes piece.cover() empty (would serve zeros forever).
             if (psz == 0) {
                 diagUsage("--piece {s}: must be above zero\n", .{raw});
                 return error.ZeroPieceSize;
@@ -1439,9 +1223,7 @@ fn parseArgs(gpa: std.mem.Allocator, environ: *const std.process.Environ.Map, ar
             const v = try takeValue(args, flag, &i, inline_val);
             var it = std.mem.splitScalar(u8, v, ',');
             while (it.next()) |one| {
-                // Comma-separated lists are commonly written with a space
-                // after each comma; a leading/trailing space is not part of
-                // the address and would fail parseV4 as a host name.
+                // Trim whitespace around comma-separated entries before parsing.
                 const tok = std.mem.trim(u8, one, " \t");
                 const hp = proto.parseHostPort(tok) catch |err| {
                     if (err == error.ZeroPort)
@@ -1450,12 +1232,7 @@ fn parseArgs(gpa: std.mem.Allocator, environ: *const std.process.Environ.Map, ar
                         diagUsage("--advertise {s}: bad address (want IP[:PORT])\n", .{v});
                     return error.BadHostPort;
                 };
-                // Same contract --seed resolves for: every lease consumer
-                // (peer dial, hops scoring) inet_pton's the ip field, so a
-                // name here would publish an address no peer can ever dial,
-                // silently dead-ending this node's P2P routes. Unlike a seed
-                // it names our own interface, so there is nothing to resolve:
-                // require the dotted quad where the flag is parsed.
+                // Require dialable IPv4 dotted quad at parse time (peer dials use inet_pton).
                 var quad: [4]u8 = undefined;
                 if (!sys.parseV4(hp.ip, &quad)) {
                     diagUsage("--advertise {s}: {s} is not an IPv4 address (peers dial dotted quads only)\n", .{ v, hp.ip });
@@ -1473,12 +1250,9 @@ fn parseArgs(gpa: std.mem.Allocator, environ: *const std.process.Environ.Map, ar
             }
         } else if (std.mem.eql(u8, flag, "--seed")) {
             try rejectOutsideMount(cmd, flag);
-            // Same surrounding-space trim --advertise applies to each
-            // comma-separated token: a quoted " 10.0.0.9" is the address,
-            // not a hostname proto.parseHostPort would then reject.
+            // Trim spaces and validate now for a named error (hostnames resolving to undialable IPs fail in buildSeeds).
             const s = std.mem.trim(u8, try takeValue(args, flag, &i, inline_val), " \t");
-            // Validate now with a named message instead of failing later in
-            // mount setup with a bare parseInt error.
+            // Validate format at flag time.
             const hp = proto.parseHostPort(s) catch |err| {
                 if (err == error.ZeroPort)
                     diagUsage("--seed {s}: port 0 is not a peer port (want 1-65535)\n", .{s})
@@ -1486,8 +1260,7 @@ fn parseArgs(gpa: std.mem.Allocator, environ: *const std.process.Environ.Map, ar
                     diagUsage("--seed {s}: bad address (want HOST[:PORT])\n", .{s});
                 return error.BadHostPort;
             };
-            // Numeric form is gated here; a hostname that resolves to
-            // 0.0.0.0 is refused in buildSeeds after DNS, same message.
+            // Gate numeric IPs here; DNS-resolved undialable IPs fail in buildSeeds.
             var seed_quad: [4]u8 = undefined;
             if (sys.parseV4(hp.ip, &seed_quad) and !sys.isDialablePeerIp(hp.ip)) {
                 diagUsage("--seed {s}: {s} is not a dialable peer address\n", .{ s, hp.ip });
@@ -1496,9 +1269,7 @@ fn parseArgs(gpa: std.mem.Allocator, environ: *const std.process.Environ.Map, ar
             try opts.seed.append(gpa, s);
             opts.from_flag.seed = true;
         } else if (flag.len > 0 and flag[0] == '-') {
-            // Plain print, like every other usage error in this loop; the
-            // logger's level prefix is noise for a one-shot CLI failure.
-            // Echo the original token so `--nope=x` still names what was typed.
+            // Echo raw token (e.g. `--nope=x`) via diagUsage.
             diagUsage("unknown flag {s} (see 'modelfs help')\n", .{a});
             return error.UnknownFlag;
         } else {
@@ -1511,13 +1282,7 @@ fn parseArgs(gpa: std.mem.Allocator, environ: *const std.process.Environ.Map, ar
             opts.from_env.log = true;
         }
     }
-    // Flag and env sources share one gate: an empty id makes this node
-    // publish the same lease file as every other empty-id node and
-    // overwrite each other, and an id that cannot ride in the lease file
-    // name or JSON document (separator, quote, control byte, leading dot)
-    // makes every peer's parser refuse the lease -- either way this node
-    // drops out of discovery while NFS fallback hides why. Same rules
-    // discover.hostname answers to.
+    // Validate flag/env id against discover.validId (lease filename & JSON safe).
     if (opts.id) |id| {
         if (!discover.validId(id)) {
             var lbuf: [512]u8 = undefined;
@@ -1525,37 +1290,22 @@ fn parseArgs(gpa: std.mem.Allocator, environ: *const std.process.Environ.Map, ar
             return error.BadId;
         }
     }
-    // Cross-field gate on the cull watermarks: each value is individually a
-    // percentage (parsePercent), but only the strict ordering brun > bcull >
-    // bstop gives phase() working hysteresis. Out of order, the daemon
-    // hard-culls far above the intended floor (bstop >= bcull) or punches
-    // candidates every tick in the run/cull flap band (brun <= bcull).
+    // Require strict brun > bcull > bstop for cull.phase() hysteresis.
     if (!cull.ordered(opts.water)) {
         diagUsage("watermarks out of order (brun {d}, bcull {d}, bstop {d}): need brun > bcull > bstop\n", .{ opts.water.brun, opts.water.bcull, opts.water.bstop });
         return error.BadWatermarks;
     }
-    // Empty path flags would fail later as "not reachable" / missing PSK
-    // with no mention of the flag; refuse them at parse like a missing
-    // argument. Empty env values already count as unset (defaults apply).
+    // Refuse empty path flags at parse time (empty env vars already count as unset).
     if (opts.origin) |o| try refuseEmpty("--origin", o);
     try refuseEmpty("--cache", opts.cache);
     try refuseEmpty("--psk", opts.psk_file);
-    // loadPsk prefers MODELFS_PSK_VALUE over the file. Both set on mount
-    // would start with the env secret while the operator believed --psk
-    // (or MODELFS_PSK) won, matching the documented "explicit flag wins"
-    // for every other pair. status/peers/pin/unpin never load the secret, so a
-    // shell-wide inline value must not fail those commands the way the
-    // e2e suites pass --psk to them. `config` shares mount's scope (it
-    // reports exactly the knobs a mount would run with), so it refuses the
-    // same pair: accepting it there would print a resolved psk_file beside
-    // a set psk_value that mount would never start with.
+    // Refuse combining MODELFS_PSK_VALUE with --psk/MODELFS_PSK on mount/config
+    // (non-mount commands never load the PSK, and e2e passes --psk to them).
     if (mountScope(cmd) and opts.psk_value != null and psk_file_set) {
         diagUsage("MODELFS_PSK_VALUE cannot be combined with --psk or MODELFS_PSK; pick one\n", .{});
         return error.ConflictingPsk;
     }
-    // Empty positional after flags (`mount ""`) is the same missing
-    // directory as omitting the argument; refuse it here so cmdMount never
-    // sees a zero-length path that would fail later as "not reachable".
+    // Refuse empty mountpoint positional at parse time.
     if (std.mem.eql(u8, cmd, "mount")) {
         for (rest.items) |r| {
             if (r.len == 0) {
@@ -1564,9 +1314,7 @@ fn parseArgs(gpa: std.mem.Allocator, environ: *const std.process.Environ.Map, ar
             }
         }
     }
-    // Applied once the parse succeeded so a later usage error does not
-    // leave a half-applied ceiling. Under test the process-wide logger
-    // stays at the runner default; callers assert opts.log_level.
+    // Apply ceiling only after full parse succeeds; keep runner default in tests.
     if (!builtin.is_test) active_log_level = opts.log_level;
     return .{ .cmd = cmd, .opts = opts, .rest = try rest.toOwnedSlice(gpa) };
 }
@@ -1574,27 +1322,20 @@ fn parseArgs(gpa: std.mem.Allocator, environ: *const std.process.Environ.Map, ar
 const max_psk_file_bytes = proto.max_psk_bytes + "\r\n".len;
 
 fn loadPsk(gpa: std.mem.Allocator, opts: Opts) ![]u8 {
-    // An empty shared secret would authenticate every "Bearer " request;
-    // refuse it before any socket is bound.
+    // Refuse empty/oversized/undersized secrets before binding any socket.
     if (opts.psk_value) |v| {
-        // Same surrounding-whitespace trim as the file form: openssl-rand
-        // files and systemd EnvironmentFile lines carry a trailing newline,
-        // and a leading/trailing space would start the daemon then 401 every
-        // peer (bearerOk trims the received token but hashes `want`
-        // verbatim, so "secret " never equals the wire form "secret").
+        // Trim surrounding whitespace like file form (bearerOk hashes `want` verbatim).
         const trimmed = std.mem.trim(u8, v, " \t\r\n");
         if (trimmed.len == 0) {
             diagFailed("MODELFS_PSK_VALUE is empty; refusing to serve unauthenticated\n", .{});
             return error.EmptyPsk;
         }
-        // Cap the token that actually rides the wire, after trim: a
-        // max-size secret plus a trailing newline is still one legal token.
+        // Cap after trim so a max-size secret with trailing newline is accepted.
         if (trimmed.len > proto.max_psk_bytes) {
             diagFailed("MODELFS_PSK_VALUE is longer than {d} bytes; refusing\n", .{proto.max_psk_bytes});
             return error.PskTooLarge;
         }
-        // Floor, like the cap above: the peer port answers guesses at
-        // line rate, so a short secret is online-brute-forceable.
+        // Enforce minimum length against online line-rate brute-force.
         if (trimmed.len < proto.min_psk_bytes) {
             diagFailed("MODELFS_PSK_VALUE is shorter than {d} bytes; refusing a guessable shared secret (generate one: umask 077; openssl rand -hex 32)\n", .{proto.min_psk_bytes});
             return error.PskTooShort;
@@ -1606,12 +1347,7 @@ fn loadPsk(gpa: std.mem.Allocator, opts: Opts) ![]u8 {
     var open_errno: i32 = 0;
     var file_mode: sys.c.mode_t = 0;
     const raw = sys.readFileAllocOpenErrno(gpa, p, max_psk_file_bytes, &open_errno, &file_mode) catch |err| switch (err) {
-        // Remediation output for operators, like every other usage print in
-        // this file: suppressed under test so the named errors stay
-        // assertable without tripping the runner's error-log counter. A
-        // present-but-unreadable file (EACCES, EISDIR) must not be reported
-        // as "missing" -- the operator would be told to recreate a file that
-        // actually needs its permissions fixed.
+        // Distinguish unreadable (EACCES/EISDIR) from missing (ENOENT) for accurate remediation.
         error.OpenFailed => {
             if (open_errno != sys.c.ENOENT) {
                 diagFailed("cannot read PSK at {s} (errno {d}); check the file's permissions\n", .{ opts.psk_file, open_errno });
@@ -1629,11 +1365,8 @@ fn loadPsk(gpa: std.mem.Allocator, opts: Opts) ![]u8 {
         std.crypto.secureZero(u8, raw);
         gpa.free(raw);
     }
-    // Mode of the fd we just read, not a later path-stat: swapping the
-    // file between read and chmod-check would otherwise let a world-readable
-    // secret through. Other bits mean any local user can steal the cluster
-    // credential; group bits are a warning (a dedicated group is a valid
-    // deployment).
+    // Check mode from the opened fd (not path stat, avoiding TOCTOU): refuse
+    // world-readable (0o007), warn on group-readable (0o070).
     if ((file_mode & 0o007) != 0) {
         diagFailed("PSK file {s} is world-readable; chmod 600 {s} and remount\n", .{ opts.psk_file, opts.psk_file });
         return error.PskWorldReadable;
@@ -1659,15 +1392,9 @@ fn loadPsk(gpa: std.mem.Allocator, opts: Opts) ![]u8 {
     return dupeHeaderSafePsk(gpa, trimmed);
 }
 
-/// Copies the shared secret, refusing CR or LF anywhere inside it. The
-/// secret is embedded verbatim in the peer protocol's "Authorization" header
-/// (peer.zig sendRequest) and compared byte-exact there (proto.bearerOk), so
-/// a line break would split one node's request head mid-token: every fetch
-/// between two such nodes fails 401 with only probe_err counting the storm.
-/// Spaces and tabs ride fine (both sides trim only the token's ends); any
-/// other byte, non-ASCII included, passes through the slice-based head parser
-/// untouched. Failing at load names the cause instead of leaving the operator
-/// a cluster that reads as PSK-drifted.
+/// Dupes the PSK, rejecting interior CR/LF (peer.zig embeds it verbatim in the
+/// HTTP Authorization header and proto.bearerOk matches byte-exact; line breaks
+/// split the request head and cause 401 storms). Other bytes ride verbatim.
 fn dupeHeaderSafePsk(gpa: std.mem.Allocator, secret: []const u8) ![]u8 {
     for (secret) |ch| {
         if (ch == '\r' or ch == '\n') {
@@ -1678,8 +1405,7 @@ fn dupeHeaderSafePsk(gpa: std.mem.Allocator, secret: []const u8) ![]u8 {
     return gpa.dupe(u8, secret);
 }
 
-/// realpath of path, creating the directory first when missing. label names
-/// the directory ("mountpoint", "cache") in failure messages.
+/// Returns realpath of `path`, creating the directory if missing; `label` names it in errors.
 fn ensureDirReal(io: std.Io, gpa: std.mem.Allocator, path: []const u8, label: []const u8) ![]u8 {
     const abs = sys.realpathAlloc(io, gpa, path) catch blk: {
         const rc = sys.mkdirAll(path, 0o755);
@@ -1692,8 +1418,7 @@ fn ensureDirReal(io: std.Io, gpa: std.mem.Allocator, path: []const u8, label: []
             return error.BadPath;
         };
     };
-    // realpath succeeds for a regular file; mkdir under it then fails as
-    // a bare ENOTDIR from ensureLayout. Same named refusal origin uses.
+    // realpath accepts regular files; verify it is a directory before ensureLayout.
     var zbuf: [sys.c.PATH_MAX]u8 = undefined;
     if (!if (sys.toZ(&zbuf, abs)) |z| pathIsDir(z) else |_| false) {
         diagFailed("{s} {s} is not a directory\n", .{ label, path });
@@ -1703,15 +1428,11 @@ fn ensureDirReal(io: std.Io, gpa: std.mem.Allocator, path: []const u8, label: []
     return abs;
 }
 
-/// Seed addresses for Catalog: "--seed HOST[:PORT]" entries. HOST is
-/// documented to work, but peer dials only accept dotted quads (inet_pton),
-/// so a name must be resolved exactly once here at mount setup, where an
-/// unresolvable host can fail the mount loudly instead of silently dead-
-/// seeding every discovery tick's dial.
+/// Resolved `--seed HOST[:PORT]` list for Catalog; resolves hostnames once at
+/// mount setup (peer dials require IPv4 dotted quads via inet_pton).
 const SeedList = struct {
     addrs: std.ArrayList(proto.LeaseAddr) = .empty,
-    /// Backing storage for names resolved at startup; the Catalog borrows
-    /// `addrs` for the process lifetime and frees nothing.
+    /// Backing storage for resolved hostnames borrowed by `addrs` (Catalog frees nothing).
     owned_ips: std.ArrayList([]u8) = .empty,
 
     fn deinit(self: *SeedList, gpa: std.mem.Allocator) void {
@@ -1747,9 +1468,7 @@ fn buildSeeds(gpa: std.mem.Allocator, specs: []const []const u8) !SeedList {
         }
         const owned = try gpa.dupe(u8, rip);
         errdefer gpa.free(owned);
-        // owned_ips is the ownership record; addrs borrows its bytes for the
-        // daemon's lifetime, so the record entry must exist before the
-        // borrow is published and be unwound if the borrow append fails.
+        // Record ownership in owned_ips before publishing the borrow in addrs.
         try out.owned_ips.append(gpa, owned);
         errdefer _ = out.owned_ips.pop();
         try out.addrs.append(gpa, .{ .ip = owned, .port = hp.port, .mbps = 0 });
@@ -1762,10 +1481,8 @@ fn checkCachePieceSize(piece_size: u32, block_size: u64) !void {
         return error.BadCachePieceSize;
 }
 
-/// `what` names where the grid came from, so a refusal reads as the
-/// operator's flag or as the artifact that recorded it. Every grid the
-/// daemon can write passes through here, whether the operator named it or a
-/// sidecar header did.
+/// Checks that `piece_size` is a positive multiple of the cache fs block size;
+/// `what` names the source (flag or sidecar) in failure diagnostics.
 fn validateCachePieceSize(store: *const store_mod.Store, piece_size: u32, what: []const u8) !void {
     var buf: [sys.c.PATH_MAX]u8 = undefined;
     const path = try store.cacheDataPath(&buf, "");
@@ -1828,14 +1545,8 @@ fn cmdMount(init: std.process.Init, opts: Opts, mount: []const u8) !u8 {
     const cache = ensureDirReal(init.io, gpa, opts.cache, "cache") catch return 1;
     defer gpa.free(cache);
 
-    // Dependent-path gate: the kernel routes by mount, so origin preads or
-    // cache piece writes under the mountpoint would come back through this
-    // daemon's own FUSE handlers, each nesting another request until the
-    // handler threads exhaust and the mount wedges. Origin overlapping the
-    // cache would write piece files onto the shared store (every node's
-    // data/meta/pin landing in the origin, stomping each other). Both
-    // sides are already realpaths, so symlinks cannot smuggle the overlap
-    // past this check.
+    // Refuse overlapping realpaths: origin/cache under mountpoint recurses into
+    // FUSE and deadlocks; origin overlapping cache corrupts the shared store.
     if (pathsOverlap(origin, mount_abs)) {
         diagFailed("mountpoint {s} equals or contains origin {s}; mount outside the origin\n", .{ mount_abs, origin });
         return 1;
@@ -1849,9 +1560,7 @@ fn cmdMount(init: std.process.Init, opts: Opts, mount: []const u8) !u8 {
         return 1;
     }
 
-    // MissingPsk/EmptyPsk/PskUnreadable are already reported with remediation
-    // steps inside loadPsk; anything else still needs a one-line cause before
-    // the clean exit.
+    // Named PSK errors are already diagnosed in loadPsk; report any other failure here.
     const psk = loadPsk(gpa, opts) catch |err| {
         if (err != error.MissingPsk and err != error.EmptyPsk and err != error.PskUnreadable and err != error.PskWorldReadable and err != error.PskTooLarge and err != error.PskTooShort and err != error.PskNotHeaderSafe)
             diagFailed("load PSK: {t}\n", .{err});
@@ -1861,9 +1570,8 @@ fn cmdMount(init: std.process.Init, opts: Opts, mount: []const u8) !u8 {
         std.crypto.secureZero(u8, psk);
         gpa.free(psk);
     }
-    // The secret is in memory from here: refuse cores so a crash cannot
-    // spill it, and drop MODELFS_PSK_VALUE so fuse_main's auto_unmount
-    // helper cannot inherit it through the environment block.
+    // Secret is now in memory: disable core dumps and scrub MODELFS_PSK_VALUE
+    // so fuse_main's auto_unmount helper cannot inherit it.
     disableCoreDumps() catch {
         diagFailed("cannot disable core dumps; refusing to start with the PSK in a dumpable process\n", .{});
         return 1;
@@ -1914,10 +1622,7 @@ fn cmdMount(init: std.process.Init, opts: Opts, mount: []const u8) !u8 {
     st.detach = opts.detach;
     st.log_level = opts.log_level;
     st.listen_port = eff_port;
-    // From here every error return owns st. Without this, an allocation
-    // failure while building the fuse argv escaped without teardown,
-    // leaking the bound listen fds and skipping the shutdown path that
-    // every named failure below takes.
+    // Ensure teardown on any later error (e.g. OOM) so listen fds never leak.
     errdefer teardownMount(st);
     sys.requireKernelFloor() catch {
         teardownMount(st);
@@ -1933,10 +1638,7 @@ fn cmdMount(init: std.process.Init, opts: Opts, mount: []const u8) !u8 {
         teardownMount(st);
         return 1;
     };
-    // One wall-clock instant for both lease steps, like every discovery tick
-    // (discLoop): publish's until stamp and refresh's expiry filter decide
-    // against the same sample instead of two reads drifting across startup,
-    // which could persist a lease a same-tick refresh would call expired.
+    // Use one wall-clock sample for both lease publish and expiry refresh.
     const cluster_now = sys.nowSec(init.io);
     fuse_fs.tickCluster(st, cluster_now);
     st.server.bindAll(addrs.items) catch |err| {
@@ -1945,9 +1647,7 @@ fn cmdMount(init: std.process.Init, opts: Opts, mount: []const u8) !u8 {
         return 1;
     };
 
-    // The whole effective configuration in one line: a cull/listen/io
-    // misconfiguration must be diagnosable from the journal alone, without
-    // reconstructing which flag or env var won. Secrets never appear here.
+    // Log full effective config (no secrets) for journal diagnosis.
     std.log.info("mount {s} origin={s} cache={s} id={s} piece={d} listen=:{d} io={s} water={d}/{d}/{d} allow_other={}", .{
         mount_abs,                                  origin,           cache,
         id,                                         opts.piece,       eff_port,
@@ -1956,28 +1656,20 @@ fn cmdMount(init: std.process.Init, opts: Opts, mount: []const u8) !u8 {
     });
 
     const rc = fuse_fs.run(st);
-    // Lifecycle closure next to the startup "mount" line: when this node
-    // later shows up with an expired lease in `modelfs peers`, the journal
-    // distinguishes a cleanly stopped daemon from one that crashed or was
-    // killed by the absence of this line. A nonzero rc means the mount never
-    // served; libfuse already narrated the failure on stderr.
+    // Log clean unmount on rc == 0 (distinguishes clean stop from crash; nonzero already logged by libfuse).
     return teardownMountAfterRun(st, rc, mount_abs);
 }
 
-/// Heap-State counterpart of `State.deinit`: the mount path allocates
-/// State with gpa.create, so teardown has to destroy it too. Used on
-/// pre-serve setup failure paths where no peer workers have started.
+/// Destroys heap-allocated `fuse_fs.State` on pre-serve setup failures.
 fn teardownMount(st: *fuse_fs.State) void {
     st.deinit();
     if (st.leaked) return;
     st.gpa.destroy(st);
 }
 
-/// Post-serve teardown for `cmdMount` and `cmdHandover`. If a stuck peer
-/// worker outlived `State.deinit`'s drain (`st.leaked == true`), terminates
-/// the process directly via `_exit` so caller `defer` blocks do not zero/free
-/// slices borrowed by `State` (`origin`, `cache`, `psk`, `local_ips`, etc.)
-/// or tear down the allocator while that worker is still alive.
+/// Post-serve teardown for `cmdMount`/`cmdHandover`. If a stuck peer worker
+/// outlived drain (`st.leaked`), calls `_exit` so caller defers do not
+/// zero/free slices borrowed by `State` or destroy the allocator while live.
 fn teardownMountAfterRun(st: *fuse_fs.State, rc: c_int, log_unmount: ?[]const u8) u8 {
     st.deinit();
     if (rc == 0) {
@@ -1989,14 +1681,8 @@ fn teardownMountAfterRun(st: *fuse_fs.State, rc: c_int, log_unmount: ?[]const u8
     return code;
 }
 
-/// Refuse core dumps for this process. The cluster PSK lives in daemon
-/// memory for the mount lifetime; a crash would otherwise write it
-/// wherever kernel.core_pattern points (often a world-readable file).
-/// Both soft and hard limits go to zero so a later setrlimit in this
-/// process cannot raise them without CAP_SYS_RESOURCE. Failure is
-/// returned so mount can refuse to keep the secret in a dumpable process.
-/// Lives here (mount-time process policy), not in sys.zig (syscall
-/// wrappers: EINTR retry, CLOEXEC, nofollow, owner-only writes).
+/// Zeros soft/hard RLIMIT_CORE so crashes cannot dump the in-memory PSK/token
+/// and the process cannot re-raise the limit without CAP_SYS_RESOURCE.
 fn disableCoreDumps() !void {
     std.posix.setrlimit(.CORE, .{ .cur = 0, .max = 0 }) catch |err| {
         std.log.err("cannot disable core dumps ({t}); a crash may write the cluster PSK", .{err});
@@ -2004,67 +1690,33 @@ fn disableCoreDumps() !void {
     };
 }
 
-/// Drops MODELFS_PSK_VALUE from the process environment so the
-/// auto_unmount fusermount helper (spawned from fuse_main) and
-/// /proc/<pid>/environ cannot inherit the inline secret. The daemon
-/// already holds its own copy from loadPsk.
-///
-/// The value is blanked in place rather than c.unsetenv'd: start.zig hands
-/// std an Environ.Block that ALIASES the libc environ array, and libc
-/// compacts that array in place on unsetenv, parking its NULL terminator
-/// inside a slot std still counts as live -- the first std.log after this
-/// scrub then unwrapped that NULL on musl static builds (and the trace
-/// printer deadlocked re-entering the environ lock mid-scan). Blank the
-/// value bytes instead: the array keeps its shape, children inherit the
-/// known knob with a meaningless name, and the env block's copy of the
-/// secret is destroyed, which unsetenv never did (it only dropped the
-/// pointer). The startup heap dupe in the environ map still lives until
-/// process exit, exactly like the daemon's own loadPsk copy does.
+/// Overwrites `MODELFS_PSK_VALUE` value bytes in `std.c.environ` with `'X'`
+/// so `/proc/<pid>/environ` and child helpers (auto_unmount) cannot read it.
+/// Blanked in place rather than `unsetenv`: Zig's `Environ.Block` aliases libc
+/// `environ`, and `unsetenv` compacts NULL into a slot std still treats as live
+/// (crashing/deadlocking on musl static builds) without wiping the secret bytes.
 fn scrubPskEnv() void {
     const prefix = "MODELFS_PSK_VALUE=";
     var i: usize = 0;
     while (std.c.environ[i]) |entry| : (i += 1) {
         const str = std.mem.span(entry);
         if (std.mem.startsWith(u8, str, prefix)) {
-            // X-fill only the value: the entry must keep its '='. std's
-            // Environ.scan slices the value as entry[key_end + 1 .. nul],
-            // and an entry with no '=' at all (start > end) is a panic in
-            // safe builds and UB in release -- this exact crash shipped in
-            // 0.10.0 when the scrub X-filled the whole entry. Children
-            // inherit a meaningless all-X value instead of the secret.
+            // Keep '=' intact: std's Environ.scan slices entry[key_end + 1 .. nul],
+            // and removing '=' panics/UBs (regression shipped in 0.10.0).
             @memset(str[prefix.len..], 'X');
         }
     }
 }
 
-/// Only liveness fields matter here; every other status.json field is
-/// ignored (and validated by whoever consumes the full document). now_s and
-/// mono_s are optional so artifacts from older builds keep parsing: without
-/// a stamp the staleness gate below simply cannot fire.
+/// Liveness subset of status.json (timestamps optional for older builds).
 const StatusLiveness = struct { pid: i64, now_s: ?i64 = null, mono_s: ?i64 = null, boot_s: ?i64 = null };
 
-/// How long a status.json may go unrefreshed before `status` stops serving
-/// it as evidence of a working mount. The discovery tick rewrites the
-/// artifact every 10s, so a daemon that stops after writing it is still
-/// served for twelve ticks; a daemon wedged inside a hung origin call or a
-/// stuck worker leaves the file aging past it while its pid lives on, which
-/// the pid check alone cannot catch.
+/// Max status.json age before `status` treats a live-pid daemon as wedged (12x the 10s tick).
 const max_status_age_secs: i64 = 120;
 
-/// Seconds since the heartbeat was written. Prefer `boot_s` (CLOCK_BOOTTIME,
-/// comparable across processes on this machine and still advancing across a
-/// suspend), then `mono_s` for artifacts from builds that predate it, so an
-/// NTP step or admin clock set cannot make a wedged daemon look fresh or a
-/// healthy one look dead. Fall back to wall-clock `now_s` for artifacts from
-/// older builds. Saturating subtract so a hostile i64-min stamp cannot
-/// overflow the subtraction in safe builds. A monotonic stamp ahead of now is
-/// a previous-boot leftover or a hostile future stamp: both clocks reset on
-/// reboot, and `now -| stamp` would read as age 0, so the gap is taken the
-/// other way. The wall-clock fallback takes the same symmetric gap: a
-/// future `now_s` (a VM restored with its RTC ahead, then corrected back,
-/// leaving a leftover whose pid was reused) must not saturate to age 0 and
-/// serve forever. A small future gap inside the freshness window still
-/// serves, exactly as the monotonic arms do.
+/// Heartbeat age in seconds: prefers `boot_s` (CLOCK_BOOTTIME, advances across
+/// suspend), then `mono_s`, then wall-clock `now_s`. Uses saturating symmetric
+/// gap so i64-min stamps cannot overflow and future/pre-reboot stamps do not read as 0.
 fn statusAgeSecs(io: std.Io, doc: StatusLiveness) ?i64 {
     if (doc.boot_s) |stamp| {
         const now = sys.bootSec(io);
@@ -2081,9 +1733,8 @@ fn statusAgeSecs(io: std.Io, doc: StatusLiveness) ?i64 {
     return null;
 }
 
-/// Same pid + 120s heartbeat gates `status` and `update` use. On success
-/// `blob_out` owns the document (caller frees). Failures print a named
-/// line through printErr and return error.NotLive.
+/// Shared pid + 120s heartbeat check for `status`/`update`. Sets `blob_out`
+/// (caller frees) on success; prints via printErr and returns NotLive otherwise.
 fn liveDaemon(io: std.Io, gpa: std.mem.Allocator, cache: []const u8, blob_out: *?[]u8) error{ NotLive, OutOfMemory }!i64 {
     blob_out.* = null;
     var z: [sys.c.PATH_MAX]u8 = undefined;
@@ -2092,15 +1743,10 @@ fn liveDaemon(io: std.Io, gpa: std.mem.Allocator, cache: []const u8, blob_out: *
         return error.NotLive;
     };
     var open_errno: i32 = 0;
-    // The writer's derived widest-document bound, not a private guess: a cap
-    // below it rejects a healthy daemon's document as unreadable, and `status`
-    // would report a running mount as down.
+    // Use the writer's derived max document bound so wide valid status docs are never rejected.
     const blob = sys.readFileAllocNoFollowOpenErrno(gpa, p, fuse_fs.status_doc_max_bytes, &open_errno, null) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
-        // A file past the widest document the daemon can publish is not the
-        // daemon's own output; saying "no status.json" sends the operator
-        // looking for a mount that never came up instead of for the file
-        // that is there.
+        // Distinguish oversized/unreadable files from missing status.json.
         if (err == error.FileTooBig)
             printErr("modelfs: not running ({s}/{s} is larger than any document the daemon writes)\n", .{ cache, store_mod.status_file })
         else if (err == error.OpenFailed and open_errno != sys.c.ENOENT)
@@ -2121,9 +1767,7 @@ fn liveDaemon(io: std.Io, gpa: std.mem.Allocator, cache: []const u8, blob_out: *
         return error.NotLive;
     }
     if (statusAgeSecs(io, doc.value)) |age| {
-        // A monotonic stamp ahead of the reader's is a pre-reboot leftover
-        // or a hostile future stamp; statusAgeSecs reports its size as an
-        // age, so the same value has to fail the gate here.
+        // Reject any future monotonic/boot stamp (pre-reboot leftover or hostile value).
         const future_mono = if (doc.value.boot_s) |stamp|
             stamp > sys.bootSec(io)
         else if (doc.value.mono_s) |stamp|
@@ -2209,20 +1853,15 @@ fn printStatusCell(io: std.Io, gpa: std.mem.Allocator, key: []const u8, value: s
 }
 
 test "json string bytes escape non-UTF-8 paths as strings" {
-    // Bug pinned: a legal Linux filename with a raw 0xff byte passed
-    // relOk byte-exact, but --output=json emitted Stringify's byte-array
-    // form (`[97,255,98]`) for the path field, a valid-JSON wrong type
-    // no strict consumer accepts as the path. The escaped form must
-    // parse back as a string and carry the byte as ﻿.
+    // Regression: non-UTF-8 Linux filenames (0xff) pass relOk; JSON must escape
+    // as a string (`\u00ff`), not degrade to Stringify's byte array (`[97,255,98]`).
     const gpa = std.testing.allocator;
     const esc = try jsonStringBytes(gpa, "a\xffb");
     defer gpa.free(esc);
     try std.testing.expectEqualStrings("\"a\\u00ffb\"", esc);
     const parsed = try std.json.parseFromSlice(std.json.Value, gpa, esc, .{});
     defer parsed.deinit();
-    // \u00ff is code point U+00FF, so a JSON parser yields its UTF-8
-    // encoding: the byte identity is not recoverable from JSON text,
-    // but the value stays a string instead of collapsing to an array.
+    // JSON parses \u00ff to UTF-8 U+00FF (remains a string rather than an array).
     try std.testing.expectEqualStrings("a\xc3\xbfb", parsed.value.string);
     const utf8 = try jsonStringBytes(gpa, "café");
     defer gpa.free(utf8);
@@ -2230,11 +1869,8 @@ test "json string bytes escape non-UTF-8 paths as strings" {
 }
 
 test "status text table withholds control bytes in keys and values" {
-    // Bug pinned: the table echoed status.json keys and string values
-    // verbatim, so a forged newline printed a second fake field line.
-    // peers text already gates its id through displayName; status is the
-    // sibling surface over the same kind of file and must gate too. The
-    // JSON passthrough is unchanged (the writer escapes controls).
+    // Regression: gate status.json keys/strings via displayName in text table
+    // mode to prevent forged lines (JSON passthrough already escapes controls).
     const gpa = std.testing.allocator;
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(gpa);
@@ -2249,12 +1885,7 @@ test "status text table withholds control bytes in keys and values" {
 const update_wait_ms: u32 = 30_000;
 const update_poll_ms: u32 = 50;
 
-/// Copies the handover request token for the ack the replacement image
-/// writes once it is serving (`fuse_fs.State.update_token`). Null means the
-/// copy failed and no ack will be written, so the caller logs it like the
-/// sibling read/decode failures: a silent null here leaves the waiting CLI
-/// polling for the full `update_wait_ms` against a mount that already
-/// swapped, with no line saying why no ack came.
+/// Dupes the handover token for `fuse_fs.State.update_token`; returns null on OOM so caller logs why no ack will be written.
 fn adoptUpdateToken(st: *fuse_fs.State, token: []const u8) ?[]const u8 {
     return st.gpa.dupe(u8, token) catch null;
 }
@@ -2272,11 +1903,7 @@ test "adoptUpdateToken copies on success and reports allocation failure as null"
     try std.testing.expect(failing.has_induced_failure);
 }
 
-/// Publishes the update request into the cache by writing a per-pid staging
-/// file and renaming it onto update.req. Every arm that does not publish
-/// drops the stage: nothing sweeps the cache tree, so an abandoned
-/// update.req.tmp.<pid> would sit there for every later run that lands on
-/// the same pid.
+/// Atomically publishes `update.req` via a per-pid staging file; unlinks the stage on any failure.
 fn publishReqStaged(cache: []const u8, req: []const u8) !void {
     var pbuf: [sys.c.PATH_MAX]u8 = undefined;
     const req_path = sys.joinZ(&pbuf, cache, handover.req_file) catch return error.StageNameTooLong;
@@ -2319,12 +1946,7 @@ fn cmdReload(io: std.Io, gpa: std.mem.Allocator, opts: Opts) !u8 {
         printErr("modelfs: cache path too long to name {s}/{s}\n", .{ opts.cache, handover.req_file });
         return 1;
     };
-    // Staged, not written onto the name: the exec'd image reads update.req
-    // after the SIGUSR2, and a second `modelfs update` running against the
-    // same cache opened the fixed name O_TRUNC, so that read could land on
-    // a truncated blob. decodeReq then fails, the session has already been
-    // exited, and the mount is gone. A rename publishes the request whole,
-    // so the daemon reads either the previous request or this one.
+    // Atomic rename avoids concurrent `modelfs update` truncating update.req mid-read.
     publishReqStaged(opts.cache, req) catch |err| {
         switch (err) {
             error.StageNameTooLong => printErr("modelfs: cache path too long to stage {s}/{s}\n", .{ opts.cache, handover.req_file }),
@@ -2351,9 +1973,7 @@ fn cmdReload(io: std.Io, gpa: std.mem.Allocator, opts: Opts) !u8 {
             sys.sleepMs(io, update_poll_ms);
             continue;
         };
-        // Block scope, not defer: a stale ack from a previous update keeps
-        // this polling for the full 30s, and a function-scoped defer would
-        // hold every one of those blobs and parse arenas until the wait ends.
+        // Free each polled ack blob/arena inside the loop, not at function exit.
         const matched = blk: {
             defer gpa.free(ack_blob);
             const ack = handover.decodeAck(gpa, ack_blob) catch break :blk false;
@@ -2368,19 +1988,13 @@ fn cmdReload(io: std.Io, gpa: std.mem.Allocator, opts: Opts) !u8 {
         sys.sleepMs(io, update_poll_ms);
     }
     printErr("modelfs: update timed out waiting for pid {d} to replace its image\n", .{pid});
-    // Same consumed-so-it-cannot-replay rule cmdHandover applies after a
-    // read: a leftover req would let a later SIGUSR2 re-exec to the stale
-    // binary path and ack a token nobody waits on.
+    // Clean up req/ack on timeout so a later SIGUSR2 cannot replay a stale update.
     _ = sys.unlink(req_path);
     _ = sys.unlink(ack_path);
     return 1;
 }
 
-/// What one failed `update_mod.fetchUrl` call reports. The three answers
-/// an operator can act on are named: a 404 is a repository the API will
-/// not show, a 401 or 403 is a credential it would not take, and a 429 is
-/// the rate limit. Everything else is the reachability failure the message
-/// used to claim for all of them.
+/// Actionable diagnostic hint for a failed `update_mod.fetchUrl` (404, 401/403, 429, timeout, etc.).
 fn updateFetchHint(err: anyerror) []const u8 {
     return switch (err) {
         error.HttpNotFound => "GitHub has no such repository, or it is private",
@@ -2393,13 +2007,7 @@ fn updateFetchHint(err: anyerror) []const u8 {
     };
 }
 
-/// What one failed `hf.pull` call reports, on the same terms
-/// `updateFetchHint` uses for the GitHub API: a 404 is a repo the hub will
-/// not show, a 401 or 403 is a credential it would not take, and a 429 is
-/// the rate limit an anonymous fleet behind one address runs into. Null for
-/// every other failure, which the error name already names and the "rerun
-/// to resume" line already covers. A fetch timeout names the stall so the
-/// operator can tell a hung host from a refused one.
+/// Actionable diagnostic hint for a failed `hf.pull` (404, 401/403, 429, timeout); null when the error name suffices.
 fn pullFetchHint(err: anyerror) ?[]const u8 {
     return switch (err) {
         error.RepoNotFound => "Hugging Face has no such repository, or it is private",
@@ -2438,10 +2046,7 @@ fn cmdUpdate(io: std.Io, gpa: std.mem.Allocator, environ: ?*const std.process.En
             }
             return 1;
         };
-        // A token in memory must not reach a core dump, the same gate
-        // cmdPull applies to the HF token and cmdMount to the PSK. Refuse
-        // rather than fetch unauthenticated: the operator set a token and
-        // a silent drop would read as an anonymous rate limit.
+        // Disable core dumps while GITHUB_TOKEN is in memory (refuse rather than drop auth).
         if (b != null) {
             disableCoreDumps() catch {
                 printErr("error: cannot disable core dumps; refusing to update with a token in a dumpable process\n", .{});
@@ -2469,11 +2074,7 @@ fn cmdUpdate(io: std.Io, gpa: std.mem.Allocator, environ: ?*const std.process.En
     }
 
     var line_buf: [256]u8 = undefined;
-    // The version order answers this before anything is downloaded, and
-    // `decide` re-asks it below: an announcement of a release this build is
-    // already past is the same downgrade defect one step earlier. Both sites
-    // read `update_mod.runningIsNewer` so they cannot disagree about what
-    // "newer" means.
+    // Check version order before downloading (matches `decide` via `runningIsNewer`).
     const is_current = update_mod.sameRelease(build_options.version, rel.tag);
     if (is_current or update_mod.runningIsNewer(build_options.version, rel.tag)) {
         const rendered = if (is_current)
@@ -2484,16 +2085,13 @@ fn cmdUpdate(io: std.Io, gpa: std.mem.Allocator, environ: ?*const std.process.En
             printErr("error: could not format the version comparison\n", .{});
             return 1;
         };
-        // Success outcome, not an error: in JSON mode this must not become
-        // a kind=failed object on stderr (exit is still 0). Text mode keeps
-        // the line on stderr beside the optional release page on stdout.
+        // Success status (exit 0): stdout in JSON mode so stderr stays clean; stderr in text mode.
         if (clispec.errors_as_json) {
             if (!printOut(io, gpa, "{s}\n", .{line})) return 1;
         } else {
             std.debug.print("{s}\n", .{line});
         }
-        // `--check` still names the release page: the operator asked where
-        // the channel is, and that answer does not depend on this build.
+        // `--check` prints the release page URL even when already current/ahead.
         if (opts.update_check) {
             if (!printOut(io, gpa, "{s}\n", .{rel.page})) return 1;
         }
@@ -2603,17 +2201,8 @@ fn cmdUpdate(io: std.Io, gpa: std.mem.Allocator, environ: ?*const std.process.En
     }
 }
 
-/// The knobs a mount would run with, one `key = value (source)` line each.
-/// The source is what an operator cannot otherwise see: a resolved origin
-/// reads the same whether it came from MODELFS_ORIGIN, --origin, or the
-/// default, so the documented "an explicit flag wins" is only checkable
-/// when the winner is named. `diff` between two hosts answers "what
-/// differs between these nodes".
-///
-/// The inline PSK is named by its variable and never printed; a file PSK is
-/// named by path, which is configuration. No value here is validated twice:
-/// parseArgs ran the same gates mount runs, so a bad knob is refused before
-/// anything is written.
+/// Prints resolved mount knobs as `key = value (source)` (already validated by
+/// parseArgs). Never prints the inline PSK value; names file PSKs by path.
 fn cmdConfig(io: std.Io, gpa: std.mem.Allocator, opts: Opts) !u8 {
     var aw: std.Io.Writer.Allocating = .init(gpa);
     defer aw.deinit();
@@ -2632,10 +2221,7 @@ fn cmdConfig(io: std.Io, gpa: std.mem.Allocator, opts: Opts) !u8 {
     }
     try w.print("psk_file = {s} ({s})\n", .{ opts.psk_file, knobSource(if (opts.from_env.psk_file) .psk_file else null, opts.from_flag.psk_file, "--psk") });
     if (opts.psk_value != null) {
-        // The secret itself never reaches this line: a config dump lands in
-        // a terminal scrollback, a CI job log, and a paste. MODELFS_PSK_VALUE
-        // is the only source: no flag carries the secret, so the knobSource
-        // precedence does not apply to it.
+        // Never print the secret value; MODELFS_PSK_VALUE is its sole source.
         try w.print("psk_value = set, value not shown (MODELFS_PSK_VALUE)\n", .{});
     } else {
         try w.print("psk_value = (unset) (default)\n", .{});
@@ -2673,10 +2259,8 @@ fn cmdConfig(io: std.Io, gpa: std.mem.Allocator, opts: Opts) !u8 {
     return if (writeOut(io, aw.written())) 0 else 1;
 }
 
-/// Pulls one Hugging Face model revision onto the origin. No daemon and no
-/// PSK: this writes the NFS export the cluster reads from, and every node's
-/// mount then serves what landed. Files already present at the listed size
-/// are left alone, so a rerun after a failure finishes the job.
+/// Downloads one Hugging Face revision onto `--origin` (no daemon/PSK needed);
+/// skips files already present at listed size so reruns resume idempotently.
 fn cmdPull(io: std.Io, gpa: std.mem.Allocator, environ: *const std.process.Environ.Map, opts: Opts, repo: []const u8) !u8 {
     const origin_raw = opts.origin orelse {
         diagUsage("pull needs --origin (or MODELFS_ORIGIN)\n", .{});
@@ -2690,14 +2274,9 @@ fn cmdPull(io: std.Io, gpa: std.mem.Allocator, environ: *const std.process.Envir
         diagUsage("modelfs: --revision {s} is not a branch, tag, or commit\n", .{proto.displayName(opts.revision)});
         return 2;
     }
-    // Default destination is the repo id, so two models never collide and
-    // the mount path reads like the model card it came from.
+    // Default destination to repo id to avoid collisions.
     const dest = opts.dest orelse repo;
-    // An explicit `--dest ""` names the origin root: relOk refuses empty
-    // (an empty dest would pass the len!=0 guard and skip the gate), and
-    // publishing at the root puts listed paths beside .cluster where any
-    // name above the control dir is refused. Refuse it like every other
-    // malformed destination instead of silently changing where files land.
+    // Refuse empty, invalid, or `.cluster` destinations (root placement would sit beside `.cluster`).
     if (dest.len == 0 or !proto.relOk(dest) or proto.relIsCluster(dest)) {
         diagUsage("modelfs: --dest {s} is not a path under the origin\n", .{proto.displayName(dest)});
         return 2;
@@ -2706,9 +2285,7 @@ fn cmdPull(io: std.Io, gpa: std.mem.Allocator, environ: *const std.process.Envir
     const origin = resolveOriginDir(io, gpa, origin_raw) catch return 1;
     defer gpa.free(origin);
 
-    // Only a genuine read miss falls back to anonymous: an OOM must not
-    // masquerade as "no token" and 401 against a private repo, and an
-    // oversized HF_TOKEN is a wrong value worth reporting.
+    // Fall back to anonymous only on absent token; surface OOM and invalid token errors.
     const token: ?[]u8 = hf.loadToken(gpa, environ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.TokenTooLarge => {
@@ -2732,8 +2309,7 @@ fn cmdPull(io: std.Io, gpa: std.mem.Allocator, environ: *const std.process.Envir
         std.crypto.secureZero(u8, t);
         gpa.free(t);
     };
-    // A token is a bearer credential for a private repo; core dumps of this
-    // process must not carry it, the same gate mount applies to the PSK.
+    // Disable core dumps while HF bearer token is in memory.
     if (token != null) {
         disableCoreDumps() catch {
             printErr("modelfs: cannot disable core dumps; refusing to pull with a token in a dumpable process\n", .{});
@@ -2745,11 +2321,7 @@ fn cmdPull(io: std.Io, gpa: std.mem.Allocator, environ: *const std.process.Envir
     defer client.deinit();
     var report: hf.Report = .{};
     hf.pull(gpa, io, &client, origin, dest, repo, opts.revision, token, &report) catch |err| {
-        // One error, one line: JSON mode carries the hint in the object's
-        // hint field and emits no second object; text mode folds the hint
-        // into the same sentence. Two printErr calls here left a script
-        // parsing the first object as the result and a bare `error:` log
-        // line ahead of both.
+        // Emit one diagnostic line: separate `hint` field in JSON mode, inline in text mode.
         if (pullFetchHint(err)) |hint| {
             if (clispec.errors_as_json) {
                 diagFailedHint(hint, "modelfs: pull {s}@{s} failed ({t}) after {d} file(s); rerun to resume\n", .{
@@ -2778,14 +2350,9 @@ fn cmdPull(io: std.Io, gpa: std.mem.Allocator, environ: *const std.process.Envir
     return 0;
 }
 
-/// Re-applies cmdMount's dependent-path gate to a handover blob, on
-/// realpathed spellings: the outgoing daemon resolved origin/cache/mount
-/// at start, but a symlink repoint (or an origin replaced by a file)
-/// between the two images can make the carried spellings overlap the
-/// mount or stop naming directories. Serving through its own mount
-/// wedges the handler threads; a cache on the origin writes node-local
-/// layout onto the shared store. refused_overlap_names names which pair
-/// overlapped, or null when the three paths are disjoint directories.
+/// Re-validates origin/cache/mount as disjoint realpathed directories on
+/// handover (guards against symlink repoints or file replacement between images).
+/// Returns the failing name/pair or null if disjoint.
 fn refused_overlap_names(io: std.Io, gpa: std.mem.Allocator, origin: []const u8, cache: []const u8, mount: []const u8) ?[]const u8 {
     const r_origin = ensureDirReal(io, gpa, origin, "origin") catch return "origin";
     defer gpa.free(r_origin);
@@ -2810,16 +2377,14 @@ fn cmdHandover(init: std.process.Init, args: []const []const u8) !u8 {
         printErr("modelfs: cannot read handover state fd {d} ({t})\n", .{ handoff.state_fd, err });
         return 1;
     };
-    // The memfd carries the raw PSK: close it as soon as the state is read
-    // so it does not sit in /proc/<pid>/fd for the daemon's whole lifetime.
+    // Close the PSK-bearing memfd immediately so it does not remain in /proc/<pid>/fd.
     sys.close(handoff.state_fd);
     defer {
         std.crypto.secureZero(u8, owned.psk);
         owned.deinit();
     }
     active_log_level = owned.log_level;
-    // argv and the state blob name the same mount or this is not the
-    // handover the exec intended.
+    // Verify argv mountpoint matches the handover state blob.
     if (!std.mem.eql(u8, handoff.mount, owned.mount)) {
         printErr("modelfs: handover state names {s} but argv names {s}\n", .{ owned.mount, handoff.mount });
         return 1;
@@ -2830,10 +2395,7 @@ fn cmdHandover(init: std.process.Init, args: []const []const u8) !u8 {
     };
     scrubPskEnv();
 
-    // The carried spellings were gated at the outgoing mount; re-gate on
-    // current realpaths so a repointed symlink cannot put the replacement
-    // serving (or filling) through its own mount. ensureLayout below
-    // would only name a bare errno for a replaced cache/origin.
+    // Re-check disjoint realpaths against symlink repoints since outgoing mount.
     if (refused_overlap_names(init.io, gpa, owned.origin, owned.cache, owned.mount)) |pair| {
         printErr("modelfs: handover state {s} now overlap; refusing to serve\n", .{pair});
         return 1;
@@ -2885,12 +2447,8 @@ fn cmdHandover(init: std.process.Init, args: []const []const u8) !u8 {
             return 1;
         };
     }
-    // The request that triggered this exec carries the token the waiting
-    // CLI matches against the ack. It is consumed here so a leftover cannot
-    // make a later SIGUSR2 replay an update nobody asked for. A missing file
-    // is the SIGUSR2 replay case and stays quiet; a read or decode that
-    // fails on a file that is there leaves the CLI polling for an ack that
-    // will never come, so it is logged rather than swallowed.
+    // Consume update.req to adopt the CLI's ack token and prevent SIGUSR2 replay.
+    // Quiet on ENOENT; log read/decode/OOM errors since the waiting CLI will time out.
     {
         var pbuf: [sys.c.PATH_MAX]u8 = undefined;
         if (sys.joinZ(&pbuf, owned.cache, handover.req_file)) |rp| {
@@ -2914,11 +2472,7 @@ fn cmdHandover(init: std.process.Init, args: []const []const u8) !u8 {
             _ = sys.unlink(rp);
         } else |_| {}
     }
-    // The new image's counterpart to the outgoing one, and the first line it
-    // can write: attach() runs the session until the mount goes away, so
-    // anything logged after it is a shutdown line. Together the two lines
-    // are what makes an update readable in the journal, including the
-    // restored inode and open-handle counts a held fd across the swap.
+    // Log handover resume (with restored node/open counts) before attach() blocks.
     std.log.info("handover: serving {s} origin={s} cache={s} id={s} piece={d} listen=:{d} nodes={d} opens={d}", .{
         owned.mount,
         owned.origin,
@@ -2938,18 +2492,13 @@ fn cmdPeers(io: std.Io, gpa: std.mem.Allocator, opts: Opts) !u8 {
         diagUsage("peers needs --origin (or MODELFS_ORIGIN)\n", .{});
         return 2;
     };
-    // Same reachability and directory gate mount applies: a typo'd path or
-    // a regular file must fail loudly instead of listing as an empty cluster.
+    // Verify origin is a reachable directory so typos/files fail instead of listing empty.
     const real = resolveOriginDir(io, gpa, origin) catch return 1;
     defer gpa.free(real);
 
-    // Collect before printing: readdir order is filesystem-dependent (and
-    // the origin is NFS), so sorting by lease file name keeps the listing a
-    // function of the directory's contents alone and run-to-run diffable.
-    // Each row's addrs are sorted the same way the published lease is
-    // (addrTieLess), so a mixed-fleet document that still carries getifaddrs
-    // order cannot change the listing. walkLeases's parsed value aliases a
-    // stack buffer, so every string printed below is copied here.
+    // Copy and sort rows (by filename) and addrs (via addrTieLess) for
+    // deterministic output independent of NFS readdir/getifaddrs order;
+    // walkLeases aliases a stack buffer.
     const Addr = struct {
         ip: []u8,
         port: u16,
@@ -2965,19 +2514,10 @@ fn cmdPeers(io: std.Io, gpa: std.mem.Allocator, opts: Opts) !u8 {
         gpa: std.mem.Allocator,
         rows: *std.ArrayList(Row),
 
-        // Every arm of the deep copy below unwinds the same partial Row, so
-        // the free list lives in one defer instead of one restatement per
-        // allocation site (four of them, growing by one entry each). `n`
-        // bounds how much of `addrs` is initialized, since a half-filled
-        // slice has no valid tail to free.
+        // Unwind partial Row via one defer; `n` tracks initialized entries in `addrs`.
         pub fn visit(acc: *@This(), name: []const u8, parsed: std.json.Parsed(proto.Lease)) void {
             const lease = parsed.value;
-            // Same id gate Catalog.refresh applies to incoming leases: an id
-            // failing validId (a planted non-ASCII `caféte`, an astral emoji,
-            // a control-bearing string) is never a peer, so it must not list
-            // as one either -- shownOr would still echo the printable
-            // non-ASCII spellings verbatim onto a line that reads as a live
-            // node the daemon will never dial.
+            // Match Catalog.refresh: skip invalid ids (non-ASCII/control) that the daemon never dials.
             if (!discover.validId(lease.id)) return;
             var owned_name: ?[]u8 = null;
             var owned_id: ?[]u8 = null;
@@ -2993,12 +2533,7 @@ fn cmdPeers(io: std.Io, gpa: std.mem.Allocator, opts: Opts) !u8 {
             }
             owned_name = acc.gpa.dupe(u8, name) catch return;
             owned_id = acc.gpa.dupe(u8, lease.id) catch return;
-            // PushPath's dialable gate, applied at the copy: an address field
-            // that is not a dotted quad (planted hostname, non-ASCII string),
-            // a port 0, or an undialable host (0.0.0.0) can never be dialed,
-            // and shownOr would echo the printable spellings while JSON mode
-            // emitted them raw. Count first so the copy allocates exactly
-            // the addresses it keeps.
+            // Keep only dialable IPv4 quads with nonzero ports (matching pushPath).
             var quad: [4]u8 = undefined;
             var kept: usize = 0;
             for (lease.addrs) |a| {
@@ -3020,7 +2555,7 @@ fn cmdPeers(io: std.Io, gpa: std.mem.Allocator, opts: Opts) !u8 {
                 .until = lease.until,
                 .addrs = addrs.?,
             }) catch return;
-            // The list owns every block now; the unwind above must not run.
+            // Ownership transferred to `rows`; disarm unwind defer.
             owned_name = null;
             owned_id = null;
             addrs = null;
@@ -3045,18 +2580,12 @@ fn cmdPeers(io: std.Io, gpa: std.mem.Allocator, opts: Opts) !u8 {
             return 1;
         },
         .missing_dir => {
-            // The origin itself was verified reachable above, so a missing
-            // .cluster dir here is a fresh/empty cluster, not an error.
-            // JSON is an empty stream (no record). Text names the directory.
+            // Reachable origin without `.cluster` is an empty cluster (empty JSON stream / text notice).
             if (clispec.asJson(opts.output, false)) return 0;
             return if (printOut(io, gpa, "no cluster leases at {s}/{s}\n", .{ origin, proto.cluster_dir })) 0 else 1;
         },
         .io_err => |e| {
-            // EIO/ENOTDIR/EACCES: the origin is there but .cluster cannot
-            // be listed. Printing the empty-cluster line would look like a
-            // healthy fleet of zero, which is the wrong incident start.
-            // The reason belongs on stderr, like status's "cannot read" /
-            // "not running" lines.
+            // Unreadable `.cluster` (EIO/ENOTDIR/EACCES): report error on stderr, never empty cluster.
             diagFailed("cannot read cluster leases at {s}/{s} (errno {d})\n", .{ origin, proto.cluster_dir, e });
             return 1;
         },
@@ -3078,16 +2607,12 @@ fn cmdPeers(io: std.Io, gpa: std.mem.Allocator, opts: Opts) !u8 {
     const now = sys.nowSec(io);
     if (clispec.asJson(opts.output, false)) {
         for (rows.items) |r| {
-            // id/ip come off shared storage as other nodes' JSON: a
-            // non-UTF-8 byte there must stay a string (escaped), not
-            // Stringify's byte-array form. Addrs ride as literals built
-            // from the validated numeric fields plus escaped ip strings.
+            // Escape id/ip via jsonStringBytes so non-UTF-8 bytes stay JSON strings.
             var head_buf: [256]u8 = undefined;
             const head = std.mem.print(&head_buf, "{{\"id\":", .{}) catch return 1;
             var mid_buf: [256]u8 = undefined;
             const mid = std.mem.print(&mid_buf, ",\"until\":{d},\"live\":{},\"addrs\":[", .{ r.until, discover.leaseLive(r.until, now) }) catch return 1;
-            // Build the whole line in parts: head, id, mid, then per-addr
-            // ip strings interleaved with numeric literals.
+            // Stream parts: head, escaped id, mid, then per-addr objects.
             if (!writeOut(io, head)) return 1;
             const id_esc = jsonStringBytes(gpa, r.id) catch return 1;
             defer gpa.free(id_esc);
@@ -3115,9 +2640,7 @@ fn cmdPeers(io: std.Io, gpa: std.mem.Allocator, opts: Opts) !u8 {
     for (rows.items) |r| {
         const live = discover.leaseLive(r.until, now);
         const status_str = if (live) "live" else "expired";
-        // Lease ids and addresses come off shared storage as other nodes'
-        // JSON; echo them only when free of control bytes so `modelfs peers`
-        // cannot be turned into a terminal-injection vector.
+        // Withhold control bytes from shared-storage ids/IPs to block terminal injection.
         const id_shown = proto.shownOr(r.id, "<id withheld: control bytes>");
         if (!printOut(io, gpa, "{s} (until={d}, {s})\n", .{ id_shown, r.until, status_str })) return 1;
         for (r.addrs) |a| {
@@ -3146,37 +2669,28 @@ fn writePeersTable(io: std.Io, gpa: std.mem.Allocator, rows: anytype, now: i64) 
     return 0;
 }
 
-/// Strip the `/models/` convenience prefix operators paste from the default
-/// mountpoint, then a leftover leading slash. The result is origin-relative;
-/// callers still run `relOk` / `relIsCluster`.
+/// Strips `/models/` (or bare `/models`) and a leading `/`; callers still run `relOk`/`relIsCluster`.
 fn mountRel(path: []const u8) []const u8 {
     var rel = path;
     if (std.mem.startsWith(u8, rel, "/models/")) rel = rel["/models/".len..];
-    // The bare mountpoint, not a sibling: "/models" is the root refuseCliRel
-    // names, and without this case the leading-slash strip turned it into
-    // the origin-root file "models", which relOk accepts.
+    // Bare `/models` is the mount root (empty), not origin-root file "models".
     if (std.mem.eql(u8, rel, "/models")) rel = "";
     if (rel.len > 0 and rel[0] == '/') rel = rel[1..];
     return rel;
 }
 
-/// True when `rel` is refused at a CLI trust boundary (pin/verify/dupes).
-/// Prints the same refusal those commands used to inline. Call before any
-/// cache or origin I/O so a refused path cannot create dirs or read.
+/// Validates `rel` for CLI commands (pin/verify/dupes) before any I/O; emits usage error and returns true if refused.
 fn refuseCliRel(cmd: []const u8, rel: []const u8) bool {
-    // A refused relpath is a usage error like pull's bad owner/repo: the
-    // operator named a path no command may touch, and nothing was
-    // attempted. Callers return 2 on the same verdict.
+    // Usage error (callers exit 2): nothing attempted.
     if (!proto.relOk(rel)) {
-        // `/models/` strips to empty (the prefix convenience for the default
-        // mountpoint) and `..` would write outside the tree: name which.
+        // Distinguish empty (e.g. stripped `/models/`) from traversal outside root.
         if (rel.len == 0)
             diagUsage("{s}: empty path (need a path relative to the mount, not /models itself)\n", .{cmd})
         else
             diagUsage("{s}: refusing path outside the mount root\n", .{cmd});
         return true;
     }
-    // Same control-plane hide FUSE and peer HTTP apply.
+    // Hide `.cluster` control plane (matches FUSE and peer HTTP).
     if (proto.relIsCluster(rel)) {
         diagUsage("{s}: refusing cluster control path\n", .{cmd});
         return true;
@@ -3185,27 +2699,19 @@ fn refuseCliRel(cmd: []const u8, rel: []const u8) bool {
 }
 
 fn cmdPin(io: std.Io, gpa: std.mem.Allocator, opts: Opts, path: []const u8, on: bool) !u8 {
-    // The origin names the mount the relpath is relative to, so a pin
-    // written without one is a pin in no mount: the empty string reached
-    // Store.init below, the pin file landed under the default cache, and
-    // the operator read "pinned" for a file the live mount still culls.
-    // Same named refusal pull/peers/verify/dupes give, and the same
-    // MODELFS_ORIGIN answer, before any cache dir is created.
+    // Require `--origin` (exit 2) before creating cache layout so pins cannot land against no mount.
     if (opts.origin == null) {
-        // Exit 2, the usage code, like every other missing-operand refusal.
-        // The captured stderr is where a test reads the line.
+        // Exit 2 (usage), like other missing-operand refusals.
         diagUsage("{s} needs --origin (or MODELFS_ORIGIN)\n", .{if (on) "pin" else "unpin"});
         return 2;
     }
     const rel = mountRel(path);
     // Gate before ensureLayout so a refused path cannot create cache dirs.
     if (refuseCliRel(if (on) "pin" else "unpin", rel)) return 2;
-    // Same process Io the daemon and cmdDupes use: Store recency and mutex
-    // waits stay on the injected clock, not a second Threaded wall clock.
+    // Use injected process Io for recency/mutex clocks.
     var store = store_mod.Store.init(gpa, io, opts.origin.?, opts.cache, opts.piece);
     defer store.deinit();
-    // Same operator trace as cmdMount's mount-time layout check: the errno
-    // distinguishes EACCES from ENOSPC, which the remediation differs for.
+    // Report layout errno (distinguishes EACCES vs ENOSPC).
     const layout_rc = store.ensureLayout();
     if (layout_rc != 0) {
         diagFailed("cannot create cache dirs under {s} (errno {d})\n", .{ opts.cache, -layout_rc });
@@ -3218,11 +2724,7 @@ fn cmdPin(io: std.Io, gpa: std.mem.Allocator, opts: Opts, path: []const u8, on: 
         return 1;
     }
     const changed = if (on) !before else before;
-    // Audit line beside the stdout confirmation: pins are persistent state
-    // that shields a file from culling across restarts, so "why is this file
-    // never culled" must be answerable from the journal alone, including
-    // when stdout went down a pipe. rel passed relOk, so echoing it cannot
-    // forge log lines.
+    // Journal audit record for persistent pin state (rel already passed relOk).
     std.log.info("{s} {s}", .{ if (on) "pinned" else "unpinned", rel });
     if (clispec.asJson(opts.output, false)) {
         var pinned_buf: [128]u8 = undefined;
@@ -3234,12 +2736,8 @@ fn cmdPin(io: std.Io, gpa: std.mem.Allocator, opts: Opts, path: []const u8, on: 
     return if (printOut(io, gpa, "{s} {s}\n", .{ if (on) "pinned" else "unpinned", rel })) 0 else 1;
 }
 
-/// List every pin marker under cache/pin/, sorted: the operator state a
-/// cache-loss rebuild must replay (docs/recovery.md section A). Read-only
-/// and origin-free by design: the capture has to survive the cache it
-/// lists, so it runs before and after the wipe, and it never creates
-/// layout the way pin does. Text is one relpath per line; JSON streams
-/// one object per pin, like peers. An absent pin dir is an empty list.
+/// Lists sorted pin markers under `cache/pin/` (origin-free, read-only, creates
+/// no layout; DR replay input per docs/recovery.md section A). Missing dir is empty.
 fn cmdPins(io: std.Io, gpa: std.mem.Allocator, opts: Opts) !u8 {
     var store = store_mod.Store.init(gpa, io, "", opts.cache, opts.piece);
     defer store.deinit();
@@ -3253,10 +2751,7 @@ fn cmdPins(io: std.Io, gpa: std.mem.Allocator, opts: Opts) !u8 {
     }
     if (clispec.asJson(opts.output, false)) {
         for (pins) |rel| {
-            // `rel` is on-disk cache state: a planted non-UTF-8 pin name
-            // passes `relOk` byte-exact, so emit it through
-            // `jsonStringBytes` like pin/pull/peers/dupes instead of
-            // std.json's byte-array form (c93d264 missed this command).
+            // Escape via jsonStringBytes so non-UTF-8 pin names stay JSON strings.
             var head_buf: [64]u8 = undefined;
             const head = std.mem.print(&head_buf, "{{\"path\":", .{}) catch return 1;
             if (!writeJsonParts(io, gpa, &.{ head, rel, ",\"pinned\":true}" })) return 1;
@@ -3272,10 +2767,8 @@ fn cmdPins(io: std.Io, gpa: std.mem.Allocator, opts: Opts) !u8 {
     return 0;
 }
 
-/// Quiet liveness probe using the same pid + 120s heartbeat rules as
-/// `liveDaemon` without emitting "not running" diagnostics. Fails closed
-/// (`true`) when `status.json` exists but cannot be read or parsed so
-/// out-of-process tools avoid rewriting sidecars from stale snapshots.
+/// Quiet pid + 120s heartbeat probe (no diagnostics). Fails closed (`true`) if
+/// `status.json` exists but is unreadable/unparseable so tools avoid rewriting live sidecars.
 fn daemonRunning(io: std.Io, gpa: std.mem.Allocator, cache: []const u8) bool {
     var z: [sys.c.PATH_MAX]u8 = undefined;
     const p = store_mod.Store.cacheStatusPath(cache, &z) catch return true;
@@ -3307,22 +2800,11 @@ fn metaStatSame(a: sys.c.struct_stat, b: sys.c.struct_stat) bool {
         a.st_mtim.tv_nsec == b.st_mtim.tv_nsec;
 }
 
-/// Verifies the cached pieces of one path against their trusted digests
-/// (the origin piece-hash manifest, or hashes learned from origin fills and
-/// write-throughs during a live daemon's run): every marked piece is read
-/// back from the cache (opened read-only, never creating or truncating
-/// `cache/data/<rel>`), rehashed, and compared. A piece whose bytes no
-/// longer match (hole zeros from a crashed punch, bit rot, local tamper,
-/// or a pre-upgrade poisoned cache) has its mark cleared so it refills from
-/// a verified source instead of serving corrupt bytes. Daemon-less, like
-/// pin: safe to run while the daemon is down (persists only the cleared
-/// bits) and safe alongside a live daemon (opens cache data read-only and
-/// unlinks `meta/<rel>.pieces` on mismatch instead of rewriting a stale
-/// bitfield snapshot that could resurrect a durably punched bit). The
-/// manifest it verifies against is the writer's publication on the origin,
-/// so a file with no manifest (written outside modelfs, or a pre-upgrade
-/// cache) reports "no trusted hashes" rather than clearing anything:
-/// without a reference there is nothing to compare against.
+/// Rehashes marked cache pieces (opened read-only) against trusted digests
+/// (origin manifest or learned hashes) and clears mismatched marks. Safe offline
+/// (persists cleared bits) or alongside a live daemon (unlinks `meta/<rel>.pieces`
+/// on mismatch to avoid resurrecting punched bits). Files without trusted hashes
+/// report "no trusted hashes" without clearing marks.
 fn cmdVerify(io: std.Io, gpa: std.mem.Allocator, opts: Opts, path: []const u8) !u8 {
     const origin_raw = opts.origin orelse {
         diagUsage("verify needs --origin (or MODELFS_ORIGIN)\n", .{});
@@ -3337,8 +2819,7 @@ fn cmdVerify(io: std.Io, gpa: std.mem.Allocator, opts: Opts, path: []const u8) !
     }
     const rel = mountRel(path);
     if (refuseCliRel("verify", rel)) return 2;
-    // Same process Io as cmdPin/cmdDupes: expectedHash retry instants and
-    // recency stamps stay on the injected clock.
+    // Use injected Io for expectedHash retry and recency clocks.
     var store = store_mod.Store.init(gpa, io, origin, cache, opts.piece);
     defer store.deinit();
     const layout_rc = store.ensureLayout();
@@ -3346,23 +2827,8 @@ fn cmdVerify(io: std.Io, gpa: std.mem.Allocator, opts: Opts, path: []const u8) !
         diagFailed("cannot create cache dirs under {s} (errno {d})\n", .{ cache, -layout_rc });
         return 1;
     }
-    // The piece grid comes from the cache's own sidecar header, not a flag:
-    // the daemon that wrote the marks chose the grid, and verifying against
-    // a different one would misread every mark (a mismatched grid decodes as
-    // an empty field, so verify would report nothing checked). A missing or
-    // unreadable sidecar falls back to the flag's grid -- there is nothing
-    // cached to verify anyway.
-    //
-    // A recorded grid is eight bytes read off disk, and everything below
-    // sizes itself from it: `piece.count` sizes the bitfield the open
-    // allocates, and the verify buffer is a piece_size allocation. The
-    // daemon writes only grids that validateCachePieceSize accepted, so one
-    // that is not a positive multiple of the cache filesystem block size is
-    // not a grid this cache was written on. The sidecar decode cannot catch
-    // it: its length and geometry checks run on the bits that follow the
-    // header, and a header alone is a legal blob to the loader. Refuse the
-    // run rather than size an allocation off it, the same rule the mount
-    // path applies to `--piece` before it trusts the same value.
+    // Prefer the sidecar's recorded piece grid over `--piece` (falls back if absent),
+    // and validate it against the cache fs block size before sizing allocations off it.
     if (store.sidecarPieceSize(rel)) |ps| {
         var what_buf: [256]u8 = undefined;
         const what = std.mem.print(&what_buf, "cache sidecar for {s}", .{proto.displayName(rel)}) catch "cache sidecar";
@@ -3370,9 +2836,7 @@ fn cmdVerify(io: std.Io, gpa: std.mem.Allocator, opts: Opts, path: []const u8) !
         store.piece_size = ps;
     }
     const piece_size = store.piece_size;
-    // The piece grid and file size come from the same origin stat the daemon
-    // reconciles against; a path that is not a regular origin file has no
-    // cache identity to verify.
+    // Require regular origin file to establish size and identity.
     var st: sys.c.struct_stat = undefined;
     const sstat = store.statOrigin(rel, &st);
     if (sstat != 0) {
@@ -3403,11 +2867,8 @@ fn cmdVerify(io: std.Io, gpa: std.mem.Allocator, opts: Opts, path: []const u8) !
     var read_failures: u64 = 0;
     const nbits = piece.count(size, piece_size);
     const now_ms = sys.monoMs(io);
-    // Walk only marked pieces via word-at-a-time `Bitfield.nextSet`, stream-
-    // hashing through a 64 KiB stack chunk (matching `peer.verifyRange`), and
-    // persist cleared marks once after the loop instead of rewriting the full
-    // sidecar on every mismatch. Open `cache/data/<rel>` read-only so verify
-    // never creates or truncates cache data underneath a live daemon.
+    // Walk marked pieces via `Bitfield.nextSet`, stream-hashing in 64 KiB chunks
+    // (read-only fd, never creating/truncating cache data), and persist once after.
     var chunk: [64 * 1024]u8 = undefined;
     var cfd: c_int = -1;
     defer if (cfd >= 0) sys.close(cfd);
@@ -3418,9 +2879,7 @@ fn cmdVerify(io: std.Io, gpa: std.mem.Allocator, opts: Opts, path: []const u8) !
         file.mu.unlock(io);
         const i = next orelse break;
         cursor = @as(u64, i) + 1;
-        // expectedHash loads the origin manifest lazily; with no manifest
-        // and no hashes learned from a live daemon, there is no reference
-        // and nothing to verify (reported in the summary, not an error).
+        // Lazy-load origin manifest; stop early if no trusted hashes exist.
         const expect = store.expectedHash(file, i, now_ms) orelse {
             file.mu.lockUncancelable(io);
             const no_hashes = file.hashes.count() == 0;
@@ -3473,10 +2932,8 @@ fn cmdVerify(io: std.Io, gpa: std.mem.Allocator, opts: Opts, path: []const u8) !
         else
             false);
         if (daemonRunning(io, gpa, cache) or !meta_unchanged) {
-            // A live daemon may have durably cleared and hole-punched other
-            // pieces while verify hashed this file: unlink the sidecar instead
-            // of writing back a stale bitfield snapshot that could resurrect a
-            // punched mark.
+            // Live daemon or sidecar change: unlink sidecar rather than writing a
+            // stale bitfield snapshot that could resurrect punched pieces.
             store.distrust(rel);
         } else {
             file.mu.lockUncancelable(io);
@@ -3485,12 +2942,7 @@ fn cmdVerify(io: std.Io, gpa: std.mem.Allocator, opts: Opts, path: []const u8) !
         }
     }
     std.log.info("verified {s}: {d} piece(s) checked, {d} mismatch(es) cleared", .{ rel, checked, mismatches });
-    // A marked file with nothing checked because a trusted hash existed
-    // but its cached bytes could not be read is an audit failure, not the
-    // no-reference case: name the read failure instead of claiming no
-    // hashes existed, and exit 1 below so a scripted audit cannot read
-    // the unreadable run as success. The no-hashes suffix keeps its
-    // meaning for a marked file no reference exists for at all.
+    // Report cache read failures distinctly from "no trusted hashes" and exit 1.
     var suffix_buf: [128]u8 = undefined;
     const suffix: []const u8 = if (read_failures > 0)
         std.fmt.bufPrint(&suffix_buf, " (cache read failed for {d} piece(s); marks left)", .{read_failures}) catch " (cache read failed; marks left)"
@@ -3503,10 +2955,7 @@ fn cmdVerify(io: std.Io, gpa: std.mem.Allocator, opts: Opts, path: []const u8) !
 }
 
 test "badIdLine renders refused ids through the displayName echo gate" {
-    // MODELFS_ID and --id can arrive from environments this process does not
-    // control, so the refusal line must never echo the raw value: ESC (OSC
-    // title escape) or CR/LF (forged follow-up lines) would inject into the
-    // operator's terminal exactly like discover.hostname's own gate warns.
+    // Gate MODELFS_ID/--id refusals via displayName so ESC/CR/LF cannot inject into terminals.
     var buf: [512]u8 = undefined;
     {
         const line = badIdLine(&buf, "\x1b]0;pwned\x07");
@@ -3514,8 +2963,7 @@ test "badIdLine renders refused ids through the displayName echo gate" {
         try std.testing.expect(std.mem.find(u8, line, "\n2026-08-26 forged") == null);
         try std.testing.expect(std.mem.find(u8, line, "<name withheld: control bytes>") != null);
     }
-    // The UTF-8 C1 spellings ride in as 0xC2 0x80..0xC2 0x9F and get the same
-    // withholding as their raw C0 counterparts.
+    // UTF-8 C1 controls (0xC2 0x80..0x9F) are withheld like C0.
     {
         const line = badIdLine(&buf, "\xc2\x9d0;pwned\xc2\x9c");
         try std.testing.expect(std.mem.find(u8, line, "\xc2\x9d") == null);
@@ -3547,14 +2995,12 @@ test "badIdLine renders refused ids through the displayName echo gate" {
         try std.testing.expect(std.mem.find(u8, line, "\u{e0100}") == null);
         try std.testing.expect(std.mem.find(u8, line, "<name withheld: control bytes>") != null);
     }
-    // A printable but invalid id (quote) still names itself verbatim, so the
-    // operator sees which value was refused.
+    // Printable invalid ids (e.g. quote) still echo verbatim.
     {
         const line = badIdLine(&buf, "a\"b");
         try std.testing.expect(std.mem.find(u8, line, "--id \"a\"b\":") != null);
     }
-    // An id that cannot fit the staging buffer degrades to the generic line:
-    // the refusal stays unconditional either way.
+    // Oversized ids fall back to the generic refusal line.
     const long = badIdLine(buf[0..64], &@as([100]u8, @splat('x')));
     try std.testing.expectEqualStrings("--id unusable as cluster id (see 'modelfs help')\n", long);
 }
@@ -3563,12 +3009,10 @@ test "listenPort accepts bare port per --listen [IP:]PORT" {
     // bare port must win, not fall back to the default (regression: it did)
     try std.testing.expectEqual(@as(u16, 19090), try listenPort("19090"));
     try std.testing.expectEqual(@as(u16, 19090), try listenPort("127.0.0.1:19090"));
-    // the host part is never consumed (binding is always wildcard), so a
-    // name there is tolerated as long as the explicit port rides along
+    // Host part is ignored (wildcard bind) when an explicit port is present.
     try std.testing.expectEqual(@as(u16, 19090), try listenPort("spark1:19090"));
     try std.testing.expectEqual(@as(u16, 19090), try listenPort(":19090"));
-    // a bare word or empty value names no port: defaulting it would mount on
-    // 18080 while the caller believes their spec took effect
+    // Bare words or empty specs have no port and must fail rather than default to 18080.
     try std.testing.expectError(error.InvalidCharacter, listenPort("spark1"));
     try std.testing.expectError(error.InvalidCharacter, listenPort(""));
     try std.testing.expectError(error.InvalidCharacter, listenPort("spark1:"));
@@ -3584,8 +3028,7 @@ test "listenPort accepts bare port per --listen [IP:]PORT" {
 test "parseSize overflow and invalid" {
     try std.testing.expectError(error.BadSize, parseSize("9999999999999999999999999999999"));
     try std.testing.expectError(error.BadSize, parseSize("18446744073709551615G"));
-    // u64 max + 1 is still 20 digits: the overflow is in the mul/add ladder,
-    // not the longer 31-nines string above which fails earlier.
+    // u64 max + 1 overflows the mul/add ladder.
     try std.testing.expectError(error.BadSize, parseSize("18446744073709551616"));
     try std.testing.expectError(error.BadSize, parseSize("abc"));
     try std.testing.expectError(error.BadSize, parseSize(""));
@@ -3663,10 +3106,7 @@ const fuzz_argv_corpus = [_][]const u8{
     &seed_argv_pct_overflow,
 };
 
-/// Independent restatement of parseSize's published contract ("plain byte
-/// counts or one 1024-based K/M/G suffix; anything else is trailing
-/// garbage"), using std.fmt.parseInt's overflow machinery instead of the
-/// hand-rolled mul/add ladder so a corrupted ladder cannot self-confirm.
+/// Independent parseSize oracle using std.fmt.parseInt so mul/add ladder bugs cannot self-confirm.
 fn refParseSize(s: []const u8) ?u64 {
     var i: usize = 0;
     while (i < s.len and s[i] >= '0' and s[i] <= '9') : (i += 1) {}
@@ -3685,14 +3125,8 @@ fn refParseSize(s: []const u8) ?u64 {
     return std.math.mul(u64, n, mul) catch null;
 }
 
-/// The flag-value parsers are the CLI's untrusted-input boundary: every
-/// --piece/--seed/--listen/watermark value is operator or script text that
-/// must fail loudly rather than panic, wrap, or silently mean something
-/// else. Unit tests pin the documented shapes; this harness walks the whole
-/// input space asserting each parser against an independent restatement,
-/// the canonical-form reparse (overflow refuses, never wraps into a small
-/// accepted size), and the port agreement between --seed and --listen on
-/// HOST:PORT specs.
+/// Fuzzes CLI value parsers (--piece, watermarks, --seed, --listen) against
+/// independent oracles, canonical roundtrip, and HOST:PORT port agreement.
 fn fuzzFlagValuesOne(_: void, smith: *std.testing.Smith) anyerror!void {
     var buf: [64]u8 = undefined;
     const s = buf[0..smith.slice(&buf)];
@@ -3711,10 +3145,7 @@ fn fuzzFlagValuesOne(_: void, smith: *std.testing.Smith) anyerror!void {
     const pct: ?u32 = parsePercent("--brun", s) catch null;
     try std.testing.expectEqual(want_pct, pct);
 
-    // --seed consumes HOST[:PORT]; --listen consumes [IP:]PORT. On any spec
-    // both accept as a HOST:PORT form, they must name the same explicit
-    // port; on a bare host --seed defaults while --listen only takes a bare
-    // numeric port.
+    // --seed (HOST[:PORT]) and --listen ([IP:]PORT) must agree on explicit ports.
     const hp: ?proto.LeaseAddr = proto.parseHostPort(s) catch null;
     const lp: ?u16 = listenPort(s) catch null;
     if (hp) |a| {
@@ -3725,8 +3156,7 @@ fn fuzzFlagValuesOne(_: void, smith: *std.testing.Smith) anyerror!void {
         } else {
             try std.testing.expectEqualStrings(s, a.ip);
             try std.testing.expectEqual(@as(u16, proto.default_port), a.port);
-            // Bare numeric "0" is a --seed host (defaults to 18080) but not
-            // a --listen port (port 0 is refused).
+            // Bare "0" is a --seed host (port 18080) but refused as --listen port 0.
             const parsed_port: ?u16 = proto.parseStrictUint(u16, s) catch null;
             const want_lp: ?u16 = if (parsed_port) |p| (if (p == 0) null else p) else null;
             try std.testing.expectEqual(want_lp, lp);
@@ -3741,16 +3171,13 @@ test "fuzz cli flag value parsers fail loudly without wrapping or panicking" {
 test "handover overlap gate refuses paths that now overlap the mount" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    // Real directories on disk: the gate realpaths, so spellings alone
-    // cannot stand in. A cache created under the mountpoint after the
-    // outgoing mount accepted disjoint paths must be refused.
+    // Real directories on disk (gate realpaths): cache under mountpoint must be refused.
     var base = std.testing.tmpDir(.{ .iterate = true });
     defer base.cleanup();
     try base.dir.createDirPath(io, "origin");
     try base.dir.createDirPath(io, "mount/cache");
     try base.dir.createDirPath(io, "cache");
-    // Paths relative to the tmp dir root: join the sub_path spelling
-    // under the cache parent the way cleanup does, then realpath.
+    // Build absolute path under .zig-cache/tmp/<sub_path>.
     const cwd_real = try sys.realpathAlloc(io, gpa, ".");
     defer gpa.free(cwd_real);
     const tmp_root = try std.fs.path.join(gpa, &.{ cwd_real, ".zig-cache", "tmp", &base.sub_path });
@@ -3771,14 +3198,12 @@ test "pathsOverlap matches equality and whole-component containment" {
     try std.testing.expect(pathsOverlap("/m", "/m"));
     try std.testing.expect(pathsOverlap("/m/sub/x", "/m"));
     try std.testing.expect(pathsOverlap("/m", "/m/sub/x"));
-    // The root contains everything: mounting with origin "/" would shadow
-    // the whole filesystem.
+    // Root "/" contains everything.
     try std.testing.expect(pathsOverlap("/x", "/"));
     // Cache under origin would publish piece files through the shared store.
     try std.testing.expect(pathsOverlap("/net/nas/models", "/net/nas/models/cache"));
     try std.testing.expect(pathsOverlap("/var/cache/modelfs", "/var/cache/modelfs"));
-    // A bare string prefix is not containment: /models2 is a sibling of
-    // /models, and refusing it would break legitimate layouts.
+    // String prefix without path boundary is not containment (e.g. /models2 vs /models).
     try std.testing.expect(!pathsOverlap("/models2/c", "/models"));
     try std.testing.expect(!pathsOverlap("/models", "/models2/c"));
     try std.testing.expect(!pathsOverlap("/a/b", "/a/bc"));
@@ -3789,13 +3214,11 @@ test "parseArgs refuses unknown MODELFS_ variables as typos" {
     const gpa = std.testing.allocator;
     var environ = std.process.Environ.Map.init(gpa);
     defer environ.deinit();
-    // A misspelled knob must fail loudly instead of silently dropping the
-    // operator's setting, on every command that reads configuration.
+    // Misspelled MODELFS_* vars fail on every config-reading command.
     try environ.put("MODELFS_CACHEE", "/intended/cache");
     try std.testing.expectError(error.UnknownEnv, parseArgs(gpa, &environ, &.{ "mount", "--origin", "/o" }));
     try std.testing.expectError(error.UnknownEnv, parseArgs(gpa, &environ, &.{"status"}));
-    // Variables outside the MODELFS_ namespace are never this CLI's
-    // business and stay untouched; documented variables keep applying.
+    // Foreign env vars pass untouched; known MODELFS_* vars apply.
     _ = environ.orderedRemove("MODELFS_CACHEE");
     try environ.put("PATH", "/usr/bin");
     try environ.put("MODELFS_CACHE", "/env/cache");
@@ -3808,10 +3231,7 @@ test "parseArgs refuses unknown MODELFS_ variables as typos" {
 
 test "every name in the MODELFS_ namespace applies to its option" {
     const gpa = std.testing.allocator;
-    // env_knobs is the single list checkKnownEnv accepts against. A name in
-    // it that parseArgs never reads would be accepted and silently ignored,
-    // the same failure the typo refusal exists to prevent, one directory of
-    // trouble further away. This walks the list and asserts the effect.
+    // Verify every entry in env_knobs is actually applied by parseArgs (none silently ignored).
     for (env_knobs) |knob| {
         var environ = std.process.Environ.Map.init(gpa);
         defer environ.deinit();
@@ -3854,11 +3274,7 @@ test "config reports every resolved knob and the source it came from" {
     defer freeParsed(parsed, gpa);
     try std.testing.expectEqual(@as(u8, 0), try cmdConfig(std.testing.io, gpa, parsed.opts));
 
-    // The whole report, in the order cmdConfig prints it. A substring scan
-    // stays green when a knob is dropped (brun/bcull/bstop, direct_io) or
-    // two lines trade places, and a value without its source cannot be
-    // checked: origin reads the same whether the variable or the default
-    // set it.
+    // Assert exact full report (knobs, order, and sources).
     try std.testing.expectEqualStrings(
         "origin = /env/origin (MODELFS_ORIGIN)\n" ++
             "cache = /env/cache (MODELFS_CACHE)\n" ++
@@ -3897,9 +3313,7 @@ test "config names the flag that beat its variable and never prints the secret" 
     const parsed = try parseArgs(gpa, &environ, &.{ "config", "--cache", "/flag/cache" });
     defer freeParsed(parsed, gpa);
     try std.testing.expectEqual(@as(u8, 0), try cmdConfig(std.testing.io, gpa, parsed.opts));
-    // --cache beats MODELFS_CACHE and the secret stays off the line. The
-    // rest of the report is the default one, so a knob that silently kept
-    // the env value (or printed it beside the flag) fails here.
+    // --cache beats MODELFS_CACHE; inline PSK value must stay redacted.
     try std.testing.expectEqualStrings(
         "origin = /env/origin (MODELFS_ORIGIN)\n" ++
             "cache = /flag/cache (--cache)\n" ++
@@ -3919,9 +3333,7 @@ test "config names the flag that beat its variable and never prints the secret" 
             "detach = off (default)\n",
         out.items,
     );
-    // The dump lands in a scrollback, a CI log, and a paste: the secret
-    // itself must not be in it, including inside a longer line the exact
-    // report above would already have rejected.
+    // Secret value must never appear anywhere in config output.
     try std.testing.expect(std.mem.find(u8, out.items, "cluster-secret-hex") == null);
 }
 
@@ -3931,8 +3343,7 @@ test "config takes the mount options and is refused them nowhere else" {
     defer environ.deinit();
     try environ.put("PATH", "/usr/bin");
 
-    // config is mount's own view of the knobs, so it resolves what mount
-    // resolves rather than refusing the very options it reports.
+    // config resolves mount options (same scope as mount).
     const parsed = try parseArgs(gpa, &environ, &.{ "config", "--origin", "/o", "--piece", "16M", "--id", "node-a", "--listen", "19091" });
     defer freeParsed(parsed, gpa);
     try std.testing.expectEqual(@as(u32, 16 << 20), parsed.opts.piece);
@@ -3956,8 +3367,7 @@ test "unknownEnvName reports the lexicographically first typo" {
     const gpa = std.testing.allocator;
     var environ = std.process.Environ.Map.init(gpa);
     defer environ.deinit();
-    // Insert Z first so HashMap iteration would otherwise surface it
-    // ahead of A. The refusal must name A: the env set, not insertion.
+    // Insert Z before A to verify deterministic lexicographical selection (not map order).
     try environ.put("MODELFS_ZZZ", "1");
     try environ.put("MODELFS_AAA", "1");
     try environ.put("PATH", "/usr/bin");
@@ -3967,19 +3377,14 @@ test "unknownEnvName reports the lexicographically first typo" {
 }
 
 test "unknownEnvLine renders refused names through the displayName echo gate" {
-    // An unknown MODELFS_ variable arrives from whatever composed this
-    // process's environment (systemd unit, CI wrapper, remote shell), so the
-    // refusal must never echo the raw name: ESC (OSC title escape) or CR/LF
-    // (forged follow-up lines) would inject into the operator's terminal,
-    // exactly the exposure badIdLine's gate closes for MODELFS_ID.
+    // Gate unknown MODELFS_* names via displayName to block ESC/CR/LF injection.
     var buf: [512]u8 = undefined;
     {
         const line = unknownEnvLine(&buf, "MODELFS_\x1b]0;pwned\x07");
         try std.testing.expect(std.mem.find(u8, line, "\x1b") == null);
         try std.testing.expect(std.mem.find(u8, line, "<name withheld: control bytes>") != null);
     }
-    // The UTF-8 C1 spellings get the same withholding as their raw C0
-    // counterparts.
+    // UTF-8 C1 controls are withheld like C0.
     {
         const line = unknownEnvLine(&buf, "MODELFS_\xc2\x9d0;pwned\xc2\x9c");
         try std.testing.expect(std.mem.find(u8, line, "\xc2\x9d") == null);
@@ -4005,14 +3410,12 @@ test "unknownEnvLine renders refused names through the displayName echo gate" {
         try std.testing.expect(std.mem.find(u8, line, "\u{e0100}") == null);
         try std.testing.expect(std.mem.find(u8, line, "<name withheld: control bytes>") != null);
     }
-    // A printable misspelling still names itself verbatim, so the operator
-    // sees which variable was refused.
+    // Printable typos still echo verbatim.
     {
         const line = unknownEnvLine(&buf, "MODELFS_CACHEE");
         try std.testing.expect(std.mem.find(u8, line, "unknown environment variable MODELFS_CACHEE") != null);
     }
-    // A name that cannot fit the staging buffer degrades to the generic
-    // line: the refusal stays unconditional either way.
+    // Oversized names fall back to the generic refusal line.
     const long_name: [160]u8 = comptime blk: {
         const unit = "MODELFS_";
         var out: [unit.len * 20]u8 = undefined;
@@ -4049,16 +3452,12 @@ test "cmdStatus rejects a future monotonic stamp inside the heartbeat grace peri
 }
 
 test "status age prefers the suspend-inclusive stamp" {
-    // The heartbeat age is read off the suspend-inclusive clock. A host
-    // that suspends leaves boot_s behind mono_s by the slept time, so a
-    // document stamped with the awake clock alone would keep reading
-    // fresh after the resume and hide a wedged daemon.
+    // Prefer CLOCK_BOOTTIME (boot_s) so suspend time counts toward staleness.
     const io = std.testing.io;
     const boot = sys.bootSec(io);
     const mono = sys.monoSec(io);
     try std.testing.expect(boot >= mono);
-    // Aged on the boot clock, but the mono stamp is hours old: an
-    // age computed from mono_s would call this wedged.
+    // Fresh boot_s wins over hours-old mono_s.
     const doc: StatusLiveness = .{ .pid = 1, .mono_s = mono - 7200, .boot_s = boot - 5 };
     const age = statusAgeSecs(io, doc).?;
     try std.testing.expect(age >= 0 and age <= max_status_age_secs);
@@ -4068,10 +3467,7 @@ test "status age prefers the suspend-inclusive stamp" {
 }
 
 test "status age takes a future wall stamp by its gap, not as fresh" {
-    // A now_s-only leftover stamped ahead of this host's clock (VM
-    // restored with RTC ahead, then corrected back; pid since reused)
-    // saturated to age 0 under `now -| stamp`, serving forever. The wall
-    // arm now mirrors the monotonic arms: gap is the age.
+    // Future now_s uses symmetric gap so a clock-corrected leftover does not read as age 0.
     const io = std.testing.io;
     const now = sys.nowSec(io);
     const future: StatusLiveness = .{ .pid = 1, .now_s = now + 3600 };
@@ -4096,8 +3492,7 @@ test "cmdStatus retires a crashed daemon's status.json as not running" {
     var live_buf: [160]u8 = undefined;
     const live_doc = try std.mem.print(&live_buf, "{{\"id\":\"me\",\"pid\":{d},\"uptime_s\":1,\"peers\":0,\"piece\":16,\"inflight\":0,\"stats\":{{}}}}\n", .{sys.pidSelf()});
     try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zbuf, fp), live_doc));
-    // The live pid must read as running (exit 0) and the document must
-    // reach stdout unchanged; the stale-document cases below pin exit 1.
+    // Live pid exits 0 and prints document verbatim.
     {
         var out: std.ArrayList(u8) = .empty;
         defer out.deinit(gpa);
@@ -4107,19 +3502,13 @@ test "cmdStatus retires a crashed daemon's status.json as not running" {
         try std.testing.expectEqualStrings(live_doc, out.items);
     }
 
-    // The same path after the daemon died without cleanup (crash, kill -9):
-    // the leftover names an exited pid and must read as not running, exit 1,
-    // like the absent-artifact case -- not as a live node with frozen stats.
+    // Exited pid (crash/SIGKILL leftover) exits 1 as not running.
     var dead_buf: [96]u8 = undefined;
     const dead_doc = try std.mem.print(&dead_buf, "{{\"id\":\"me\",\"pid\":-3,\"uptime_s\":99}}\n", .{});
     try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zbuf, fp), dead_doc));
     try std.testing.expectEqual(@as(u8, 1), try cmdStatus(std.testing.io, gpa, .{ .cache = cache_d }));
 
-    // A live writer whose artifact has stopped ticking is the wedged daemon:
-    // pid alive, discovery tick hung. Past the freshness window the document
-    // must read as not serving (exit 1) instead of reporting frozen stats as
-    // a healthy node; inside the window it still serves. now_s-only artifacts
-    // are the older-build fallback.
+    // Wedged daemon (live pid, stale now_s fallback > 120s) exits 1; fresh serves.
     {
         var old_buf: [128]u8 = undefined;
         const old_doc = try std.mem.print(&old_buf, "{{\"id\":\"me\",\"pid\":{d},\"now_s\":{d}}}\n", .{ sys.pidSelf(), sys.nowSec(std.testing.io) - 121 });
@@ -4137,9 +3526,7 @@ test "cmdStatus retires a crashed daemon's status.json as not running" {
         try std.testing.expectEqualStrings(fresh_doc, out.items);
     }
 
-    // NTP step / admin clock set: wall time and monotonic disagree. Prefer
-    // mono_s so a forward jump does not retire a ticking daemon and a
-    // backward jump does not keep a wedged one looking live.
+    // Prefer mono_s over now_s so NTP jumps do not flip liveness.
     {
         var ntp_ok_buf: [192]u8 = undefined;
         const ntp_ok = try std.mem.print(&ntp_ok_buf, "{{\"id\":\"me\",\"pid\":{d},\"now_s\":{d},\"mono_s\":{d}}}\n", .{
@@ -4160,10 +3547,7 @@ test "cmdStatus retires a crashed daemon's status.json as not running" {
         try std.testing.expectEqual(@as(u8, 1), try cmdStatus(std.testing.io, gpa, .{ .cache = cache_d }));
     }
 
-    // CLOCK_MONOTONIC resets on reboot. A leftover stamp from the previous
-    // boot is larger than now; saturating now-stamp used to read as age 0,
-    // so pid reuse (common in the first seconds after boot) served a crash
-    // leftover as live. A hostile/future mono_s has the same shape.
+    // Future mono_s (previous-boot leftover or hostile stamp) must fail liveness.
     {
         var reboot_buf: [192]u8 = undefined;
         const reboot_doc = try std.mem.print(&reboot_buf, "{{\"id\":\"me\",\"pid\":{d},\"now_s\":{d},\"mono_s\":{d}}}\n", .{
@@ -4184,8 +3568,7 @@ test "cmdStatus retires a crashed daemon's status.json as not running" {
         try std.testing.expectEqual(@as(u8, 1), try cmdStatus(std.testing.io, gpa, .{ .cache = cache_d }));
     }
 
-    // A hostile/corrupt now_s of i64 min used to overflow the age subtract
-    // (panic in safe builds). Saturating treat it as stale, not live.
+    // i64 min now_s must saturate as stale without overflowing.
     {
         var min_buf: [128]u8 = undefined;
         const min_doc = try std.mem.print(&min_buf, "{{\"id\":\"me\",\"pid\":{d},\"now_s\":{d}}}\n", .{ sys.pidSelf(), std.math.minInt(i64) });
@@ -4197,11 +3580,7 @@ test "cmdStatus retires a crashed daemon's status.json as not running" {
     try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zbuf, fp), "not json"));
     try std.testing.expectEqual(@as(u8, 1), try cmdStatus(std.testing.io, gpa, .{ .cache = cache_d }));
 
-    // A status.json that exists but cannot be opened at all (self-referential
-    // symlink: ELOOP even under root) is neither running nor plainly absent:
-    // same exit-1 verdict, through the cannot-read branch rather than the
-    // absent one, so a live daemon whose artifact this user cannot read is
-    // not misdiagnosed as "no status.json".
+    // Unopenable status.json (self-symlink ELOOP) exits 1 via cannot-read branch.
     {
         var sbuf: [192]u8 = undefined;
         try std.testing.expectEqual(@as(i32, 0), sys.c.unlink(try sys.toZ(&zbuf, fp)));
@@ -4209,17 +3588,14 @@ test "cmdStatus retires a crashed daemon's status.json as not running" {
         try std.testing.expectEqual(@as(u8, 1), try cmdStatus(std.testing.io, gpa, .{ .cache = cache_d }));
     }
 
-    // A planted link to a live-looking document elsewhere must not be
-    // served as this cache's status: O_NOFOLLOW fails the open (ELOOP)
-    // instead of following and printing the target.
+    // Planted symlink to another document fails ELOOP via O_NOFOLLOW.
     {
         var live_path_buf: [192]u8 = undefined;
         var sbuf: [192]u8 = undefined;
         const other = try std.mem.print(&live_path_buf, "{s}/other.json", .{cache_d});
         try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zbuf, other), live_doc));
         try std.testing.expectEqual(@as(i32, 0), sys.c.unlink(try sys.toZ(&zbuf, fp)));
-        // Basename target so a following open would serve other.json as
-        // this cache's status; O_NOFOLLOW must fail the open instead.
+        // Relative symlink must fail O_NOFOLLOW instead of serving other.json.
         try std.testing.expectEqual(@as(i32, 0), sys.c.symlink("other.json", try sys.toZ(&sbuf, fp)));
         try std.testing.expectEqual(@as(u8, 1), try cmdStatus(std.testing.io, gpa, .{ .cache = cache_d }));
     }
@@ -4235,10 +3611,7 @@ test "cmdStatus reads a document as wide as the daemon can publish" {
     var pbuf: [160]u8 = undefined;
     const fp = try std.mem.print(&pbuf, "{s}/{s}", .{ cache_d, store_mod.status_file });
 
-    // The reader's cap is the writer's derived widest-document bound, so a
-    // document that fills it exactly (longest id discover.validId accepts,
-    // liveness stamps at their widest) is still served. A cap of its own
-    // below that bound reports a healthy wide daemon as not running.
+    // Exact status_doc_max_bytes document must succeed.
     const tail = try gpa.print(",\"pid\":{d},\"boot_s\":{d}}}\n", .{ sys.pidSelf(), sys.bootSec(std.testing.io) });
     defer gpa.free(tail);
     const head = "{\"id\":\"";
@@ -4261,9 +3634,7 @@ test "cmdStatus reads a document as wide as the daemon can publish" {
         try std.testing.expectEqualStrings(&doc, out.items);
     }
 
-    // One byte past the widest publishable document is not a document this
-    // daemon can have written, and the failure says so instead of claiming
-    // there is no status.json.
+    // One byte over status_doc_max_bytes exits 1 naming the size cap, not "no status.json".
     {
         var err: std.ArrayList(u8) = .empty;
         defer err.deinit(gpa);
@@ -4345,8 +3716,7 @@ test "cmdUpdate retires missing stale dead and requests handover for live" {
         .stdout = .ignore,
         .stderr = .ignore,
     });
-    // std.process.Child.kill signals and reaps, so this is the whole
-    // teardown; a second wait trips Child's own `id == null` assert.
+    // Child.kill both signals and reaps (no second wait).
     defer child.kill(std.testing.io);
 
     var ready_buf: [192]u8 = undefined;
@@ -4396,15 +3766,12 @@ test "publishReqStaged leaves no staging file on a failed publish and republishe
     const staged_z = try sys.toZ(&sp_z, staged_path);
     var stbuf: sys.c.struct_stat = undefined;
 
-    // A directory on the destination name fails the rename after the staging
-    // file is already written. Nothing sweeps the cache tree, so the stage has
-    // to be dropped here or a later `modelfs update` on this pid inherits it.
+    // Rename onto a directory fails; staging file must be unlinked immediately.
     try std.testing.expectEqual(@as(i32, 0), sys.mkdirAll(req_path, 0o755));
     try std.testing.expectError(error.StageRenameFailed, publishReqStaged(cache_d, "first"));
     try std.testing.expect(sys.statPath(staged_z, &stbuf) != 0);
 
-    // Once the obstruction is gone the same call publishes, and a second one
-    // over the same name converges on the same bytes rather than accumulating.
+    // Once unblocked, repeated publishes replace cleanly without leaving stages.
     try std.testing.expectEqual(@as(i32, 0), sys.rmdir(try sys.toZ(&req_z, req_path)));
     try publishReqStaged(cache_d, "first");
     try publishReqStaged(cache_d, "second");
@@ -4450,14 +3817,9 @@ const fuzz_status_corpus = [_][]const u8{
     &seed_status_null_stamps,
 };
 
-/// Leftover status.json is untrusted twice over: a crashed daemon leaves
-/// whatever it last published, and a local uid that can write the cache
-/// root can plant a document. cmdStatus must fail closed on anything that
-/// is not a liveness object, and statusAgeSecs must not overflow on a
-/// hostile i64 stamp. The harness asserts fail-closed parsing, determinism
-/// across re-reads, and that age is the absolute monotonic gap when
-/// boot_s (or mono_s on an older document) is present (the reboot leftover /
-/// future-stamp case).
+/// Fuzzes StatusLiveness JSON parsing and statusAgeSecs against untrusted
+/// status.json: asserts fail-closed parsing, determinism, and overflow-free
+/// symmetric monotonic/boot/wall age.
 fn fuzzStatusLivenessOne(_: void, smith: *std.testing.Smith) anyerror!void {
     const gpa = std.testing.allocator;
     var doc_buf: [512]u8 = undefined;
@@ -4530,8 +3892,7 @@ test "pathIsDir separates directories from files and absent paths" {
 
     var zb: [256]u8 = undefined;
     try std.testing.expect(pathIsDir(try sys.toZ(&zb, d)));
-    // The --origin gate exists for exactly this case: a regular file passes
-    // realpath ("reachable") but must never read as an origin.
+    // Regular file passes realpath but must fail the --origin directory gate.
     var fb: [160]u8 = undefined;
     const fp = try std.mem.print(&fb, "{s}/regular", .{d});
     try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zb, fp), "x"));
@@ -4547,8 +3908,7 @@ test "cmdPeers separates unreachable origins from empty clusters" {
     const origin_d = try sys.scratchDir(&cb, "modelfs-peers-empty");
     defer sys.deleteTree(std.testing.io, origin_d);
 
-    // An existing origin with no .cluster dir yet is a fresh cluster:
-    // listing succeeds and names the missing dir, never a fabricated peer.
+    // Existing origin without .cluster is an empty cluster (exit 0).
     {
         var out: std.ArrayList(u8) = .empty;
         defer out.deinit(gpa);
@@ -4560,25 +3920,19 @@ test "cmdPeers separates unreachable origins from empty clusters" {
         try std.testing.expect(std.mem.find(u8, out.items, "spark") == null);
     }
 
-    // A typo'd/unreachable path must not read as "no leases": same exit-1
-    // verdict mount gives an unreachable --origin.
+    // Unreachable origin fails with exit 1.
     var nb: [160]u8 = undefined;
     const absent = try std.mem.print(&nb, "{s}/does-not-exist", .{origin_d});
     try std.testing.expectEqual(@as(u8, 1), try cmdPeers(std.testing.io, gpa, .{ .origin = absent }));
 
-    // A regular file at --origin is the same verdict: reachable but unable
-    // to hold .cluster leases, so it must fail loudly instead of listing as
-    // a healthy empty cluster.
+    // Regular file at --origin fails with exit 1.
     var wb: [256]u8 = undefined;
     var fb: [160]u8 = undefined;
     const file_origin = try std.mem.print(&fb, "{s}/regular", .{origin_d});
     try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&wb, file_origin), "x"));
     try std.testing.expectEqual(@as(u8, 1), try cmdPeers(std.testing.io, gpa, .{ .origin = file_origin }));
 
-    // A regular file at origin/.cluster is unreadable, not an empty
-    // cluster: listing must fail instead of printing "no cluster leases".
-    // The reason is on stderr (operator diagnostic), not stdout (the
-    // listing a pipe consumes).
+    // Regular file at origin/.cluster fails with exit 1 (stderr only, empty stdout).
     var zb2: [256]u8 = undefined;
     var fb2: [192]u8 = undefined;
     const cluster_fp = try std.mem.print(&fb2, "{s}/.cluster", .{origin_d});
@@ -4603,8 +3957,7 @@ test "verify and dupes refuse a file origin instead of scanning empty" {
     var nb: [160]u8 = undefined;
     const absent = try std.mem.print(&nb, "{s}/does-not-exist", .{scratch});
 
-    // dupes --all used to opendir-fail and print "no manifests to compare"
-    // with exit 0, the same reading as a healthy empty origin.
+    // Regression: dupes --all previously exited 0 on file/absent origins.
     try std.testing.expectEqual(@as(u8, 1), try cmdDupesAll(std.testing.io, gpa, .{ .origin = file_origin }));
     try std.testing.expectEqual(@as(u8, 1), try cmdDupesAll(std.testing.io, gpa, .{ .origin = absent }));
     try std.testing.expectEqual(@as(u8, 1), try cmdDupes(std.testing.io, gpa, .{ .origin = file_origin }, &.{"a.bin"}));
@@ -4624,12 +3977,7 @@ test "cmdPeers skips leases whose id fails validId and drops non-quad addrs" {
 
     var zbuf: [256]u8 = undefined;
     var pbuf: [192]u8 = undefined;
-    // Planted leases: a non-ASCII id (valid UTF-8 after JSON \u decoding,
-    // printable, so shownOr alone would echo it as a live peer the daemon
-    // never dials), an astral-emoji id, and a good id carrying one
-    // non-quad address beside a dialable one. Catalog.refresh already
-    // skips the first two and drops the third's bad address at pushPath;
-    // the listing must agree.
+    // Skip non-ASCII/emoji ids (fail validId) and drop non-quad/undialable/port-0 addrs, matching Catalog.refresh.
     const bad_fp = try std.mem.print(&pbuf, "{s}/badid.json", .{cluster_d});
     try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zbuf, bad_fp), "{\"id\":\"caf\\u00e9te\",\"until\":4102444800,\"addrs\":[{\"ip\":\"10.0.0.9\",\"port\":18081,\"mbps\":0}]}"));
     const emoji_fp = try std.mem.print(&pbuf, "{s}/emoji.json", .{cluster_d});
@@ -4659,10 +4007,7 @@ test "cmdPeers skips an unleasable lease entry instead of failing the listing" {
     const cluster_d = try std.mem.print(&cbuf, "{s}/.cluster", .{origin_d});
     try std.testing.expectEqual(@as(i32, 0), sys.mkdirAll(cluster_d, 0o755));
 
-    // One poisoned name (self-referential symlink: open fails ELOOP even
-    // under root) beside one healthy lease. The listing must degrade to a
-    // skipped row -- named by the cannot-open warning -- never abort or hide
-    // spark9 behind the one broken entry.
+    // Self-referential symlink (ELOOP) beside healthy lease: skip poisoned entry, keep spark9.
     var zbuf: [192]u8 = undefined;
     var sbuf: [192]u8 = undefined;
     var pbuf: [192]u8 = undefined;
@@ -4670,17 +4015,14 @@ test "cmdPeers skips an unleasable lease entry instead of failing the listing" {
     try std.testing.expectEqual(@as(i32, 0), sys.c.symlink(try sys.toZ(&zbuf, poison_fp), try sys.toZ(&sbuf, poison_fp)));
     const live_fp = try std.mem.print(&pbuf, "{s}/spark9.json", .{cluster_d});
     try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zbuf, live_fp), "{\"id\":\"spark9\",\"until\":4102444800,\"addrs\":[]}"));
-    // Expired leases stay in the listing, marked, so an operator can tell
-    // a dead node from a missing one. Sorted by filename, this row leads.
+    // Keep expired leases visible (sorted by filename).
     const old_fp = try std.mem.print(&pbuf, "{s}/old.json", .{cluster_d});
     try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zbuf, old_fp), "{\"id\":\"old\",\"until\":1,\"addrs\":[]}"));
-    // Leading-dot names cannot be a validId lease; the shared walk skips them
-    // the way Catalog.refresh already did, so they must not appear here.
+    // Skip leading-dot filenames (invalid lease ids).
     const hidden_fp = try std.mem.print(&pbuf, "{s}/.hidden.json", .{cluster_d});
     try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zbuf, hidden_fp), "{\"id\":\"hidden\",\"until\":4102444800,\"addrs\":[]}"));
 
-    // Expected-path warning from the cannot-open branch; keep it off the
-    // runner's stderr like sibling fault-tolerance tests.
+    // Suppress expected cannot-open warning from test runner stderr.
     const prev_log_level = std.testing.log_level;
     std.testing.log_level = .err;
     defer std.testing.log_level = prev_log_level;
@@ -4705,8 +4047,7 @@ test "cmdPeers lists lease addrs by ip then port, not document order" {
     var zbuf: [256]u8 = undefined;
     var pbuf: [192]u8 = undefined;
     const live_fp = try std.mem.print(&pbuf, "{s}/spark.json", .{cluster_d});
-    // Scrambled addrs: document order is .9:18081 then .1:18080. Listing
-    // must still be ip then port, matching the published lease document.
+    // Document order is .9:18081 then .1:18080; output must sort by ip then port.
     const live = "{\"id\":\"spark\",\"until\":4102444800,\"addrs\":[{\"ip\":\"10.0.0.9\",\"port\":18081,\"mbps\":0},{\"ip\":\"10.0.0.1\",\"port\":18080,\"mbps\":1}]}";
     try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zbuf, live_fp), live));
 
@@ -4772,27 +4113,21 @@ test "cmdPin pins through the /models prefix, refuses escapes, and unpins" {
     var pbuf: [192]u8 = undefined;
     var stbuf: sys.c.struct_stat = undefined;
 
-    // The mount-root prefix and any leading slash are stripped; the pin
-    // artifact lands at cache/pin/<rel>, exactly where punchPiece and
-    // reapIdle consult it. This roundtrip is what makes an operator's pin
-    // actually protect a file from culling.
+    // Strips `/models/` prefix and writes marker at `cache/pin/<rel>` (consulted by culling).
     try std.testing.expectEqual(@as(u8, 0), try cmdPin(std.testing.io, gpa, opts, "/models/gguf/big.gguf", true));
     var pin_buf: [192]u8 = undefined;
     const pin_fp = try std.mem.print(&pin_buf, "{s}/pin/gguf/big.gguf", .{cache_d});
     try std.testing.expect(sys.statPath(try sys.toZ(&zb, pin_fp), &stbuf) == 0);
 
-    // A ".." component would write outside cache/pin: refused with exit 2
-    // (usage, nothing attempted), and nothing may be written for it.
+    // Traversal `..` exits 2 without writing outside cache/pin.
     try std.testing.expectEqual(@as(u8, 2), try cmdPin(std.testing.io, gpa, opts, "../escape.bin", true));
     const escape_fp = try std.mem.print(&pbuf, "{s}/pin/escape.bin", .{cache_d});
     try std.testing.expect(sys.statPath(try sys.toZ(&zb, escape_fp), &stbuf) != 0);
 
-    // `/models/` is the mount-root prefix strip, not a pinable path: empty
-    // after the convenience strip, same exit-2 refusal as an escape.
+    // Bare `/models/` strips to empty and exits 2.
     try std.testing.expectEqual(@as(u8, 2), try cmdPin(std.testing.io, gpa, opts, "/models/", true));
 
-    // `.cluster` is the discovery control plane: FUSE and peer HTTP hide it,
-    // so pin must not mark those names either. Prefix, not substring.
+    // Refuse `.cluster` control-plane paths (component match, not substring: `.clusterfoo` allowed).
     try std.testing.expectEqual(@as(u8, 2), try cmdPin(std.testing.io, gpa, opts, ".cluster/spark1.json", true));
     try std.testing.expectEqual(@as(u8, 2), try cmdPin(std.testing.io, gpa, opts, "/models/.cluster", true));
     const cluster_pin = try std.mem.print(&pbuf, "{s}/pin/.cluster/spark1.json", .{cache_d});
@@ -4831,8 +4166,7 @@ test "cmdPins lists every pin sorted, skips planted entries, and is origin-free"
     const origin_d = try sys.scratchDir(&ob, "modelfs-pins-origin");
     defer sys.deleteTree(std.testing.io, origin_d);
 
-    // Empty cache: listing an absent pin dir is an empty capture, and it
-    // creates no layout (the DR capture must be safe before first pin).
+    // Absent pin dir is empty and creates no cache layout.
     var zb: [224]u8 = undefined;
     var pbuf: [224]u8 = undefined;
     var stbuf: sys.c.struct_stat = undefined;
@@ -4854,9 +4188,7 @@ test "cmdPins lists every pin sorted, skips planted entries, and is origin-free"
     try std.testing.expectEqual(@as(u8, 0), try cmdPins(std.testing.io, gpa, .{ .cache = cache_d, .output = .text }));
     try std.testing.expectEqualStrings(".clusterfoo\na.gguf\ngguf/big.gguf\n", out.items);
 
-    // Planted entries the walk must not report: a .cluster subtree and a
-    // symlink to a real pin. A rebuilt host replaying this list through
-    // pin must re-pin operator state only.
+    // Skip planted `.cluster` entries and symlinks (report operator pin files only).
     const cluster_dir = try std.mem.print(&pbuf, "{s}/pin/.cluster", .{cache_d});
     _ = sys.mkdirAll(cluster_dir, 0o755);
     var zb2: [224]u8 = undefined;
@@ -4877,8 +4209,7 @@ test "cmdPins lists every pin sorted, skips planted entries, and is origin-free"
     try std.testing.expect(std.mem.find(u8, out.items, "\"path\":\"a.gguf\"") != null);
     try std.testing.expect(std.mem.find(u8, out.items, "\"path\":\"gguf/big.gguf\"") != null);
 
-    // A planted non-UTF-8 pin name stays a JSON string (escaped), not
-    // std.json's byte-array form: relOk admits raw 0xff byte-exact.
+    // Non-UTF-8 pin name (0xff) must emit as escaped JSON string, not byte array.
     var zb5: [224]u8 = undefined;
     const raw_pin = try std.mem.print(&pbuf, "{s}/pin/a\xffb.gguf", .{cache_d});
     _ = sys.writeFileOwnerOnly(try sys.toZ(&zb5, raw_pin), "");
@@ -4934,12 +4265,7 @@ test "cmdPin refuses a missing origin instead of pinning into the default cache"
     var pbuf: [192]u8 = undefined;
     var stbuf: sys.c.struct_stat = undefined;
 
-    // A relpath is relative to the mount, so without an origin there is no
-    // mount to pin in: the pin file would land under the default cache and
-    // the operator would read "pinned" for a file the live mount still
-    // culls. Exit 2, the usage code, and nothing may be written into the
-    // cache either, the same "a refusal creates no layout" rule the path
-    // gates keep.
+    // Missing --origin exits 2 without creating cache layout.
     for ([_]bool{ true, false }) |on| {
         var err: std.ArrayList(u8) = .empty;
         defer err.deinit(gpa);
@@ -4954,10 +4280,7 @@ test "cmdPin refuses a missing origin instead of pinning into the default cache"
     try std.testing.expect(sys.statPath(try sys.toZ(&zb, pin_dir), &stbuf) != 0);
 }
 
-/// Block size of the filesystem holding a store's cache data directory. It
-/// is the one grid a shipped daemon will have written there: `--piece` is
-/// validated against it at mount, and `cmdVerify` holds the grid a sidecar
-/// recorded to the same rule.
+/// Returns the cache data filesystem block size (minimum legal `--piece` / sidecar grid).
 fn cacheFsBlockSize(gpa: std.mem.Allocator, origin: []const u8, cache: []const u8) !u32 {
     var store = store_mod.Store.init(gpa, std.testing.io, origin, cache, piece.default_size);
     defer store.deinit();
@@ -4982,19 +4305,15 @@ test "cmdVerify checks cached pieces against the origin manifest and clears mism
     var pbuf: [256]u8 = undefined;
     const origin_fp = try std.mem.print(&pbuf, "{s}/m.bin", .{origin_d});
     try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zb, origin_fp), "0123456789abcdef"));
-    // The sidecar this test builds records the grid, so it is written on a
-    // grid the mount path would have accepted: the cache filesystem's own
-    // block size, which is >= the 16-byte file and leaves it one piece.
+    // Use cache fs block size as grid (>= 16B, so file is 1 piece).
     const grid = try cacheFsBlockSize(gpa, origin_d, cache_d);
     try std.testing.expect(grid >= 16);
     const opts = Opts{ .origin = origin_d, .cache = cache_d, .piece = grid };
 
-    // Without a manifest there is no trusted reference: nothing to clear,
-    // and the summary reports zero checked pieces (exit 0).
+    // Without a manifest there are no trusted hashes: exit 0, nothing cleared.
     try std.testing.expectEqual(@as(u8, 0), try cmdVerify(std.testing.io, gpa, opts, "m.bin"));
 
-    // Publish the manifest the way a writer's release does: fill the cache
-    // from origin, then publish the learned hashes.
+    // Publish manifest by filling from origin and publishing learned hashes.
     {
         var store = store_mod.Store.init(gpa, std.testing.io, origin_d, cache_d, grid);
         defer store.deinit();
@@ -5011,11 +4330,7 @@ test "cmdVerify checks cached pieces against the origin manifest and clears mism
     // Intact cache: verified, zero mismatches, exit 0.
     try std.testing.expectEqual(@as(u8, 0), try cmdVerify(std.testing.io, gpa, opts, "m.bin"));
 
-    // Corrupt the cached piece; verify must find the mismatch, clear the
-    // mark, and exit 1 so scripts can react. A mismatched --piece must not
-    // decode the sidecar as empty and skip the check: the grid is the
-    // daemon's recorded header, not the flag. The flag is still a legal grid
-    // here, so this stays the recorded-header case and not a refusal.
+    // Corrupt cached bytes; verify uses sidecar's recorded grid (not mismatched --piece), clears mark, exits 1.
     var dpb: [256]u8 = undefined;
     const dp = try std.mem.print(&dpb, "{s}/data/m.bin", .{cache_d});
     const cfd = sys.open(try sys.toZ(&zb, dp), sys.c.O_WRONLY, 0);
@@ -5029,12 +4344,10 @@ test "cmdVerify checks cached pieces against the origin manifest and clears mism
         .piece = grid * 2,
     }, "m.bin"));
 
-    // The cleared mark persisted: a second verify finds nothing to check
-    // (the piece refills from a verified source on the next read).
+    // Cleared mark persisted: second verify checks 0 pieces and exits 0.
     try std.testing.expectEqual(@as(u8, 0), try cmdVerify(std.testing.io, gpa, opts, "m.bin"));
 
-    // Path gates match pin's: escapes and control-plane names are refused
-    // before any cache or origin I/O.
+    // Refuse escapes, `.cluster`, and missing `--origin` with exit 2.
     try std.testing.expectEqual(@as(u8, 2), try cmdVerify(std.testing.io, gpa, opts, "../escape.bin"));
     try std.testing.expectEqual(@as(u8, 2), try cmdVerify(std.testing.io, gpa, opts, ".cluster/spark1.json"));
     try std.testing.expectEqual(@as(u8, 2), try cmdVerify(std.testing.io, gpa, .{ .cache = cache_d, .piece = grid }, "m.bin"));
@@ -5055,12 +4368,7 @@ test "cmdVerify refuses a sidecar grid the cache filesystem cannot back" {
     try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zb, origin_fp), "0123456789abcdef"));
     const grid = try cacheFsBlockSize(gpa, origin_d, cache_d);
 
-    // A bare sidecar header, the shape a torn or hand-edited write leaves:
-    // eight bytes naming a grid, no bits behind them. The loader reads it
-    // happily (a header alone is a legal blob to the bitfield codec), and
-    // `piece.count` would size the bitfield the open allocates off the four
-    // bytes after the magic. 1000 is not a multiple of any block size a
-    // Linux filesystem reports, so no shipped daemon wrote this cache.
+    // Bare 8B sidecar header with non-block-aligned grid (1000) must fail validation before sizing allocations.
     var mb: [sys.c.PATH_MAX]u8 = undefined;
     const mp = blk: {
         var store = store_mod.Store.init(gpa, std.testing.io, origin_d, cache_d, piece.default_size);
@@ -5073,12 +4381,10 @@ test "cmdVerify refuses a sidecar grid the cache filesystem cannot back" {
     std.mem.writeInt(u32, hdr[4..8], 1000, .little);
     try std.testing.expectEqual(@as(i32, 0), sys.writeFileOwnerOnly(mp, &hdr));
 
-    // Refused before anything is sized off it, and the refusal names the
-    // artifact rather than the flag: the operator passed none.
+    // Refused naming the sidecar artifact.
     try std.testing.expectEqual(@as(u8, 1), try cmdVerify(std.testing.io, gpa, .{ .origin = origin_d, .cache = cache_d, .piece = piece.default_size }, "m.bin"));
 
-    // The same header recording the grid the cache was written on verifies
-    // as before, so the refusal reads the grid and not the artifact.
+    // Same header with a valid fs-aligned grid succeeds.
     std.mem.writeInt(u32, hdr[4..8], grid, .little);
     try std.testing.expectEqual(@as(i32, 0), sys.writeFileOwnerOnly(mp, &hdr));
     try std.testing.expectEqual(@as(u8, 0), try cmdVerify(std.testing.io, gpa, .{ .origin = origin_d, .cache = cache_d, .piece = grid }, "m.bin"));
@@ -5146,9 +4452,7 @@ test "cmdVerify opens cache read-only and unlinks sidecar on mismatch when a dae
     });
     try std.testing.expectEqual(@as(i32, 0), sys.writeFileOwnerOnly(sp, doc_slice));
 
-    // Verify reports the mismatch (exit 1), leaves extended cache/data/m.bin
-    // untruncated, and unlinks meta/m.bin.pieces instead of rewriting a stale
-    // bitfield snapshot with piece 1 still marked.
+    // Verify exits 1, leaves extended data file untruncated, and unlinks meta sidecar.
     try std.testing.expectEqual(@as(u8, 1), try cmdVerify(std.testing.io, gpa, .{
         .origin = origin_d,
         .cache = cache_d,
@@ -5228,12 +4532,8 @@ test "cmdVerify leaves trailer-less sidecar untouched on clean verify alongside 
 }
 
 test "cmdVerify exits 1 and leaves the mark when cached bytes cannot be read" {
-    // Bug pinned: a marked piece with a trusted manifest hash whose cache
-    // data file is missing read-failed, then summarized as "0 checked, 0
-    // mismatched (no trusted hashes...)" and exited 0. Both halves lied:
-    // a hash existed, and the audit was incomplete. The run must exit 1
-    // and leave the mark (nothing was proven corrupt) so a scripted audit
-    // after a disk event cannot take the unreadable run for success.
+    // Regression: missing cache data for a marked piece with a trusted hash
+    // must exit 1 and leave the mark (not report "no trusted hashes" / exit 0).
     const gpa = std.testing.allocator;
     var ob: [128]u8 = undefined;
     var cb: [128]u8 = undefined;
@@ -5266,9 +4566,7 @@ test "cmdVerify exits 1 and leaves the mark when cached bytes cannot be read" {
         sys.close(rfd);
         data_path = try store.cacheDataPath(&dp_buf, "m.bin");
     }
-    // The marked piece has a trusted hash (the published manifest) but no
-    // readable cached bytes: openCacheReadOnly fails, the mark stays, and
-    // the exit code must say the audit did not complete.
+    // Unlink cache data while manifest+mark exist: read fails, mark stays, exits 1.
     try std.testing.expectEqual(@as(i32, 0), sys.unlink(data_path));
     try std.testing.expectEqual(@as(u8, 1), try cmdVerify(std.testing.io, gpa, .{
         .origin = origin_d,
@@ -5277,16 +4575,9 @@ test "cmdVerify exits 1 and leaves the mark when cached bytes cannot be read" {
     }, "m.bin"));
 }
 
-/// Whole-store duplicate telemetry: scans every piece-hash manifest under
-/// origin/.cluster/manifests and reports aggregate overlap -- total
-/// manifests, total pieces, byte-identical pairs, and pairs sharing any
-/// digest. Manifests are keyed by `blake3(rel)` hex, so the scan cannot
-/// name the files behind them; the aggregates are what the dedup decision
-/// needs, and the per-path form `modelfs dupes
-/// <rel>...` names specific pairs. Reads manifests only, never model
-/// bytes. A missing manifests dir is an empty scan, not an error; an
-/// unreadable one (EIO, ENOTDIR, EACCES) exits 1 like `modelfs peers` on
-/// an unreadable `.cluster`.
+/// Aggregate duplicate telemetry over `origin/.cluster/manifests` (manifests
+/// only, never model bytes; digest-keyed so unnamed). Missing dir is an empty
+/// scan (exit 0); unreadable dir (EIO/ENOTDIR/EACCES) exits 1.
 fn cmdDupesAll(io: std.Io, gpa: std.mem.Allocator, opts: Opts) !u8 {
     const origin_raw = opts.origin orelse {
         diagUsage("dupes needs --origin (or MODELFS_ORIGIN)\n", .{});
@@ -5301,24 +4592,18 @@ fn cmdDupesAll(io: std.Io, gpa: std.mem.Allocator, opts: Opts) !u8 {
         diagFailed("manifest dir path too long at {s}\n", .{origin});
         return 1;
     };
-    // O_NOFOLLOW like lease walks: a planted .cluster/manifests symlink
-    // must not list or parse names under its target.
+    // O_NOFOLLOW prevents following a planted `.cluster/manifests` symlink.
     const dir = sys.opendirNoFollow(dirz) orelse {
         const e = sys.errno();
         if (e == sys.c.ENOENT) {
-            // Missing manifests dir is a fresh/empty origin, not an error.
-            // JSON still emits the one aggregate, with every count at zero.
+            // Missing manifests dir is an empty origin (zero counts in JSON, text notice).
             if (clispec.asJson(opts.output, false)) {
                 return if (writeDupesAllJson(io, gpa, 0, 0, 0, 0)) 0 else 1;
             }
             if (!printOut(io, gpa, "no manifests to compare\n", .{})) return 1;
             return 0;
         }
-        // EIO/ENOTDIR/EACCES: the origin is there but manifests cannot be
-        // listed. Printing the empty-scan line would look like a healthy
-        // store of zero, which is the wrong incident start. Same split
-        // walkLeases / cmdPeers apply to origin/.cluster. The reason
-        // belongs on stderr.
+        // Unreadable manifests dir (EIO/ENOTDIR/EACCES): report error on stderr, exit 1.
         diagFailed("cannot read manifests at {s}/{s} (errno {d})\n", .{ origin, proto.manifests_dir, e });
         return 1;
     };
@@ -5335,9 +4620,7 @@ fn cmdDupesAll(io: std.Io, gpa: std.mem.Allocator, opts: Opts) !u8 {
         const name = sys.dirName(ent);
         if (name.len != 2 * piece.digest_len or
             std.mem.findNone(u8, name, "0123456789abcdef") != null) continue;
-        // Names come off shared NFS storage. Skip-warns go through
-        // displayName so a planted CR/LF or terminal escape cannot forge
-        // journal lines; lease walks already apply the same gate.
+        // Gate shared-storage names via displayName in skip warnings to prevent log injection.
         var fbuf: [sys.c.PATH_MAX]u8 = undefined;
         const fp = sys.joinZ(&fbuf, std.mem.span(dirz), name) catch continue;
         var open_errno: i32 = 0;
@@ -5366,8 +4649,7 @@ fn cmdDupesAll(io: std.Io, gpa: std.mem.Allocator, opts: Opts) !u8 {
             continue;
         };
         total_pieces += m.entries.len;
-        // Same ownership hazard cmdDupes unwinds: until the append lands,
-        // m.entries is reachable from nothing.
+        // Free m.entries if append fails before ownership transfers.
         manifests.append(gpa, m) catch {
             gpa.free(m.entries);
             return 1;
@@ -5375,11 +4657,7 @@ fn cmdDupesAll(io: std.Io, gpa: std.mem.Allocator, opts: Opts) !u8 {
     }
 
     if (skipped > 0) {
-        // The per-manifest warns above are journal lines at the warn
-        // ceiling: at `--log err` they vanish, and exit 1 alone told a
-        // script nothing. Name the count on the diagnostic channel so
-        // text mode gets one line and JSON mode gets its error object
-        // as the last stderr line, with no stdout report at all.
+        // Emit diagnostic via diagFailed (visible even at `--log err` and in JSON mode); no stdout report.
         diagFailed("dupes --all: {d} manifest(s) could not be read or decoded; scan incomplete\n", .{skipped});
         return 1;
     }
@@ -5400,9 +4678,8 @@ fn cmdDupesAll(io: std.Io, gpa: std.mem.Allocator, opts: Opts) !u8 {
     return 0;
 }
 
-/// Counts byte-identical manifest pairs and pairs sharing at least one piece
-/// digest across `manifests` via an O(N log N) digest inverted index and
-/// whole-manifest content fingerprinting instead of O(K^2 * M) pairwise merges.
+/// Counts byte-identical and digest-sharing manifest pairs via O(N log N)
+/// inverted index and whole-manifest fingerprinting (avoids O(K^2 * M) merges).
 fn countManifestPairs(
     gpa: std.mem.Allocator,
     manifests: []const piece.Manifest,
@@ -5410,9 +4687,8 @@ fn countManifestPairs(
 ) !struct { identical_pairs: u64, shared_pairs: u64 } {
     if (manifests.len < 2) return .{ .identical_pairs = 0, .shared_pairs = 0 };
 
-    // 1. Identical pairs: only complete, fully tracked manifests can be
-    // identical (matching piece.manifestOverlapPrepared). Fingerprint each
-    // complete manifest and verify exact equality inside matching buckets.
+    // 1. Identical pairs: fingerprint complete, fully-tracked manifests (matching
+    // manifestOverlapPrepared) and verify exact equality per bucket.
     const CompleteKey = struct {
         piece_size: u32,
         file_size: u64,
@@ -5481,9 +4757,7 @@ fn countManifestPairs(
             while (g1 < complete.items.len and CompleteKey.sameBucket(complete.items[g0], complete.items[g1])) : (g1 += 1) {}
             const run = complete.items[g0..g1];
             if (run.len >= 2) {
-                // Fast check: in the absence of a 256-bit collision every entry
-                // matches run[0]; fall back to pairwise exact check inside the
-                // bucket only if a collision ever appeared.
+                // Fast path assumes no 256-bit collision; fall back to pairwise check if any differ.
                 const first = manifests[run[0].idx];
                 var all_same = true;
                 for (run[1..]) |k| {
@@ -5539,9 +4813,8 @@ fn countManifestPairs(
     var seen_pairs: std.AutoHashMapUnmanaged(u64, void) = .empty;
     defer seen_pairs.deinit(gpa);
 
-    // Deduplicate repeated identical sorted manifest-ID runs of length >= 3:
-    // checkpoints or copies sharing S base pieces alongside an unrelated
-    // manifest otherwise re-emit the same O(m^2) pairs S times in a row.
+    // Deduplicate repeated manifest-ID runs (len >= 3) so shared base pieces
+    // do not re-emit the same O(m^2) pairs for every digest.
     const RunSlice = struct { off: usize, len: usize };
     const RunCtx = struct {
         pool: *const std.ArrayList(u32),
@@ -5623,21 +4896,10 @@ fn writeDupesAllJson(io: std.Io, gpa: std.mem.Allocator, manifests: usize, piece
     });
 }
 
-/// The dedup-telemetry command: compares piece-hash manifests across
-/// paths and reports how much content they share. The manifest store on
-/// the origin (`.cluster/manifests/<hex>`) is already a duplicate-content
-/// index -- every ingested file's piece digests live there -- so this scan
-/// reads manifests only, never the model bytes, and is cheap even for
-/// hundreds of GB of files. This is the measured answer to "do we want
-/// dedup?": aligned overlap is what a same-size
-/// re-export would share, shifted overlap is what only CDC could recover,
-/// and byte-identical files are outright duplicates. A path with no
-/// manifest (never ingested through modelfs, or never fully hashed) is
-/// reported as such, contributes nothing, and fails the command (exit 1,
-/// kind `failed`) after the report over whatever loaded: a report omitting
-/// one of the named paths silently would understate the overlap it exists
-/// to measure. A manifest that cannot be read or decoded fails the
-/// command (exit 1) with no report at all.
+/// Compares origin manifests (`.cluster/manifests/<hex>`, never model bytes)
+/// for named paths, reporting aligned/shifted overlap and byte-identical pairs.
+/// Corrupt/unreadable manifests exit 1 with no report; missing manifests report
+/// loaded pairs then exit 1 so overlap is never silently understated.
 fn cmdDupes(io: std.Io, gpa: std.mem.Allocator, opts: Opts, paths: []const []const u8) !u8 {
     const origin_raw = opts.origin orelse {
         diagUsage("dupes needs --origin (or MODELFS_ORIGIN)\n", .{});
@@ -5645,8 +4907,7 @@ fn cmdDupes(io: std.Io, gpa: std.mem.Allocator, opts: Opts, paths: []const []con
     };
     const origin = resolveOriginDir(io, gpa, origin_raw) catch return 1;
     defer gpa.free(origin);
-    // Gate every rel before any origin I/O (same refusals as verify): a
-    // bad path must not create cache dirs or read anything.
+    // Validate all paths before any origin I/O.
     for (paths) |path| {
         if (refuseCliRel("dupes", mountRel(path))) return 2;
     }
@@ -5656,8 +4917,7 @@ fn cmdDupes(io: std.Io, gpa: std.mem.Allocator, opts: Opts, paths: []const []con
     const File = struct {
         rel: []const u8,
         manifest: piece.Manifest,
-        /// Digest-sorted copy of manifest.entries, built once per file so
-        /// the pair scan below does not re-sort per pair.
+        /// Digest-sorted entries built once per file for pairwise overlap scans.
         by_digest: []piece.ManifestEntry,
     };
     var files: std.ArrayList(File) = .empty;
@@ -5705,9 +4965,7 @@ fn cmdDupes(io: std.Io, gpa: std.mem.Allocator, opts: Opts, paths: []const []con
             failed = true;
             continue;
         };
-        // Own m.entries and the sorted copy before the append: once the
-        // struct literal is evaluated neither is reachable from `files`,
-        // so a failure here would orphan both to the exit below.
+        // Free both slices if sorting or append fails before ownership transfers.
         const by_digest = piece.digestSorted(gpa, m.entries) catch {
             gpa.free(m.entries);
             return 1;
@@ -5723,8 +4981,7 @@ fn cmdDupes(io: std.Io, gpa: std.mem.Allocator, opts: Opts, paths: []const []con
         };
     }
 
-    // A corrupt/unreadable manifest fails with no report at all; a merely
-    // missing one still reports over whatever loaded, then exits 1.
+    // Abort without report on corrupt/unreadable manifests; missing ones still report loaded pairs then exit 1.
     if (failed) return 1;
     if (clispec.asJson(opts.output, false)) {
         // Zero records when nothing was ingested. Text keeps the sentence.
@@ -5744,9 +5001,7 @@ fn cmdDupes(io: std.Io, gpa: std.mem.Allocator, opts: Opts, paths: []const []con
         return if (missing) 1 else 0;
     }
     if (files.items.len == 0) {
-        // Same empty-report result as cmdDupesAll: the "nothing to compare"
-        // line is the report, so it rides stdout where a pipe sees it, not
-        // stderr beside the per-path diagnostics.
+        // Empty report goes to stdout (same as cmdDupesAll), separate from stderr diagnostics.
         if (!printOut(io, gpa, "no manifests to compare\n", .{})) return 1;
         return if (missing) 1 else 0;
     }
@@ -5761,8 +5016,7 @@ fn cmdDupes(io: std.Io, gpa: std.mem.Allocator, opts: Opts, paths: []const []con
     for (files.items, 0..) |a, ai| {
         for (files.items[ai + 1 ..]) |b| {
             const ov = piece.manifestOverlapPrepared(a.manifest, b.manifest, a.by_digest, b.by_digest);
-            // Shifted = digests shared outside the aligned positions: the
-            // only overlap CDC (Level 3) could recover.
+            // Shifted = shared digests at non-aligned positions (CDC-recoverable overlap).
             if (!printOut(io, gpa, "overlap {s} vs {s}: {d}/{d} aligned, {d} shared digest(s), {d} shifted{s}\n", .{
                 a.rel,
                 b.rel,
@@ -5829,17 +5083,14 @@ test "cmdDupes reports manifest overlap and gates its paths" {
         .{ .idx = 0, .hash = h0 },
         .{ .idx = 1, .hash = h1 },
     };
-    // Two manifests sharing every digest: a byte-identical pair under two
-    // names -- exactly the duplicate the telemetry exists to surface.
+    // Two byte-identical manifests under different names.
     try writeManifestForTest(gpa, origin_d, "a.bin", 16, 32, &a_entries);
     try writeManifestForTest(gpa, origin_d, "b.bin", 16, 32, &b_entries);
     const opts = Opts{ .origin = origin_d };
     try std.testing.expectEqual(@as(u8, 0), try cmdDupes(std.testing.io, gpa, opts, &.{ "a.bin", "b.bin" }));
-    // A path with no manifest is reported and fails the command (kind
-    // `failed`, exit 1) after the report over whatever loaded.
+    // Missing manifest prints report for loaded files then exits 1.
     try std.testing.expectEqual(@as(u8, 1), try cmdDupes(std.testing.io, gpa, opts, &.{ "a.bin", "missing.bin" }));
-    // All paths missing is the same empty report as --all: the line lands on
-    // stdout (a pipe sees it), not stderr beside the diagnostics.
+    // All paths missing writes empty report to stdout (matching --all) and exits 1.
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(gpa);
     captured_stdout = &out;
@@ -5850,8 +5101,7 @@ test "cmdDupes reports manifest overlap and gates its paths" {
     try std.testing.expectEqual(@as(u8, 2), try cmdDupes(std.testing.io, gpa, opts, &.{"../escape.bin"}));
     try std.testing.expectEqual(@as(u8, 2), try cmdDupes(std.testing.io, gpa, opts, &.{".cluster/spark1.json"}));
     try std.testing.expectEqual(@as(u8, 2), try cmdDupes(std.testing.io, gpa, .{}, &.{"a.bin"}));
-    // A corrupt manifest fails the command instead of undercounting the
-    // overlap the report exists to measure.
+    // Corrupt manifest exits 1 rather than undercounting overlap.
     try writeManifestForTest(gpa, origin_d, "c.bin", 16, 32, &a_entries);
     var mb: [2 * piece.digest_len]u8 = undefined;
     var zb: [256]u8 = undefined;
@@ -5862,8 +5112,7 @@ test "cmdDupes reports manifest overlap and gates its paths" {
     try std.testing.expectEqual(@as(u8, 1), try cmdDupes(std.testing.io, gpa, opts, &.{ "a.bin", "c.bin" }));
 }
 
-/// Writes a piece-hash manifest for rel directly under origin's
-/// .cluster/manifests/, the way a writer's release would (test helper).
+/// Test helper: writes a piece-hash manifest directly under `origin/.cluster/manifests/`.
 fn writeManifestForTest(gpa: std.mem.Allocator, origin: []const u8, rel: []const u8, ps: u32, fs: u64, entries: []const piece.ManifestEntry) !void {
     var mname: [2 * piece.digest_len]u8 = undefined;
     const name = piece.manifestName(rel, &mname);
@@ -5921,9 +5170,7 @@ test "cmdDupesAll scans the manifest store and --all is dupes-only" {
     try std.testing.expectEqual(@as(u8, 0), try cmdDupesAll(std.testing.io, gpa, .{ .origin = empty_origin }));
     try std.testing.expect(std.mem.find(u8, out.items, "no manifests to compare") != null);
 
-    // A regular file at origin/.cluster/manifests is unreadable, not an
-    // empty scan: must fail instead of printing "no manifests to compare"
-    // on stdout (the report a pipe consumes).
+    // Regular file at origin/.cluster/manifests exits 1 with empty stdout.
     var zb: [256]u8 = undefined;
     var cb: [192]u8 = undefined;
     const cluster_d = try std.mem.print(&cb, "{s}/.cluster", .{empty_origin});
@@ -5973,9 +5220,7 @@ test "cmdDupesAll rejects unusable published manifests without a partial report"
         err.clearRetainingCapacity();
         try std.testing.expectEqual(@as(u8, 1), try cmdDupesAll(io, gpa, .{ .origin = origin }));
         try std.testing.expectEqual(@as(usize, 0), out.items.len);
-        // The skipped-manifest verdict is a diagnostic, not only a warn
-        // line: at `--log err` the warn would vanish and exit 1 alone
-        // would name nothing.
+        // Unreadable manifest count must surface on diag stderr (not only warn log).
         try std.testing.expect(std.mem.find(u8, err.items, "dupes --all: 1 manifest(s) could not be read or decoded; scan incomplete") != null);
         try std.testing.expectEqual(@as(u8, 1), try cmdDupes(io, gpa, .{ .origin = origin }, &.{ "good.bin", "bad.bin" }));
         try std.testing.expectEqual(@as(usize, 0), out.items.len);
@@ -6014,11 +5259,7 @@ test "cmdDupesAll ignores unpublished manifest temporaries" {
 }
 
 test "cmdDupesAll skips a control-byte manifest name and still scans the rest" {
-    // Origin-write plant: a manifests/ file whose name holds CR/LF. The
-    // skip-warn goes through displayName (so the raw name never reaches
-    // the journal); this pins that the scan still succeeds and does not
-    // count the junk as a manifest. The echo gate itself is tested in
-    // discover.zig.
+    // Planted manifest name with CR/LF is skipped cleanly without forging stdout/log lines.
     const gpa = std.testing.allocator;
     var ob: [128]u8 = undefined;
     const origin_d = try sys.scratchDir(&ob, "modelfs-o-dupes-ctrl");
@@ -6044,8 +5285,7 @@ test "cmdDupesAll skips a control-byte manifest name and still scans the rest" {
 }
 
 fn freeParsed(p: anytype, gpa: std.mem.Allocator) void {
-    // deinit takes a mutable receiver, so each list is copied out of the
-    // (possibly const) parsed value before release.
+    // Copy lists out of possibly-const `p` so deinit has a mutable receiver.
     var adv = p.opts.advertise;
     adv.deinit(gpa);
     var seed = p.opts.seed;
@@ -6078,9 +5318,7 @@ test "parseArgs mount flags" {
     try std.testing.expectEqual(@as(u32, 6), parsed.opts.water.bcull);
     try std.testing.expectEqual(@as(u32, 2), parsed.opts.water.bstop);
     try std.testing.expect(parsed.opts.detach);
-    // --kernel-cache flips direct_io off; default is on. --allow-other is
-    // off until named: that is the only way a uid other than the mounter
-    // reaches the mount.
+    // Defaults: direct_io on (--kernel-cache disables), allow_other off.
     try std.testing.expect(parsed.opts.direct_io);
     try std.testing.expect(!parsed.opts.allow_other);
     {
@@ -6101,8 +5339,7 @@ test "parseArgs rejects bad values" {
     const gpa = std.testing.allocator;
     var environ = std.process.Environ.Map.init(gpa);
     defer environ.deinit();
-    // Usage errors print through diagUsage, captured under test, so all
-    // rejection paths are assertable here.
+    // Usage errors route via captured diagUsage in tests.
     try std.testing.expectError(error.MissingValue, parseArgs(gpa, &environ, &.{ "mount", "--origin" }));
     try std.testing.expectError(error.Help, parseArgs(gpa, &environ, &.{ "mount", "--help" }));
     try std.testing.expectError(error.UnknownFlag, parseArgs(gpa, &environ, &.{ "mount", "--nope" }));
@@ -6113,10 +5350,7 @@ test "parseArgs rejects bad values" {
     // malformed seed/advertise addresses are named, not bare parseInt failures
     try std.testing.expectError(error.BadHostPort, parseArgs(gpa, &environ, &.{ "mount", "--seed", "h:70000" }));
     try std.testing.expectError(error.BadHostPort, parseArgs(gpa, &environ, &.{ "mount", "--advertise", "10.0.0.1:99999" }));
-    // --listen is validated at the flag like its sibling value flags: a bare
-    // word or empty spec names no port and must not silently mount on 18080
-    // (regression: both were accepted-and-defaulted, exiting 1 only after the
-    // origin/cache/mountpoint had already been created)
+    // Regression: --listen rejects bare words, empty values, invalid/overflow/zero ports at parse time.
     try std.testing.expectError(error.BadListen, parseArgs(gpa, &environ, &.{ "mount", "--listen", "spark1" }));
     try std.testing.expectError(error.BadListen, parseArgs(gpa, &environ, &.{ "mount", "--listen", "" }));
     try std.testing.expectError(error.BadListen, parseArgs(gpa, &environ, &.{ "mount", "--listen", "abc:def" }));
@@ -6125,8 +5359,7 @@ test "parseArgs rejects bad values" {
     try std.testing.expectError(error.BadListen, parseArgs(gpa, &environ, &.{ "mount", "--listen", "127.0.0.1:0" }));
     try std.testing.expectError(error.BadHostPort, parseArgs(gpa, &environ, &.{ "mount", "--advertise", "10.0.0.1:0" }));
     try std.testing.expectError(error.BadHostPort, parseArgs(gpa, &environ, &.{ "mount", "--seed", "10.0.0.9:0" }));
-    // Empty path flags name no configuration: fail at parse, not later as
-    // "not reachable" / missing PSK with no mention of the flag.
+    // Empty path flags fail at parse time (empty env vars fall back to defaults).
     try std.testing.expectError(error.MissingValue, parseArgs(gpa, &environ, &.{ "mount", "--origin", "" }));
     try std.testing.expectError(error.MissingValue, parseArgs(gpa, &environ, &.{ "mount", "--cache", "" }));
     try std.testing.expectError(error.MissingValue, parseArgs(gpa, &environ, &.{ "status", "--psk", "" }));
@@ -6137,10 +5370,7 @@ test "parseArgs rejects bad values" {
     try std.testing.expectError(error.BadAdvertiseIp, parseArgs(gpa, &environ, &.{ "mount", "--advertise", "spark1" }));
     try std.testing.expectError(error.BadAdvertiseIp, parseArgs(gpa, &environ, &.{ "mount", "--advertise", "10.0.0.1:19091,host.example" }));
     try std.testing.expectError(error.BadAdvertiseIp, parseArgs(gpa, &environ, &.{ "mount", "--advertise", "::1" }));
-    // Unspecified and limited-broadcast are dotted quads inet_pton accepts
-    // but no peer can dial: --advertise would publish them, --seed would
-    // wait out a connect timeout on every miss. Loopback stays legal
-    // (single-node / the no-NIC fallback).
+    // Refuse unspecified (0.0.0.0) and broadcast (255.255.255.255); loopback stays allowed.
     try std.testing.expectError(error.UndialableIp, parseArgs(gpa, &environ, &.{ "mount", "--advertise", "0.0.0.0" }));
     try std.testing.expectError(error.UndialableIp, parseArgs(gpa, &environ, &.{ "mount", "--advertise", "255.255.255.255:19091" }));
     try std.testing.expectError(error.UndialableIp, parseArgs(gpa, &environ, &.{ "mount", "--seed", "0.0.0.0" }));
@@ -6152,8 +5382,7 @@ test "parseArgs rejects bad values" {
     }
     // Empty mount directory is the same missing positional as omitting it.
     try std.testing.expectError(error.MissingValue, parseArgs(gpa, &environ, &.{ "mount", "" }));
-    // watermarks are percentages of free space (freePercent clamps to 100):
-    // values above 100 would pin the cull phase permanently
+    // Watermarks must be 0..100 (freePercent clamps to 100).
     try std.testing.expectError(error.BadWatermark, parseArgs(gpa, &environ, &.{ "mount", "--brun", "101" }));
     try std.testing.expectError(error.BadWatermark, parseArgs(gpa, &environ, &.{ "mount", "--bstop", "4294967295" }));
     // Boundary percentages are accepted when the set stays ordered.
@@ -6163,24 +5392,17 @@ test "parseArgs rejects bad values" {
         try std.testing.expectEqual(@as(u32, 99), parsed.opts.water.bcull);
         break :blk parsed.opts.water.brun;
     });
-    // Only strict ordering gives phase() hysteresis: bstop >= bcull pins .stop
-    // (hard-culling toward bstop% used no matter how empty the disk), and
-    // brun <= bcull flaps run/cull every tick across [brun, bcull].
+    // Require strict brun > bcull > bstop for cull.phase() hysteresis.
     try std.testing.expectError(error.BadWatermarks, parseArgs(gpa, &environ, &.{ "mount", "--brun", "5", "--bcull", "10" }));
     try std.testing.expectError(error.BadWatermarks, parseArgs(gpa, &environ, &.{ "mount", "--brun", "7", "--bcull", "7" }));
     try std.testing.expectError(error.BadWatermarks, parseArgs(gpa, &environ, &.{ "mount", "--brun", "90", "--bcull", "70", "--bstop", "80" }));
-    // An id that cannot ride in the lease file name or JSON document would
-    // make every peer's parser refuse this node's lease (or skip it as a
-    // dot file): rejected at the flag boundary like --advertise's quads.
+    // Reject ids unsafe for lease filenames or JSON (same gate as discover.validId).
     try std.testing.expectError(error.BadId, parseArgs(gpa, &environ, &.{ "mount", "--id", "a\"b" }));
     try std.testing.expectError(error.BadId, parseArgs(gpa, &environ, &.{ "mount", "--id", "a\\b" }));
     try std.testing.expectError(error.BadId, parseArgs(gpa, &environ, &.{ "mount", "--id", "a/b" }));
     try std.testing.expectError(error.BadId, parseArgs(gpa, &environ, &.{ "mount", "--id", ".lead" }));
     try std.testing.expectError(error.BadId, parseArgs(gpa, &environ, &.{ "mount", "--id", "a\nb" }));
-    // An empty id would collide every such node onto one lease, but from the
-    // environment it reads as unset (hostname fallback) instead of bricking
-    // mounts until the stray variable is unset; only the explicit flag is
-    // refused. Kept last because the env put below taints every later parse.
+    // Explicit empty `--id ""` fails BadId; empty `MODELFS_ID=""` counts as unset (kept last: mutates environ).
     try std.testing.expectError(error.BadId, parseArgs(gpa, &environ, &.{ "mount", "--id", "" }));
     try environ.put("MODELFS_ID", "");
     {
@@ -6213,9 +5435,7 @@ test "empty environment variables read as unset" {
     const gpa = std.testing.allocator;
     var environ = std.process.Environ.Map.init(gpa);
     defer environ.deinit();
-    // A leftover "export MODELFS_X=" must not replace defaults with unusable
-    // values: every variable falls back to its default exactly as if it had
-    // never been set.
+    // Exported empty `MODELFS_*=` vars count as unset so defaults apply.
     try environ.put("MODELFS_ORIGIN", "");
     try environ.put("MODELFS_CACHE", "");
     try environ.put("MODELFS_PSK", "");
@@ -6231,10 +5451,7 @@ test "empty environment variables read as unset" {
     try std.testing.expect(parsed.opts.id == null);
     try std.testing.expectEqual(std.log.Level.info, parsed.opts.log_level);
 
-    // Non-empty values still apply, and an explicitly empty flag keeps its
-    // stricter meaning where one exists (--id "" is refused by the BadId
-    // gate above). The two PSK sources are exclusive on mount, so the
-    // file form and the inline form are applied in separate parses.
+    // Non-empty env vars apply; test file vs inline PSK separately since they conflict on mount.
     try environ.put("MODELFS_ORIGIN", "/env/origin");
     try environ.put("MODELFS_CACHE", "/env/cache");
     try environ.put("MODELFS_PSK", "/env/psk");
@@ -6262,8 +5479,7 @@ test "parseArgs trims surrounding whitespace on environment values" {
     const gpa = std.testing.allocator;
     var environ = std.process.Environ.Map.init(gpa);
     defer environ.deinit();
-    // EnvironmentFile trailing space and a copied path with a newline must
-    // not become the path (realpath would then fail as "not reachable").
+    // Trim surrounding whitespace on env values (e.g. EnvironmentFile trailing spaces/newlines).
     try environ.put("MODELFS_ORIGIN", " /env/origin \n");
     try environ.put("MODELFS_CACHE", "\t/env/cache ");
     try environ.put("MODELFS_PSK", " /env/psk\r\n");
@@ -6302,9 +5518,7 @@ test "parseArgs trims surrounding whitespace on environment values" {
     }
     _ = environ.orderedRemove("MODELFS_PSK");
     _ = environ.orderedRemove("MODELFS_ID");
-    // A whitespace-only inline secret is not "unset": falling through to
-    // the PSK file would start with a different credential than the
-    // operator just tried to set. loadPsk refuses it as empty.
+    // Whitespace-only MODELFS_PSK_VALUE stays set so loadPsk refuses EmptyPsk instead of falling back to file.
     try environ.put("MODELFS_PSK_VALUE", " \t\n");
     {
         const parsed = try parseArgs(gpa, &environ, &.{"mount"});
@@ -6312,8 +5526,7 @@ test "parseArgs trims surrounding whitespace on environment values" {
         try std.testing.expectEqualStrings("", parsed.opts.psk_value.?);
         try std.testing.expectError(error.EmptyPsk, loadPsk(gpa, parsed.opts));
     }
-    // Surrounding whitespace on a real secret is stripped; interior spaces
-    // stay, matching loadPsk's file-form trim.
+    // Trim surrounding whitespace on inline secret; preserve interior spaces (matches file form).
     try environ.put("MODELFS_PSK_VALUE", "  top secret \n");
     {
         const parsed = try parseArgs(gpa, &environ, &.{"mount"});
@@ -6323,10 +5536,7 @@ test "parseArgs trims surrounding whitespace on environment values" {
 }
 
 test "parseLogLevel accepts the documented names only" {
-    // Every std.log.Level tag must parse, and parseLogLevel's accept set must
-    // equal the schema's --log enum (clispec.log_names): a level added to the
-    // stdlib enum but missing from either list would stay unselectable from
-    // the CLI while @tagName prints it in `config`.
+    // Assert parseLogLevel, std.log.Level, and clispec.log_names stay in exact 1:1 parity.
     inline for (std.enums.values(std.log.Level)) |level| {
         try std.testing.expectEqual(level, parseLogLevel(@tagName(level)).?);
     }
@@ -6335,9 +5545,7 @@ test "parseLogLevel accepts the documented names only" {
         try std.testing.expectEqualStrings(@tagName(level), name);
         try std.testing.expectEqual(level, parseLogLevel(name).?);
     }
-    // Near-misses must refuse rather than silently keep the default
-    // ceiling: the operator asked for a verbosity change and would never
-    // learn it did not happen.
+    // Reject case/alias near-misses rather than silently keeping the default.
     try std.testing.expect(parseLogLevel("Info") == null);
     try std.testing.expect(parseLogLevel("warning") == null);
     try std.testing.expect(parseLogLevel("verbose") == null);
@@ -6345,12 +5553,7 @@ test "parseLogLevel accepts the documented names only" {
 }
 
 test "parseArgs reads no environment for schema" {
-    // Bug pinned: schema printed the document only after checkKnownEnv
-    // and the MODELFS_LOG gate had read the ambient config, so a shell
-    // with MODELFS_LOG=verbose or a typo'd MODELFS_* line kept the
-    // document from a consumer with no daemon configuration at all,
-    // contradicting the declared "no config ... read". Explicit flags
-    // still validate; only the environment is unread.
+    // Regression: `schema` must ignore ambient MODELFS_* env vars; explicit flags still validate.
     const gpa = std.testing.allocator;
     var environ = std.process.Environ.Map.init(gpa);
     defer environ.deinit();
@@ -6371,8 +5574,7 @@ test "parseArgs refuses an unknown MODELFS_LOG value on every command" {
     try std.testing.expectError(error.BadLogLevel, parseArgs(gpa, &environ, &.{ "mount", "--origin", "/o" }));
     try std.testing.expectError(error.BadLogLevel, parseArgs(gpa, &environ, &.{"status"}));
     try std.testing.expectError(error.BadLogLevel, parseArgs(gpa, &environ, &.{"peers"}));
-    // A documented value is accepted on the non-mount commands too: the log
-    // ceiling is shared configuration, not a mount-only knob.
+    // MODELFS_LOG is shared across non-mount commands too.
     _ = environ.orderedRemove("MODELFS_LOG");
     try environ.put("MODELFS_LOG", "err");
     const parsed = try parseArgs(gpa, &environ, &.{"status"});
@@ -6390,9 +5592,7 @@ test "parseArgs --log wins over MODELFS_LOG on every command" {
         defer freeParsed(parsed, gpa);
         try std.testing.expectEqual(std.log.Level.debug, parsed.opts.log_level);
     }
-    // Explicit flag wins, including the attached --name=VALUE form, and
-    // is not mount-only: a cron'd `status --log err` must quiet the
-    // journal without a shell-wide MODELFS_LOG.
+    // Explicit --log (including --log=VALUE) overrides MODELFS_LOG on every command.
     {
         const parsed = try parseArgs(gpa, &environ, &.{ "status", "--log", "err" });
         defer freeParsed(parsed, gpa);
@@ -6440,25 +5640,21 @@ test "parseArgs refuses unknown commands before flag scanning" {
     defer environ.deinit();
     try std.testing.expect(knownCommand("update"));
     try std.testing.expectError(error.UnknownCommand, parseArgs(gpa, &environ, &.{"frobnicate"}));
-    // A trailing -h must not turn a typo'd command into a successful help
-    // request (regression: it printed the usage and exited 0).
+    // Regression: trailing -h must not turn an unknown command into exit-0 help.
     try std.testing.expectError(error.UnknownCommand, parseArgs(gpa, &environ, &.{ "frobnicate", "-h", "--origin", "/o" }));
 }
 
 test "closestCommand names the word a typo was aiming at" {
     try std.testing.expectEqualStrings("verify", closestCommand("verifz").?);
-    // A truncated command is a typo before an edit-distance neighbour is:
-    // `ver` is one edit from `version` but a prefix of nothing but a slip.
+    // Truncated >=3-char prefix matches before edit distance.
     try std.testing.expectEqualStrings("verify", closestCommand("verif").?);
     try std.testing.expectEqualStrings("peers", closestCommand("peer").?);
     try std.testing.expectEqualStrings("status", closestCommand("stat").?);
     try std.testing.expectEqualStrings("unpin", closestCommand("unpi").?);
-    // "pins" is a command now, not a typo of pin; a real command resolves
-    // to itself below, and the prefix rule would otherwise return pin.
+    // Exact match wins over prefix (`pins` resolves to `pins`, not `pin`).
     try std.testing.expectEqualStrings("pins", closestCommand("pins").?);
     try std.testing.expectEqualStrings("pin", closestCommand("pim").?);
-    // A prefix too short to be a word on its own is scored like any other
-    // typo, so it answers only when the edit distance is within reach.
+    // Prefixes <3 chars use edit-distance budget only.
     try std.testing.expectEqual(@as(?[]const u8, null), closestCommand("pe"));
     // Nothing in the list is close to a word that is not a command.
     try std.testing.expectEqual(@as(?[]const u8, null), closestCommand("frobnicate"));
@@ -6478,8 +5674,7 @@ test "editDistance counts the three single-character operations" {
     try std.testing.expectEqual(@as(usize, 3), editDistance("abc", ""));
     try std.testing.expectEqual(@as(usize, 3), editDistance("abc", "xyz"));
     try std.testing.expectEqual(@as(usize, 2), editDistance("flaw", "lawn"));
-    // A word longer than the row buffer is not scored, so it never wins a
-    // suggestion; a command word cannot be, which is the point.
+    // Inputs exceeding the 64-entry row buffer return maxInt (unscored).
     try std.testing.expectEqual(std.math.maxInt(usize), editDistance(&@as([80]u8, @splat('a')), &@as([80]u8, @splat('a'))));
 }
 
@@ -6489,8 +5684,7 @@ test "reportUnknownCommand separates a mistyped flag, a bare --, and a word" {
     defer out.deinit(gpa);
     captured_stderr = &out;
     defer captured_stderr = null;
-    // A flag in the command position is reported as the flag it is, with the
-    // same wording the flag loop uses after a command word.
+    // Leading '-' reports unknown flag.
     reportUnknownCommand("--hepl");
     // The end-of-flags marker carries no command behind it.
     reportUnknownCommand("--");
@@ -6582,11 +5776,7 @@ test "cmdUpdate rejects invalid repo format" {
 }
 
 test "cmdUpdate bad repo is a usage refusal in JSON mode" {
-    // Bug pinned: the refusal exited 2 but reported kind "failed", the
-    // hybrid no client can route on (usage exits 2, failures exit 1).
-    // A bad --repo value is an argument mistake like pull's bad repo id,
-    // so JSON mode must name kind "usage" and the echoed value must pass
-    // the displayName gate instead of forging a second stderr line.
+    // Regression: bad --repo must exit 2 with kind "usage" and pass displayName (no forged lines).
     const gpa = std.testing.allocator;
     const prev = clispec.errors_as_json;
     defer clispec.errors_as_json = prev;
@@ -6607,12 +5797,7 @@ test "cmdUpdate bad repo is a usage refusal in JSON mode" {
 }
 
 test "cmdUpdate refuses --check with --reload as a usage error" {
-    // Bug pinned: --check --reload silently took the reload branch
-    // (cmdReload) and never checked releases, so a script asking to
-    // "check, then reload if newer" got a bare image swap or a
-    // not-running failure with no hint the combination was refused.
-    // The flags contradict each other; refuse like pull refuses a bad
-    // repo id: exit 2, kind usage, one stderr line.
+    // Regression: --check + --reload contradict and must exit 2 (kind usage) instead of silently reloading.
     const gpa = std.testing.allocator;
     const prev = clispec.errors_as_json;
     defer clispec.errors_as_json = prev;
@@ -6633,13 +5818,7 @@ test "cmdUpdate refuses --check with --reload as a usage error" {
 }
 
 test "cmdPull failure is one structured error with the hint in its field" {
-    // Bug pinned: a listing refusal printed two printErr lines (the
-    // failure, then "modelfs: <hint>") each rendered as its own JSON
-    // error object, ahead of a bare `error:` log line from hf.zig. A
-    // script reading the first object as the result got a hint-less
-    // failure and a second object it never asked for. JSON mode must
-    // emit exactly one object, carrying the actionable sentence in
-    // `hint`; text mode folds the same sentence into the one line.
+    // Regression: pull failure must emit one stderr line (JSON object with `hint` field, or inline text).
     const gpa = std.testing.allocator;
     var db: [128]u8 = undefined;
     const origin_d = try sys.scratchDir(&db, "modelfs-pull-hint");
@@ -6679,13 +5858,11 @@ test "cmdPull failure is one structured error with the hint in its field" {
 }
 
 test "updateFetchHint tells the actionable refusals apart" {
-    // The point of the split: a report that named every refusal the same
-    // way is a report an operator cannot act on.
+    // Each actionable refusal gets a distinct hint; unnamed errors fall back to reachability.
     try std.testing.expect(!std.mem.eql(u8, updateFetchHint(error.HttpNotFound), updateFetchHint(error.HttpDenied)));
     try std.testing.expect(!std.mem.eql(u8, updateFetchHint(error.HttpDenied), updateFetchHint(error.HttpRateLimited)));
     try std.testing.expect(!std.mem.eql(u8, updateFetchHint(error.HttpRateLimited), updateFetchHint(error.HttpStatus)));
-    // The unnamed failures keep the reachability wording, and the two that
-    // can be fixed by a token name it.
+    // Keep reachability wording for generic errors; name token/private where actionable.
     try std.testing.expectEqualStrings("could not reach GitHub", updateFetchHint(error.NetworkError));
     try std.testing.expect(std.mem.find(u8, updateFetchHint(error.FetchTimeout), "did not answer") != null);
     try std.testing.expect(std.mem.find(u8, updateFetchHint(error.HttpDenied), "GITHUB_TOKEN") != null);
@@ -6693,9 +5870,7 @@ test "updateFetchHint tells the actionable refusals apart" {
 }
 
 test "pullFetchHint names the same actionable refusals updateFetchHint does" {
-    // pull and update are the two CLI network paths; a status one of them
-    // reports by name must be reported by name in the other too, or the
-    // operator learns the rule twice from two different vocabularies.
+    // Keep pullFetchHint aligned with updateFetchHint for 404/401/429/timeout.
     try std.testing.expect(pullFetchHint(error.RepoNotFound) != null);
     try std.testing.expect(pullFetchHint(error.ListingDenied) != null);
     try std.testing.expect(pullFetchHint(error.DownloadDenied) != null);
@@ -6737,8 +5912,7 @@ test "parseArgs scopes the pull flags to pull and defaults the revision" {
         try std.testing.expectEqualStrings("v2", parsed.opts.revision);
         try std.testing.expectEqualStrings("gguf/x", parsed.opts.dest.?);
     }
-    // Accepted-and-ignored is the failure to avoid: --revision on verify
-    // would read as a working knob.
+    // Refuse pull flags on other commands (never accept-and-ignore).
     try std.testing.expectError(error.FlagOutsideCommand, parseArgs(gpa, &environ, &.{ "verify", "a.bin", "--origin", "/o", "--revision", "v2" }));
     try std.testing.expectError(error.FlagOutsideCommand, parseArgs(gpa, &environ, &.{ "status", "--dest", "x" }));
     try std.testing.expectError(error.FlagOutsideMount, parseArgs(gpa, &environ, &.{ "pull", "owner/repo", "--origin", "/o", "--listen", "19090" }));
@@ -6769,8 +5943,7 @@ test "cmdPull names a bad repo, revision, or destination and never opens a socke
         defer err.deinit(gpa);
         captured_stderr = &err;
         defer captured_stderr = null;
-        // Exit 2, the usage code: these are all argument mistakes, and none
-        // of them may cost a DNS lookup or a TLS handshake first.
+        // Argument errors exit 2 before any DNS/TLS I/O.
         try std.testing.expectEqual(@as(u8, 2), try cmdPull(std.testing.io, gpa, &environ, case.opts, case.repo));
         try std.testing.expect(std.mem.find(u8, err.items, case.want) != null);
     }
@@ -6780,8 +5953,7 @@ test "parseArgs rejects mount-only flags on other commands" {
     const gpa = std.testing.allocator;
     var environ = std.process.Environ.Map.init(gpa);
     defer environ.deinit();
-    // The help text promises status/peers/pin/unpin take only their Usage-line
-    // flags; mount-only knobs must be refused, not accepted-and-ignored.
+    // Refuse mount-only flags on non-mount commands.
     try std.testing.expectError(error.FlagOutsideMount, parseArgs(gpa, &environ, &.{ "status", "--detach" }));
     try std.testing.expectError(error.FlagOutsideMount, parseArgs(gpa, &environ, &.{ "status", "--kernel-cache" }));
     try std.testing.expectError(error.FlagOutsideMount, parseArgs(gpa, &environ, &.{ "status", "--allow-other" }));
@@ -6791,8 +5963,7 @@ test "parseArgs rejects mount-only flags on other commands" {
     try std.testing.expectError(error.FlagOutsideMount, parseArgs(gpa, &environ, &.{ "pin", "x.bin", "--listen", "19090" }));
     try std.testing.expectError(error.FlagOutsideMount, parseArgs(gpa, &environ, &.{ "unpin", "x.bin", "-f" }));
     try std.testing.expectError(error.FlagOutsideMount, parseArgs(gpa, &environ, &.{ "peers", "--seed", "10.0.0.9" }));
-    // Shared value flags stay legal on every command (the e2e suites pass
-    // --psk/--origin to pin and peers).
+    // Shared flags stay allowed on every command (e2e passes --psk/--origin to pin/peers).
     {
         const parsed = try parseArgs(gpa, &environ, &.{ "pin", "x.bin", "--cache", "/c", "--origin", "/o", "--psk", "/p", "--log", "err" });
         defer freeParsed(parsed, gpa);
@@ -6808,17 +5979,13 @@ test "classifyMeta answers help/version and refuses real extras" {
     try std.testing.expectEqual(.version, classifyMeta(&.{"version"}));
     try std.testing.expectEqual(.version, classifyMeta(&.{"--version"}));
     try std.testing.expectEqual(.version, classifyMeta(&.{"-V"}));
-    // Documented "every command also accepts -h/--help": version --help is
-    // help, not a positional error. Help wins when both globals appear.
+    // Every command accepts -h/--help; help wins over version when both appear.
     try std.testing.expectEqual(.help, classifyMeta(&.{ "version", "--help" }));
     try std.testing.expectEqual(.help, classifyMeta(&.{ "version", "-h" }));
     try std.testing.expectEqual(.help, classifyMeta(&.{ "help", "--version" }));
     try std.testing.expectEqual(.version, classifyMeta(&.{ "version", "-V" }));
     try std.testing.expectEqual(.bad, classifyMeta(&.{ "help", "junk" }));
-    // Bug pinned: `help status` (and `--help status`) died as a bad extra
-    // while `status --help` printed the same document with exit 0. A known
-    // command word after a help token names the topic; an unknown one
-    // stays refused above.
+    // Regression: `help <known-cmd>` is accepted as a topic; unknown words stay `.bad`.
     try std.testing.expectEqual(.help, classifyMeta(&.{ "help", "status" }));
     try std.testing.expectEqual(.help, classifyMeta(&.{ "--help", "pin" }));
     try std.testing.expectEqual(.bad, classifyMeta(&.{ "version", "status" }));
@@ -6828,10 +5995,7 @@ test "classifyMeta answers help/version and refuses real extras" {
 }
 
 test "classifyMeta consumes a trailing output global and names a bad one" {
-    // Bug pinned: `-o` is documented as selectable "before or after the
-    // command", but help/version are classified before parseArgs ever
-    // sees the trailing copy, so `modelfs version -o json` died as a
-    // positional error while `modelfs status -o json` worked.
+    // Regression: trailing `-o`/`--output` is allowed on help/version (invalid values return `.bad_output`).
     try std.testing.expectEqual(.version, classifyMeta(&.{ "version", "-o", "json" }));
     try std.testing.expectEqual(.version, classifyMeta(&.{ "-V", "--output=json" }));
     try std.testing.expectEqual(.help, classifyMeta(&.{ "help", "--output", "text" }));
@@ -6849,18 +6013,14 @@ test "usage lists exclusive dupes forms and interpolates the default port" {
     const text = try std.mem.print(&buf, usage, .{proto.default_port});
     try std.testing.expect(std.mem.find(u8, text, "modelfs update [--check] [--repo owner/name] [--reload] [--cache PATH]") != null);
     try std.testing.expect(std.mem.find(u8, text, "modelfs pull <owner/repo> --origin PATH") != null);
-    // The token has no flag on purpose; help has to say where it comes from
-    // or the only documented way to reach a private repo is guesswork.
+    // Help must document HF_TOKEN since there is no token flag.
     try std.testing.expect(std.mem.find(u8, text, hf.token_env) != null);
     try std.testing.expect(std.mem.find(u8, text, "modelfs dupes <relpath>... --origin PATH") != null);
     try std.testing.expect(std.mem.find(u8, text, "modelfs dupes --all --origin PATH") != null);
-    // pin/unpin name the mount the relpath is relative to, and the command
-    // refuses without it, so the usage line has to say so: an example that
-    // omits --origin is how the pin-with-no-origin slip got shipped.
+    // pin/unpin Usage lines must show required `--origin PATH`.
     try std.testing.expect(std.mem.find(u8, text, "modelfs pin <relpath> --origin PATH") != null);
     try std.testing.expect(std.mem.find(u8, text, "modelfs unpin <relpath> --origin PATH") != null);
-    // Combined `[--all]` next to the path list implied `dupes a --all` was
-    // legal; that combination is refused (exit 2).
+    // Do not show `[--all]` beside paths (`dupes a --all` exits 2).
     try std.testing.expect(std.mem.find(u8, text, "[--all]") == null);
     try std.testing.expect(std.mem.find(u8, text, "Usage errors exit 2") != null);
     var port_buf: [8]u8 = undefined;
@@ -6915,8 +6075,7 @@ test "parseArgs accepts --name=VALUE and refuses it on boolean flags" {
         try std.testing.expectEqual(@as(u32, 6), parsed.opts.water.bcull);
         try std.testing.expectEqual(@as(u32, 2), parsed.opts.water.bstop);
     }
-    // Space and attached forms mix: the attached payload is the value, so
-    // the next token stays positional.
+    // Attached `--name=VALUE` consumes only its payload; next token stays positional.
     {
         const parsed = try parseArgs(gpa, &environ, &.{ "pin", "--cache=/c", "x.bin" });
         defer freeParsed(parsed, gpa);
@@ -6959,8 +6118,7 @@ test "parseArgs treats everything after -- as positional" {
     const gpa = std.testing.allocator;
     var environ = std.process.Environ.Map.init(gpa);
     defer environ.deinit();
-    // A relpath starting with '-' would otherwise die as an unknown flag;
-    // "--" hands it through verbatim.
+    // `--` passes `-`-prefixed positionals verbatim.
     {
         const parsed = try parseArgs(gpa, &environ, &.{ "pin", "--", "-weird.gguf" });
         defer freeParsed(parsed, gpa);
@@ -6994,20 +6152,17 @@ test "the inline secret comes from MODELFS_PSK_VALUE and has no flag" {
         defer freeParsed(parsed, gpa);
         try std.testing.expectEqualStrings("env-secret", parsed.opts.psk_value.?);
     }
-    // No argv spelling exists: a secret on the command line is world-readable
-    // through /proc/<pid>/cmdline, so the flag is an unknown one.
+    // No `--psk-value` flag (argv is world-readable via /proc/<pid>/cmdline).
     try std.testing.expectError(
         error.UnknownFlag,
         parseArgs(gpa, &environ, &.{ "mount", "--psk-value", "flag-secret" }),
     );
-    // Combined with an explicit file source on mount, loadPsk would silently
-    // prefer the env secret while the operator believed --psk won.
+    // Conflict on mount when combined with --psk.
     try std.testing.expectError(
         error.ConflictingPsk,
         parseArgs(gpa, &environ, &.{ "mount", "--psk", "/etc/modelfs.psk" }),
     );
-    // status/peers/pin/unpin never load the secret; a shell-wide inline value
-    // must not fail them the way the e2e suites pass --psk.
+    // Non-mount commands ignore PSK values, so ambient MODELFS_PSK_VALUE + --psk is allowed.
     {
         const parsed = try parseArgs(gpa, &environ, &.{ "status", "--psk", "/etc/modelfs.psk" });
         defer freeParsed(parsed, gpa);
@@ -7023,8 +6178,7 @@ test "MODELFS_PSK and MODELFS_PSK_VALUE conflict on mount" {
     try environ.put("MODELFS_PSK", "/env/psk");
     try environ.put("MODELFS_PSK_VALUE", "env-secret");
     try std.testing.expectError(error.ConflictingPsk, parseArgs(gpa, &environ, &.{"mount"}));
-    // config shares mount's scope: it reports the knobs a mount would run
-    // with, so it refuses the same pair instead of printing both sources.
+    // config shares mount's scope and refuses the same conflicting pair.
     try std.testing.expectError(error.ConflictingPsk, parseArgs(gpa, &environ, &.{"config"}));
     // Either source alone still applies.
     _ = environ.orderedRemove("MODELFS_PSK_VALUE");
@@ -7040,16 +6194,12 @@ test "parseArgs refuses whitespace-only path flags on every command" {
     const gpa = std.testing.allocator;
     var environ = std.process.Environ.Map.init(gpa);
     defer environ.deinit();
-    // A whitespace-only --cache/--origin/--psk is as unusable as an empty
-    // one; env values trim to unset, but an explicit flag keeps its refusal
-    // instead of reaching config or a later realpath as a usable path.
+    // Whitespace-only path flags fail MissingValue; real paths are not trimmed.
     try std.testing.expectError(error.MissingValue, parseArgs(gpa, &environ, &.{ "config", "--cache", "  " }));
     try std.testing.expectError(error.MissingValue, parseArgs(gpa, &environ, &.{ "config", "--origin", " \t\r\n" }));
     try std.testing.expectError(error.MissingValue, parseArgs(gpa, &environ, &.{ "status", "--psk", " " }));
     try std.testing.expectError(error.MissingValue, parseArgs(gpa, &environ, &.{ "mount", "--cache=" }));
-    // Surrounding whitespace on a real value is not trimmed either: it
-    // stays part of the path as typed, so the refusal above is the only
-    // whitespace gate, and a real path still parses.
+    // Real path values parse untouched.
     {
         const parsed = try parseArgs(gpa, &environ, &.{ "config", "--cache", "/real/cache" });
         defer freeParsed(parsed, gpa);
@@ -7073,9 +6223,7 @@ test "env MODELFS_ID follows the --id mount-only scope" {
     const gpa = std.testing.allocator;
     var environ = std.process.Environ.Map.init(gpa);
     defer environ.deinit();
-    // Outside mount the ambient id is neither applied nor refused: status
-    // never reads it, so a shell-wide MODELFS_ID must not break the command
-    // (the explicit flag is rejected there by rejectOutsideMount instead).
+    // Outside mount/config, ambient MODELFS_ID is ignored (neither applied nor rejected).
     try environ.put("MODELFS_ID", "x\"y");
     {
         const parsed = try parseArgs(gpa, &environ, &.{"status"});
@@ -7087,13 +6235,9 @@ test "env MODELFS_ID follows the --id mount-only scope" {
 }
 
 test "embedded version parses as semver" {
-    // build_options.version is extracted from build.zig.zon by build.zig;
-    // `modelfs version` must only ever print a well-formed release string.
-    // Pin the parsed components, not just parse success: a zon edit that
-    // swapped major/minor would still parse and still ship a wrong version.
+    // Pin build_options.version (from build.zig.zon) to well-formed 0.x.y semver.
     const v = try std.SemanticVersion.parse(build_options.version);
-    // Shipped releases are 0.x.y: a zon edit zeroing major is plausible,
-    // zeroing minor would collapse every release onto 0.0.x.
+    // Releases are 0.x.y with minor > 0.
     try std.testing.expect(v.major == 0);
     try std.testing.expect(v.minor > 0);
     var buf: [64]u8 = undefined;
@@ -7107,9 +6251,7 @@ test "loadPsk refuses empty secrets and trims file contents" {
     const scratch = try sys.scratchDir(&db, "modelfs-psk");
     defer sys.deleteTree(std.testing.io, scratch);
 
-    // Group-readable PSK files warn at load; world-readable ones refuse.
-    // Tests that must load a secret chmod 0600 after write. The log ceiling
-    // still hides the group warning for the 0640 case below.
+    // Silence expected group-readable (0640) warning in test runner output.
     const prev_log_level = std.testing.log_level;
     std.testing.log_level = .err;
     defer std.testing.log_level = prev_log_level;
@@ -7120,21 +6262,16 @@ test "loadPsk refuses empty secrets and trims file contents" {
         defer gpa.free(psk);
         try std.testing.expectEqualStrings("inline secret with enough length", psk);
     }
-    // ...and surrounding whitespace/newlines, matching the file form, so
-    // EnvironmentFile lines and `$(cat psk)`-shaped copies of a file secret
-    // produce the same token. bearerOk trims only the received token.
+    // Inline secret trims surrounding whitespace like file form (matching bearerOk).
     {
         const psk = try loadPsk(gpa, .{ .psk_value = "  topsecret padded well past the floor  \r\n" });
         defer gpa.free(psk);
         try std.testing.expectEqualStrings("topsecret padded well past the floor", psk);
     }
-    // ...but an empty or whitespace-only one would authenticate every
-    // "Bearer " request (or 401 forever against a trimmed wire token).
+    // Empty/whitespace-only inline secret fails EmptyPsk.
     try std.testing.expectError(error.EmptyPsk, loadPsk(gpa, .{ .psk_value = "" }));
     try std.testing.expectError(error.EmptyPsk, loadPsk(gpa, .{ .psk_value = " \t\n" }));
-    // Below the floor is refused, not merely warned about: the peer port
-    // takes bearer guesses at line rate with no lockout, so a one-word
-    // secret is brute-forceable online. The boundary itself loads.
+    // Enforce min_psk_bytes floor (boundary itself loads).
     try std.testing.expectError(error.PskTooShort, loadPsk(gpa, .{ .psk_value = "a" }));
     try std.testing.expectError(error.PskTooShort, loadPsk(gpa, .{ .psk_value = &@as([proto.min_psk_bytes - 1]u8, @splat('k')) }));
     {
@@ -7142,17 +6279,14 @@ test "loadPsk refuses empty secrets and trims file contents" {
         defer gpa.free(psk);
         try std.testing.expectEqual(@as(usize, proto.min_psk_bytes), psk.len);
     }
-    // The file form is capped at proto.max_psk_bytes; the inline form must
-    // match or a huge env value would start the daemon and then fail the
-    // peer request head.
+    // Inline max_psk_bytes matches file form (measured after trimming).
     try std.testing.expectError(error.PskTooLarge, loadPsk(gpa, .{ .psk_value = &@as([proto.max_psk_bytes + 1]u8, @splat('k')) }));
     {
         const psk = try loadPsk(gpa, .{ .psk_value = &@as([proto.max_psk_bytes]u8, @splat('k')) });
         defer gpa.free(psk);
         try std.testing.expectEqual(@as(usize, proto.max_psk_bytes), psk.len);
     }
-    // Cap is the trimmed token: a max-size secret plus a trailing newline
-    // (EnvironmentFile, a copied psk file) is still one legal token.
+    // Trailing newline does not count toward max_psk_bytes.
     {
         const psk = try loadPsk(gpa, .{ .psk_value = &@as([proto.max_psk_bytes]u8, @splat('k')) ++ "\n" });
         defer gpa.free(psk);
@@ -7166,10 +6300,7 @@ test "loadPsk refuses empty secrets and trims file contents" {
         const absent = try std.mem.print(&pb, "{s}/absent.psk", .{scratch});
         try std.testing.expectError(error.MissingPsk, loadPsk(gpa, .{ .psk_file = absent }));
     }
-    // A path that exists but cannot be opened must be reported unreadable,
-    // not "missing": the remediation for a missing file would misdiagnose
-    // it. A regular file in place of the final directory component makes
-    // open fail ENOTDIR deterministically, even under root.
+    // Unopenable path (ENOTDIR via file blocker, works even as root) returns PskUnreadable, not MissingPsk.
     {
         var pb: [160]u8 = undefined;
         const blocker = try std.mem.print(&pb, "{s}/blocker", .{scratch});
@@ -7202,9 +6333,7 @@ test "loadPsk refuses empty secrets and trims file contents" {
         try std.testing.expectEqual(@as(i32, 0), sys.c.chmod(try sys.toZ(&zb, fp), 0o600));
         try std.testing.expectError(error.EmptyPsk, loadPsk(gpa, .{ .psk_file = fp }));
     }
-    // World-readable is a stolen credential waiting to happen: refuse
-    // rather than warn. Group-readable still loads (a dedicated group
-    // is a valid deployment) and is the warning the log ceiling hides.
+    // Refuse world-readable (0644); allow group-readable (0640, logs warning).
     {
         var pb: [160]u8 = undefined;
         const world = try std.mem.print(&pb, "{s}/world.psk", .{scratch});
@@ -7263,10 +6392,7 @@ test "loadPsk refuses line breaks but rides every other byte header-safe" {
     std.testing.log_level = .err;
     defer std.testing.log_level = prev_log_level;
 
-    // sendRequest embeds the secret verbatim in one HTTP header line; an
-    // interior CR/LF splits the head there, so both nodes' fetches 401
-    // forever while reads silently fall back to NFS. Refused at load, for
-    // the inline value...
+    // Interior CR/LF would split HTTP Authorization header: refuse inline and file forms.
     try std.testing.expectError(error.PskNotHeaderSafe, loadPsk(gpa, .{ .psk_value = "ab\rcd padded well past the floor ok" }));
     try std.testing.expectError(error.PskNotHeaderSafe, loadPsk(gpa, .{ .psk_value = "ab\ncd padded well past the floor ok" }));
     try std.testing.expectError(error.PskNotHeaderSafe, loadPsk(gpa, .{ .psk_value = "a\r\nb padded well past the floor ok" }));
@@ -7279,9 +6405,7 @@ test "loadPsk refuses line breaks but rides every other byte header-safe" {
         try std.testing.expectEqual(@as(i32, 0), sys.c.chmod(try sys.toZ(&zb, fp), 0o600));
         try std.testing.expectError(error.PskNotHeaderSafe, loadPsk(gpa, .{ .psk_file = fp }));
     }
-    // Everything else survives verbatim: spaces and tabs (both sides trim
-    // only the token's ends), high bytes, and multi-byte UTF-8 spellings of
-    // the same secret ride the slice-based head parser byte-exact.
+    // Interior spaces/tabs, high bytes, and UTF-8 survive verbatim.
     {
         const psk = try loadPsk(gpa, .{ .psk_value = "ke\u{e9}y \ttw\xfeice padded well past the floor" });
         defer gpa.free(psk);
@@ -7297,16 +6421,12 @@ test "disableCoreDumps zeros RLIMIT_CORE" {
 }
 
 test "scrubPskEnv X-fills MODELFS_PSK_VALUE in place" {
-    // The entry must keep its '=': std's Environ.scan slices the value as
-    // entry[key_end + 1 .. nul], and a keyless '='-less entry (start > end)
-    // panics the first std.log of the process. Children therefore inherit
-    // the known knob with a meaningless value instead of the secret.
+    // Keep '=' intact (std's Environ.scan panics without '='); only X-fill value bytes.
     try std.testing.expectEqual(@as(c_int, 0), sys.c.setenv("MODELFS_PSK_VALUE", "inline-secret", 1));
     try std.testing.expect(sys.c.getenv("MODELFS_PSK_VALUE") != null);
     scrubPskEnv();
     const scrubbed = sys.c.getenv("MODELFS_PSK_VALUE") orelse return error.TestUnexpectedValue;
-    // getenv returns the value past the '=': X-filled, exactly as long as
-    // the secret was, entry (and its '=') otherwise intact.
+    // getenv returns the X-filled value past '=' with identical length.
     const scrubbed_str = std.mem.span(scrubbed);
     try std.testing.expectEqual(@as(usize, "inline-secret".len), scrubbed_str.len);
     try std.testing.expect(std.mem.allEqual(u8, scrubbed_str, 'X'));
@@ -7323,8 +6443,7 @@ test "buildSeeds passes numeric ips through and resolves names" {
         try std.testing.expectEqual(@as(u16, 19099), sl.addrs.items[0].port);
         try std.testing.expectEqual(@as(usize, 0), sl.owned_ips.items.len);
     }
-    // Name form: documented "--seed HOST[:PORT]". Resolved here (localhost
-    // via /etc/holds no-network hosts file) and owned by the list.
+    // Hostname form resolves via /etc/hosts and is owned by owned_ips.
     {
         var sl = try buildSeeds(gpa, &.{"localhost"});
         defer sl.deinit(gpa);
@@ -7333,12 +6452,9 @@ test "buildSeeds passes numeric ips through and resolves names" {
         try std.testing.expectEqual(@as(u16, proto.default_port), sl.addrs.items[0].port);
         try std.testing.expectEqual(@as(usize, 1), sl.owned_ips.items.len);
     }
-    // Malformed specs keep parseArgs' named failure path (port overflow
-    // surfaces as the underlying parse error, as proto.parseHostPort has always
-    // propagated it).
+    // Malformed specs propagate underlying parse errors from proto.parseHostPort.
     try std.testing.expectError(error.Overflow, buildSeeds(gpa, &.{"h:70000"}));
-    // parseArgs already refuses these; buildSeeds is the mount-time backstop
-    // for a hostname that resolved to the unspecified address.
+    // Mount-time backstop for undialable IPs (e.g. DNS resolving to 0.0.0.0).
     try std.testing.expectError(error.SeedUndialable, buildSeeds(gpa, &.{"0.0.0.0"}));
     try std.testing.expectError(error.SeedUndialable, buildSeeds(gpa, &.{"255.255.255.255:19099"}));
 }
@@ -7400,8 +6516,7 @@ test "leaseAddrs follows --listen and falls back to loopback" {
         try std.testing.expectEqual(@as(u16, 19091), addrs.items[0].port);
         try std.testing.expectEqual(@as(u16, 19090), addrs.items[1].port);
     }
-    // --advertise order is canonicalized the same way: 10.0.0.1 before
-    // 10.0.0.2 regardless of flag order.
+    // Canonicalize --advertise order regardless of flag order.
     {
         var opts = Opts{};
         opts.listen_port = 19091;
@@ -7427,9 +6542,7 @@ test "leaseAddrs follows --listen and falls back to loopback" {
         try std.testing.expectEqual(@as(usize, 1), addrs.items.len);
         try std.testing.expectEqualStrings("10.0.0.9", addrs.items[0].ip);
     }
-    // Without --advertise, every advertised local IP publishes with the
-    // effective listening port, sorted by ip so getifaddrs order cannot
-    // decide the lease document.
+    // Without --advertise, sort local IPs so getifaddrs order never affects leases.
     {
         const local = [_][]const u8{ "192.168.1.5", "10.1.1.5" };
         var addrs = try discover.leaseAddrs(gpa, &.{}, &local, 18080);
@@ -7754,9 +6867,7 @@ test "cli json mode reports usage as the last stderr line" {
         try std.testing.expect(body.get("message").?.string.len > 0);
         try std.testing.expect(body.get("hint") != null);
     }
-    // A bad flag value is the same usage channel as an unknown command:
-    // JSON mode must still leave one error object as the last stderr line,
-    // and stdout must stay empty so a pipe cannot parse the refusal as data.
+    // Bad flag value in JSON mode emits one error object on stderr and empty stdout.
     out.clearRetainingCapacity();
     err.clearRetainingCapacity();
     try std.testing.expectEqual(@as(u8, 2), try cli(io, gpa, &env, &.{ "-o", "json", "mount", "--piece", "nope" }, null));
@@ -7777,9 +6888,7 @@ test "json error encoding refuses invalid UTF-8 argv bytes" {
     defer err.deinit(gpa);
     captured_stderr = &err;
     defer captured_stderr = null;
-    // A raw 0xFF command word (non-UTF-8 argv) reaches diagKind verbatim;
-    // Stringify would copy it into the JSON document, which strict parsers
-    // reject as undecodable. The emitter must fall back instead.
+    // Invalid UTF-8 argv byte (0xff) must trigger the fixed JSON error fallback.
     writeErrorJson("usage", "unknown command \"bad\xff\"", "see 'modelfs help'");
     try std.testing.expectEqualStrings("{\"error\":{\"kind\":\"failed\",\"message\":\"failed to encode error\"}}\n", err.items);
     err.clearRetainingCapacity();
@@ -7844,9 +6953,7 @@ test "countManifestPairs matches pairwise manifestOverlapPrepared across edge ca
 
 test "countManifestPairs deduplicates repeated manifest runs alongside unrelated manifests" {
     const gpa = std.testing.allocator;
-    // 4 manifests sharing 8 base digests (run length 4 >= 3 repeated 8 times),
-    // plus a subset of 3 sharing an extra digest, plus 1 unrelated manifest
-    // keeping seen_pairs.count() strictly below max_pairs throughout the scan.
+    // 4 manifests sharing 8 digests + subset of 3 sharing 1 more + 1 unrelated (keeps seen_pairs < max_pairs).
     var shared_digests: [9][piece.digest_len]u8 = undefined;
     for (&shared_digests, 0..) |*d, i| d.* = @splat(@as(u8, @intCast(0x20 + i)));
     const uniq_a: [piece.digest_len]u8 = @splat(0xA1);

@@ -1,8 +1,6 @@
 #!/usr/bin/env bash
-# Sourced by the scripts here that use ROOT_DIR/SCRATCH_DIR (the standalone
-# alarm and installer scripts run without it). Locates the project root by
-# walking up for build.zig.zon, so no script hardcodes how deep below the
-# root it sits, and names the one place run artifacts may be written.
+# Shared helper library for scripts using ROOT_DIR/SCRATCH_DIR (standalone alarm/installer
+# scripts omit it). Resolves ROOT_DIR by walking up to build.zig.zon.
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 while [[ ! -f "${ROOT_DIR}/build.zig.zon" ]]; do
@@ -22,39 +20,28 @@ unset _mf_parent
 # shellcheck disable=SC2034 # used by the scripts that source this file
 SCRIPTS_DIR="${ROOT_DIR}/scripts"
 
-# Run artifacts (mount points, origins, caches, logs) go here, never /tmp:
-# /tmp is tmpfs on these hosts, so a multi-gigabyte piece cache written there
-# is charged to RAM and disappears on reboot. Gitignored.
+# Gitignored on-disk scratch dir for run artifacts (never /tmp tmpfs, which charges caches to RAM).
 # shellcheck disable=SC2034 # used by the scripts that source this file
 SCRATCH_DIR="${ROOT_DIR}/.scratch"
 
-# Environment namespaces: every MODELFS_* variable belongs to the modelfs
-# binary alone, which refuses any other member of that prefix as a typo'd
-# knob rather than silently dropping it. Harness knobs exported into this
-# environment (test endpoints, drill paths) therefore live under MF_: an
-# exported MODELFS_-spelled knob would make every modelfs invocation in these
-# scripts die with "unknown environment variable" before its command ever
-# ran. Current members: MF_TEST_HOST, MF_TEST_PORT (test_fault_tolerance.sh),
-# MF_DRILL_LOG, MF_DRILL_LIVE, MF_DRILL_CLONE_MP, MF_DRILL_KEEP,
-# MF_DRILL_MAX_SNAP_AGE, MF_DRILL_MAX_REPLICA_AGE, MF_DRILL_REPLICA,
-# MF_DRILL_SCRATCH (dr_restore_drill.sh; --age-only is the hourly
-# snapshot-age alarm), MF_DRILL_LOG_MAX_AGE (check_drill_log.sh),
-# MF_NAS_DEST (install_nas_backup.sh), MF_OFFSITE_DATASET,
-# MF_OFFSITE_MAX_AGE (check_offsite.sh), MF_RESTORE_FROM,
-# MF_RESTORE_LOCAL_FROM, MF_RESTORE_MOUNTPOINT, MF_RESTORE_SHARENFS,
-# MF_RESTORE_LOG (dr_pool_restore.sh), MF_POINT_DATASET, MF_POINT_LIVE,
-# MF_POINT_CLONE, MF_POINT_CLONE_MP (dr_point_restore.sh),
-# MF_HOTRELOAD_PORT
-# (test_hot_reload.sh), MF_CLUSTER_BASE_PORT
-# (run_cluster_e2e_9nodes.sh), MF_SYNCOID_SRC, MF_SYNCOID_DEST
-# (nas/syncoid-models.service), MF_DRILL_DATASET (nas/modelfs-drill.service,
-# nas/modelfs-snap-age.service), MF_STUB_CLONE_RACE, MF_STUB_DESTROY_FAIL,
-# MF_STUB_UNMOUNT_FAIL (test_dr_restore_drill.sh's stub zfs),
-# MF_APT_SNAPSHOT_DATE (install_libfuse3_dev.sh). check.sh
-# compares the members read under scripts/ against this list.
+# Environment namespaces: MODELFS_* belongs solely to modelfs (unknown names abort
+# startup); harness knobs use MF_* (checked against this list by check.sh):
+# test_fault_tolerance.sh: MF_TEST_HOST, MF_TEST_PORT;
+# dr_restore_drill.sh (--age-only hourly alarm): MF_DRILL_LOG, MF_DRILL_LIVE,
+#   MF_DRILL_CLONE_MP, MF_DRILL_KEEP, MF_DRILL_MAX_SNAP_AGE,
+#   MF_DRILL_MAX_REPLICA_AGE, MF_DRILL_REPLICA, MF_DRILL_SCRATCH;
+# check_drill_log.sh: MF_DRILL_LOG_MAX_AGE; install_nas_backup.sh: MF_NAS_DEST;
+# check_offsite.sh: MF_OFFSITE_DATASET, MF_OFFSITE_MAX_AGE;
+# dr_pool_restore.sh: MF_RESTORE_FROM, MF_RESTORE_LOCAL_FROM,
+#   MF_RESTORE_MOUNTPOINT, MF_RESTORE_SHARENFS, MF_RESTORE_LOG;
+# dr_point_restore.sh: MF_POINT_DATASET, MF_POINT_LIVE, MF_POINT_CLONE, MF_POINT_CLONE_MP;
+# test_hot_reload.sh: MF_HOTRELOAD_PORT; run_cluster_e2e_9nodes.sh: MF_CLUSTER_BASE_PORT;
+# nas/syncoid-models.service: MF_SYNCOID_SRC, MF_SYNCOID_DEST;
+# nas/modelfs-drill.service, nas/modelfs-snap-age.service: MF_DRILL_DATASET;
+# test_dr_restore_drill.sh (stub zfs): MF_STUB_CLONE_RACE, MF_STUB_DESTROY_FAIL, MF_STUB_UNMOUNT_FAIL;
+# install_libfuse3_dev.sh: MF_APT_SNAPSHOT_DATE.
 
-# Dotted numeric compare: 0.16.1 >= 0.16.0, 3.12.4 >= 3.12, 0.15.99 < 0.16.0.
-# Extra trailing components on cur count as 0 against a longer min.
+# Dotted numeric compare (cur >= min); missing trailing components in cur default to 0.
 version_ge() {
     awk -v cur="$1" -v min="$2" 'BEGIN {
         ncur = split(cur, c, /[^0-9]+/)
@@ -69,10 +56,7 @@ version_ge() {
     }'
 }
 
-# The released version, as the changelog gate, the docs gate, and
-# scripts/check_release_tag.sh read it. A manifest that names no version, or
-# more than one, is a manifest the checks cannot reason about: fail by name
-# rather than let a caller compare an empty string.
+# Read single .version from build.zig.zon (used by check.sh and check_release_tag.sh); fail on missing/duplicate.
 zon_version() {
     local v
     v="$(sed -n 's/^[[:space:]]*\.version *= *"\([^"]*\)".*/\1/p' "${ROOT_DIR}/build.zig.zon")"
@@ -83,23 +67,16 @@ zon_version() {
     printf '%s' "${v}"
 }
 
-# The spark-node deploy ABI and the one place its cross-build flags live.
-# scripts/cross_aarch64.sh builds the binary and scripts/repro_check.sh
-# proves it byte-identical; both take the flags from here so the two cannot
-# drift into testing a recipe the release does not ship.
+# Spark deploy ABI shared by cross_aarch64.sh and repro_check.sh so build and repro stay identical.
 CROSS_TARGET="aarch64-linux-gnu.2.39"
 
-# The vendored arm64 libfuse3 paths cross_aarch64.sh extracts, exported as
-# FUSE_INC and FUSE_LIB. Call scripts/extract_fuse3_arm64.sh first.
+# Extracted arm64 libfuse3 paths (FUSE_INC, FUSE_LIB); call scripts/extract_fuse3_arm64.sh first.
 fuse_arm64_paths() {
     FUSE_INC="${SCRATCH_DIR}/fuse3-arm64/root/usr/include/fuse3"
     FUSE_LIB="${SCRATCH_DIR}/fuse3-arm64/lib"
 }
 
-# The spark cross-build's -D flags, as the global array
-# CROSS_AARCH64_FLAGS: the same set the sparks CI job and release.yml build
-# with. An array rather than printed lines so callers splice it directly and
-# a failed subshell cannot be masked by a process substitution.
+# Spark cross-build -D flags in CROSS_AARCH64_FLAGS (shared by sparks CI/release.yml; array avoids subshell masking).
 # shellcheck disable=SC2034 # read by the scripts that source this file
 CROSS_AARCH64_FLAGS=()
 cross_aarch64_flags() {
@@ -112,16 +89,9 @@ cross_aarch64_flags() {
     )
 }
 
-# The shipped musl static recipe's -D flags, as the global arrays
-# STATIC_TEST_FLAGS / STATIC_BUILD_FLAGS, set by static_test_flags /
-# build_static_flags <target>: the same set the static-linux CI job,
-# release.yml, and scripts/ci.sh test with, and scripts/build_static.sh
-# ships. The two helpers set the identical flags (one recipe, tested then
-# built), kept as two names so call sites read as test vs release build;
-# an array rather than printed lines so callers splice it directly and a
-# failed subshell cannot be masked by a process substitution.
-# scripts/build_static.sh wraps the flags with identity checks (target,
-# native machine) on its own line.
+# Shipped musl static -D flags in STATIC_TEST_FLAGS / STATIC_BUILD_FLAGS (identical
+# recipe shared by static-linux CI, release.yml, ci.sh, build_static.sh; two names
+# distinguish test vs build, arrays avoid subshell masking).
 # shellcheck disable=SC2034 # read by the scripts that source this file
 STATIC_TEST_FLAGS=()
 static_test_flags() {
@@ -144,24 +114,15 @@ build_static_flags() {
     )
 }
 
-# sha256 of the official zig-x86_64-linux tarball for the
-# minimum_zig_version in build.zig.zon. A version names a download, not the
-# bytes behind it, so the toolchain artifact is pinned by digest and the pin
-# is bumped together with minimum_zig_version. run_vm_cluster_e2e.sh
-# verifies the tarball it fetches with it; scripts/sbom.py carries it as the
-# zig component's hash, so an inventory consumer sees which compiler bytes
-# this tree builds with. The aarch64 native gate installs the aarch64
-# Linux tarball instead, so its digest is pinned beside the x86_64 one:
-# otherwise an aarch64 contributor verifies a tarball this tree never
-# checks, and a bumped minimum_zig_version silently leaves the native
-# gate on unverified bytes.
+# SHA-256 digests of official x86_64 and aarch64 Linux Zig tarballs for
+# build.zig.zon minimum_zig_version (bump together). Verified by
+# run_vm_cluster_e2e.sh (x86_64) and emitted by scripts/sbom.py (both).
 # shellcheck disable=SC2034 # read by run_vm_cluster_e2e.sh and scripts/sbom.py
 ZIG_TARBALL_SHA256="3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a"
 # shellcheck disable=SC2034 # read by scripts/sbom.py
 ZIG_AARCH64_TARBALL_SHA256="a1546d5646eb184437918d6635ca6b762a0e889eac09cef720ee7a1ed3fe7795"
 
-# Named preflight for scripts that invoke `zig build`: a missing toolchain
-# otherwise dies as bash "command not found" with no pointer at setup.
+# Preflight for scripts running `zig build`; enforces exact minimum_zig_version match.
 require_zig() {
     local min_zig zig_ver
     min_zig="$(sed -n 's/^[[:space:]]*\.minimum_zig_version *= *"\([^"]*\)".*/\1/p' "${ROOT_DIR}/build.zig.zon")"
@@ -180,13 +141,8 @@ require_zig() {
     fi
 }
 
-# Named preflight for harnesses that run the repo's Python CLIs. The floor
-# is .python-version (exact patch, the same pin CI installs); an older
-# interpreter used to die as a SyntaxError inside 3.10+ type hints. Harnesses
-# only require >= that floor; scripts/check.sh pins the venv to the exact patch.
-# A pinned .venv from `uv sync --frozen` wins over PATH's python3: CONTRIBUTING
-# tells contributors to use .venv/bin/python3, and a distro 3.12.3 beside a
-# correct 3.12.16 venv used to fail here while the gate passed.
+# Preflight for Python harnesses: prefers .venv/bin/python3 over PATH and requires
+# >= .python-version (check.sh enforces exact patch).
 require_python() {
     if [[ -x "${ROOT_DIR}/.venv/bin/python3" ]]; then
         export PATH="${ROOT_DIR}/.venv/bin:${PATH}"
@@ -214,10 +170,8 @@ require_python() {
     fi
 }
 
-# Usage text is read from stdin so each script keeps its own --help body.
-# -h/--help prints it on stdout and exits 0; any other argument prints it
-# on stderr and exits 2, so `./scripts/foo.sh --help` cannot start a build,
-# a FUSE mount, or a test run.
+# Read usage text from stdin: -h/--help prints to stdout (exit 0); any other args
+# print to stderr (exit 2) so bad invocations cannot start mounts/builds.
 usage_no_args() {
     local text
     text="$(cat)" || exit 1
@@ -231,9 +185,7 @@ usage_no_args() {
     fi
 }
 
-# FUSE-mounting harnesses call this before spawning daemons so a missing
-# /dev/fuse or helper fails with a named install hint instead of nine
-# "fusermount: mount failed" lines after the cluster is already half up.
+# Preflight for FUSE harnesses: verify /dev/fuse and fusermount3 before spawning daemons.
 require_fuse() {
     local problems=()
     if [[ ! -e /dev/fuse ]]; then
@@ -250,16 +202,9 @@ require_fuse() {
     fi
 }
 
-# True when tar on PATH speaks the GNU dialect the build/release recipes
-# need (--format/--sort/--mtime normalization for the licenses tarball,
-# --null/--ignore-failed-read for the repro tree copy,
-# --warning/--no-same-* for the vendored-.deb unpack). Probed by
-# capability, not tar --version text (GNU and BusyBox phrasing differ) or
-# OS name: BusyBox tar, the default tar on the musl/Alpine hosts the
-# shipped static binaries run on, rejects every one of these flags and
-# used to die mid-recipe with usage text. Exits 1 by name, like
-# require_zig/require_fuse, so --help handling above the call site is
-# unaffected.
+# Probe GNU tar capabilities needed by release/repro/unpack recipes
+# (--format/--sort/--mtime, --null/--ignore-failed-read, --warning/--no-same-*);
+# probes flags directly rather than --version to reject BusyBox tar cleanly.
 require_gnu_tar() {
     if ! command -v tar >/dev/null 2>&1; then
         echo "cannot run: tar not found on PATH (need GNU tar; see CONTRIBUTING.md setup)" >&2
@@ -279,13 +224,8 @@ require_gnu_tar() {
     fi
 }
 
-# Release and repro recipes need more than GNU tar: gzip -n (no name or
-# timestamp in the stream), sha256sum, cmp, and od are coreutils-class
-# tools BusyBox/BSD variants lack or spell differently (BusyBox dd has no
-# status=none; BusyBox sha256sum exists but coreutils is what CI pins).
-# Probed by capability so a missing tool fails by name before any work,
-# like require_gnu_tar, instead of a bare "command not found" mid-recipe.
-# Callers that only need one tool keep their own command -v probe.
+# Probe coreutils/GNU gzip capabilities for release/repro recipes: gzip -n
+# (deterministic header), stdin sha256sum, cmp, and od.
 require_gnu_tools() {
     local tool
     for tool in gzip sha256sum cmp od; do
@@ -304,9 +244,7 @@ require_gnu_tools() {
     fi
 }
 
-# Harnesses generate fixtures with coreutils dd status=none, which
-# BusyBox dd rejects. Probe the capability once so a BusyBox host fails
-# by name instead of dying mid-fixture with usage text.
+# Probe GNU dd status=none (BusyBox dd rejects it) before generating fixtures.
 require_gnu_dd() {
     if ! command -v dd >/dev/null 2>&1; then
         echo "cannot run: dd not found on PATH (need GNU coreutils dd; see CONTRIBUTING.md setup)" >&2
@@ -318,10 +256,8 @@ require_gnu_dd() {
     fi
 }
 
-# True when path is a 64-bit little-endian ELF with e_machine EM_AARCH64.
-# Reads header bytes via POSIX od instead of file(1) text, which changes
-# across GNU file versions, locales, and busybox. Does not rely on set -e
-# (callers use the status in &&/||).
+# Return 0 if $1 is a 64-bit LE ELF with EM_AARCH64 (raw od bytes, not file(1));
+# safe under &&/|| without set -e.
 assert_aarch64_elf() {
     local bin="$1" ident machine
     ident="$(od -An -t x1 -N 6 "${bin}")" || return 1
@@ -341,18 +277,10 @@ assert_aarch64_elf() {
     return 0
 }
 
-# True when path is a fully static 64-bit little-endian ELF of the given
-# machine ("3e00" = x86-64, "b700" = aarch64): ET_DYN (static-PIE, the
-# release binaries keep ASLR), a program header table with no PT_INTERP, a
-# dynamic table with no DT_NEEDED, eager binding (DT_BIND_NOW or DF_BIND_NOW
-# in DT_FLAGS, plus DF_1_NOW in DT_FLAGS_1) and DF_1_PIE in DT_FLAGS_1 --
-# the same full-RELRO/PIE assertions checkHardenedElf (src/elf_check.zig)
-# runs on the host-linked binary, so the static release binaries this
-# verifier alone gates cannot ship lazy binding or a non-PIE ET_DYN -- a
-# PT_GNU_RELRO entry, and a PT_GNU_STACK whose flags are RW
-# (non-executable). Reads raw header bytes (POSIX od) like
-# assert_aarch64_elf, not file(1) text. Does not rely on set -e (callers
-# use the status in &&/||).
+# Return 0 if $1 is a static-PIE 64-bit LE ELF for machine $2 ("3e00"=x86-64,
+# "b700"=aarch64): ET_DYN, no PT_INTERP/DT_NEEDED, PT_GNU_RELRO, non-exec
+# PT_GNU_STACK, eager binding (DT_BIND_NOW/DF_BIND_NOW/DF_1_NOW), and DF_1_PIE
+# (mirrors checkHardenedElf in src/elf_check.zig). Uses od; safe under &&/||.
 assert_static_elf() {
     local bin="$1" machine_want="$2"
     local ident etype machine phoff phentsize phnum i off ptype pflags saw_relro=0 saw_interp=0 saw_dyn=0 saw_stack=0 saw_bindnow=0 saw_pie=0 dyn_off dtag dval
@@ -388,11 +316,8 @@ assert_static_elf() {
             03000000) saw_interp=1 ;;
             52e57464) saw_relro=1 ;;
             51e57464)
-                # PT_GNU_STACK. p_flags is the little-endian u32 at +4, so
-                # its low byte, which holds PF_X in bit 0, is the first
-                # byte od prints. An executable stack starts with an odd
-                # nibble; matching the last byte would read the high byte,
-                # which is zero for every real flag combination.
+                # PT_GNU_STACK: LE u32 p_flags at +4; low byte at +4 holds PF_X
+                # (bit 0), so even low byte => non-executable stack.
                 saw_stack=1
                 pflags="$(od -An -t x1 -j $(( off + 4 )) -N 1 "${bin}")" || return 1
                 pflags="$(printf '%s' "${pflags}" | tr -d '[:space:]')"
@@ -428,12 +353,9 @@ assert_static_elf() {
         echo "static ELF without PT_GNU_STACK: ${bin}" >&2
         return 1
     fi
-    # The dynamic table holds 16-byte entries (d_tag, d_val) and ends at
-    # DT_NULL (0). DT_NEEDED is tag 1; a static binary must name no library.
-    # DT_BIND_NOW is tag 24; DT_FLAGS is tag 30 (DF_BIND_NOW = 0x8) and
-    # DT_FLAGS_1 is tag 0x6ffffffb (DF_1_NOW = 0x1, DF_1_PIE = 0x08000000).
-    # Values are read unsigned decimal from od -t u8, so the flag tests are
-    # arithmetic on the same integers elf_check.zig masks.
+    # 16-byte Elf64_Dyn entries (d_tag, d_val) ending at DT_NULL (0):
+    # DT_NEEDED=1 (forbidden), DT_BIND_NOW=24, DT_FLAGS=30 (DF_BIND_NOW=0x8),
+    # DT_FLAGS_1=0x6ffffffb (DF_1_NOW=0x1, DF_1_PIE=0x08000000).
     for ((i = 0; i < 4096; i++)); do
         dtag="$(od -An -t u8 -j $(( dyn_off + i * 16 )) -N 8 "${bin}")" || return 1
         dtag="${dtag//[[:space:]]/}"
@@ -467,13 +389,8 @@ assert_static_elf() {
     return 0 # checked
 }
 
-# Whole monotonic seconds from /proc/uptime (CLOCK_BOOTTIME: advances
-# across suspend, immune to NTP steps and admin clock sets). Harness
-# deadlines are durations, not wall instants: bash SECONDS and date +%s
-# both track the wall clock, so a backward step during a poll loop
-# pushes the deadline past its budget (the loop then hangs until an
-# outer timeout) and a forward step fails it at once. The dr_* scripts
-# already read /proc/uptime for RTO the same way.
+# Whole monotonic seconds from /proc/uptime (CLOCK_BOOTTIME; immune to NTP/clock
+# steps, unlike wall-clock SECONDS / date +%s). Matches dr_* RTO timing.
 mono_now_s() {
     local up
     # shellcheck disable=SC2312 # /proc/uptime always yields a value; an awk/cut failure surfaces as an empty sample below

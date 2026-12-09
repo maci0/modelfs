@@ -1,10 +1,7 @@
-//! Shared framing for std.testing.fuzz seed corpora: every harness in this
-//! tree stores one seed per entry in the shape Smith.slice reads back, so
-//! that contract lives here once instead of once per module.
+//! Shared `std.testing.fuzz` seed framing matching `Smith.slice`.
 const std = @import("std");
 
-/// One corpus entry carrying exactly `payload`: u32 little-endian length
-/// prefix, then the raw bytes.
+/// Frames `payload` as little-endian u32 length prefix followed by raw bytes.
 pub fn entry(comptime payload: []const u8) [4 + payload.len]u8 {
     var out: [4 + payload.len]u8 = undefined;
     std.mem.writeInt(u32, out[0..4], @intCast(payload.len), .little);
@@ -13,10 +10,7 @@ pub fn entry(comptime payload: []const u8) [4 + payload.len]u8 {
 }
 
 test "entry prefixes payload with a little-endian length" {
-    // Smith.slice reads a u32 length prefix then that many bytes. A raw
-    // codec blob used as a corpus seed is consumed as that prefix, so a
-    // well-formed window or MFSM never reaches the decoder. Empty and
-    // multi-byte payloads must both frame exactly.
+    // Smith.slice reads a u32 length prefix before bytes; raw blobs would be misread as length.
     const framed = entry("abcd");
     try std.testing.expectEqual(@as(usize, 8), framed.len);
     try std.testing.expectEqual(@as(u32, 4), std.mem.readInt(u32, framed[0..4], .little));

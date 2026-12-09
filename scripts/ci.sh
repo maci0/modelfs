@@ -1,10 +1,7 @@
 #!/usr/bin/env bash
-# Reproduce the host-runnable CI jobs locally as one step: the static gate, the aarch64
-# cross compile, this host's static musl leg, and the byte-identical rebuild
-# proof. Same recipes as .github/workflows/ci.yml; the cross and static
-# artifacts land under .scratch so a native zig-out/bin/modelfs is not
-# replaced. The static job's other leg is CI's other architecture, so a host
-# runs the leg it can execute.
+# Run host-runnable CI jobs locally (check, aarch64 cross-compile, this host's static musl
+# leg, reproducibility) using .github/workflows/ci.yml's recipes. Cross/static outputs land
+# under .scratch so native zig-out/bin/modelfs stays intact.
 set -euo pipefail
 shopt -s inherit_errexit
 export LC_ALL=C
@@ -66,9 +63,8 @@ else
     static_test_flags "${static_target}"
     zig build test "${STATIC_TEST_FLAGS[@]}"
     "${SCRIPTS_DIR}/build_static.sh" "${static_target}" --prefix "${STATIC_PREFIX}"
-    # The ELF asserts read program and dynamic headers, so they pass on a
-    # binary that links and then cannot start. `version` exits 0 without
-    # touching /dev/fuse, the origin, or the network.
+    # ELF checks only inspect headers; `version` proves startup without touching /dev/fuse,
+    # origin, or network.
     "${STATIC_PREFIX}/modelfs-${static_target}" version
     ci_done
 fi

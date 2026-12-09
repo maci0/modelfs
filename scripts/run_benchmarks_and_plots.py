@@ -23,9 +23,7 @@ from datetime import UTC, datetime
 from html import escape
 from pathlib import Path
 
-# Sibling modules (this directory is sys.path[0] when the script runs): the
-# daemon-readiness policy shared with cluster_verify.py, and the
-# capitalized-usage parser shared with sbom.py.
+# Sibling modules (sys.path[0]): shared CLI usage parser and /ping readiness probe.
 import cli_parser
 import peer_ping
 
@@ -67,22 +65,16 @@ def project_root() -> Path:
 
 _ROOT = project_root()
 
-# Same convention as scripts/check.sh: when the pinned .venv exists, run under
-# it, so benchmarks use the declared interpreter (.python-version) instead of
-# whatever python3 is first on PATH.
+# Prefer pinned .venv interpreter (.python-version), matching scripts/check.sh.
 _VENV_PYTHON = _ROOT / ".venv" / "bin" / "python3"
 
-# Run artifacts stay on disk in the gitignored scratch dir. The default
-# tempfile location is /tmp, which is tmpfs here: a benchmark that writes
-# piece caches there is charged to RAM and competes with the thing measured.
+# On-disk gitignored scratch dir (avoids /tmp tmpfs charging piece caches to RAM).
 _SCRATCH = _ROOT / ".scratch"
 
 
 def reexec_under_venv() -> None:
     if not _VENV_PYTHON.is_file() or Path(sys.executable).samefile(_VENV_PYTHON):
         return
-    # Absolute path of this tree's pinned interpreter; argv is that path plus
-    # this script. os.execv is the no-shell form (S605 would be the risk).
     os.execv(  # ruff: ignore[start-process-with-no-shell] -- argv is the absolute venv interpreter path
         os.fspath(_VENV_PYTHON), [os.fspath(_VENV_PYTHON), _SCRIPT, *sys.argv[1:]]
     )
@@ -108,17 +100,11 @@ def unmount(mount_dir: str) -> None:
     helper = shutil.which("fusermount3") or shutil.which("fusermount") or shutil.which("umount")
     if helper is None:
         return
-    # argv is a resolved helper plus fixed -u; no shell, no user input.
     subprocess.run([helper, "-u", mount_dir], capture_output=True, check=False)  # ruff: ignore[subprocess-without-shell-equals-true] -- resolved helper path, fixed args, no shell
 
 
 def stop_mount(p: subprocess.Popen[bytes], mount_dir: str) -> None:
-    """Tear down one benchmark mount daemon on every exit path.
-
-    terminate() without wait() would leave an unreaped child holding its peer
-    port and FUSE mount until interpreter exit; a skipped teardown (benchmark
-    mismatch or HTTP failure) would orphan the daemon across runs.
-    """
+    """Terminate, reap (kill after 10s), and unmount one daemon so ports/mounts never orphan."""
     if p.poll() is None:
         p.terminate()
         try:
@@ -141,10 +127,8 @@ class _MountSpec:
 def start_mount(
     bin_path: str, origin_dir: str, psk_file: str, spec: _MountSpec
 ) -> subprocess.Popen[bytes]:
-    # Scrub caller MODELFS_* knobs so inherited MODELFS_LOG, MODELFS_PSK_VALUE,
-    # or typo'd variables cannot perturb or abort benchmark mounts; pin --log err.
+    # Scrub inherited MODELFS_* vars so caller env cannot perturb/abort mounts; pin --log err.
     clean_env = {k: v for k, v in os.environ.items() if not k.startswith("MODELFS_")}
-    # argv is this tree's benchmark binary plus fixed mount flags.
     return subprocess.Popen(  # ruff: ignore[subprocess-without-shell-equals-true] -- resolved binary path, fixed mount flags, no shell
         [
             bin_path,
@@ -230,17 +214,13 @@ def _collect_provenance(zig: str, cpu: str) -> _Provenance:
 
 def build_modelfs(cpu: str) -> tuple[str, _Provenance]:
     print(f"=== Building modelfs binary (-Doptimize=fast -Dcpu={cpu}) ===")
-    # fast + explicit -Dcpu: default 'baseline' matches shipped release ISA
-    # (SSE2 on x86_64, NEON on aarch64) instead of silently enabling host
-    # extensions like AVX2 that shipped x86_64 binaries do not use.
-    # Isolate the output per ISA level under .scratch/ via --prefix so baseline
-    # and native binaries stay clearly named and never clobber zig-out/bin/modelfs.
+    # Default -Dcpu=baseline matches shipped release ISA (SSE2/NEON); --prefix
+    # isolates builds under .scratch/ without clobbering zig-out/bin/modelfs.
     zig = shutil.which("zig")
     if zig is None:
         sys.exit("zig not found on PATH -- see CONTRIBUTING.md")
     _SCRATCH.mkdir(parents=True, exist_ok=True)
     prefix = _SCRATCH / f"bench-bin-{cpu}"
-    # argv is the resolved zig binary plus fixed build flags; no shell.
     res = subprocess.run(  # ruff: ignore[subprocess-without-shell-equals-true] -- resolved zig binary, fixed build flags, no shell
         [zig, "build", "-Doptimize=fast", f"-Dcpu={cpu}", "--prefix", os.fspath(prefix)],
         capture_output=True,
@@ -260,18 +240,14 @@ def build_modelfs(cpu: str) -> tuple[str, _Provenance]:
 
 
 def make_origin_and_psk(temp_dir: str) -> tuple[str, str, dict[str, str]]:
-    """Fresh empty origin dir plus a 0600 per-run random PSK file and headers.
-
-    A fresh random PSK per benchmark run ensures a stale orphan daemon left
-    holding a benchmark port from an earlier crashed run immediately answers
-    HTTP 401 on /ping instead of racing `p.poll()` with HTTP 200.
+    """Create fresh origin dir, 0600 per-run random PSK file, and Bearer headers
+    (random PSK forces any stale orphan daemon on the port to answer HTTP 401).
     """
     origin_dir = Path(temp_dir) / "origin"
     psk_file = Path(temp_dir) / "modelfs.psk"
     origin_dir.mkdir(parents=True, exist_ok=True)
     psk = secrets.token_hex(32)
-    # UTF-8 named: this file is the daemon's --psk input, read back byte-exact
-    # by the verifier and trimmed to " \t\r\n" on both sides.
+    # Daemon trims " \t\r\n" from --psk.
     with psk_file.open("w", encoding="utf-8") as f:
         f.write(psk + "\n")
     psk_file.chmod(0o600)
@@ -304,9 +280,7 @@ def run_cluster_latency_benchmark(
         latencies_range_ms: list[tuple[float, float]] = []
 
         procs = []
-        # The guard opens before the first daemon spawns: a failure partway
-        # through the loop (mkdir/Popen raising) must still tear down every
-        # daemon already started, not orphan it with its FUSE mount and port.
+        # Guard before first spawn so mid-loop failure tears down already-started daemons.
         try:
             for i in range(1, 10):
                 cache_dir = Path(temp_dir) / f"cache_{i}"
@@ -328,9 +302,7 @@ def run_cluster_latency_benchmark(
                 )
                 procs.append((p, port, os.fspath(mount_dir)))
 
-            # Every listener must be up before the timed sweep: poll instead
-            # of a fixed sleep, whose guess would otherwise surface inside
-            # the measured window as ConnectionRefused.
+            # Poll readiness before timing (avoids fixed-sleep races).
             for p, port, _ in procs:
                 peer_ping.wait_for_ping(port, headers, 30.0)
                 if p.poll() is not None:
@@ -339,9 +311,7 @@ def run_cluster_latency_benchmark(
                         "(port held by a stale process?)"
                     )
 
-            # Warm up all listeners once, then measure 6 symmetric interleaved
-            # rounds (3 ascending, 3 descending) and retain all per-round times
-            # so host jitter is visible alongside the best-of-6 headline.
+            # Warmup once, then 6 interleaved rounds (3 asc, 3 desc); retain full range.
             _ping_nodes(max(node_counts), headers)
             samples_sec: dict[int, list[float]] = {n: [] for n in node_counts}
             for round_idx in range(6):
@@ -361,8 +331,6 @@ def run_cluster_latency_benchmark(
                     f"(6-round range: {lo_ms}-{hi_ms} ms)"
                 )
         finally:
-            # Every spawned mount daemon must die even when a spawn or probe
-            # raises; otherwise orphans hold ports and stale FUSE mounts.
             for p, _, mount_dir_str in procs:
                 stop_mount(p, mount_dir_str)
 
@@ -403,9 +371,8 @@ def _measure_sendfile_config(
     label: str,
     test_file: str,
 ) -> list[float]:
-    """One piece-size point of Benchmark 2: hydrate 256 MiB, sync, warm up, and
-    return the 3 timed `/data` transfer durations in seconds (includes at-rest
-    BLAKE3 verification in `verifyRange` plus zero-copy `sendfile`)."""
+    """Benchmark 2 point: hydrate 256 MiB, sync, warmup, return 3 timed `/data`
+    durations (at-rest `verifyRange` BLAKE3 + zero-copy `sendfile`)."""
     cache_dir = Path(sweep.temp_dir) / f"cache_{idx}"
     mount_dir = Path(sweep.temp_dir) / f"mount_{idx}"
     cache_dir.mkdir(parents=True, exist_ok=True)
@@ -479,10 +446,8 @@ def run_throughput_vs_piece_size_benchmark(
             file_mib=payload_mib,
             span_bytes=payload_bytes,
         )
-        # Walk piece sizes in opposing orders (ascending then descending),
-        # average their best-of-3 elapsed times so every config sits at the same
-        # run midpoint (canceling linear thermal or SSD SLC-cache drift of
-        # either sign), and retain all 6 timed pass durations to report spread.
+        # Ascending + descending sweeps cancel linear thermal/SLC drift; average
+        # best-of-3 times and keep all 6 passes for spread.
         n_cfg = len(_PIECE_CONFIGS)
         elapsed_sum = [0.0] * n_cfg
         all_passes: list[list[float]] = [[] for _ in range(n_cfg)]
@@ -515,11 +480,8 @@ def run_throughput_vs_piece_size_benchmark(
 def _timed_passes(
     reps: int, fn: Callable[[], None], setup: Callable[[], None] | None = None
 ) -> list[float]:
-    """Elapsed wall times for `reps` identical runs: returning every pass lets
-    callers take `min(passes)` for the best-of-N headline while preserving the
-    full per-pass spread. `setup`, when given, runs before each timed pass and
-    is not measured (the write benchmark uses it to remove the previous pass's
-    file, so every pass creates fresh)."""
+    """Return monotonic durations for `reps` runs of `fn` (untimed `setup` runs
+    before each pass, e.g. unlinking previous write output)."""
     passes: list[float] = []
     for _ in range(reps):
         if setup is not None:
@@ -587,10 +549,8 @@ def _measure_engine_config(
     idx: int,
     cfg: tuple[str, int],
 ) -> tuple[list[float], list[float], list[float]]:
-    """One piece-size point of the engine sweep: mount a fresh daemon, warm
-    each operation, and return the 3 timed elapsed-second lists for (read,
-    write-through, HTTP span). Fresh cache per point: a sidecar written under a
-    different piece grid is discarded on load."""
+    """Engine sweep point (fresh daemon/cache per piece grid): warm and return
+    3-pass timings for (read, write-through, HTTP span)."""
     label = cfg[0]
     cache_dir = Path(sweep.temp_dir) / f"cache_{idx}"
     mount_dir = Path(sweep.temp_dir) / f"mount_{idx}"
@@ -612,9 +572,7 @@ def _measure_engine_config(
     try:
         headers = sweep.headers
         peer_ping.wait_for_ping(port, headers, 30.0)
-        # The per-run random PSK rejects orphan modelfs daemons with HTTP 401;
-        # keep p.poll() as defense in depth in case a non-modelfs listener
-        # answers HTTP 200 ok while this child exited on bind.
+        # Defense in depth alongside random PSK if a non-modelfs listener holds port.
         if p.poll() is not None:
             sys.exit(
                 f"daemon for {label} exited during startup (port {port} held by a stale process?)"
@@ -622,9 +580,8 @@ def _measure_engine_config(
 
         mounted_big = mount_dir / "big.bin"
         expected_bytes = sweep.file_mib * 1024 * 1024
-        # Cold pass: hydrate every piece once, flush dirty writeback, then run
-        # one untimed warmup read to repopulate the OS page cache (hydration
-        # calls fadvise(DONTNEED) on every piece) before timing 3 passes.
+        # Hydrate, sync, then warmup read to repopulate OS page cache
+        # (hydration calls fadvise(DONTNEED)) before 3 timed passes.
         _drain_read(mounted_big, expected_bytes)
         os.sync()
         _drain_read(mounted_big, expected_bytes)
@@ -637,10 +594,8 @@ def _measure_engine_config(
             out.unlink(missing_ok=True)
             os.sync()
 
-        # Untimed warmup pass exercises create/write/release before timing;
-        # each timed pass then starts from a fresh name via `_prep_write` after
-        # syncing dirty pages so a rewrite over the previous pass's file never
-        # measures an in-place overwrite with extents already allocated.
+        # Warmup write, then 3 timed passes from fresh file + sync (avoids
+        # measuring in-place overwrite over preallocated extents).
         _prep_write()
         _copy_through(big, out, expected_bytes)
         w_passes = _timed_passes(
@@ -651,8 +606,7 @@ def _measure_engine_config(
         out.unlink(missing_ok=True)
         os.sync()
 
-        # Untimed warmup pass primes manifest loading and TCP/worker-pool state
-        # before timing 3 HTTP range fetches.
+        # Warmup HTTP range fetch (primes manifest/TCP/worker pool), then 3 timed passes.
         _fetch_span(port, headers, sweep.span_bytes, label)
         h_passes = _timed_passes(3, lambda: _fetch_span(port, headers, sweep.span_bytes, label))
 
@@ -683,11 +637,8 @@ def _summarize_sweep_rates(
 
 
 def run_engine_io_vs_piece_size_benchmark(bin_path: str) -> _EngineSweepResult:
-    """Engine-shaped I/O against a real multi-piece file, across piece
-    sizes: warm read and write-through through the FUSE mount (what
-    llama.cpp and vLLM actually do), plus a peer-style HTTP range fetch of
-    a 64 MiB span. The file is a fixed 256 MiB, decoupled from the piece
-    size, so the sweep measures grid granularity rather than file size."""
+    """Engine I/O sweep across piece sizes on a fixed 256 MiB file (grid granularity):
+    warm FUSE read, write-through, and 64 MiB peer-style HTTP range fetch."""
     print("=== Benchmark 3: engine I/O vs piece size (256 MiB file) ===")
     _SCRATCH.mkdir(parents=True, exist_ok=True)
     temp_dir = tempfile.mkdtemp(prefix="bench-engine-", dir=_SCRATCH)
@@ -705,9 +656,7 @@ def run_engine_io_vs_piece_size_benchmark(bin_path: str) -> _EngineSweepResult:
         sweep.origin_dir = origin_dir
         sweep.psk_file = psk_file
         sweep.headers = headers
-        # One 256 MiB incompressible file shared by every config: the origin
-        # does not care about the piece grid, and regenerating 256 MiB of
-        # urandom per point would only burn wall time.
+        # Shared 256 MiB incompressible origin file (piece-grid independent).
         big_src = Path(origin_dir) / "big.bin"
         seed = os.urandom(4 * 1024 * 1024)
         with big_src.open("wb") as f:
@@ -721,10 +670,7 @@ def run_engine_io_vs_piece_size_benchmark(bin_path: str) -> _EngineSweepResult:
         write_all: list[list[float]] = [[] for _ in range(n_cfg)]
         http_all: list[list[float]] = [[] for _ in range(n_cfg)]
 
-        # Two opposing-order passes (ascending then descending) averaging
-        # best-of-3 elapsed seconds so every config sits at the same midpoint
-        # (canceling linear SSD SLC-cache or thermal drift of either sign),
-        # while retaining all 6 timed pass durations per metric for spread.
+        # Ascending + descending sweeps cancel linear thermal/SLC drift; retain all 6 passes.
         for order in (list(range(n_cfg)), list(reversed(range(n_cfg)))):
             for idx in order:
                 r_passes, w_passes, h_passes = _measure_engine_config(
@@ -763,9 +709,8 @@ def run_engine_io_vs_piece_size_benchmark(bin_path: str) -> _EngineSweepResult:
         shutil.rmtree(temp_dir, ignore_errors=True)
 
 
-# The piece-size sweep both measured sweeps walk. 128M and 256M sit past the
-# 8M default to show where bigger chunks stop paying; every entry is a legal
-# --piece value (parseSize accepts 1024-based K/M/G up to u32 max bytes).
+# Piece-size grid for both sweeps (128M/256M past 8M default show diminishing
+# returns; all valid --piece values for parseSize up to u32 max).
 _PIECE_CONFIGS = [
     ("256K", 256 * 1024),
     ("512K", 512 * 1024),
@@ -935,8 +880,7 @@ def _write_two_line_chart(
     x_labels: list[str],
     spec: _TwoSeriesSpec,
 ) -> None:
-    """Two series over the same x positions, blue and green with a small
-    legend, in the same hand-rendered style as the other charts."""
+    """Two-series SVG line chart (blue/green) with top-right legend."""
     _require_parallel(len(ys_a), len(x_labels), "line chart series A and labels")
     _require_parallel(len(ys_b), len(x_labels), "line chart series B and labels")
     box = _Box(*_LINE_BOX)
@@ -965,8 +909,7 @@ def _write_two_line_chart(
             f'<text x="{px:.1f}" y="{box.top + box.plot_h + 16}" text-anchor="middle" '
             f'font-family="{_FONT}" font-size="10">{_svg_escape(x_labels[i])}</text>'
         )
-    # Legend top-right inside the plot over an opaque plate: a data peak
-    # landing under it must not strike through the labels.
+    # Opaque top-right legend plate so data peaks do not strike through labels.
     lx = box.left + box.plot_w - 220
     legend_a_svg = _svg_escape(spec.legend_a)
     legend_b_svg = _svg_escape(spec.legend_b)
@@ -1338,8 +1281,7 @@ def main() -> None:
         help="Zig -Dcpu target for the benchmark binary (default: baseline, "
         "matching shipped release builds)",
     )
-    # Parse before the FUSE preflight so --help and unknown flags never
-    # die as "cannot run benchmarks: /dev/fuse is missing".
+    # Parse args before require_fuse() so --help/bad flags work without /dev/fuse.
     args = parser.parse_args(namespace=_Args())
     require_fuse()
     out_dir = _ROOT / "docs" if args.update_docs else _SCRATCH / "benchmarks"

@@ -1,14 +1,8 @@
 #!/usr/bin/env bash
-# Rebuild-and-compare proof of the release reproducibility documented in
-# CONTRIBUTING ("Cutting a release"): for every shipped build recipe, builds
-# the ReleaseFast binary twice from two independently named copies of the
-# tracked sources, varying the timezone, locale, and SOURCE_DATE_EPOCH the
-# second build sees, then fails unless both binaries are byte-identical.
-# The recipes are the host glibc build, the two musl static single-file
-# release targets (--fuse-static compiles the vendored libfuse3 in), and the
-# aarch64 glibc spark binary linked against the vendored arm64 libfuse3, so
-# the claim stays enforced for exactly the three artifacts releases attach
-# rather than merely documented. CI runs this as its own job.
+# Reproducibility proof (CONTRIBUTING "Cutting a release"): build every shipped ReleaseFast
+# recipe (host glibc, x86_64/aarch64 musl static via -Dfuse-static, aarch64 glibc spark
+# binary) twice from differently named copies of tracked sources with varied TZ/locale/
+# SOURCE_DATE_EPOCH, and require byte-identical outputs. Run as its own CI job.
 set -euo pipefail
 export LC_ALL=C
 export TZ=UTC
@@ -50,13 +44,9 @@ mkdir -p "${SCRATCH_DIR}"
 rm -rf "${BUILD_A}" "${BUILD_B}"
 mkdir -p "${BUILD_A}" "${BUILD_B}"
 
-# Copy exactly what git tracks: local uncommitted edits ride along (the check
-# tests current state), but build outputs and crash dumps cannot. A tracked
-# file deleted from the worktree fails the copy instead of being silently
-# skipped (the run_vm_cluster_e2e.sh guard): a partial tree could still
-# build and compare equal while proving nothing about the shipped recipe.
-# The vendored libfuse3 static source ships tracked, so the -Dfuse-static
-# recipe works from these copies.
+# Copy git-tracked files (including uncommitted edits and tracked vendored libfuse3,
+# excluding build outputs/dumps). Fail if any tracked file is missing on disk (same guard
+# as run_vm_cluster_e2e.sh) so a partial tree cannot pass.
 tracked_list="$(mktemp "${SCRATCH_DIR}/repro-tracked-XXXXXX")"
 trap 'rm -f "${tracked_list}"; cleanup' EXIT
 (
@@ -69,10 +59,8 @@ trap 'rm -f "${tracked_list}"; cleanup' EXIT
     tar --null -T "${tracked_list}" -cf - | tar -xf - -C "${BUILD_B}"
 )
 
-# One build leg: $1 tree root, $2 cache tag (every leg gets its own cache
-# dirs so no leg can serve another cached results, and so an ambient
-# ZIG_*_CACHE_DIR cannot make them share one), then environment assignments,
-# then `--`, then the zig build arguments.
+# Usage: build_one <tree> <cache_tag> [env...] -- <zig build args...>
+# Isolated local/global Zig caches prevent cross-leg or ambient cache reuse.
 build_one() {
     local dir="$1" cache_tag="$2"
     shift 2
@@ -92,8 +80,7 @@ build_one() {
     )
 }
 
-# One full comparison: two legs, byte-compare. $1 label, remaining: the zig
-# build arguments both legs share (after their `--` marker in build_one).
+# Run two varied legs for <label> and byte-compare outputs.
 run_repro() {
     local label="$1"
     shift
@@ -127,14 +114,9 @@ run_repro() {
     fi
 }
 
-# The shipped build recipes, in release order. The musl recipes are the
-# static single-file release targets; their bytes must not depend on the
-# build tree any more than the host build's. The last one is the glibc spark
-# binary release.yml publishes as modelfs-aarch64-linux-gnu: it needs the
-# extracted vendored arm64 libfuse3, so extract it once (the libs are only
-# read, so both legs legitimately share them), and take the flags from
-# cross_aarch64_flags so this proves the recipe cross_aarch64.sh builds
-# rather than a near-miss of it.
+# Shipped recipes in release order. For aarch64-linux-gnu (modelfs-aarch64-linux-gnu),
+# extract vendored arm64 libfuse3 once (read-only across legs) and use lib.sh's
+# cross_aarch64_flags to match cross_aarch64.sh exactly.
 run_repro "host-glibc"
 run_repro "x86_64-linux-musl" -Dtarget=x86_64-linux-musl -Dfuse-static
 run_repro "aarch64-linux-musl" -Dtarget=aarch64-linux-musl -Dfuse-static

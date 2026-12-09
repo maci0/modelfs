@@ -1,11 +1,9 @@
 #!/usr/bin/env python3
-"""Verify a running modelfs cluster over its peer HTTP protocol.
+"""Verify a running modelfs cluster over peer HTTP.
 
-Pings every node, then reads /have bitfields round-robin across the nodes
-(one per piece, cycling pieces over nodes) while timing the sweep for the
-benchmark log. Each answer must advertise a nonzero X-Piece-Size, a
-bitmap long enough to name TOTAL_PIECES, and have bit i set for the
-piece that node is asked about. Exits nonzero on the first failure.
+Waits for /ping on every node, then sweeps /have round-robin across nodes
+(one piece per request), asserting nonzero X-Piece-Size, exact bitfield length
+for TOTAL_PIECES, and bit i set. Exits nonzero on first failure.
 """
 
 import os
@@ -15,8 +13,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-# Sibling module (this directory is sys.path[0] when the script runs): the
-# daemon-readiness policy shared with run_benchmarks_and_plots.py.
+# Sibling module (sys.path[0]): shared /ping readiness probe.
 import peer_ping
 
 ARGC = 6  # prog + REL PSK_FILE BASE_PORT NUM_NODES TOTAL_PIECES
@@ -41,9 +38,7 @@ def main(argv: list[str]) -> int:
             file=sys.stderr,
         )
         return 2
-    # num_nodes == 0 would crash the round-robin modulo below, and zero or
-    # negative counts would make every check loop vacuous while the script
-    # still printed success: this gate must fail loudly instead.
+    # Reject out-of-range ports and zero/negative counts (avoids modulo crash or vacuous pass).
     if base_port < 1 or base_port + num_nodes > MAX_PORT:
         print(f"{argv[0]}: BASE_PORT {base_port} out of range", file=sys.stderr)
         return 2
@@ -54,30 +49,21 @@ def main(argv: list[str]) -> int:
         )
         return 2
 
-    # The PSK crosses to the daemon as raw bytes (main.zig loadPsk reads the
-    # file undecoded and trims exactly b" \t\r\n"), so this side must too:
-    # a locale-default read_text() would crash on a binary key file or
-    # re-encode it under a legacy locale, and str.strip()'s wider
-    # Unicode-whitespace set would drop bytes (\v, \f) the daemon keeps as
-    # part of the secret, turning every request into a 401. latin-1 is the
-    # HTTP/1.1 header codec (http.client re-encodes it verbatim), so the
-    # token reaches the wire byte-exact.
+    # Match main.zig loadPsk: read raw bytes and trim only b" \t\r\n" (not
+    # str.strip(), which strips \v/\f). Decode latin-1 so http.client re-encodes
+    # the Authorization header byte-exact.
     token = b"Bearer " + Path(psk_file).read_bytes().strip(b" \t\r\n")
     headers = {"Authorization": token.decode("latin-1")}
 
-    # Wait for every node's listener instead of assuming the spawner's
-    # startup sleep was long enough, then start the timed sweep.
+    # Poll readiness before starting the timed sweep.
     peer_ping.wait_for_peers_ready(
         [base_port + i for i in range(1, num_nodes + 1)], headers, READY_TIMEOUT_S
     )
     print(f"✓ All {num_nodes} peer nodes responding to HTTP /ping")
 
     t0 = time.monotonic()
-    # Paths are bytes on the daemon side (relOk passes non-UTF-8 names
-    # through byte-exact), so encode from the raw argv bytes: os.fsencode
-    # reverses surrogateescape back to the original octets, and
-    # quote_from_bytes percent-encodes each one. quote(rel) on the str
-    # would raise UnicodeEncodeError on a legal non-UTF-8 file name.
+    # Preserve non-UTF-8 path bytes via os.fsencode + quote_from_bytes (matches
+    # daemon relOk; quote(rel) fails on surrogateescape).
     path_enc = urllib.parse.quote_from_bytes(os.fsencode(rel), safe="")
 
     for p_idx in range(total_pieces):
@@ -87,20 +73,13 @@ def main(argv: list[str]) -> int:
         have_url = f"http://127.0.0.1:{port}/have?path={path_enc}"
         have_req = urllib.request.Request(have_url, headers=headers)
         with peer_ping.open_http(have_req, timeout=30) as resp:
-            # Current peers advertise the grid the bitmap is indexed against.
-            # A missing or zero value is the mixed-grid footgun X-Piece-Size
-            # exists to close; this verifier talks to a same-version cluster.
+            # Require nonzero X-Piece-Size (guards against mixed piece grids).
             ps = resp.headers.get("X-Piece-Size")
             bits = resp.read()
-            # /have body is the raw cache bitfield: one bit per piece, packed
-            # (nbits+7)//8 bytes. A non-empty but short blob would still look
-            # like a pass under a mere len>0 check, then hide missing pieces.
+            # /have bitfield: 1 bit/piece, (total_pieces+7)//8 bytes, LSB-first (HaveBits.hasPiece).
             want_len = (total_pieces + 7) // 8
             ps_ok = ps is not None and ps.isascii() and ps.isdigit() and int(ps) != 0
-            # LSB-first, same packing HaveBits.hasPiece uses: bit i names
-            # piece i. Length-only used to pass an all-zero field, which is
-            # the empty cache the 9-node script used to ship as "exchange".
-            # Length is checked first so a short blob cannot IndexError.
+            # Check exact length before indexing to verify bit p_idx without IndexError.
             bit_set = len(bits) == want_len and (bits[p_idx // 8] & (1 << (p_idx % 8))) != 0
             if not ps_ok or len(bits) != want_len or not bit_set:
                 if not ps_ok:

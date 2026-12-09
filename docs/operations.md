@@ -1,20 +1,16 @@
-# Operations: the ZFS, NFS, and FS-Cache layers under the mount
+# Operations: ZFS, NFS, and FS-Cache layers
 
 | Field | Value |
 |---|---|
 | Status | Ops runbook for this cluster; pairs with [architecture.md](architecture.md) |
 | Date | 2026-08-27 |
 
-The NAS (Rocky/RHEL) exports the single `tank/ai` dataset at `/export/ai`.
-`hf/`, `gguf/`, `lora/`, and `.cluster/` remain ordinary directories in that
-share. Sparks retain their paths; the desktop now mounts at `/ai`. Share ownership is uid/gid
-**1000**; ModelFS nodes need writes for leases and manifests even when they
-only read model weights.
+The Rocky/RHEL NAS exports `tank/ai` at `/export/ai`, containing ordinary directories `hf/`, `gguf/`, `lora/`, and `.cluster/`. Share ownership is uid/gid **1000**; ModelFS nodes require write access for leases and manifests even when only reading weights.
 
-| Host | Mounts the export at | With |
+| Host | Export mount | Cache layer |
 |---|---|---|
 | Desktop (Arch/Cachy) | `/ai` | `cachefilesd`, `fsc` on |
-| Sparks (Ubuntu/DGX) | `/net/192.168.0.100/models` | **no** `fsc`; `modelfs` FUSE owns `/models` instead |
+| Sparks (Ubuntu/DGX) | `/net/192.168.0.100/models` | **no** `fsc`; `modelfs` FUSE owns `/models` |
 
 ```mermaid
 flowchart LR
@@ -38,40 +34,27 @@ zfs set sharenfs="rw=192.168.0.77:192.168.0.211:192.168.0.212,sync,root_squash,n
 exportfs -v
 showmount -e localhost
 
-# Do not --add-service=nfs: that opens the default zone to every source
-# and makes a later rich rule a no-op. Restrict NFS (and the rpcbind/
-# mountd NFSv3 helpers) to the LAN.
+# Do not --add-service=nfs: it opens the default zone to all sources and
+# makes later rich rules no-ops. Restrict NFS and NFSv3 helpers to the LAN.
 firewall-cmd --permanent --add-rich-rule='rule family=ipv4 source address=192.168.0.0/24 service name=nfs accept'
 firewall-cmd --permanent --add-rich-rule='rule family=ipv4 source address=192.168.0.0/24 service name=rpc-bind accept'
 firewall-cmd --permanent --add-rich-rule='rule family=ipv4 source address=192.168.0.0/24 service name=mountd accept'
 firewall-cmd --reload
 ```
 
-Maintenance nothing else schedules:
+Required maintenance timers:
 
 ```bash
-systemctl enable --now zfs-scrub-monthly@tank.timer   # ships with OpenZFS >= 2.1.3
-systemctl enable --now smartd                         # disks complain before they die
+systemctl enable --now zfs-scrub-monthly@tank.timer   # OpenZFS >= 2.1.3; detects silent bit rot on cold weights
+systemctl enable --now smartd                         # early disk failure alerts
 ```
 
-Reads of cold weight files never surface silent bit rot; scrubs do.
+Scrub and `smartd` do not replace backups. Snapshots, replication, the hourly snapshot-age alarm, and the restore drill are required per [recovery.md](recovery.md) section 3 (`scripts/nas/` via `scripts/install_nas_backup.sh`); without them, deleted or overwritten weights are lost.
 
-Snapshots, the replica, the hourly snapshot-age alarm, and the restore
-drill are not optional extras of this scrub: they are [recovery.md](recovery.md)
-section 3, installed from `scripts/nas/` via `scripts/install_nas_backup.sh`.
-Until those timers are enabled, a deleted or overwritten weight is gone.
-Scrub and smartd do not replace them.
-
-The `sharenfs` host list limits this share to the desktop and two Sparks.
-Do not add entries to `/etc/exports` or another `.exports` file. OpenZFS
-generates `/etc/exports.d/zfs.exports`; inspect it, but never edit it.
-`sync` preserves acknowledged writes across a crash, and `root_squash`
-keeps client root from acting as server root. Match uid/gid 1000 on clients
-and run ModelFS as that user. Keep firewall restrictions as a second layer.
-
-Odds and ends: confirm the listener with `ss -lntp | grep 2049` on the client-facing NIC; an
-SELinux `EACCES` wants `setsebool -P nfs_export_all_rw 1`; keep `dedup=off`; and since LoRAs
-share one base, copy with `cp --reflink=auto`.
+Notes:
+* `sharenfs` restricts access to the desktop and two Sparks; keep firewall rules as a second layer. Never add entries to `/etc/exports` or edit OpenZFS-generated `/etc/exports.d/zfs.exports` (inspect only).
+* `sync` preserves acknowledged writes across crashes; `root_squash` blocks client root from server root. Match uid/gid 1000 on clients and run ModelFS as that user.
+* Confirm listener on the client-facing NIC with `ss -lntp | grep 2049`; fix SELinux `EACCES` with `setsebool -P nfs_export_all_rw 1`; keep `dedup=off`; copy LoRA bases with `cp --reflink=auto`.
 
 ---
 
@@ -93,7 +76,7 @@ systemctl enable --now nfs-client.target cachefilesd
 
 ### Sparks (Ubuntu/DGX): NFS origin, no fsc
 
-`modelfs` replaces cachefilesd. Origin must not use `fsc`.
+`modelfs` replaces `cachefilesd`; origin must not set `fsc`.
 
 ```bash
 apt-get install -y nfs-common fuse3
@@ -109,55 +92,22 @@ sudo mkdir -p /net/192.168.0.100/models /models /var/cache/modelfs
 sudo chown 1000:1000 /net/192.168.0.100/models /models /var/cache/modelfs
 ```
 
-Then start the daemon per the [README](../README.md) quickstart. There is no autofs package
-involved: `/net/...` is just a directory name.
-
-`nofail` and automount keep the share out of the boot-critical path. Once
-mounted, `hard` retries interrupted I/O instead of returning a partial
-operation to ModelFS; applications can wait while the NAS is unavailable.
+Start the daemon per [README.md](../README.md) Quickstart. No `autofs` package is used (`/net/...` is an ordinary path). `nofail` + automount keep NFS out of boot; `hard` retries interrupted I/O rather than returning partial ops (apps block while the NAS is unreachable).
 
 ### Hot update
 
-`modelfs update` replaces a running daemon in place: the new binary is exec'd over it,
-so the FUSE connection, the open handles, and the mount knobs (origin, cache, id, mount
-path, piece size, water marks, listen port, advertise, seeds, the PSK, `--direct-io` /
-`--allow-other`, and the log level) carry over on a sealed
-memfd. Nothing is remounted and no cache is dropped.
+`modelfs update` execs the new binary in place, transferring the FUSE connection, open handles, and mount knobs (origin, cache, id, mount path, piece size, watermarks, listen port, advertise, seeds, PSK, `--direct-io`/`--allow-other`, log level) over a sealed memfd without remounting or dropping cache.
 
-Three consequences to plan for before running it on a fleet:
+Operational constraints:
+* **Post-exec validation:** Knobs are validated **after** exec. An inherited value the new binary rejects (e.g., `--piece` misaligned to cache fs block size as of `0.15.0`) terminates the mount and names the rejected value on stderr instead of keeping the old image. Verify custom piece grids beforehand and keep a manual remount path; `update` cannot change the grid.
+* **Upgrades vs rollbacks:** The state blob holds only fields the running image wrote; omitted fields default in newer images (absent log level = `info`), so one-step forward upgrades work. An unparseable blob, invalid knob (PSK `< 32`-byte floor, zero piece or listen port), or mismatched mountpoint aborts handover with a named stderr line and leaves the old image serving. `modelfs update` refuses releases `<=` running version; rolling back requires stopping the daemon, discarding v2 identity-trailer artifacts (`meta/*.pieces` sidecars and `.cluster/manifests/` entries, which pre-v2 binaries treat as corrupt, losing marks and peer-fill trust references until republish), and remounting manually.
+* **Request ownership:** `<cache>/update.req` must be owned by the daemon's uid or root (the handover carries live session, peer sockets, and PSK). Run `modelfs update` as the daemon user (or `sudo` for a root daemon) and keep the cache root `0700`. A refused request writes no ack: CLI hits a 30 s timeout and the daemon logs `handover: <cache>/update.req is owned by uid ...`.
 
-* The knobs are validated **after** the exec, not before. An inherited value the new
-  binary refuses, a `--piece` that no longer aligns to the cache filesystem's block size
-  as of `0.15.0`, terminates the mount rather than leaving the old image running. The
-  line naming the rejected value is on stderr. Check a custom piece grid before
-  updating, and keep a way to remount by hand. `update` cannot change the grid.
-* The state blob carries only fields the running image wrote, and a field an older image
-  did not write takes its default (an absent log level is `info`). A hot update from an
-  older image into a newer binary is therefore supported in one step; a blob the new
-  binary cannot parse, one carrying a knob no mount would write (a PSK under the
-  32-byte floor, a zero piece or listen port), or one naming a different mountpoint,
-  aborts the handover with a named line on stderr and leaves the old image serving.
-  The reverse move is not a hot update: `modelfs update` refuses a release at or behind
-  the running version, so rolling back means stopping the daemon, discarding any
-  v2 identity-trailer artifacts it wrote (the local `meta/*.pieces` sidecars and the
-  published `.cluster/manifests/` entries; a pre-v2 binary reads them as corrupt and
-  loses the marks and the peer-fill trust reference until republish), and remounting
-  by hand.
-* `<cache>/update.req` must be owned by the uid that runs the daemon, or by root. The
-  request is what tells the daemon to exec a binary, and it carries the live session,
-  the peer sockets, and the PSK, so any other local uid that can write the cache root
-  is refused. Run `modelfs update` as the daemon's user, or with `sudo` against a
-  root-started daemon, and keep the cache root at `0700`. A refused request writes no
-  ack, so the CLI reports a 30 s timeout and the reason is the one
-  `handover: <cache>/update.req is owned by uid ...` line in the daemon's log.
-
-Per-release breaking changes and the knob each one moved are in
-[CHANGELOG.md](../CHANGELOG.md) under `### Upgrade from <version>`; read those for the
-version you are leaving before you update a node.
+Check [CHANGELOG.md](../CHANGELOG.md) under `### Upgrade from <version>` for breaking changes before updating.
 
 ### Origin directory layout
 
-On the **origin** (desktop `/ai`, spark `/net/.../models`), after it is mounted:
+On the mounted origin (desktop `/ai`, spark `/net/.../models`):
 
 ```bash
 chown 1000:1000 /net/192.168.0.100/models   # or /ai on desktop
@@ -169,10 +119,7 @@ chown -R 1000:1000 /net/192.168.0.100/models/hf \
                    /net/192.168.0.100/models/lora
 ```
 
-Download as uid 1000, never with sudo. If files show up as `nobody:nobody`, that is NFSv4
-idmapping: `echo Y > /sys/module/nfs/parameters/nfs4_disable_idmapping`. It is a kernel module
-parameter, not a sysctl, so persist it with `options nfs nfs4_disable_idmapping=Y` in
-`/etc/modprobe.d/nfs.conf`.
+Download as uid 1000, never `sudo`. If files appear as `nobody:nobody`, disable NFSv4 idmapping: `echo Y > /sys/module/nfs/parameters/nfs4_disable_idmapping` (module parameter, not sysctl; persist with `options nfs nfs4_disable_idmapping=Y` in `/etc/modprobe.d/nfs.conf`).
 
 ### Checks
 
@@ -185,12 +132,7 @@ parameter, not a sysctl, so persist it with `options nfs nfs4_disable_idmapping=
 | Do two nodes agree? | `diff <(ssh spark-a modelfs config) <(ssh spark-b modelfs config)` |
 | Mount wedged? | `umount -l` the mountpoint |
 
-`modelfs config` needs no daemon and no origin, so it answers on a node whose mount is down,
-and it runs the same validation `mount` does: a knob it would refuse exits 2 with the named
-line, before anything is printed.
-
-The desktop FS-Cache defaults to `dir /var/cache/fscache` and culls LRU at about 7% free.
-`iflag=direct` skips it entirely, which is how to measure the NAS rather than the cache.
+`modelfs config` needs no daemon or origin and runs `mount` validation (exits 2 with the named error before printing). Desktop FS-Cache defaults to `dir /var/cache/fscache` and LRU-culls around 7% free; `iflag=direct` bypasses it to benchmark the NAS.
 
 ---
 
@@ -204,26 +146,13 @@ The desktop FS-Cache defaults to `dir /var/cache/fscache` and culls LRU at about
 /models/lora/          adapters
 ```
 
-On Sparks those paths are the FUSE `/models`, with bytes from NVMe, peers,
-or NFS. On the desktop substitute `/ai` for `/models`: its direct NFS
-mount contains the same directories. Strata's desktop data directory is
-`/ai/strata`.
+Sparks use FUSE `/models` (NVMe -> peers -> NFS); desktop substitutes `/ai` on direct NFS (Strata desktop data dir: `/ai/strata`).
 
-**Weights on a spark must be regular files.** Hub cache snapshot trees are symlink farms into
-`blobs/`, and the mount does not follow a symlink at a model path (`O_NOFOLLOW` on
-`originPread`/`originPwrite` in src/store.zig). So engines on a spark open what `modelfs pull`,
-`hf download --local-dir`, or llama.cpp's `LLAMA_CACHE` wrote, never a snapshot path under
-`HF_HUB_CACHE`. Desktop NFS still follows links in the kernel.
+**Weights on Sparks must be regular files.** Hub cache snapshot trees symlink into `blobs/`, and FUSE refuses symlinks (`O_NOFOLLOW` in `originPread`/`originPwrite`, `src/store.zig`). Open files written by `modelfs pull`, `hf download --local-dir`, or `LLAMA_CACHE`, never `HF_HUB_CACHE` snapshot paths. Desktop NFS follows kernel symlinks.
 
-The Hugging Face token stays in `$HOME`, and Triton, inductor, CUDA, and vLLM compile caches
-stay local.
+Keep HF tokens in `$HOME` and Triton/inductor/CUDA/vLLM compile caches local. On desktop, Ansible `desktop-storage.yaml` sets `/ai` equivalents in `~/.config/environment.d/60-ai-storage.conf` (sourced by login shells; `HF_HOME` and token paths stay local).
 
-The following environment block is for Sparks. On the desktop, Ansible's
-`desktop-storage.yaml` sets the equivalent `/ai` paths in
-`~/.config/environment.d/60-ai-storage.conf` and loads that same file from
-login shells; `HF_HOME` and token paths remain local.
-
-`/etc/profile.d/models-hf.sh` on Sparks (systemd needs the same `Environment=`):
+`/etc/profile.d/models-hf.sh` on Sparks (systemd units need the same `Environment=`):
 
 ```bash
 export HF_HUB_CACHE=/models/hf/hub
@@ -235,10 +164,9 @@ export TRITON_CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/triton"
 export TORCHINDUCTOR_CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/torchinductor"
 ```
 
-Do **not** set `XDG_CACHE_HOME=/models`; that dumps pip and browsers onto NFS. llama.cpp `-hf` uses **`LLAMA_CACHE`**, not `HF_HUB_CACHE` (default is `~/.cache/llama.cpp`).
+Never set `XDG_CACHE_HOME=/models` (puts pip and browsers on NFS). `llama.cpp -hf` uses `LLAMA_CACHE` (default `~/.cache/llama.cpp`), not `HF_HUB_CACHE`.
 
-`modelfs pull` is the option that needs no HF client and no mount: it writes the origin
-directly, from any node, and every mount then serves what landed.
+`modelfs pull` writes regular files directly onto origin from any node (no HF client or mount required):
 
 ```bash
 # straight onto the origin, as regular files, no symlink farm
@@ -247,7 +175,7 @@ modelfs pull meta-llama/Meta-Llama-3-70B-Instruct --origin /net/192.168.0.100/mo
   --dest hf/Meta-Llama-3-70B-Instruct
 ```
 
-Or use the Hugging Face tooling:
+Or via Hugging Face tooling:
 
 ```bash
 source /etc/profile.d/models-hf.sh
@@ -266,7 +194,7 @@ hf download meta-llama/Meta-Llama-3-70B-Instruct --local-dir /models/hf/Meta-Lla
 vllm serve /models/hf/Meta-Llama-3-70B-Instruct
 ```
 
-One node downloads a repo at a time. Docker/enroot: `-e` those vars, bind `/models`.
+Download one repo from one node at a time. Docker/enroot: pass those `-e` vars and bind `/models`.
 
 ---
 
@@ -279,55 +207,27 @@ One node downloads a repo at a time. Docker/enroot: `-e` those vars, bind `/mode
 | every read hits NAS | no `fsc` or daemon dead |
 | cannot write | not uid 1000, or sudo-created files |
 | `nobody:nobody` | idmap; disable nfs4 idmapping |
-| NAS down | `soft` → `EIO`; automount waits ≤15s |
-| `serve_verify_fail` climbing | cached pieces failing their blake3 digest (bit rot, hole zeros, local tamper); see Integrity runbook below |
-| `fill_err_verify` climbing | peer fills rejected by digest verification (a hostile or corrupt peer, or a stale manifest after a same-size rewrite) |
+| NAS down | `soft` -> `EIO`; automount waits <=15s |
+| `serve_verify_fail` climbing | cached pieces failing blake3 digest (bit rot, hole zeros, local tamper); see Integrity runbook |
+| `fill_err_verify` climbing | peer fills rejected by digest check (hostile/corrupt peer, or stale manifest after same-size rewrite) |
 
-Deleted or corrupted models, a dead pool, a dead NAS: [recovery.md](recovery.md) owns backups and restores.
+Deleted/corrupted models, dead pool, or dead NAS: [recovery.md](recovery.md).
 
 ### Integrity runbook
 
-`modelfs` verifies pieces twice: **at admit** (a peer fill must match the
-trusted digest from the origin manifest, an origin fill, or this node's own
-write -- mismatches are discarded and refilled from origin, counted in
-`fill_err_verify`) and **before every `/data` serve** (cached)
-bytes are rehashed; a mismatch is refused with 500, counted in
-`serve_verify_fail`, and the piece's mark is **healed** -- cleared so the
-next fill re-hydrates from origin instead of failing forever).
+Pieces are verified twice:
+* **At admit:** peer fills must match the trusted digest (origin manifest, origin fill, or local write); mismatches are discarded, refilled from origin, and counted in `fill_err_verify`.
+* **Before `/data` serve:** cached bytes are rehashed; mismatches return 500, increment `serve_verify_fail`, and clear (**heal**) the piece mark so the next fill re-hydrates from origin.
 
-When `serve_verify_fail` moves on the tick line:
+When `serve_verify_fail` climbs on the tick line:
+1. Fetching peers fell back to another peer or origin, so this is a visibility event, not an outage.
+2. Marked pieces were already healed on the serving node. If the count keeps climbing, corruption is ongoing (failing disk or hostile local writer): run `modelfs verify <rel> --origin <origin>` per affected file to clear all mismatched marks in one pass (`verify` audits one file's marked pieces; `modelfs dupes --all --origin <origin>` sweeps the whole manifest store).
+3. Local reads are not verified per-read (only peer serves are), so unserved corrupt pieces are not auto-detected: cron `modelfs verify` on critical files or after disk events.
 
-1. Expect the refusal: the fetching peer(s) fell through to another path or
-   the origin, so a serve failure is a visibility event, not a fleet outage.
-2. The serving node already healed the marked pieces (a subsequent serve of
-   the same piece re-hydrates and re-verifies from origin). If the counter
-   keeps climbing, the corruption is ongoing (failing disk, or a hostile
-   local writer): run `modelfs verify <rel> --origin <origin>` on each
-   affected file to clear every mismatched mark on it in one pass.
-   `verify` takes one path and audits that file's marked pieces;
-   `modelfs dupes --all --origin <origin>` is the whole-cache sweep.
-3. Local reads are not verified per-read (only peer serves are), so a piece
-   that is corrupt but never served to a peer is not auto-detected: cron
-   `modelfs verify` for the files that matter, or after any disk event.
+`fill_err_verify` indicates a hostile/broken peer or a stale manifest after a same-size rewrite (converged by origin fills); it is a counter (no log flood) -- investigate when climbing.
 
-`fill_err_verify` is the fleet's view of a hostile or broken peer (or a
-stale manifest after a same-size rewrite, which origin fills converge).
-It is a count, not a log flood; investigate when it climbs.
-
-Dedup decisions are measured, not guessed: `modelfs dupes <rel>... --origin
-<origin>` compares piece-hash manifests and reports aligned/shared/shifted
-overlap, and `modelfs dupes --all --origin <origin>` scans the whole
-manifest store for byte-identical and digest-sharing pairs. Run either
-before deciding whether duplicate models cost disk worth engineering for.
-`piece.manifestOverlapPrepared` in `src/piece.zig` counts aligned positions
-separately from distinct shared digests. Shifted counts shared digests with
-no same-index match on the same piece grid; repeated aligned pieces do not
-reduce that count.
+Measure dedup before optimizing: `modelfs dupes <rel>... --origin <origin>` reports aligned/shared/shifted overlap across piece-hash manifests, and `modelfs dupes --all --origin <origin>` scans the whole manifest store for byte-identical and digest-sharing pairs. `piece.manifestOverlapPrepared` (`src/piece.zig`) counts aligned positions separately from distinct shared digests; shifted counts shared digests with no same-index match on the same piece grid (repeated aligned pieces do not reduce it).
 
 ### Durability
 
-The share uses `sync` and ZFS retains `sync=standard`; acknowledged NFS
-writes reach stable storage. Clients use `hard` mounts, so I/O waits while
-the NAS is unavailable instead of failing after a short retransmit window.
-Snapshots and independent backups still protect against deletion and pool
-loss; see [recovery.md](recovery.md) section 2.
+NFS `sync` + ZFS `sync=standard` ensure acknowledged writes reach stable storage. `hard` client mounts wait through NAS outages rather than failing after a short retransmit window. Snapshots and independent backups still protect against deletion and pool loss ([recovery.md](recovery.md) section 2).

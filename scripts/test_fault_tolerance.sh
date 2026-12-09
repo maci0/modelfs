@@ -30,17 +30,13 @@ trap 'kill $(jobs -p) 2>/dev/null || true; rm -rf "${TEMP_DIR}"' EXIT
 ORIGIN_DIR="${TEMP_DIR}/origin"
 PSK_FILE="${TEMP_DIR}/modelfs.psk"
 mkdir -p "${ORIGIN_DIR}"
-# Per-run random PSK: a committed, guessable string would authenticate
-# against any live cluster started with the same harness default.
+# Per-run random PSK avoids authenticating against any live cluster using a default.
 python3 -c 'import secrets,sys; sys.stdout.write(secrets.token_hex(32)+"\n")' > "${PSK_FILE}"
 chmod 600 "${PSK_FILE}"
 
 echo "=== Test 1: Invalid PSK Auth Rejection ==="
-# Needs a live peer endpoint (e.g. started by run_cluster_e2e_9nodes.sh).
-# Without one this is skipped loudly, never counted as a pass.
-# Harness knobs stay outside the MODELFS_ namespace: the daemon refuses any
-# unknown MODELFS_* variable as a typo'd knob, so exporting one of these
-# would fail every modelfs invocation in the same shell.
+# Needs a live peer (e.g. run_cluster_e2e_9nodes.sh); skips loudly if unreachable.
+# Use MF_* (not MODELFS_*, which the daemon rejects when unknown).
 PEER_HOST="${MF_TEST_HOST:-127.0.0.1}"
 PEER_PORT="${MF_TEST_PORT:-19081}"
 AUTH_OUT="$(python3 "${SCRIPTS_DIR}/peer_auth_probe.py" "${PEER_HOST}" "${PEER_PORT}")" || {
@@ -54,9 +50,7 @@ if grep -q '^SKIP:' <<<"${AUTH_OUT}"; then
 fi
 
 echo "=== Test 2: Expired Cluster Lease Marking ==="
-# Write an expired lease file directly to .cluster, then require the peers
-# command to report it as expired. The listing goes to stdout; 2>&1 keeps
-# any warnings in the same capture.
+# Plant an expired lease in .cluster and assert `peers` marks it expired (2>&1 captures warnings).
 CLUSTER_DIR="${ORIGIN_DIR}/.cluster"
 mkdir -p "${CLUSTER_DIR}"
 EXPIRED_LEASE="${CLUSTER_DIR}/dead_node.json"

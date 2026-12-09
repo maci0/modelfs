@@ -1,14 +1,8 @@
 #!/usr/bin/env bash
-# Pin the NAS unit policy check.sh runs: no MODELFS_ knob, no secret on
-# ExecStart, no /tmp payload in any shipped systemd unit -- and, since
-# install_nas_backup.sh also ships and installs nas/drop-ins/**/*.conf, in
-# any drop-in either. A drop-in is the file `systemctl edit` writes, so an
-# override lands there at least as easily as in the unit it overrides.
-#
-# The scan is read out of check.sh rather than restated here, so this test
-# cannot pass against a copy of the rule that has since been narrowed: the
-# block between the two markers is executed verbatim, against a scratch
-# copy of scripts/nas/ the cases below plant into.
+# Pin check.sh's NAS unit policy across nas/*.service and nas/drop-ins/**/*.conf:
+# no MODELFS_ knob, no secret on ExecStart, no /tmp payload.
+# Extracts and executes check.sh's scan block verbatim (between markers) against scratch
+# copies of scripts/nas/ so policy narrowing cannot go untested.
 set -euo pipefail
 shopt -s inherit_errexit
 
@@ -32,30 +26,17 @@ fail() {
 check_sh="${SCRIPTS_DIR}/check.sh"
 [[ -f "${check_sh}" ]] || fail "cannot find ${check_sh}"
 
-# The scan lives inline in the gate between two marker comments. Extracting
-# it by marker is what keeps one implementation: check.sh runs the block and
-# this test runs the same bytes, so narrowing the glob in one place fails
-# here instead of silently testing a rule the gate no longer applies.
+# Extract the single scan implementation between markers from check.sh.
 scan_body="$(sed -n '/^# nas-unit-policy: scan start$/,/^# nas-unit-policy: scan end$/p' "${check_sh}")"
 [[ -n "${scan_body}" ]] || fail "check.sh has no nas-unit-policy scan markers to extract"
 
-# The block is written to a file rather than piped on stdin: `source
-# /dev/stdin` while the script itself arrives on stdin is one stream, and the
-# two would read each other.
+# Write to a file so `source` does not share stdin with the subshell.
 scan_file="${SCRATCH_DIR}/nas-unit-policy-scan.sh"
 printf '%s\n' "${scan_body}" >"${scan_file}"
 trap 'rm -f "${scan_file}"; rm -rf "${SCRATCH_DIR}"/nas-unit-policy.*' EXIT
 
-# One case: $1 is a case tree holding a nas/ directory. Prints the violation
-# string the scan produced, or nothing on a clean tree. The block is run in a
-# subshell with SCRIPTS_DIR pointed at $1 (the block globs ${SCRIPTS_DIR}/nas)
-# and nas_unit_violations printed at the end, so one implementation serves
-# both the gate and these cases.
-#
-# A nonzero exit is an error in the extracted block (a syntax error, a
-# reference the block does not have), not a case outcome: bash -c's status
-# is the block's, and the block always ends in 0. Report it rather than
-# letting a broken block read as a clean tree.
+# Run extracted scan against case tree $1 (via SCRIPTS_DIR) and print nas_unit_violations.
+# Nonzero exit indicates a broken scan block, not a policy finding; fail loudly.
 run_case() {
     local out rc=0
     out="$(SCRIPTS_DIR="$1" bash -c '
@@ -67,11 +48,7 @@ run_case() {
     printf '%s' "${out}"
 }
 
-# Build a scratch nas/ tree seeded with the shipped units and drop-ins, so
-# every case starts from what actually ships and adds exactly one thing.
-# Sets case_tree (a global, not an echo) so the case name reaches the mktemp
-# template -- every scratch dir carries SCRATCH_DIR, and the case name makes
-# a leftover tree readable instead of an anonymous suffix.
+# Seed scratch case_tree (global, named after case $1 under SCRATCH_DIR) from scripts/nas/.
 new_case_tree() {
     case_tree="$(mktemp -d "${SCRATCH_DIR}/nas-unit-policy.$1.XXXXXX")"
     cp -R "${SCRIPTS_DIR}/nas" "${case_tree}/nas"
@@ -79,14 +56,12 @@ new_case_tree() {
 
 mkdir -p "${SCRATCH_DIR}"
 
-# The real gate passes: the shipped units and drop-ins carry no MODELFS_
-# knob, no secret, and no /tmp payload.
+# Shipped units and drop-ins must pass clean.
 new_case_tree shipped
 shipped="$(run_case "${case_tree}")"
 [[ -z "${shipped}" ]] || fail "the shipped NAS units and drop-ins violate the policy: ${shipped}"
 
-# A drop-in that exports a MODELFS_ knob must be caught. This is the case
-# the pre-widened glob missed: nas/drop-ins/**/*.conf is not a *.service.
+# Drop-in exporting a MODELFS_ knob must be flagged.
 new_case_tree knob
 printf '[Service]\nEnvironment=MODELFS_PSK_VALUE=leaked\n' \
     >"${case_tree}/nas/drop-ins/sanoid.service.d/knob.conf"
@@ -103,8 +78,7 @@ knob_indent_out="$(run_case "${case_tree}")"
 [[ "${knob_indent_out}" == *Environment=MODELFS_* ]] \
     || fail "an indented MODELFS_ knob in a drop-in was not flagged (scan said: '${knob_indent_out}')"
 
-# A secret on ExecStart in a drop-in is the same class: argv is
-# world-readable through /proc/<pid>/cmdline.
+# Secret on drop-in ExecStart leaks via /proc/<pid>/cmdline; must be flagged.
 new_case_tree secret
 printf '[Service]\nExecStart=/bin/logger --token=abc123\n' \
     >"${case_tree}/nas/drop-ins/sanoid.service.d/secret.conf"
@@ -120,8 +94,7 @@ tmp_out="$(run_case "${case_tree}")"
 [[ "${tmp_out}" == */tmp\ payload* ]] \
     || fail "a /tmp payload in a drop-in was not flagged (scan said: '${tmp_out}')"
 
-# The unit side must still be covered: narrowing the glob to drop-ins only
-# would pass every case above.
+# Units (.service) must stay covered alongside drop-ins.
 new_case_tree unit
 printf '[Service]\nEnvironment=MODELFS_LOG_DIR=/var/log/modelfs\n' \
     >"${case_tree}/nas/probe.service"
@@ -137,21 +110,15 @@ vartmp_out="$(run_case "${case_tree}")"
 [[ -z "${vartmp_out}" ]] \
     || fail "/var/tmp was treated as a /tmp payload: ${vartmp_out}"
 
-# An empty nas/ tree (the glob matched nothing) must not read as a
-# clean scan: a moved nas/ or a wrong SCRIPTS_DIR would otherwise pass
-# the gate having checked nothing.
+# Empty nas/ tree must fail instead of passing clean.
 empty_tree="$(mktemp -d "${SCRATCH_DIR}/nas-unit-policy.empty.XXXXXX")"
 mkdir -p "${empty_tree}/nas"
 empty_out="$(run_case "${empty_tree}")"
 [[ "${empty_out}" == *"no nas/*.service"* ]] \
     || fail "an empty nas/ tree passed the scan clean (scan said: '${empty_out}')"
 
-# Every oneshot carries a finite TimeoutStartSec bound: an infinity
-# timeout (or the Type=oneshot default against a wedged pool) lets a
-# wedged syncoid/drill/alarm hang forever with OnFailure= never firing,
-# which is the failure the alarm exists for. The long-running bounds are
-# generous (24 h syncoid, 12 h drill) and drop-in overridable; this pins
-# only that every shipped oneshot stays finite and present.
+# Every shipped oneshot must set a finite TimeoutStartSec (not infinity/unset) so a wedged
+# job triggers OnFailure= (long bounds like 24h syncoid / 12h drill are drop-in overridable).
 shopt -s nullglob
 nas_services=("${SCRIPTS_DIR}"/nas/*.service)
 shopt -u nullglob

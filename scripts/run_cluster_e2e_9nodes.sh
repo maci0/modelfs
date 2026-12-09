@@ -36,8 +36,7 @@ cleanup() {
         fi
     done
     local pids=()
-    # || true: a jobs(1) failure must not abort teardown; the PIDs are
-    # best-effort, so the substituted command's status is deliberately ignored.
+    # Best-effort teardown: ignore jobs(1) failure so cleanup continues.
     readarray -t pids < <(jobs -p || true)
     if ((${#pids[@]} > 0)); then
         kill "${pids[@]}" 2>/dev/null || true
@@ -54,8 +53,7 @@ PIECE_SIZE_MB=4
 TOTAL_PIECES=$((FILE_SIZE_MB / PIECE_SIZE_MB))
 
 mkdir -p "${ORIGIN_DIR}"
-# Per-run random PSK: a committed, guessable string would authenticate
-# against any live cluster started with the same harness default.
+# Per-run random PSK avoids authenticating against any live cluster using a default.
 python3 -c 'import secrets,sys; sys.stdout.write(secrets.token_hex(32)+"\n")' > "${PSK_FILE}"
 chmod 600 "${PSK_FILE}"
 
@@ -66,9 +64,7 @@ dd if=/dev/urandom of="${ORIGIN_DIR}/${TEST_FILE}" bs=1M count="${FILE_SIZE_MB}"
 echo "Piece count: ${TOTAL_PIECES} pieces (${PIECE_SIZE_MB}MB per piece)"
 
 BASE_PORT="${MF_CLUSTER_BASE_PORT:-19080}"
-# A non-numeric base silently becomes port 1 in $((BASE_PORT + i)) (and a
-# leading zero reads as octal): refuse it by name before spawning nodes on
-# wrong ports. 10# forces decimal so padded values stay decimal.
+# Reject non-numeric bases before arithmetic; 10# prevents octal parsing of leading zeros.
 if [[ ! "${BASE_PORT}" =~ ^[0-9]+$ ]]; then
     echo "MF_CLUSTER_BASE_PORT must be a whole number of ports, got '${BASE_PORT}'" >&2
     exit 1
@@ -78,11 +74,8 @@ if (( BASE_PORT < 1 || BASE_PORT > 65526 )); then
     echo "MF_CLUSTER_BASE_PORT must be 1..65526 (nine nodes need BASE_PORT+1..+9 inside 1..65535), got ${BASE_PORT}" >&2
     exit 1
 fi
-# A run killed before its trap fires leaves the nine daemons holding their
-# ports, and the rerun then fails on bind as a refused connection inside the
-# verifier, long after the real cause. The temp dir is fresh every run, so
-# the ports are the only stale state; check them before the cluster is half
-# up, the way test_hot_reload.sh checks its own.
+# Fail fast if a killed previous run still holds ports (like test_hot_reload.sh) instead of
+# failing later inside the verifier.
 for i in $(seq 1 "${NUM_NODES}"); do
     port=$((BASE_PORT + i))
     if (exec 9<>"/dev/tcp/127.0.0.1/${port}") 2>/dev/null; then
@@ -114,11 +107,8 @@ for i in $(seq 1 "${NUM_NODES}"); do
 done
 
 echo "=== Step 3: Waiting for cluster peer lease publication ==="
-# Each node publishes a lease at .cluster/<id>.json once it is up; poll for
-# all NUM_NODES of them instead of sleeping a fixed two seconds, which races
-# a loaded host and leaves the peers listing below half-empty. Bounded, so a
-# daemon that died on startup fails loudly here rather than as a refused
-# connection in the verifier.
+# Poll for all NUM_NODES .cluster/<id>.json leases (30s bound) so startup failures
+# surface here instead of as refused connections in the verifier.
 LEASE_DEADLINE="$(mono_deadline_s 30)"
 while :; do
     leases=0
@@ -140,16 +130,13 @@ echo "=== Step 4: Inspecting active cluster peers ==="
 "${MODELFS_BIN}" peers --origin "${ORIGIN_DIR}" --psk "${PSK_FILE}"
 
 echo "=== Step 5: multi-peer piece exchange ==="
-# Pin first so a tight watermark cannot punch the just-filled bits before
-# /have is asked. A FUSE read is what hydrates: /have snapshots live bits
-# and does not fill, so listing leases plus probing empty bitmaps used to
-# count as exchange.
+# Pin first so culling cannot punch hydrated pieces before /have; FUSE reads hydrate
+# (/have only snapshots live bits).
 for i in $(seq 1 "${NUM_NODES}"); do
     "${MODELFS_BIN}" pin "${TEST_FILE}" --origin "${ORIGIN_DIR}" --cache "${TEMP_DIR}/node_${i}_cache"
 done
-# Node 1 fills from origin; node 2 should then take pieces from node 1.
-# Remaining mounts read the same file so every node the verifier asks has
-# bit i set, not an all-zero field of the right length.
+# Node 1 fills from origin; node 2 fills from node 1; remaining mounts read so every node
+# queried by the verifier has hydrated bits set.
 for i in $(seq 1 "${NUM_NODES}"); do
     if ! cmp -s "${ORIGIN_DIR}/${TEST_FILE}" "${TEMP_DIR}/mount_${i}/${TEST_FILE}"; then
         echo "Error: mount_${i} read of ${TEST_FILE} does not match origin" >&2
@@ -158,9 +145,8 @@ for i in $(seq 1 "${NUM_NODES}"); do
 done
 echo "✓ All ${NUM_NODES} mounts served ${TEST_FILE} matching origin"
 
-# fills_peer rides status.json, rewritten each discovery tick (10s). Poll
-# so a just-finished read is visible; 0 after that window means spark_2
-# filled only from origin and P2P never ran.
+# fills_peer updates in status.json every 10s discovery tick; poll to confirm spark_2
+# fetched from peers rather than only origin.
 PEER_FILL_DEADLINE="$(mono_deadline_s 15)"
 while :; do
     STATUS_OUT="$("${MODELFS_BIN}" status --cache "${TEMP_DIR}/node_2_cache" 2>/dev/null)" && STATUS_RC=0 || STATUS_RC=$?
@@ -190,16 +176,14 @@ python3 "${SCRIPTS_DIR}/cluster_verify.py" \
 echo "=== Step 6: Verifying node cache sizes & culling bounds ==="
 for i in $(seq 1 "${NUM_NODES}"); do
     CACHE_DIR="${TEMP_DIR}/node_${i}_cache"
-    # POSIX du -sk (KB): GNU-only -b fails outright on busybox, where the
-    # fallback below would report 0 and silently skip the size assertion.
+    # Use POSIX du -sk (KB); GNU -b fails on busybox and would silently fall back to 0.
     USAGE_KB=$(du -sk "${CACHE_DIR}" 2>/dev/null | cut -f1 || echo "0")
     USAGE_MB=$((USAGE_KB / 1024))
     if [ "${USAGE_MB}" -gt "${FILE_SIZE_MB}" ]; then
         echo "Error: Node spark_${i} cache exceeds file size!" >&2
         exit 1
     fi
-    # du rounds to whole KB, so an exact fit is a legitimate pass; above the
-    # bound already failed, so reaching this line always means within bounds.
+    # du rounds to whole KB; reaching here means cache usage is within FILE_SIZE_MB.
     echo "✓ Node spark_${i} cache size (${USAGE_MB} MB) is within the ${FILE_SIZE_MB} MB bound"
 done
 

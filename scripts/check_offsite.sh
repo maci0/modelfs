@@ -1,10 +1,8 @@
 #!/usr/bin/env bash
-# Freshness check for the site-loss copy of tank/ai. Local snapshots
-# and the replica already alarm on staleness (modelfs-snap-age.timer,
-# MF_DRILL_REPLICA). A weekly disk rotation or hosted offsite box does
-# not, so a stopped rotation is otherwise silent until the next
-# site-loss review. Run this when the offsite disk is imported, or from
-# modelfs-offsite-age.timer on a box that always holds the copy.
+# Freshness check for the site-loss copy of tank/ai. Local snaps and the replica
+# alarm via modelfs-snap-age.timer / MF_DRILL_REPLICA, but rotated disks and
+# hosted offsite boxes do not. Run on offsite disk import or from
+# modelfs-offsite-age.timer on always-online offsite hosts.
 set -euo pipefail
 
 die() {
@@ -51,9 +49,8 @@ case "${MAX_AGE}" in
     *)
         ;;
 esac
-# Digit-only is not enough: bash arithmetic treats a leading 0 as octal
-# (MF_OFFSITE_MAX_AGE=08 aborts; =010 means 8 seconds). 10# forces
-# decimal. 10 digits is ~317 years and stays inside signed 64-bit $(( )).
+# 10# avoids bash octal parsing on leading zeros (08 errors, 010 == 8); 10 digits
+# (~317 years) fits signed 64-bit $(( )).
 if [[ "${#MAX_AGE}" -gt 10 ]]; then
     die "MF_OFFSITE_MAX_AGE must be a whole number of seconds, got '${MAX_AGE}'"
 fi
@@ -85,9 +82,8 @@ if [[ "${SNAP_AGE}" -gt "${MAX_AGE}" ]]; then
     die "offsite newest snapshot ${SNAP} is ${SNAP_AGE}s old, past the ${MAX_AGE}s limit: the site-loss copy stopped keeping restore points inside the claimed RPO (docs/recovery.md sections 3 and 5)"
 fi
 
-# Child datasets (a later `zfs create tank/ai/gguf` or recursive syncoid)
-# have their own snapshots. An offsite child with no snapshot, or one older
-# than MAX_AGE, means the site-loss copy stopped covering it.
+# Child datasets (e.g. tank/ai/gguf via recursive syncoid) have independent
+# snapshots; verify each has a fresh snapshot inside MAX_AGE.
 CHILD_LIST="$(zfs list -H -o name -r -t filesystem "${DATASET}")" \
     || die "cannot list datasets under offsite ${DATASET}"
 while IFS= read -r child; do
@@ -118,13 +114,9 @@ while IFS= read -r child; do
     echo "offsite: child ${child} newest ${CHILD_SNAP} (age ${CHILD_AGE}s)"
 done <<<"${CHILD_LIST}"
 
-# Freshness is not a restore point. A rotation or hosted pull that fails
-# halfway, or that recvs an empty dataset, still leaves a snapshot behind,
-# and a snapshot of nothing ages exactly as fresh as a good one. The
-# monthly drill rejects an empty snapshot for the same reason
-# (scripts/dr_restore_drill.sh). The check is made on the mounted copy,
-# so it also fails an offsite dataset nobody mounted, which cannot be
-# read at restore time either.
+# Freshness alone is insufficient: partial/empty receives still leave a fresh
+# snapshot. Probe the mounted copy (matching scripts/dr_restore_drill.sh) so
+# empty or unmounted datasets fail closed.
 if ! find / -maxdepth 0 -quit >/dev/null 2>&1; then
     # shellcheck disable=SC2185 # GNU find --version takes no path; error-path after -quit failed
     find_ver="$(find --version 2>/dev/null | head -1 || echo non-GNU find)"
@@ -133,11 +125,8 @@ fi
 verify_payload() {
     local ds="$1"
     local mp mounted
-    # The mounted property, not `zfs list -o mountpoint`: the mountpoint
-    # property is set at import whether or not the filesystem is mounted,
-    # so a pool nobody brought up (or one unmounted since) answered with a
-    # plausible path and the scan below read whatever the host had there.
-    # Same query scripts/dr_pool_restore.sh gates on.
+    # Check `mounted`, not just `mountpoint` (which stays set when unmounted and
+    # would scan the host dir instead), matching scripts/dr_pool_restore.sh.
     mounted="$(zfs get -H -o value mounted "${ds}")" \
         || die "cannot read the mount state of offsite ${ds} (docs/recovery.md section 3)"
     if [[ "${mounted}" != "yes" ]]; then
@@ -151,9 +140,8 @@ verify_payload() {
     if [[ ! -d "${mp}" ]]; then
         die "offsite mountpoint ${mp} for ${ds} is not a directory (import the pool before checking)"
     fi
-    # .cluster leases republish every 10 s and are not the dataset; .zfs is
-    # the snapshot directory. Counting either would let a copy holding only
-    # leases pass as the site-loss restore.
+    # Prune .cluster (leases republish every 10 s) and .zfs (snapdir) so a
+    # lease-only copy cannot pass as a site-loss restore point.
     local first
     first="$(find "${mp}" \( -name .cluster -o -name .zfs \) -prune -o -type f -print -quit)" \
         || die "find failed under ${mp}"

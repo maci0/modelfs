@@ -41,9 +41,7 @@ sudo -n true 2>/dev/null || fail "passwordless sudo required (libvirt system dae
 if [[ ! -e /dev/kvm ]]; then
     fail "/dev/kvm not present: four VMs need KVM acceleration (TCG is impractically slow)"
 fi
-# The cloud image and the in-guest Zig toolchain below are pinned by
-# digest to the amd64/x86_64 artifacts; an amd64 guest cannot boot on an
-# aarch64 host, so refuse up front instead of failing ten minutes in.
+# Cloud image and in-guest Zig tarball are amd64/x86_64 only; fail fast on other arches.
 HOST_ARCH="$(uname -m)"
 if [[ "${HOST_ARCH}" != "x86_64" ]]; then
     fail "x86_64 host required: the pinned cloud image and Zig toolchain are amd64/x86_64 only"
@@ -77,9 +75,7 @@ for vm in "${VMS[@]}"; do
 done
 
 # --- cloud image (cached across runs, checksum-verified every run) -----
-# Pin the 24.04 release serial, not noble/current (a moving daily whose
-# bytes will not match EXPECTED_SHA256). Serial 20260826 is the image
-# whose amd64.img digest is recorded below (SHA256SUMS in that directory).
+# Pin Ubuntu 24.04 release serial 20260826 (not moving noble/current) to match EXPECTED_SHA256.
 IMG_DIR="${SCRATCH_DIR}/vmcluster-image"
 IMG="${IMG_DIR}/noble-server-cloudimg-amd64.img"
 IMG_URL="https://cloud-images.ubuntu.com/releases/24.04/release-20260826/ubuntu-24.04-server-cloudimg-amd64.img"
@@ -87,10 +83,7 @@ EXPECTED_SHA256="d0fe84bb5f80853425fa6be28e2c106f30104c3cfe8611933f2e65c9b63f0e3
 mkdir -p "${IMG_DIR}"
 download_cloud_img() {
     echo "=== downloading Ubuntu 24.04 cloud image (cached at ${IMG}) ==="
-    # --retry/--retry-all-errors with a bounded connect timeout: a naked
-    # curl on a flaky mirror used to hang or die on the first transient
-    # reset after minutes of setup, with no second attempt. The checksum
-    # below still verifies whatever lands.
+    # Retry transient mirror errors with bounded connect timeout; checksum verified below.
     curl -fL --retry 3 --retry-all-errors --retry-delay 5 --connect-timeout 30 \
         -o "${IMG}.part" "${IMG_URL}"
     mv "${IMG}.part" "${IMG}"
@@ -108,18 +101,14 @@ fi
 
 # --- scratch -----------------------------------------------------------
 TEMP_DIR="$(mktemp -d "${SCRATCH_DIR}/vmcluster-e2e-XXXXXX")"
-# VM disks and seed ISOs go under /var/lib/libvirt/images (the standard
-# pool): qemu runs as libvirt-qemu, which cannot traverse a user home
-# under /home. Work files (keys, seed inputs) stay in the maci-owned
-# TEMP_DIR above.
+# Put VM disks/seed ISOs in /var/lib/libvirt/images (libvirt-qemu cannot traverse /home);
+# keep keys and seed inputs in TEMP_DIR.
 DISK_DIR="$(sudo -n mktemp -d /var/lib/libvirt/images/mfs-e2e-XXXXXX)"
-# mktemp creates 0700 root; qemu runs as libvirt-qemu, so the dir must be
-# traversable (the files inside are 0644 root-owned, which qemu can read).
+# mktemp uses 0700; 0755 lets libvirt-qemu traverse to read 0644 files inside.
 sudo -n chmod 0755 "${DISK_DIR}"
 SSH_KEY="${TEMP_DIR}/vmkey"
 PSK_FILE="${TEMP_DIR}/modelfs.psk"
-# Per-run random PSK: a committed, guessable string would authenticate
-# against any live cluster started with the same harness default.
+# Per-run random PSK avoids authenticating against any live cluster using a default.
 python3 -c 'import secrets,sys; sys.stdout.write(secrets.token_hex(32)+"\n")' > "${PSK_FILE}"
 chmod 600 "${PSK_FILE}"
 
@@ -137,20 +126,14 @@ trap cleanup EXIT
 ssh-keygen -q -t ed25519 -N "" -f "${SSH_KEY}"
 PUBKEY="$(cat "${SSH_KEY}.pub")"
 
-# Every ssh/scp below pins the guest host keys to this per-run file.
-# Disabling host-key checking would let any host on the libvirt NAT fabric
-# impersonate a guest and harvest the PSK scp'd to it; instead the first
-# contact records each guest's key (ssh-keyscan) and later contacts verify
-# against it, so a swapped key fails closed. The file lives in TEMP_DIR
-# (0600 parent), never the operator's ~/.ssh.
+# Pin guest host keys in per-run TEMP_DIR/known_hosts (never ~/.ssh) via ssh-keyscan on
+# first contact so later ssh/scp (including PSK transfer) fail closed on key mismatch.
 SSH_KNOWN_HOSTS="${TEMP_DIR}/known_hosts"
 : > "${SSH_KNOWN_HOSTS}"
 chmod 600 "${SSH_KNOWN_HOSTS}"
 ssh_opts=(-i "${SSH_KEY}" -o "UserKnownHostsFile=${SSH_KNOWN_HOSTS}" -o StrictHostKeyChecking=yes -o ConnectTimeout=10 -o BatchMode=yes)
 
-# Ensure the libvirt default NAT network exists and is up (creates it on a
-# host where libvirt was never used). DHCP starts at .128 so it cannot
-# hand out the static .10-.13 addresses the guests use.
+# Ensure libvirt default NAT network is up; DHCP starts at .128 to avoid static .10-.13.
 if ! sudo -n virsh net-info default >/dev/null 2>&1; then
     sudo -n virsh net-define /dev/stdin >/dev/null <<'EOF'
 <network>
@@ -167,11 +150,8 @@ EOF
 fi
 
 # --- one disk + cloud-init seed per VM ---------------------------------
-# user-data: default cloud user, our key, the VM's packages; the NFS VM
-# additionally exports /export/ai to the 192.168.122.0/24 fabric.
-# network-config: static fabric address so the script knows every IP, with
-# the NAT gateway as default route (in-VM apt works, and all VMs see each
-# other -- one NIC is both the cluster fabric and the internet path).
+# user-data: default user, SSH key, packages (+ /export/ai NFS export on NFS_VM).
+# network-config: static fabric IP with NAT gateway as default route (cluster + internet).
 make_vm() {
     local name="$1" ip="$2" mac="$3" packages="$4"
     local disk="${DISK_DIR}/${name}.qcow2"
@@ -186,13 +166,8 @@ make_vm() {
         echo "  - default"
         echo "ssh_authorized_keys:"
         echo "  - ${PUBKEY}"
-        # Pin the apt archive before packages install: runcmd runs after
-        # cloud-init's package phase, so a snapshot conf written there
-        # arrived too late (and only on the NFS guest) and every guest
-        # floated package_update against the live archive while the
-        # pinned versions below only looked pinned. write_files lands
-        # before apt runs on every guest alike; same date
-        # install_libfuse3_dev.sh pins for CI.
+        # Pin apt snapshot via write_files (runs before cloud-init's package phase, unlike runcmd)
+        # on every guest; matches install_libfuse3_dev.sh's CI date.
         echo "write_files:"
         echo "  - path: /etc/apt/apt.conf.d/99-modelfs-snapshot"
         echo "    permissions: '0644'"
@@ -236,18 +211,11 @@ RUNC
 }
 
 echo "=== creating 4 VM disks and cloud-init seeds ==="
-# The base image is the qcow2 backing file for every VM disk; a copy
-# under the pool keeps libvirt-qemu from needing access into .scratch.
+# Copy base image under pool so libvirt-qemu does not need access to .scratch.
 sudo -n cp "${IMG}" "${DISK_DIR}/base.img"
-# Pin guest packages to noble archive versions, not bare names: cloud-init's
-# package_update against the live archive otherwise installs whatever
-# noble serves that day, so two runs of this harness build against
-# different libfuse3/nfs bytes under the same script. Versions are the
-# noble candidates at APT_SNAPSHOT_DATE, pinned for every guest by the
-# write_files apt conf in make_vm (the same date and libfuse3-dev version
-# scripts/install_libfuse3_dev.sh pins for CI -- the in-VM build must
-# compile against the headers the vendored arm64 .debs carry for the
-# spark ABI). Bump together with FUSE_DEV_VERSION there.
+# Pin noble guest package versions at APT_SNAPSHOT_DATE (matching install_libfuse3_dev.sh's
+# FUSE_DEV_VERSION and vendored arm64 .debs for spark ABI) so runs do not float against live
+# archive updates. Bump together with FUSE_DEV_VERSION.
 make_vm "${NFS_VM}" "${NFS_IP}" "52:54:00:4d:46:50" "nfs-kernel-server=1:4.6.4-2ubuntu2.1 libfuse3-dev=3.14.0-5build1 curl=8.5.0-2ubuntu10.10 xz-utils=5.4.5-0ubuntu4.1"
 make_vm "${C1_VM}" "${C1_IP}" "52:54:00:4d:46:51" "fuse3=3.14.0-5build1 libfuse3-3=3.14.0-5build1 nfs-common=1:4.6.4-2ubuntu2.1 curl=8.5.0-2ubuntu10.10"
 make_vm "${C2_VM}" "${C2_IP}" "52:54:00:4d:46:52" "fuse3=3.14.0-5build1 libfuse3-3=3.14.0-5build1 nfs-common=1:4.6.4-2ubuntu2.1 curl=8.5.0-2ubuntu10.10"
@@ -259,9 +227,7 @@ for vm in "${VMS[@]}"; do
 done
 
 # --- wait for SSH (bounded; cloud-init then finishes in the background) --
-# First contact pins each guest's host key (TOFU over the isolated libvirt
-# fabric, before any secret crosses); every later ssh/scp verifies against
-# the pinned file via ssh_opts.
+# Pin each guest's host key (TOFU on isolated libvirt NAT) before sending secrets.
 for vm in "${VMS[@]}"; do
     ssh-keyscan -T 5 -t ed25519,rsa,ecdsa "${VM_IP[$vm]}" >> "${SSH_KNOWN_HOSTS}" 2>/dev/null || true
 done
@@ -278,8 +244,7 @@ for vm in "${VMS[@]}"; do
     echo "✓ ${vm} up"
 done
 
-# cloud-init installs packages and (on the NFS VM) sets up the export;
-# wait for it to finish so the checks below see a fully provisioned guest.
+# Wait for cloud-init package installs and NFS export setup to finish.
 for vm in "${VMS[@]}"; do
     if ! timeout 300 ssh "${ssh_opts[@]}" "ubuntu@${VM_IP[$vm]}" "cloud-init status --wait >/dev/null 2>&1"; then
         echo "Error: cloud-init did not finish on ${vm}" >&2
@@ -295,25 +260,15 @@ fi
 echo "✓ NFS server active"
 
 echo "=== building modelfs inside the NFS VM (matches Ubuntu 24.04 fuse3) ==="
-# A host-built binary links the host's libfuse3 soname (e.g. .so.4 on
-# Arch/CachyOS), which Ubuntu 24.04's libfuse3-3 (.so.3) does not provide.
-# Build inside the VM against noble's libfuse3-dev instead: the e2e then
-# exercises the same binary configuration the production sparks run.
-# Copy exactly the tracked sources (git ls-files, same recipe as
-# repro_check.sh; the tracked-file check below fails the run if any
-# tracked file is missing on disk, so a partial tree cannot ship to
-# the guest) so .zig-cache / host objects cannot ride along, fetch
-# zig at minimum_zig_version (sha256-verified), ReleaseFast.
+# Build ReleaseFast inside NFS_VM against noble libfuse3-dev (.so.3, matching production
+# sparks rather than host .so.4). Ship git-tracked sources only (same missing-file guard as
+# repro_check.sh) and fetch sha256-verified zig at minimum_zig_version.
 zig_ver="$(sed -n 's/^[[:space:]]*\.minimum_zig_version *= *"\([^"]*\)".*/\1/p' "${ROOT_DIR}/build.zig.zon")"
 [[ -n "${zig_ver}" ]] || fail "cannot read minimum_zig_version from build.zig.zon"
-# The tarball digest is ZIG_TARBALL_SHA256 from lib.sh, beside the preflight
-# that pins the version. A version bump that leaves it in place fails
-# sha256sum -c instead of running an unverified compiler.
+# ZIG_TARBALL_SHA256 from lib.sh verifies the download; version bumps must update it too.
 (
     cd "${ROOT_DIR}"
-    # NUL-delimited list via a file under SCRATCH_DIR: a command
-    # substitution would strip the NULs and the guard loop (and
-    # tar --null) would see one mangled name.
+    # Write NUL-delimited file list under SCRATCH_DIR (command substitution strips NULs).
     tracked_list="$(mktemp "${SCRATCH_DIR}/vmcluster-tracked-XXXXXX")"
     trap 'rm -f "${tracked_list}"' EXIT
     git ls-files -z > "${tracked_list}" || fail "git ls-files failed before VM copy"
@@ -354,8 +309,7 @@ for vm in "${C1_VM}" "${C2_VM}" "${C3_VM}"; do
         echo "Error: ${vm} could not stage the modelfs.psk" >&2
         exit 1
     fi
-    # The origin is real NFS from the separate NFS VM: mount it, then prove
-    # the mount is NFS before any daemon starts.
+    # Mount real NFS from NFS_VM and assert FSTYPE is nfs* before starting daemons.
     mount_cmd="sudo mkdir -p /net/origin /models && sudo chown ubuntu:ubuntu /models && sudo mount -t nfs ${NFS_IP}:/export/ai /net/origin"
     # shellcheck disable=SC2029 # command is built client-side by design (pinned digest/flags expand here)
     if ! ssh "${ssh_opts[@]}" "ubuntu@${ip}" "${mount_cmd}"; then
@@ -367,9 +321,7 @@ for vm in "${C1_VM}" "${C2_VM}" "${C3_VM}"; do
         echo "Error: ${vm} origin ${fstype} is not NFS" >&2
         exit 1
     fi
-    # The binary is built inside the NFS VM and shared over the origin
-    # mount (see "building modelfs" above); copy it off the NFS tree now
-    # that the mount is up.
+    # Copy the in-VM-built binary off the NFS origin mount.
     if ! ssh "${ssh_opts[@]}" "ubuntu@${ip}" "cp /net/origin/.build/modelfs modelfs && chmod +x modelfs"; then
         echo "Error: ${vm} could not fetch the built modelfs binary" >&2
         exit 1
@@ -478,11 +430,7 @@ while :; do
                 "/home/ubuntu/modelfs status --cache /home/ubuntu/cache 2>/dev/null || echo 'no status'; echo '--- log ---'; tail -20 /home/ubuntu/modelfs.log 2>/dev/null; echo '--- cache ---'; du -sk /home/ubuntu/cache 2>/dev/null || true" >&2
         done
         echo "--- client 1 /have bitmap for big.gguf ---" >&2
-        # Read the token on the guest into a 0600 header file; curl takes
-        # -H @file so the bearer is not on curl's argv. Expanding
-        # Authorization: Bearer $(cat …psk) into -H used to leak it through
-        # /proc/<pid>/cmdline (world-readable on the guest, as the ssh
-        # command string is on this host).
+        # Pass bearer token via 0600 curl header file (-H @file) so the PSK never appears in argv.
         have_cmd="umask 077; printf \"Authorization: Bearer %s\\n\" \"\$(cat /home/ubuntu/modelfs.psk)\" > /home/ubuntu/have.hdr && chmod 600 /home/ubuntu/have.hdr && curl -s -D - -o /dev/null -H @/home/ubuntu/have.hdr \"http://127.0.0.1:18080/have?path=big.gguf\" | head -8; echo; curl -s -H @/home/ubuntu/have.hdr \"http://127.0.0.1:18080/have?path=big.gguf\" | xxd | head -5; rm -f /home/ubuntu/have.hdr"
         # shellcheck disable=SC2029 # command is built client-side by design (pinned digest/flags expand here)
         ssh "${ssh_opts[@]}" "ubuntu@${C1_IP}" "${have_cmd}" >&2

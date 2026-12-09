@@ -3,11 +3,9 @@ Description=Weekly check that the ModelFS offsite copy is inside the claimed sit
 Documentation=file:///usr/local/share/doc/modelfs/recovery.md
 
 [Timer]
-# Elapsed-time cadence, not Monday-midnight local. OnCalendar=weekly
-# follows the host TZ, so a DST transition moves the check by an hour
-# and a host in UTC vs America/Los_Angeles disagrees on which morning
-# it ran. The check is "newest snapshot inside 8 days".
-# OnBootSec covers a reboot: Persistent= is OnCalendar-only.
+# Elapsed-time cadence, not OnCalendar=weekly (host TZ shifts by 1 h on DST and
+# disagrees across zones like UTC vs America/Los_Angeles). Checks newest snapshot
+# <= 8 days; OnBootSec covers reboot (Persistent= is OnCalendar-only).
 OnBootSec=15min
 OnUnitActiveSec=7d
 RandomizedDelaySec=1h

@@ -6,16 +6,13 @@
 | Date | 2026-09-11 (historical capture prior to automated commit/toolchain/host provenance) |
 | Topology | **9 instances on one host, TCP loopback.** Not a cluster |
 
-Loopback removes the NIC, the switch, and the remote page cache, so these numbers
-bound the software rather than a deployment. All throughput figures are binary
-mebibytes per second (`MiB/s`, 1 MiB = 1,048,576 bytes). Read them as ceilings
-and ratios.
+Loopback eliminates NIC, switch, and remote page cache, bounding software rather than deployment performance. Units: binary `MiB/s` (1 MiB = 1,048,576 bytes). Read figures as ceilings and ratios.
 
 ---
 
 ## 1. Peer query latency vs cluster size
 
-Total `/ping` round-trip time across the first N live instances:
+Total `/ping` RTT across the first N live instances (all daemons polled ready beforehand):
 
 | Instances | Total |
 |---|---|
@@ -25,20 +22,13 @@ Total `/ping` round-trip time across the first N live instances:
 | 7 | 1.23 ms |
 | 9 | 1.4 ms |
 
-Total query time scales from 0.12 ms (1 instance) to 1.4 ms (9 instances, ~0.16 ms
-per peer). Every daemon is polled to readiness before the timed sweep. On top of
-this, `/have` bitmaps are cached for 2 s per peer and path (see
-[architecture.md](architecture.md)).
+Scales from 0.12 ms (1 instance) to 1.4 ms (9 instances, ~0.16 ms/peer). `/have` bitmaps are cached 2 s per peer and path ([architecture.md](architecture.md)).
 
 ![Query latency vs cluster size](figures/fig1_cluster_latency_scaling.svg)
 
 ## 2. Throughput vs piece size
 
-Verified HTTP `/data` transfer (at-rest BLAKE3 verification in `verifyRange`
-followed by zero-copy `sendfile` streaming; note: this 2026-09-11 capture was a
-single-shot unwarmed fetch where file size varied with piece size, 256 KiB to
-256 MiB; `scripts/run_benchmarks_and_plots.py` now fixes a 256 MiB payload
-across piece sizes):
+Verified HTTP `/data` transfer (at-rest BLAKE3 in `verifyRange` + zero-copy `sendfile`). Note: this 2026-09-11 capture was a single-shot unwarmed fetch scaling file size with piece size (256 KiB--256 MiB); `scripts/run_benchmarks_and_plots.py` now uses a fixed 256 MiB payload:
 
 | Piece | Throughput |
 |---|---|
@@ -54,22 +44,13 @@ across piece sizes):
 | 128M | 2146 MiB/s |
 | 256M | 1447 MiB/s |
 
-Throughput climbs with piece size as per-request fixed cost is amortized across
-larger 1-piece transfers, then wobbles (`8M` at 2176 MiB/s and `128M` at 2146
-MiB/s differ by 1.4%, well within single-shot host noise). 8 MiB is the shipped
-default because it balances per-piece metadata/hashing overhead against
-cold-miss stall latency (a miss hydrates the whole piece before the read
-returns).
+Throughput rises as fixed per-request overhead amortizes over larger 1-piece transfers, then fluctuates within single-shot noise (`8M` 2176 vs `128M` 2146 MiB/s: 1.4% diff). 8 MiB is the default, balancing metadata/hashing overhead against cold-miss stall latency (every miss hydrates a whole piece before returning).
 
 ![Throughput vs piece size](figures/fig2_throughput_vs_piece_size.svg)
 
 ## 3. Engine I/O vs piece size
 
-The shape engines actually produce: a fixed 256 MiB file (decoupled from the
-piece size, so this sweep measures grid granularity rather than file size),
-read warm through the FUSE mount after one hydrating pass, and written
-through the mount -- each timed pass starting from a fresh name -- with the
-best of 2 passes (3 for the fetch below):
+Fixed 256 MiB file (measures grid granularity, not file size): warm FUSE read after one hydrating pass, and FUSE write-through starting from a fresh name per pass; best of 2 passes (3 for Section 4):
 
 | Piece | Warm FUSE read | Write-through |
 |---|---|---|
@@ -85,20 +66,13 @@ best of 2 passes (3 for the fetch below):
 | 128M | 10618 MiB/s | 464 MiB/s |
 | 256M | 8713 MiB/s | 488 MiB/s |
 
-Warm reads ranged from 7011 to 10784 MiB/s, bounded by host page cache and memory
-bandwidth. In this 2026-09-11 ascending capture (before `os.sync()` between
-passes and before `Store.shouldCopyWriteLocked`), write-through stayed near
-~1000-1100 MiB/s through 8 MiB and dropped to 281-533 MiB/s at 16-256 MiB under
-accumulated dirty writeback and local cache-copy pressure; current builds skip
-unmarkable local cache writes on fresh sub-piece FUSE writes at `>= 2M`
-(`Store.shouldCopyWriteLocked`).
+Warm reads hit 7011--10784 MiB/s (bounded by host page cache and memory bandwidth). In this 2026-09-11 ascending capture (before `os.sync()` between passes and before `Store.shouldCopyWriteLocked`), write-through held ~1000--1100 MiB/s through 8 MiB then dropped to 281--533 MiB/s at 16--256 MiB from dirty writeback and local cache-copy pressure; current builds skip unmarkable local cache writes on fresh sub-piece FUSE writes at `>= 2M` (`Store.shouldCopyWriteLocked`).
 
 ![Engine I/O vs piece size](figures/fig4_engine_io_vs_piece_size.svg)
 
 ## 4. Peer-style HTTP range fetch vs piece size
 
-A 64 MiB `Range` against the same 256 MiB file -- the transfer a fetching
-peer issues -- across the same piece sizes:
+64 MiB `Range` against the fixed 256 MiB file across piece sizes:
 
 | Piece | Throughput |
 |---|---|
@@ -114,20 +88,13 @@ peer issues -- across the same piece sizes:
 | 128M | 1546 MiB/s |
 | 256M | 833 MiB/s |
 
-One fixed 256 MiB file, 64 MiB range. At piece sizes larger than the 64 MiB
-span (`128M`, `256M`), at-rest BLAKE3 verification (`verifyRange`) hashes the
-entire covered piece before streaming the requested range, which accounts for
-the steep drop past `64M` (`2956 -> 1546 -> 833 MiB/s`). Read together with
-Section 2, the 8 MiB default balances per-piece metadata/hashing overhead
-against cold-miss stall latency and range-verification amplification.
+Above 64 MiB (`128M`, `256M`), `verifyRange` BLAKE3-hashes the entire covered piece before streaming the 64 MiB span, causing the drop (`2956 -> 1546 -> 833 MiB/s`). Together with Section 2, 8 MiB balances metadata/hashing overhead, cold-miss stall latency, and range-verification amplification.
 
 ![HTTP span vs piece size](figures/fig5_http_span_vs_piece_size.svg)
 
 ## 5. Tier comparison
 
-**Illustrative, not measured.** These are the order-of-magnitude figures the
-design assumes, drawn to show the shape of the hierarchy; nothing in this script
-times them.
+**Illustrative, not measured.** Design order-of-magnitude assumptions showing hierarchy shape (untimed by this script):
 
 | Source | Latency per 4 MiB block |
 |---|---|
@@ -135,8 +102,6 @@ times them.
 | Peer over HTTP (`sendfile`) | 0.65 ms |
 | NFS origin | 8.5 ms |
 
-The ordering is the point: a peer answers roughly an order of magnitude faster
-than the origin, so the first node to pull a model pays NFS once and the rest pay
-peer latency.
+Peers serve roughly an order of magnitude faster than origin: the first node pays NFS once, the rest pay peer latency.
 
 ![Tier latency comparison](figures/fig3_tier_latency_comparison.svg)

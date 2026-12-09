@@ -21,12 +21,9 @@ fn isLowerHex(s: []const u8) bool {
     return true;
 }
 
-/// Digests in a vendored `.deps/<dir>/SHA256SUMS` (`fuse3-arm64`'s list is
-/// the same one `scripts/extract_fuse3_arm64.sh` checks; `libfuse3-3.16.2`'s
-/// covers the vendored static-build source). Verified before any compile so
-/// vendored inputs cannot silently drift. Entries are paths relative to the
-/// vendored directory (`./name` for flat lists, `lib/fuse.c` for nested
-/// ones); `..`, absolute paths, and empty names are rejected.
+/// Verifies `.deps/<dir>/SHA256SUMS` before compiling (`fuse3-arm64`, shared with
+/// `scripts/extract_fuse3_arm64.sh`; `libfuse3-3.16.2` for static builds). Rejects
+/// empty names, `..`, and absolute paths; entries are relative (`./name` or `lib/fuse.c`).
 fn vendoredMismatch(b: *std.Build, dir_rel: []const u8, required: bool) ?[]const u8 {
     const sums_rel = b.fmt("{s}/SHA256SUMS", .{dir_rel});
     const sums = readRootFileAlloc(b, sums_rel, 256 << 10) catch |err| switch (err) {
@@ -97,9 +94,8 @@ fn vendoredMismatch(b: *std.Build, dir_rel: []const u8, required: bool) ?[]const
     return null;
 }
 
-/// Preflight for the most common first-build failure: without the libfuse3
-/// headers, translate-c fails with a clang "file not found" buried in compile
-/// noise. Name the missing package and the escape hatch instead.
+/// Preflight for missing libfuse3 headers: reports package name and `-Dfuse-include`
+/// instead of burying a clang missing-header error in translate-c output.
 fn fuseHeadersMissing(b: *std.Build, fuse_static: bool, fuse_inc_path: []const u8, fuse_inc: std.Build.LazyPath) ?[]const u8 {
     const access_res = if (fuse_static)
         b.root.access(b.graph.io, fuse_static_root ++ "/include", .{})
@@ -107,7 +103,7 @@ fn fuseHeadersMissing(b: *std.Build, fuse_static: bool, fuse_inc_path: []const u
         std.Io.Dir.cwd().access(b.graph.io, fuse_inc_path, .{});
     access_res catch |err| {
         b.graph.poisonCache();
-        // Unreadable for any other reason: let translate-c report what it sees.
+        // Other access errors: let translate-c report them.
         if (err != error.FileNotFound) return null;
         return b.fmt(
             "libfuse3 headers not found at {s}: install them from your package manager (libfuse3-dev on Debian/Ubuntu, fuse3-devel on Fedora/RHEL), or pass -Dfuse-include=<dir> if they live elsewhere",
@@ -118,10 +114,8 @@ fn fuseHeadersMissing(b: *std.Build, fuse_static: bool, fuse_inc_path: []const u
     return null;
 }
 
-/// One libfuse3 link contract for the executable and the test binary alike:
-/// an explicit -Dfuse-lib dir (cross builds, pkg-config disabled) or the
-/// system default. `-Dfuse-static` callers must not route here: the vendored
-/// source is compiled in instead, and there is no library left to link.
+/// Shared libfuse3 link contract for exe and test binaries: explicit `-Dfuse-lib`
+/// (cross builds, pkg-config off) or system default. Unused under `-Dfuse-static`.
 fn linkFuse(b: *std.Build, m: *std.Build.Module, fuse_lib: ?[]const u8) void {
     if (fuse_lib) |dir| {
         m.addLibraryPath(b.graph.cwdRelativePath(dir));
@@ -132,12 +126,10 @@ fn linkFuse(b: *std.Build, m: *std.Build.Module, fuse_lib: ?[]const u8) void {
     }
 }
 
-/// The vendored libfuse3 for `-Dfuse-static` builds: the exact source list of
-/// upstream lib/meson.build for Linux (mount.c, not mount_bsd.c; the iconv
-/// option module is left out and HAVE_ICONV stays undefined to match), built
-/// with the same non-default macros upstream meson passes. FUSERMOUNT_DIR is
-/// only mount.c's first exec guess before the PATH fallback, so /usr/bin is
-/// right everywhere this ships (Debian/Ubuntu, Arch, Alpine).
+/// Vendored libfuse3 Linux source list for `-Dfuse-static` (matches upstream
+/// `lib/meson.build`: `mount.c`, no `mount_bsd.c`, no iconv/`HAVE_ICONV`), with
+/// upstream meson macros. `FUSERMOUNT_DIR=/usr/bin` is `mount.c`'s first exec guess
+/// before `PATH` fallback (valid on Debian/Ubuntu, Arch, Alpine).
 const fuse_static_root = ".deps/libfuse3-3.16.2";
 const fuse_static_sources = [_][]const u8{
     "buffer.c",     "compat.c",         "cuse_lowlevel.c", "fuse.c",
@@ -156,10 +148,7 @@ const fuse_static_cflags = [_][]const u8{
     "-D_GNU_SOURCE",
     "-D_REENTRANT",
     "-D_FILE_OFFSET_BITS=64",
-    // _FORTIFY_SOURCE=2: buffer-overflow checks on the vendored C. Zig already
-    // passes -O<optimize>, so the flag is active in ReleaseFast and a no-op
-    // warning-free in Debug (-O0). musl and glibc both provide __chk since
-    // the flag is a no-op where unsupported, never a link error.
+    // Active in ReleaseFast, warning-free no-op in Debug (-O0) and where unsupported.
     "-D_FORTIFY_SOURCE=2",
 };
 
@@ -169,10 +158,9 @@ fn addVendoredFuse(m: *std.Build.Module) void {
     m.addCSourceFiles(.{ .files = &fuse_static_source_paths, .flags = &fuse_static_cflags });
 }
 
-/// Fail `zig build` / `zig build test` unless the shipped ELF is a PIE with
-/// full RELRO, BIND_NOW, a non-executable stack, and no DT_RPATH/DT_RUNPATH.
-/// Linking the executable as part of the test step also compiles
-/// `pub fn main`, which the test binary does not reference.
+/// Fails `zig build` / `zig build test` unless the ELF is PIE with full RELRO,
+/// BIND_NOW, non-executable stack, and no DT_RPATH/DT_RUNPATH. Also forces
+/// `pub fn main` compilation during `zig build test`.
 fn checkHardenedElf(b: *std.Build, exe: *std.Build.Step.Compile) *std.Build.Step {
     const checker = b.addExecutable(.{
         .name = "elf_check",
@@ -190,14 +178,10 @@ fn checkHardenedElf(b: *std.Build, exe: *std.Build.Step.Compile) *std.Build.Step
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
-    // Zig 0.17 implements stack probing only for the x86 family; requesting
-    // it on aarch64 (the Sparks' deploy ABI) fails the compile, so gate on
-    // the arch rather than forcing every target through an unsupported flag.
+    // Zig 0.17 supports stack probing on x86/x86_64 only (fails on aarch64/Sparks).
     const stack_check_supported = target.result.cpu.arch == .x86 or target.result.cpu.arch == .x86_64;
 
-    // Registered before the libfuse3 preflight so `zig build --help`,
-    // `zig build fmt`, and the check/ci wrappers still work on a machine
-    // that cannot compile yet.
+    // Registered before libfuse3 preflight so help/fmt/check/ci work without headers.
     const fmt_step = b.step("fmt", "Format Zig sources in place");
     fmt_step.dependOn(&b.addFmt(.{ .paths = b.pathList(&.{ "src", "build.zig", "build.zig.zon" }) }).step);
 
@@ -213,10 +197,8 @@ pub fn build(b: *std.Build) void {
 
     const test_step = b.step("test", "Run unit tests");
 
-    // -Dfuse-static compiles the vendored libfuse3 in place of linking a
-    // system library. With a musl target this is what produces the
-    // single-file release binaries; on the host glibc toolchain it only
-    // drops the libfuse3.so dependency (glibc itself stays dynamic).
+    // Compiles vendored libfuse3 statically (single-file release with musl; drops
+    // libfuse3.so only on glibc).
     const fuse_static = b.option(
         bool,
         "fuse-static",
@@ -225,20 +207,11 @@ pub fn build(b: *std.Build) void {
     const fuse_inc_opt = b.option([]const u8, "fuse-include", "libfuse3 headers");
     const fuse_lib_opt = b.option([]const u8, "fuse-lib", "libfuse3 library dir");
 
-    // Edit-test loop: substring match on test *names* (Zig collects tests
-    // from the whole import graph, so a file name is not a filter). A
-    // distinctive fragment like relOk or cacheFill keeps the loop short.
-    // zig build test -Dtest-filter=relOk
+    // Substring filter on test names (not filenames), e.g. `-Dtest-filter=relOk`.
     const test_filter = b.option([]const u8, "test-filter", "only run unit tests whose name contains this substring");
 
-    // -Dsanitize-c=full wires Zig's undefined-behavior sanitizer (the
-    // -fsanitize-c=full of std.zig.SanitizeC; Zig has no address sanitizer)
-    // into the test module only: a shipped binary must never carry the
-    // instrumentation, so exe_mod pins .off regardless of this option and
-    // the same flag can never silently instrument a release recipe. The
-    // gate's sanitizer leg passes it explicitly with -Doptimize=safe,
-    // where findings trap instead of scrolling past. Injectable, never
-    // suppressed wholesale: a failing leg fails the gate.
+    // UBSan (`std.zig.SanitizeC`; Zig has no ASan) for tests only; `exe_mod` pins
+    // `.off` so release builds are never instrumented. Gate runs with `-Doptimize=safe`.
     const sanitize_c = b.option(std.zig.SanitizeC, "sanitize-c", "C/Zig undefined-behavior sanitizer for test builds (off|trap|full)");
 
     const fail_step = struct {
@@ -249,9 +222,7 @@ pub fn build(b: *std.Build) void {
         }
     }.add;
 
-    // -Dfuse-static owns the headers and the library sources; the link
-    // knobs would be silently dropped, so refuse the combination instead
-    // of building something other than what was asked for.
+    // Refuse conflicting knobs instead of silently ignoring -Dfuse-include/-Dfuse-lib.
     if (fuse_static and (fuse_inc_opt != null or fuse_lib_opt != null)) {
         fail_step(b, test_step, "-Dfuse-static ignores -Dfuse-include/-Dfuse-lib; the vendored libfuse3 provides both");
         return;
@@ -274,11 +245,8 @@ pub fn build(b: *std.Build) void {
         }
     }
 
-    // Options are registered above so `zig build --help` still lists them
-    // when this early-return fires. Linux is the only claimed OS: FUSE3,
-    // sendfile, fallocate hole-punch, and accept4. A non-Linux target used
-    // to proceed into translate-c / std.os.linux and die on missing headers
-    // or glibc-only sockaddr unions.
+    // Options registered above so `--help` works. Linux-only: FUSE3, sendfile,
+    // fallocate hole-punch, accept4.
     if (target.result.os.tag != .linux) {
         const fail = b.addFail("modelfs is Linux-only (libfuse3, sendfile, FUSE)");
         b.getInstallStep().dependOn(&fail.step);
@@ -286,22 +254,15 @@ pub fn build(b: *std.Build) void {
         return;
     }
 
-    // The claimed arches are x86_64 and aarch64 on LP64 little-endian:
-    // fuse_file_info is reached by offset and c_musl.h pins struct timespec
-    // to that layout. A 32-bit or big-endian target used to die inside
-    // translate-c with a header error instead of naming the portability
-    // boundary, so refuse it here like the OS gate above.
+    // Supported targets: x86_64/aarch64 LP64 little-endian (`fuse_file_info` offsets
+    // and `c_musl.h` `struct timespec` depend on this layout).
     if (target.result.cpu.arch != .x86_64 and target.result.cpu.arch != .aarch64) {
         const fail = b.addFail("modelfs ships x86_64 and aarch64 (LP64 little-endian) only; derive the fuse_file_info/c_musl layouts for this target first");
         b.getInstallStep().dependOn(&fail.step);
         test_step.dependOn(&fail.step);
         return;
     }
-    // @sizeOf(usize) here is the HOST's width, not the target's: an
-    // x86_64-linux-gnux32 cross build from a 64-bit host passes it while
-    // the target's `long`/pointers are 32-bit, so the LP64 layouts below
-    // (c_musl timespec, fuse_file_info) would be wrong with no error.
-    // ptrBitWidth(target) is the target's own width, x32 ABI included.
+    // Use target `ptrBitWidth()` (catches x32 ABI), not host `@sizeOf(usize)`.
     if (target.result.cpu.arch.endian() != .little or target.result.ptrBitWidth() != 64) {
         const fail = b.addFail("modelfs requires an LP64 little-endian target (x86_64/aarch64)");
         b.getInstallStep().dependOn(&fail.step);
@@ -316,36 +277,23 @@ pub fn build(b: *std.Build) void {
         return;
     }
 
-    // `modelfs version` reports the release from build.zig.zon, the single
-    // source of truth.
+    // Single version source of truth from build.zig.zon for `modelfs version`.
     const version_mod = blk: {
         const opts = b.addOptions();
         opts.addOption([]const u8, "version", @import("build.zig.zon").version);
         break :blk opts.createModule();
     };
 
-    // @cImport was removed in Zig 0.17: C interop lives in the build system.
-    // src/c.h + these macros reproduce the former @cImport block verbatim.
-    // musl targets translate src/c_musl.h instead: it includes src/c.h after
-    // working around translate-c's demotion of musl's struct timespec (see
-    // that file). The same demotion hits musl's struct statvfs (anonymous
-    // bitfield again), so the shim directory goes first on the include path
-    // to serve an ABI-identical sys/statvfs.h without the bitfield. The
-    // include path below is the vendored fuse3 tree under -Dfuse-static and
-    // the -Dfuse-include dir otherwise.
+    // Zig 0.17 C interop lives in build.zig. musl uses `src/c_musl.h` and prepends
+    // `src/c-musl-shim` to avoid translate-c demotion of musl `timespec`/`statvfs`
+    // anonymous bitfields.
     const c_root = if (target.result.abi == .musl) "src/c_musl.h" else "src/c.h";
     const tc = b.addTranslateC(.{
         .root_source_file = b.path(c_root),
         .target = target,
-        // Always debug, never the mode being built: this step translates
-        // headers and compiles no C, so its optimization level only decides
-        // which glibc declarations are visible. At -Osafe the driver
-        // defines _FORTIFY_SOURCE, so bits/fcntl-linux-fortify.h contributes
-        // __openat2_invalid_size and friends, whose diagnose_if bodies
-        // translate-c reports as ten hard errors -- a host
-        // `zig build test -Doptimize=safe` dies in the header step
-        // before compiling a line of the project. Pinning .debug makes every
-        // mode translate the same headers.
+        // Pin `.debug` (no C compiled here): at `-O1+`/`-Osafe`, glibc enables
+        // `_FORTIFY_SOURCE` and `diagnose_if` overloads (`bits/fcntl-linux-fortify.h`)
+        // that fail translate-c.
         .optimize = .debug,
         .link_libc = true,
     });
@@ -353,19 +301,12 @@ pub fn build(b: *std.Build) void {
         tc.addIncludePath(b.path("src/c-musl-shim"));
     }
     tc.defineCMacro("_GNU_SOURCE", "1");
-    // 31 while the daemon calls only the plain/_31-suffixed libfuse3
-    // symbols; the vendored C under -Dfuse-static compiles at 312 (what
-    // upstream meson passes). The only shapes that differ in that range are
-    // struct fuse_loop_config and ioctl's cmd width, neither used here --
-    // calling fuse_loop_mt/fuse_parse_cmdline would fail the build loudly
-    // (they are function-like macros at 31), which is the intended guard.
+    // 31 for Zig headers (vendored C compiles at 312). Only unused shapes differ
+    // (`fuse_loop_config`, ioctl cmd width); `fuse_loop_mt`/`fuse_parse_cmdline`
+    // stay function-like macros at 31 so accidental calls fail loudly.
     tc.defineCMacro("FUSE_USE_VERSION", "31");
     tc.defineCMacro("_FILE_OFFSET_BITS", "64");
-    // No _FORTIFY_SOURCE here: this step only translates headers to Zig, it
-    // compiles no C, so the fortify wrappers guard nothing. Defining it makes
-    // glibc expose __builtin_object_size overloads whose diagnose_if bodies
-    // translate-c reports as errors, and only at -O1 and above; the .debug
-    // optimize above is what keeps those wrappers out in every mode.
+    // Omit _FORTIFY_SOURCE here (header translation only; kept off via `.debug` above).
     tc.addIncludePath(fuse_inc);
     const c_mod = tc.createModule();
 
@@ -384,22 +325,12 @@ pub fn build(b: *std.Build) void {
         exe_mod.addIncludePath(fuse_inc);
     }
 
-    // Stack canaries and stack probes in every mode: Zig enables both by
-    // default only in safe modes, so an unhardened -Doptimize=fast
-    // ship build would link without either. Debug info stays on for debug
-    // development but is stripped from anything shippable: DWARF records
-    // absolute build paths (DW_AT_comp_dir), which is what makes two builds
-    // of the same tree from different directories produce different bytes.
-    // Stack probing exists only for the x86 family in 0.17: aarch64 and
-    // other targets reject -fstack-check, and the Sparks deploy as aarch64,
-    // so the cross-build must not request it. Canaries are supported
-    // wherever libc is present, so they stay on for every target. PIC is
-    // pinned with pie below: a non-PIC ET_DYN still relocates, but ASLR
-    // then depends on the linker rewriting text instead of the image being
-    // born position-independent.
+    // Harden all modes (Zig disables canaries/probes in ReleaseFast): stack canaries
+    // everywhere, stack probes on x86 only (unsupported on aarch64/Sparks in 0.17),
+    // PIC paired with PIE, and strip non-debug builds so DWARF `DW_AT_comp_dir`
+    // paths do not break reproducibility.
     exe_mod.stack_protector = true;
-    // Pinned off: -Dsanitize-c instruments the test module only, so no
-    // shipped binary carries UBSan runtime or traps.
+    // Pinned off: `-Dsanitize-c` applies to tests only.
     exe_mod.sanitize_c = .off;
     exe_mod.pic = true;
     if (stack_check_supported) {
@@ -415,26 +346,15 @@ pub fn build(b: *std.Build) void {
         .use_llvm = true,
         .use_lld = true,
     });
-    // ASLR for the main image: without this Zig links ET_EXEC, so the
-    // long-lived networked daemon runs at a fixed address. Static-PIE
-    // (musl) keeps it too: the release binaries link as ET_DYN with no
-    // interpreter and relocate themselves at entry.
+    // Enable ASLR (`ET_DYN` PIE, including static-PIE on musl).
     exe.pie = true;
-    // Zig already defaults these on; pin them so a default flip cannot ship
-    // a lazy-binding or partial-RELRO networked image. This Zig has no
-    // link_z_noexecstack field, so the non-executable stack is pinned by
-    // the check instead: checkHardenedElf refuses a GNU_STACK that is not
-    // RW, and assert_static_elf (scripts/lib.sh) does the same for the
-    // static release binaries, which this step never sees.
+    // Pin full RELRO + BIND_NOW. No `link_z_noexecstack` in Zig 0.17; RW GNU_STACK
+    // is enforced by `checkHardenedElf` and `assert_static_elf` (`scripts/lib.sh`).
     exe.link_z_relro = true;
     exe.link_z_lazy = false;
-    // -Dfuse-lib is a link-time -L search path. Embedding it as DT_RPATH
-    // or DT_RUNPATH would bake the build-host extract directory into the
-    // spark image, so two checkouts disagree and the binary looks for
-    // libfuse3 next to .scratch instead of in /usr/lib.
+    // Prevent `-Dfuse-lib` from embedding build-host paths into DT_RPATH/DT_RUNPATH.
     exe.each_lib_rpath = false;
-    // uuid build-ids are random; pin none so `zig build --build-id=uuid`
-    // cannot make two builds of the same tree disagree.
+    // Pin `.none` so random UUID build-ids cannot break reproducibility.
     exe.build_id = .none;
     b.installArtifact(exe);
 
@@ -449,7 +369,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .link_libc = true,
-        // Exercise the same canary-, probe-, and PIC-instrumented code the executable ships.
+        // Match executable hardening (canaries, probes, PIC).
         .stack_protector = true,
         .stack_check = stack_check_supported,
         .sanitize_c = sanitize_c,

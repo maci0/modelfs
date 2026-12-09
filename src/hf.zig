@@ -1,7 +1,6 @@
-//! Hugging Face model pulls for `modelfs pull`: repo/revision validation,
-//! the listing and download endpoints, and the loop that lands a revision's
-//! files on the NFS origin. CLI-only, over HTTPS with the platform trust
-//! store; the daemon itself never speaks to anything but its peers.
+//! Hugging Face model pulls for `modelfs pull`: repo/revision validation, listing
+//! and download endpoints, and NFS origin staging. CLI-only over HTTPS with the
+//! platform trust store; the mount daemon never contacts external hosts.
 const std = @import("std");
 const proto = @import("proto.zig");
 const sys = @import("sys.zig");
@@ -11,57 +10,37 @@ const httpfetch = @import("httpfetch.zig");
 pub const host = "huggingface.co";
 pub const default_revision = "main";
 
-/// Wall budget for one listing request. The HTTP client fetch takes no
-/// timeout in 0.17.1, so the request runs through the timed fetch in
-/// src/httpfetch.zig raced against a sleep on the injected clock. 30 s
-/// matches the peer socket timeout (`peer.sock_timeout_ms` in
-/// src/peer.zig); the listing is small (capped at `max_listing_bytes`)
-/// next to a multi-GiB weight download. File downloads size their own
-/// budget from the listed size (`downloadTimeout`), since a flat cap
-/// would kill a slow-but-healthy multi-GiB pull.
+/// Listing wall budget: 30s (matching `peer.sock_timeout_ms` in `src/peer.zig`),
+/// enforced via `src/httpfetch.zig` because 0.17.1 `std.http.Client` has no timeout.
+/// File downloads scale from listed size via `downloadTimeout`.
 pub const listing_timeout_ms: i64 = 30_000;
 pub const listing_timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(listing_timeout_ms), .clock = .awake } };
 
-/// Timeout for one file download: the 30 s listing base grants the
-/// connection and headers, then 1 MiB/s of the listed size keeps a large
-/// download from owning the CLI indefinitely while tolerating a slow link.
-/// The budget saturates at `max_download_timeout_ms`, not at i64 range:
-/// `size` is endpoint-declared (TreeItem.size), so an absurd listing
-/// (2^64-1) previously produced a ~558,000-year timeout -- effectively no
-/// timeout -- instead of merely a generous one. 7 days covers a 604 GiB
-/// file at the 1 MiB/s rate; anything larger is declared, not real.
+/// File download timeout: 30s base + 1s/MiB of endpoint-declared `size`, capped
+/// at `max_download_timeout_ms` (7 days, covering ~604 GiB at 1 MiB/s) so absurd
+/// listings (`u64` max) cannot disable the timeout.
 pub const max_download_timeout_ms: i64 = 7 * 24 * 60 * 60 * 1000;
 pub fn downloadTimeout(size: u64) std.Io.Timeout {
     const mib = @divTrunc(size, 1024 * 1024);
-    // Cap the MiB count, not the milliseconds: at 1 s per MiB the MiB cap
-    // is (max - base) / 1000, so base + capped_mib * 1000 lands on the cap.
+    // Cap MiB count before multiplying so `base + capped_mib * 1000` hits cap exactly.
     const extra_cap_mib: u64 = @intCast(@divTrunc(max_download_timeout_ms - listing_timeout_ms, 1_000));
     const extra = @as(i64, @intCast(@min(mib, extra_cap_mib))) *| 1_000;
     return .{ .duration = .{ .raw = .fromMilliseconds(listing_timeout_ms +| extra), .clock = .awake } };
 }
 
-/// Cap on a repo listing. The largest model repos list a few thousand
-/// files; 8 MiB of JSON is well past any of them and keeps a broken or
-/// hostile endpoint from driving an unbounded allocation.
+/// Repo listing JSON cap (8 MiB) bounding untrusted endpoint allocations.
 const max_listing_bytes: usize = 8 << 20;
 
-/// Suffix a download carries until its bytes are complete. A pull that dies
-/// mid-file leaves this behind rather than a short file at the real name
-/// that a later pull would count as already done.
+/// Staging suffix renamed away on completion so interrupted pulls never look complete.
 const partial_ext = ".part";
 
-/// Pulled weights land on the shared origin. 0600, matching the cache's
-/// `cache_data_mode`: the origin is the authoritative copy and an NFS
-/// export that admits other uids must not hand them out. The mode is
-/// fchmod'd onto the fd, so the caller's umask and a leftover 0644 name
-/// cannot widen it. Directories stay 0755: the origin is the tree every
-/// mount reads, and owner-only directories would hide the weights from
-/// the daemon's own peers.
+/// Pulled origin file mode: 0600 (matches `cache_data_mode`), enforced via `fchmod`
+/// regardless of umask or pre-existing files. Origin dirs stay 0755 for peer mounts.
 const pull_file_mode: sys.c.mode_t = 0o600;
 
-/// Where the access token comes from. Never a flag: argv is world-readable
-/// through /proc/<pid>/cmdline, the same reason `--psk-value` does not
-/// exist. `HF_TOKEN` first, then the file `huggingface-cli login` writes.
+/// Token sources (never CLI flags -- `/proc/<pid>/cmdline` is world-readable):
+/// `HF_TOKEN`, else `$HF_HOME/token`, else `$XDG_CACHE_HOME/huggingface/token`,
+/// else `$HOME/.cache/huggingface/token`.
 pub const token_env = "HF_TOKEN";
 const home_env = "HF_HOME";
 const xdg_cache_env = "XDG_CACHE_HOME";
@@ -69,26 +48,20 @@ const token_under_home = "token";
 const token_under_cache = ".cache/huggingface/token";
 const token_under_xdg_cache = "huggingface/token";
 
-/// Cap on the token file, matching `proto.max_psk_bytes` for the other
-/// secret this tree reads off disk. A larger file is a wrong file.
+/// Token file byte cap (matches `proto.max_psk_bytes`).
 pub const max_token_bytes: usize = 4096;
 
-/// Hugging Face caps ids at 96 characters per part; this bounds the URL
-/// buffers rather than restating their rule.
+/// URL buffer bounds (HF caps ids at 96 chars per part).
 const max_repo_bytes: usize = 200;
 const max_revision_bytes: usize = 200;
 
-/// Unreserved characters (RFC 3986). Anything else in a repo file name is
-/// percent-encoded before it reaches a URL, so a name holding '?' or '#'
-/// cannot end the path early or graft on a query string.
+/// RFC 3986 unreserved set; all other path bytes are percent-encoded so `?`/`#` cannot inject URL syntax.
 fn unreserved(ch: u8) bool {
     return (ch >= 'a' and ch <= 'z') or (ch >= 'A' and ch <= 'Z') or
         (ch >= '0' and ch <= '9') or ch == '-' or ch == '.' or ch == '_' or ch == '~';
 }
 
-/// Ids and refs are spliced into URLs as written, so they are held to the
-/// unreserved set plus the separators their own syntax needs. A repo id or
-/// ref outside it is a typo, not something to encode around.
+/// Validates URL-interpolated ids/refs against unreserved chars plus `extra`.
 fn idOk(s: []const u8, max: usize, extra: []const u8) bool {
     if (s.len == 0 or s.len > max) return false;
     for (s) |ch| {
@@ -99,8 +72,7 @@ fn idOk(s: []const u8, max: usize, extra: []const u8) bool {
     return true;
 }
 
-/// True when every "/"-separated part is non-empty and is not "." or "..",
-/// which a URL-normalizing client would collapse into a different endpoint.
+/// True when every `/`-separated segment is non-empty and not `.` or `..`.
 fn segmentsOk(s: []const u8) bool {
     var it = std.mem.splitScalar(u8, s, '/');
     while (it.next()) |seg| {
@@ -124,11 +96,8 @@ pub fn revisionOk(rev: []const u8) bool {
     return segmentsOk(rev);
 }
 
-/// Percent-encodes `s` byte by byte: every byte outside the unreserved set
-/// becomes `%XX`, except `/` when `keep_slash` is set. A revision is a single
-/// segment even when it names a ref with slashes in it, so `refs/pr/3` has to
-/// reach the API as one `refs%2Fpr%2F3` rather than three path segments; a repo
-/// file path keeps `/` as the separator.
+/// Percent-encodes bytes outside unreserved (preserving `/` only when `keep_slash`
+/// is true; revisions like `refs/pr/3` encode `/` as `%2F` to stay one URL segment).
 fn appendEncoded(w: *std.ArrayList(u8), gpa: std.mem.Allocator, s: []const u8, keep_slash: bool) !void {
     const hex = "0123456789ABCDEF";
     for (s) |ch| {
@@ -142,8 +111,7 @@ fn appendEncoded(w: *std.ArrayList(u8), gpa: std.mem.Allocator, s: []const u8, k
     }
 }
 
-/// The recursive file listing for one revision: type, path, and size per
-/// entry. Caller frees.
+/// Recursive revision listing URL (type, path, size). Caller frees.
 fn treeUrl(gpa: std.mem.Allocator, repo: []const u8, revision: []const u8) ![]u8 {
     if (!repoOk(repo)) return error.BadRepo;
     if (!revisionOk(revision)) return error.BadRevision;
@@ -174,13 +142,9 @@ fn fileUrl(gpa: std.mem.Allocator, repo: []const u8, revision: []const u8, path:
 
 pub const Entry = struct { path: []const u8, size: u64, sha256: ?[64]u8 = null };
 
-/// The failure one non-200 answer from this host becomes. 401 and 403 are a
-/// credential the API would not take, 404 is a repo or file it does not
-/// publish (or will not show an anonymous caller), and 429 is the documented
-/// rate limit; those three are what an operator can act on, so they are
-/// named rather than collapsed into one status error. Same split
-/// `update.statusError` makes of a GitHub answer (src/update.zig), so the
-/// two CLI network paths classify an HTTP status identically.
+/// Maps non-200 listing HTTP statuses to actionable errors (401/403 -> `ListingDenied`,
+/// 404 -> `RepoNotFound`, 429 -> `ListingRateLimited`, else `ListingFailed`), matching
+/// `update.statusError` (`src/update.zig`).
 fn listingError(status: std.http.Status) error{ ListingDenied, RepoNotFound, ListingRateLimited, ListingFailed } {
     return switch (status) {
         .unauthorized, .forbidden => error.ListingDenied,
@@ -190,13 +154,9 @@ fn listingError(status: std.http.Status) error{ ListingDenied, RepoNotFound, Lis
     };
 }
 
-/// The same split for a single file download, which is a second request
-/// against the same host with the same credential: a `resolve` that answers
-/// 401 (token rejected mid-run) or 429 (the anonymous limit the listing
-/// already consumed) is not the same operator problem as a truncated
-/// transfer, so it keeps its own name instead of becoming DownloadFailed.
-/// 404 stays DownloadFailed: a file the listing named and the endpoint will
-/// not serve is a pull that cannot be completed, not a mistyped repo.
+/// Maps non-200 download HTTP statuses (401/403 -> `DownloadDenied`, 429 ->
+/// `DownloadRateLimited`, 404 and others -> `DownloadFailed`, since listed files
+/// missing at resolve are uncompletable pulls, not mistyped repos).
 fn downloadError(status: std.http.Status) error{ DownloadDenied, DownloadRateLimited, DownloadFailed } {
     return switch (status) {
         .unauthorized, .forbidden => error.DownloadDenied,
@@ -221,8 +181,7 @@ const TreeItem = struct {
     lfs: ?struct { oid: []const u8 = "" } = null,
 };
 
-/// The endpoint's LFS object id, gated to 64 hex chars; anything else
-/// is treated as untracked rather than compared against as text.
+/// Extracts LFS `oid` if 64 hex chars (lowercased); otherwise null.
 fn listedSha256(item: TreeItem) ?[64]u8 {
     const oid = (item.lfs orelse return null).oid;
     if (oid.len != 64) return null;
@@ -234,10 +193,8 @@ fn listedSha256(item: TreeItem) ?[64]u8 {
     return out;
 }
 
-/// Files in the listing, directories dropped. Every path is endpoint input:
-/// one that would escape the destination, name the cluster control dir, or
-/// carry control bytes is refused here, before any of it reaches a join
-/// against the origin.
+/// Parses repo tree JSON, keeping files only and rejecting any path that escapes
+/// `dest`, names `.cluster`, or carries control bytes.
 fn parseTree(gpa: std.mem.Allocator, json: []const u8, dest: []const u8) !Listing {
     const parsed = std.json.parseFromSlice([]TreeItem, gpa, json, .{ .ignore_unknown_fields = true }) catch return error.BadListing;
     defer parsed.deinit();
@@ -264,9 +221,7 @@ fn joinRel(buf: []u8, dest: []const u8, path: []const u8) ![]const u8 {
         @memcpy(buf[0..path.len], path);
         return buf[0..path.len];
     }
-    // checked, matching sys.joinZ: dest is operator-supplied and path is
-    // endpoint input, and the two lengths must not be able to wrap past the
-    // bound check below and into the copies.
+    // Checked add (matching `sys.joinZ`) prevents wrap-around on untrusted lengths.
     const total = std.math.add(usize, dest.len, path.len) catch return error.NameTooLong;
     if (total + 1 > buf.len) return error.NameTooLong;
     @memcpy(buf[0..dest.len], dest);
@@ -275,16 +230,15 @@ fn joinRel(buf: []u8, dest: []const u8, path: []const u8) ![]const u8 {
     return buf[0 .. dest.len + 1 + path.len];
 }
 
-/// The access token, or null when the host has none configured. Caller
-/// frees.
+/// Loads access token (`HF_TOKEN`, then `$HF_HOME/token`, absolute
+/// `$XDG_CACHE_HOME/huggingface/token`, `$HOME/.cache/huggingface/token`), or null.
+/// Caller frees.
 pub fn loadToken(gpa: std.mem.Allocator, environ: *const std.process.Environ.Map) !?[]u8 {
     if (environ.get(token_env)) |raw| {
         const trimmed = std.mem.trim(u8, raw, " \t\r\n");
-        // A whitespace-only value counts as unset (fall through to the token
-        // file), like every other secret this tree reads.
+        // Whitespace-only counts as unset (falls through to token file).
         if (trimmed.len != 0) {
-            // Same wrong-file rule as the token file: past the cap it is not
-            // a token, and the bearer buffer below cannot name it anyway.
+            // Enforce cap matching token file and bearer buffer limit.
             if (trimmed.len > max_token_bytes) return error.TokenTooLarge;
             for (trimmed) |ch| {
                 if (ch == '\r' or ch == '\n') return error.TokenNotHeaderSafe;
@@ -298,9 +252,7 @@ pub fn loadToken(gpa: std.mem.Allocator, environ: *const std.process.Environ.Map
             const hf_home = std.mem.trim(u8, raw_home, " \t\r\n");
             if (hf_home.len != 0) break :blk sys.joinZ(&path_buf, hf_home, token_under_home) catch return error.TokenPathTooLong;
         }
-        // XDG_CACHE_HOME names the cache root huggingface_hub itself
-        // honors; a relative value is invalid per the XDG basedir spec and
-        // counts as unset, so it cannot redirect the lookup into cwd.
+        // Honor `XDG_CACHE_HOME` like `huggingface_hub`; ignore relative paths per XDG spec.
         if (environ.get(xdg_cache_env)) |raw_xdg| {
             const xdg = std.mem.trim(u8, raw_xdg, " \t\r\n");
             if (xdg.len != 0 and xdg[0] == '/') break :blk sys.joinZ(&path_buf, xdg, token_under_xdg_cache) catch return error.TokenPathTooLong;
@@ -334,18 +286,12 @@ pub const Report = struct {
     skipped: u32 = 0,
     bytes: u64 = 0,
 
-    /// Saturating pulled-bytes tally: `size` is endpoint-declared, so a
-    /// plain `+=` panics in safe builds and wraps in ReleaseFast once the
-    /// running total passes u64. Saturating at maxInt(u64) keeps the
-    /// diagnostic total pinned instead of flipping a huge pull to a small
-    /// one (or crashing the CLI after the bytes already landed).
+    /// Saturating byte tally (endpoint-declared `size` must not overflow/wrap u64).
     pub fn addBytes(self: *Report, size: u64) void {
         self.bytes +|= size;
     }
 
-    /// Saturating file counts, same reason as addBytes: a listing is
-    /// capped at 8 MiB in bytes but can still name >2^32 entries in
-    /// principle, and a plain `+=` would panic/wrap the CLI's JSON total.
+    /// Saturating file counts (prevents u32 wrap on large listings).
     pub fn addPulled(self: *Report) void {
         self.pulled +|= 1;
     }
@@ -355,17 +301,13 @@ pub const Report = struct {
     }
 };
 
-/// Streaming buffers. One request head and one body chunk at a time: a
-/// model file is gigabytes and never lands in memory whole.
+/// Streaming head/body buffers (files stream to disk, never buffered whole).
 const head_buffer_bytes: usize = 16 << 10;
 const body_buffer_bytes: usize = 1 << 20;
 
-/// Downloads every file of `repo` at `revision` under `origin/dest`, skipping
-/// what is already there at the listed size. Returns on the first failure
-/// with `report` describing what did land, so a rerun resumes. HTTP-status
-/// and short-write failures are not logged here: the caller (cmdPull)
-/// reports the one failure line, so this module stays silent on them in
-/// every output mode. Local origin failures (mkdir/open) still log.
+/// Downloads `repo@revision` into `origin/dest`, skipping regular files already at
+/// listed size; stops on first failure with `report` updated for resume. HTTP and
+/// short-write errors return silently (`cmdPull` reports them); local mkdir/open errors log.
 pub fn pull(
     gpa: std.mem.Allocator,
     io: std.Io,
@@ -380,9 +322,7 @@ pub fn pull(
     var auth_buf: [max_token_bytes + "Bearer ".len]u8 = undefined;
     defer std.crypto.secureZero(u8, &auth_buf);
     var auth_store: [1]std.http.Header = undefined;
-    // The privileged set: `fetchWithTimeout` sends it only on the first
-    // request, because a `resolve` URL redirects to a signed CDN host and
-    // the token must not follow it there (see `fetchNoRedirectLeak`).
+    // Sent on hop 1 only; `fetchNoRedirectLeak` strips it before CDN redirects.
     const auth: []const std.http.Header = if (token) |t| blk: {
         auth_store[0] = .{ .name = "authorization", .value = try std.mem.print(&auth_buf, "Bearer {s}", .{t}) };
         break :blk auth_store[0..1];
@@ -390,10 +330,7 @@ pub fn pull(
 
     const listing_url = try treeUrl(gpa, repo, revision);
     defer gpa.free(listing_url);
-    // Fixed bound, not a growing buffer: the cap must hold while the body
-    // streams, not only once it has landed, or a broken or hostile endpoint
-    // drives an unbounded allocation before any check runs. A body past the
-    // bound fails the fixed writer mid-stream as WriteFailed.
+    // Fixed-size writer caps memory mid-stream; overflow fails with `WriteFailed`.
     const listing_buf = try gpa.alloc(u8, max_listing_bytes);
     defer gpa.free(listing_buf);
     var listing_writer = std.Io.Writer.fixed(listing_buf);
@@ -402,11 +339,7 @@ pub fn pull(
         .privileged_headers = auth,
         .response_writer = &listing_writer,
     }, listing_timeout) catch |err| switch (err) {
-        // WriteFailed is ambiguous: the fixed writer overflowing is the
-        // too-large case, but a connection dropped while the request head
-        // was still being sent surfaces the same error. A writer overflow
-        // always fills the buffer to exactly its cap; a send failure leaves
-        // it short.
+        // Distinguish fixed-writer overflow (`end >= len`) from request send failure.
         error.WriteFailed => {
             if (listing_writer.end >= listing_buf.len) return error.ListingTooLarge;
             return error.ListingFailed;
@@ -432,12 +365,8 @@ pub fn pull(
         const path = try sys.joinZ(&path_buf, origin, rel);
 
         var st: sys.c.struct_stat = undefined;
-        // lstat, not stat, and only a regular file counts as present: the
-        // write side opens O_NOFOLLOW and lands through the .part rename,
-        // so a symlink planted at this name is never the file. A stat here
-        // would let a planted link of the right length report "already
-        // here" and leave a name every O_NOFOLLOW reader then fails on;
-        // lstat sees it and the fetch below replaces it.
+        // Use `lstat` and require `S_IFREG`: a planted symlink is never treated as
+        // present and gets atomically replaced by `.part` rename below.
         if (sys.lstatPath(path, &st) == 0) {
             const regular = (st.st_mode & sys.c.S_IFMT) == sys.c.S_IFREG;
             const have = sys.sizeFromStatSaturating(st.st_size);
@@ -467,8 +396,7 @@ fn fetchOne(
     body_buf: []u8,
 ) !void {
     const parent = sys.parentOf(rel);
-    // "." is parentOf's answer for a name with no directory part: the file
-    // lands straight under the origin and there is nothing to create.
+    // "." means top-level under `origin`; no parent directory to create.
     if (!std.mem.eql(u8, parent, ".")) {
         var dir_buf: [sys.c.PATH_MAX]u8 = undefined;
         const dir = try sys.joinZ(&dir_buf, origin, parent);
@@ -507,10 +435,7 @@ fn fetchOne(
         return downloadError(res.status);
     }
     file_writer.interface.flush() catch return error.WriteFailed;
-    // The endpoint's `lfs.oid` is the content hash HF itself tracks, so
-    // a body whose size matches but whose bytes differ (compromised
-    // mirror/CDN, truncated-then-padded transfer) is refused before
-    // the rename instead of serving wrong weights as the real name.
+    // Verify LFS SHA-256 (`lfs.oid`) before rename so corrupted/tampered bytes never publish.
     if (entry.sha256) |want| {
         var hasher = std.crypto.hash.sha2.Sha256.init(.{});
         var off: u64 = 0;
@@ -526,10 +451,7 @@ fn fetchOne(
         const got = std.fmt.bytesToHex(digest, .lower);
         if (!std.mem.eql(u8, &got, &want)) return error.DownloadFailed;
     }
-    // A 200 whose body stopped short (or ran long) must not take the real
-    // name: the skip check above compares listed size, so the next run
-    // would count the mismatched file as already there -- or serve a
-    // truncated model. Compare against the bytes that actually landed.
+    // Verify landed size matches listed size before publishing.
     var done: sys.c.struct_stat = undefined;
     if (sys.fstat(fd, &done) != 0) return error.WriteFailed;
     const wrote = sys.sizeFromStat(done.st_size) orelse return error.WriteFailed;
@@ -541,8 +463,7 @@ fn fetchOne(
     if (sys.closeWrite(fd) != 0) {
         return error.WriteFailed;
     }
-    // Only now does the file take its real name: a pull that dies mid-body
-    // must not leave a short file the next run counts as already there.
+    // Atomic publish only after size/hash verification and `closeWrite`.
     if (sys.rename(part, path) != 0) {
         return error.RenameFailed;
     }
@@ -557,20 +478,15 @@ fn openPartial(rel: []const u8, part: [*:0]const u8) !std.c.fd_t {
     };
 }
 
-/// stagePartial opens the part path and returns the fd at 0600.
-/// O_NOFOLLOW so a symlink staged at the name cannot redirect the
-/// download; O_TRUNC because a leftover part from a dead pull is not
-/// resumable. O_CREAT's mode is ignored when the name already exists and
-/// umask strips bits from a new file, so the fd is fchmod'd: a leftover
-/// 0644 part and a permissive umask both end at 0600, and the completing
-/// rename keeps that mode. Caller closes (and unlinks on failure).
+/// Opens `.part` with `O_NOFOLLOW | O_NONBLOCK | O_TRUNC`, enforces 0600 via
+/// `fchmod`, verifies `S_IFREG`, and clears `O_NONBLOCK` for streaming writes.
+/// Caller closes (and unlinks on failure).
 fn stagePartial(part: [*:0]const u8) !std.c.fd_t {
     const fd = sys.open(part, sys.c.O_CREAT | sys.c.O_WRONLY | sys.c.O_TRUNC | sys.c.O_NOFOLLOW | sys.c.O_NONBLOCK, pull_file_mode);
     if (fd < 0) return error.OpenFailed;
     errdefer sys.close(fd);
     if (sys.c.fchmod(fd, pull_file_mode) != 0) return error.OpenFailed;
-    // O_NONBLOCK did its job at open time; the writer expects a blocking
-    // fd, and a regular file has nothing to poll for anyway.
+    // Verify regular file before restoring blocking mode for the writer.
     var fst: sys.c.struct_stat = undefined;
     if (sys.fstat(fd, &fst) != 0) return error.OpenFailed;
     if ((fst.st_mode & sys.c.S_IFMT) != sys.c.S_IFREG) return error.NotRegular;
@@ -598,8 +514,7 @@ test "stagePartial lands a part file at 0600 under a permissive umask and tighte
     try std.testing.expectEqual(@as(sys.c.mode_t, 0o600), st.st_mode & 0o777);
     try std.testing.expect((st.st_mode & sys.c.S_IFMT) == sys.c.S_IFREG);
 
-    // A leftover world-readable part from an older pull is tightened on
-    // the fd that will be written, not left at whatever mode it had.
+    // Leftover world-readable `.part` is tightened to 0600 on reopen.
     try std.testing.expectEqual(@as(i32, 0), sys.c.chmod(part, 0o644));
     const again = try stagePartial(part);
     sys.close(again);
@@ -626,11 +541,11 @@ test "repo and revision ids take only what goes into a URL as written" {
     try std.testing.expect(!repoOk("trailing/"));
     try std.testing.expect(!repoOk("too/many/slashes"));
     try std.testing.expect(!repoOk(""));
-    // Anything that would change the meaning of the URL it is pasted into.
+    // Reject URL syntax-injecting characters.
     try std.testing.expect(!repoOk("owner/name?x=1"));
     try std.testing.expect(!repoOk("owner/name#frag"));
     try std.testing.expect(!repoOk("owner/na me"));
-    // A URL-normalizing client collapses these into a different endpoint.
+    // Reject dot segments that URL normalization collapses.
     try std.testing.expect(!repoOk("owner/.."));
     try std.testing.expect(!repoOk("owner/."));
     try std.testing.expect(!revisionOk("refs/../main"));
@@ -658,7 +573,7 @@ test "fileUrl percent-encodes a repo file name and treeUrl asks for the whole tr
     defer gpa.free(plain);
     try std.testing.expectEqualStrings("https://huggingface.co/a/b/resolve/main/sub/model.gguf", plain);
 
-    // A name that would otherwise open a query string or cut the path short.
+    // Percent-encode spaces, `?`, and `#` in file paths.
     const odd = try fileUrl(gpa, "a/b", "main", "we ird/name?x#y.bin");
     defer gpa.free(odd);
     try std.testing.expectEqualStrings("https://huggingface.co/a/b/resolve/main/we%20ird/name%3Fx%23y.bin", odd);
@@ -682,13 +597,11 @@ test "parseTree keeps files, drops directories, and refuses an escaping path" {
     try std.testing.expectEqualStrings("sub/model.safetensors", listing.entries[1].path);
     try std.testing.expectEqual(@as(u64, 16060522496), listing.entries[1].size);
 
-    // Endpoint input is a trust boundary: a listing may not write outside
-    // the destination or plant a lease file.
+    // Untrusted endpoint paths cannot escape `dest` or target `.cluster`.
     try std.testing.expectError(error.BadEntryPath, parseTree(gpa, "[{\"type\":\"file\",\"path\":\"../escape\",\"size\":1}]", "d"));
     try std.testing.expectError(error.BadEntryPath, parseTree(gpa, "[{\"type\":\"file\",\"path\":\"/abs\",\"size\":1}]", "d"));
     try std.testing.expectError(error.BadEntryPath, parseTree(gpa, "[{\"type\":\"file\",\"path\":\"a\\nb\",\"size\":1}]", "d"));
-    // The same name is fine below a destination but not at the origin root,
-    // where it would be the cluster control dir.
+    // `.cluster` is forbidden at origin root, allowed nested under a non-empty `dest`.
     try std.testing.expectError(error.BadEntryPath, parseTree(gpa, "[{\"type\":\"file\",\"path\":\".cluster/x.json\",\"size\":1}]", ""));
     {
         var ok = try parseTree(gpa, "[{\"type\":\"file\",\"path\":\".cluster/x.json\",\"size\":1}]", "d");
@@ -716,8 +629,7 @@ test "parseTree carries a well-formed LFS oid and drops a malformed one" {
 }
 
 test "Report.addBytes saturates instead of wrapping endpoint sizes" {
-    // Sizes are endpoint-declared u64s: maxInt + 1 must pin at maxInt, not
-    // wrap to 0 (ReleaseFast) or panic (safe builds) after the pull landed.
+    // Endpoint-declared sizes saturate at `u64` max instead of wrapping/panicking.
     var report: Report = .{};
     report.addBytes(41);
     try std.testing.expectEqual(@as(u64, 41), report.bytes);
@@ -748,9 +660,7 @@ test "loadToken prefers the environment and never needs a flag" {
     defer gpa.free(from_env);
     try std.testing.expectEqualStrings("hf_fromenv", from_env);
 
-    // A whitespace-only value counts as unset, like every other secret this
-    // tree reads, so a stray newline in an EnvironmentFile cannot become
-    // the token and 401 the whole pull.
+    // Whitespace-only `HF_TOKEN` counts as unset and falls through to token file.
     try env.put(token_env, "   ");
     var dir_buf: [128]u8 = undefined;
     const home = try sys.scratchDir(&dir_buf, "modelfs-hf-token");
@@ -763,7 +673,7 @@ test "loadToken prefers the environment and never needs a flag" {
     defer gpa.free(from_file);
     try std.testing.expectEqualStrings("hf_fromfile", from_file);
 
-    // A whitespace-only HF_HOME counts as unset and falls through to HOME.
+    // Whitespace-only `HF_HOME` falls through to `HOME`.
     var cache_home_buf: [256]u8 = undefined;
     const cache_path = try sys.joinZ(&cache_home_buf, home, token_under_cache);
     const cache_dir = std.Io.Dir.path.dirname(std.mem.span(cache_path)) orelse return error.TestUnexpectedValue;
@@ -777,8 +687,7 @@ test "loadToken prefers the environment and never needs a flag" {
     _ = env.orderedRemove("HOME");
     try env.put(home_env, home);
 
-    // XDG_CACHE_HOME outranks HOME/.cache the way huggingface_hub honors
-    // it, and a relative value is invalid XDG so it falls through.
+    // Absolute `XDG_CACHE_HOME` outranks `HOME/.cache`; relative falls through.
     var xdg_buf: [256]u8 = undefined;
     const xdg_path = try sys.joinZ(&xdg_buf, home, token_under_xdg_cache);
     const xdg_dir = std.Io.Dir.path.dirname(std.mem.span(xdg_path)) orelse return error.TestUnexpectedValue;
@@ -800,7 +709,7 @@ test "loadToken prefers the environment and never needs a flag" {
     _ = env.orderedRemove("HOME");
     try env.put(home_env, home);
 
-    // Line breaks inside the token would split HTTP request headers; refuse them.
+    // Interior CR/LF would split HTTP headers; reject.
     try env.put(token_env, "hf_\nfromenv");
     try std.testing.expectError(error.TokenNotHeaderSafe, loadToken(gpa, &env));
 
@@ -899,10 +808,8 @@ const fuzz_tree_corpus = [_][]const u8{
     &seed_tree_unicode,
 };
 
-/// parseTree consumes untrusted JSON from the Hugging Face tree API.
-/// It must fail closed on malformed JSON or any path escaping the destination /
-/// naming cluster control directories, enforce deterministic parsing, and
-/// ensure all returned entries are valid origin-relative paths.
+/// Fuzzes `parseTree` on untrusted HF JSON: fail-closed, deterministic, and every
+/// accepted path is origin-relative and non-`.cluster`.
 fn fuzzTreeParseOne(_: void, smith: *std.testing.Smith) anyerror!void {
     const gpa = std.testing.allocator;
     var doc_buf: [2048]u8 = undefined;
@@ -985,9 +892,7 @@ const fuzz_url_corpus = [_][]const u8{
     &seed_rev_dotdot,
 };
 
-/// repoOk and revisionOk gate external input before URL interpolation.
-/// The harness verifies bounds, character constraints, and that treeUrl /
-/// fileUrl never produce malformed or unencoded URLs when inputs pass the gates.
+/// Fuzzes `repoOk`/`revisionOk` gates and verifies `treeUrl`/`fileUrl` encoding invariants.
 fn fuzzUrlGenOne(_: void, smith: *std.testing.Smith) anyerror!void {
     const gpa = std.testing.allocator;
     var buf: [256]u8 = undefined;
@@ -1059,15 +964,12 @@ test "fuzz repo and revision validation gates URL construction" {
 }
 
 test "a non-200 answer is classified into the three refusals an operator can act on" {
-    // The listing is the request that decides whether a repo exists and
-    // whether the token was accepted, so its statuses are named rather than
-    // collapsed. 429 is here for the same reason update.statusError names
-    // it: an anonymous pull is exactly the case that runs into the limit.
+    // Actionable listing errors (401/403, 404, 429) stay distinct like `update.statusError`.
     try std.testing.expectEqual(error.ListingDenied, listingError(.unauthorized));
     try std.testing.expectEqual(error.ListingDenied, listingError(.forbidden));
     try std.testing.expectEqual(error.RepoNotFound, listingError(.not_found));
     try std.testing.expectEqual(error.ListingRateLimited, listingError(.too_many_requests));
-    // Everything else is one reachability failure, as before.
+    // Other statuses collapse to `ListingFailed`.
     try std.testing.expectEqual(error.ListingFailed, listingError(.internal_server_error));
     try std.testing.expectEqual(error.ListingFailed, listingError(.bad_gateway));
     try std.testing.expectEqual(error.ListingFailed, listingError(.service_unavailable));
@@ -1075,10 +977,7 @@ test "a non-200 answer is classified into the three refusals an operator can act
 }
 
 test "a per-file download classifies a status like the listing it followed" {
-    // Two requests, one host, one credential: a 401 or a 429 on the second
-    // is the same operator problem as on the first and keeps the same name.
-    // 404 does not: the listing already named the file, so a missing one is
-    // a pull that cannot complete, not a mistyped repo.
+    // 401/403 and 429 stay distinct; 404 on a listed file is `DownloadFailed`.
     try std.testing.expectEqual(error.DownloadDenied, downloadError(.unauthorized));
     try std.testing.expectEqual(error.DownloadDenied, downloadError(.forbidden));
     try std.testing.expectEqual(error.DownloadRateLimited, downloadError(.too_many_requests));
@@ -1092,12 +991,10 @@ test "download timeout scales with the listed size" {
     try std.testing.expectEqual(@as(i64, 30_000), @divTrunc(small.duration.raw.nanoseconds, std.time.ns_per_ms));
     const big = downloadTimeout(2 << 30);
     try std.testing.expectEqual(@as(i64, 30_000 + 2048 * 1_000), @divTrunc(big.duration.raw.nanoseconds, std.time.ns_per_ms));
-    // Endpoint-declared absurd size saturates at the 7-day cap, not at
-    // i64 range (~558,000 years for u64 max): a hostile listing must not
-    // turn the per-file timeout into no timeout.
+    // Absurd endpoint size saturates at the 7-day cap, not i64 max.
     const huge = downloadTimeout(std.math.maxInt(u64));
     try std.testing.expectEqual(max_download_timeout_ms, @divTrunc(huge.duration.raw.nanoseconds, std.time.ns_per_ms));
-    // Exactly at the cap: base + (cap-base)/1000 MiB earns the full cap.
+    // Exact boundary hits `max_download_timeout_ms`.
     const at_cap = downloadTimeout(@as(u64, @intCast(@divTrunc(max_download_timeout_ms - listing_timeout_ms, 1000))) * 1024 * 1024);
     try std.testing.expectEqual(max_download_timeout_ms, @divTrunc(at_cap.duration.raw.nanoseconds, std.time.ns_per_ms));
 }

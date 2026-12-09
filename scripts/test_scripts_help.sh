@@ -1,7 +1,5 @@
 #!/usr/bin/env bash
-# Pin that documented contributor scripts answer --help (and refuse unknown
-# arguments) instead of starting a build, a FUSE mount, or a test run.
-# ./scripts/run_e2e_tests.sh --help used to execute the whole suite.
+# Pin that contributor scripts answer --help/-h and reject unknown args without running work.
 set -euo pipefail
 shopt -s inherit_errexit
 
@@ -67,14 +65,8 @@ expect_zig_version 999.0.0 1
 expect_zig_version "${zig_pin}-dev.1" 1
 expect_zig_version "" 1
 
-# require_python prefers the pinned .venv over a stale distro python3 on
-# PATH: a correct `uv sync --frozen` must not fail the e2e harnesses while
-# check.sh passes. The venv interpreter is the pin; PATH order is setup.
-# Fail loudly when the venv interpreter is absent instead of skipping
-# this case: check.sh already refuses to run without the pinned .venv,
-# so a missing interpreter here means the gate was reached through a
-# path that never installed it, and a silent skip would report a pass
-# for a require_python preference nobody exercised.
+# require_python must prefer pinned .venv over a stale PATH python3; fail loudly if .venv
+# is missing rather than silently skipping the check.
 [[ -x "${ROOT_DIR}/.venv/bin/python3" ]] \
     || fail "pinned .venv python3 not found at ${ROOT_DIR}/.venv/bin/python3; install it with: uv sync --frozen (see CONTRIBUTING.md); the require_python venv-preference case did not run"
 if [[ -x "${ROOT_DIR}/.venv/bin/python3" ]]; then
@@ -95,14 +87,9 @@ fi
 
 expect_release_tag() {
     local tag="$1" want="$2" output rc=0 operand_rc=0 operand_output
-    # The operand form is the one release.yml runs
-    # (`check_release_tag.sh "${TAG}"`) and the one the environment form
-    # below cannot stand in for: an operand-taking script that refused its
-    # own documented operand passed every case here.
+    # Exercise both operand form (used by release.yml) and GITHUB_REF_NAME env form.
     operand_output="$("${SCRIPTS_DIR}/check_release_tag.sh" "${tag}" 2>&1)" || operand_rc=$?
-    # The 2>&1 belongs inside the substitution: a redirection on the
-    # assignment itself is applied after the command substitution has
-    # already run, so its stderr would go to the gate's own stderr.
+    # Keep 2>&1 inside $(...) so stderr is captured rather than leaked to the gate's stderr.
     output="$(GITHUB_REF_NAME="${tag}" "${SCRIPTS_DIR}/check_release_tag.sh" 2>&1)" || rc=$?
     if [[ "${want}" -eq 0 ]]; then
         [[ "${operand_rc}" -eq 0 ]] || fail "check_release_tag.sh ${tag} (operand) exited ${operand_rc}, want 0: ${operand_output}"
@@ -125,14 +112,11 @@ expect_release_tag "0.20.0-is-not-the-tag" 1
 expect_release_tag "v${zon_pin}-rc1" 1
 expect_release_tag "release-${zon_pin}" 1
 
-# The release's notes are the CHANGELOG.md section the tag named, and the
-# publish step is the only consumer. An extraction that ran past its own
-# section, or matched none, published notes nothing else checked.
+# Verify release_notes.sh extracts only the requested CHANGELOG.md version section.
 notes_body="$("${SCRIPTS_DIR}/release_notes.sh" "${zon_pin}")"
 [[ "${notes_body}" == *"- "* ]] || fail "release_notes.sh ${zon_pin} printed no entry: ${notes_body}"
 [[ "${notes_body}" != *"## ["* ]] || fail "release_notes.sh ${zon_pin} ran past its own section: ${notes_body}"
-# The next heading down is another version's, and its first entry line must
-# not be in this version's notes.
+# Confirm the following version's first entry is excluded.
 next_heading="$(awk -v pin="## [${zon_pin}] - " 'index($0, pin) == 1 { found = 1; next } found && /^## \[/ { print; exit }' CHANGELOG.md)"
 next_ver="${next_heading#\#\# \[}"
 next_ver="${next_ver%%\]*}"
@@ -181,12 +165,8 @@ expect_fuse_helper() {
 expect_fuse_helper fusermount
 expect_fuse_helper fusermount3
 
-# check.sh's per-step timing: gate_step must stamp each finished step
-# with its elapsed (monotonic) seconds and record a failing step under its own name,
-# so a slow or failing step is attributable from .scratch/gate-timings.txt
-# rather than inferred from the last "====" line. The block is lifted
-# out of check.sh by marker range, the same way test_nas_unit_policy.sh
-# lifts its scan, so the test cannot pass against a copy of the rule.
+# Lift check.sh's gate_step/gate_fail timing block verbatim to verify monotonic elapsed
+# seconds and per-step ok/failed recording in .scratch/gate-timings.txt.
 timing_block="$(sed -n '/^gate_step()/,/^trap gate_fail EXIT$/p' "${SCRIPTS_DIR}/check.sh")"
 [[ -n "${timing_block}" ]] || fail "check.sh has no gate_step timing block to extract"
 case_tree="$(mktemp -d "${SCRATCH_DIR}/scripts-help-timing.XXXXXX")"
@@ -219,19 +199,14 @@ second_line="$(sed -n '2p' "${timing_file}")"
     || fail "gate_fail did not record the second step as failed (got: ${second_line})"
 rm -rf "${case_tree}"
 
-# Gate and CI elapsed times are durations, so they must read the monotonic
-# clock (mono_now_s), never bash SECONDS (wall clock): a backward NTP step
-# recorded negative step times. Pin check.sh and ci.sh off SECONDS in code
-# (comments naming the trap are allowed).
+# Gate/CI durations must use monotonic mono_now_s, not wall-clock bash SECONDS (comments
+# excluded), so backward NTP jumps cannot produce negative durations.
 seconds_elapsed="$(grep -nE '\$\{SECONDS\}|\$\(\(SECONDS|SECONDS[[:space:]]*-' "${SCRIPTS_DIR}/check.sh" "${SCRIPTS_DIR}/ci.sh" | grep -vE ':[0-9]+:[[:space:]]*#' || true)"
 [[ -z "${seconds_elapsed}" ]] \
     || fail "gate/ci elapsed time reads wall-clock SECONDS instead of mono_now_s: ${seconds_elapsed//$'\n'/, }"
 
-# Every other check block in check.sh must also open with gate_step: a
-# bare === banner names a step nobody times, so its seconds fold into
-# whichever neighbour gate_step closes next and the timings file
-# under-reports it while claiming one line per step. gate_step's own
-# banner and the final pass summary are the only === echoes allowed.
+# Every check.sh step banner must go through gate_step (except gate_step itself and final
+# pass/fail banners) so no step's time folds into a neighbor.
 # shellcheck disable=SC2016 # the $1 in the last filter is literal gate_step banner text, not an expansion here
 untimed_banners="$(grep -nE '^[[:space:]]*echo "=== ' "${SCRIPTS_DIR}/check.sh" \
     | grep -vE 'echo "=== (step failed:|All static analysis checks passed)' \
@@ -239,13 +214,9 @@ untimed_banners="$(grep -nE '^[[:space:]]*echo "=== ' "${SCRIPTS_DIR}/check.sh" 
 [[ -z "${untimed_banners}" ]] \
     || fail "check.sh has step banners gate_step does not time (their seconds fold into a neighbour step): ${untimed_banners//$'\n'/, }"
 
-# Every top-level scripts/*.sh and scripts/*.py is a contributor command
-# and must answer --help. Discovered by glob so a new script is covered the
-# moment it lands instead of needing its name added to a list that can be
-# forgotten; lib.sh is the one exception (a sourced library, not a command).
-# --help must start with "Usage:" on stdout with empty stderr; unknown
-# arguments must exit 2 with Usage: on stderr so a missing handler that
-# happens to finish inside the timeout still fails.
+# Glob all top-level scripts/*.sh and scripts/*.py (except sourced lib.sh) so new scripts
+# are covered automatically: --help/-h must exit 0 with Usage: on stdout (empty stderr);
+# unknown args must exit 2 with Usage: on stderr (empty stdout).
 scripts=()
 for s in scripts/*.sh scripts/*.py; do
     if [[ "${s}" != "scripts/lib.sh" ]]; then

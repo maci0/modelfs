@@ -1,7 +1,6 @@
-//! Cluster membership over origin-side lease files: walkLeases, publish,
-//! refresh, sweep, the /have probe cache, and path scoring (goodput, hops,
-//! inflight). IPv4 text helpers (`parseV4`, `isDialableHost`,
-//! `dottedQuad`) live in sys.zig, the socket layer.
+//! Origin-side cluster lease membership: `walkLeases`, publish/refresh/sweep,
+//! `/have` probe cache, and path scoring (goodput, hops, inflight). IPv4 text
+//! helpers (`parseV4`, `isDialableHost`, `dottedQuad`) live in `sys.zig`.
 const std = @import("std");
 const proto = @import("proto.zig");
 const sys = @import("sys.zig");
@@ -28,12 +27,9 @@ fn hopsBetween(local_ip: []const u8, remote_ip: []const u8) u32 {
     return 1;
 }
 
-/// Path score: goodput / (1+hops) / (1+inflight). ewma_bps at or below 1 B/s
-/// is floored to 1 so a zero prior cannot make every path score 0 and leave
-/// pickBest with no winner; unprobed paths start at 100 MB/s instead.
-/// Non-finite goodputs floor to 1 too: updateGoodput already refuses them,
-/// but a +inf here would score +inf and win every pickBest forever, and
-/// NaN only reached the floor by accident of the `> 1.0` comparison.
+/// Path score: `goodput / (1 + hops) / (1 + inflight)`. Non-finite or `<= 1` B/s
+/// goodputs floor to 1 so a zero/NaN/`+inf` prior cannot leave `pickBest` winnerless
+/// or pin `+inf` forever; unprobed paths start at 100 MB/s.
 pub fn pathScore(ewma_bps: f64, hops: u32, inflight: u32) f64 {
     const g = if (std.math.isFinite(ewma_bps) and ewma_bps > 1.0) ewma_bps else 1.0;
     return g / (1.0 + @as(f64, hops)) / (1.0 + @as(f64, inflight));
@@ -53,12 +49,8 @@ pub const PathCand = struct {
     }
 };
 
-/// Total order for score ties over an (ip, port) address: ip bytes, then
-/// port. Candidate lists arrive in lease-directory readdir order (addresses
-/// in the publisher's getifaddrs order), so an unspecified tie would let
-/// environment enumeration order decide which peer serves a piece; cold
-/// clusters start every path at the same prior, making ties the steady state
-/// until the first goodput samples land.
+/// Total order for `(ip, port)` score ties (ip bytes, then port). Makes selection
+/// independent of lease-dir `readdir` and `getifaddrs` order (cold clusters tie on prior).
 pub fn addrTieLess(a_ip: []const u8, a_port: u16, b_ip: []const u8, b_port: u16) bool {
     switch (std.mem.order(u8, a_ip, b_ip)) {
         .lt => return true,
@@ -67,11 +59,9 @@ pub fn addrTieLess(a_ip: []const u8, a_port: u16, b_ip: []const u8, b_port: u16)
     }
 }
 
-/// Total order over live catalog Paths: peer id, then ip, then port.
-/// Catalog.refresh sorts the rebuilt list with it so snapshot, probe
-/// grouping, and sequential have-cache insertion are a function of the
-/// membership set, never of lease-directory readdir or a publisher's
-/// getifaddrs / --advertise enumeration order.
+/// Total order over live catalog `Path`s (`peer_id`, `ip`, `port`). `Catalog.refresh`
+/// sorts with it so snapshots, probe grouping, and have-cache insertion depend only
+/// on membership, not `readdir`/`getifaddrs`/`--advertise` order.
 fn pathListLess(_: void, a: Path, b: Path) bool {
     switch (std.mem.order(u8, a.peer_id, b.peer_id)) {
         .lt => return true,
@@ -84,11 +74,8 @@ fn candTieLess(a: PathCand, b: PathCand) bool {
     return addrTieLess(a.ip, a.port, b.ip, b.port);
 }
 
-/// Addresses published in this node's lease: explicit entries replace
-/// auto-detect (parse-defaulted ports follow the listen port). Otherwise
-/// every advertised local IP, or loopback when nothing else is available.
-/// Canonicalized by (ip, port) so the published lease JSON is a function of
-/// the address set, never of getifaddrs or flag enumeration order.
+/// Lease addresses to publish: `explicit` entries (defaulting missing port to `eff_port`),
+/// else `local_ips`, else `127.0.0.1`. Sorted by `(ip, port)` so output is order-independent.
 pub fn leaseAddrs(
     gpa: std.mem.Allocator,
     explicit: []const proto.AdvertiseAddr,
@@ -117,9 +104,8 @@ pub fn leaseAddrs(
     return addrs;
 }
 
-/// Highest score among candidates that have the piece. Null if none. Score
-/// ties break by candTieLess so the winner is a function of the candidate
-/// set alone, never of the order refresh happened to read the leases in.
+/// Highest-scoring candidate with `have`, or null. Breaks ties via `candTieLess`
+/// so winner depends only on the candidate set.
 pub fn pickBest(cands: []const PathCand) ?usize {
     var best_i: ?usize = null;
     var best_s: f64 = 0;
@@ -134,23 +120,15 @@ pub fn pickBest(cands: []const PathCand) ?usize {
     return best_i;
 }
 
-/// Name of the origin-side control directory holding cluster leases
-/// (<origin>/.cluster/<id>.json). Hidden from the FUSE mount, peer `/have`
-/// and `/data`, and `modelfs pin`; read by `modelfs peers`. Defined in
-/// proto, next to the lease document that lives in it and the manifest
-/// directory under it, so every layer that names the path agrees on the
-/// spelling.
+/// Origin control dir (`<origin>/.cluster/<id>.json`), hidden from FUSE, peer
+/// `/have`/`/data`, and `modelfs pin`; read by `modelfs peers`. Canonical spelling in `proto`.
 const cluster_dir = proto.cluster_dir;
 
 pub const max_id_bytes: usize = c.NAME_MAX - ".json.tmp".len;
 
-/// True when s is safe to publish as this node's cluster id. The id names
-/// the lease file (<origin>/.cluster/<id>.json), is embedded verbatim as a
-/// JSON string in that document, and is echoed into logs, so it must be
-/// printable ASCII without path separators (lease filename), quote or
-/// backslash (would corrupt the JSON for every peer's parser), or a leading
-/// dot (walkLeases skips dot files). An id failing this gate would otherwise
-/// partition its own node out of peer discovery while NFS fallback hides it.
+/// True when `s` is safe as a cluster id (`<origin>/.cluster/<id>.json`, verbatim
+/// JSON string, and log echo): printable ASCII, length `1..max_id_bytes`, no leading
+/// `.` (`walkLeases` skips dotfiles), and no `/`, `"`, or `\`.
 pub fn validId(s: []const u8) bool {
     if (s.len == 0 or s.len > max_id_bytes) return false;
     if (s[0] == '.') return false;
@@ -161,35 +139,26 @@ pub fn validId(s: []const u8) bool {
     return true;
 }
 
-/// Outcome of opening origin/.cluster for a lease walk. Callers interpret
-/// missing_dir themselves: Catalog.refresh keeps the previous peer list;
-/// `modelfs peers` lists as empty. io_err is a real open failure (EIO,
-/// ENOTDIR, EACCES): not an empty cluster, and not a path-too-long skip.
+/// Result of opening `origin/.cluster`: `missing_dir` lets `Catalog.refresh` keep
+/// prior peers and `modelfs peers` print empty; `io_err` is a real open errno (EIO, ENOTDIR, EACCES).
 const LeaseWalk = union(enum) { ok, path_too_long, missing_dir, io_err: i32 };
 
-/// Cap on a lease document read from origin/.cluster. formatLease writes
-/// into 2048 bytes; this is twice that so a slightly larger co-tenant
-/// document still parses, while a multi-megabyte plant is refused.
+/// Read cap for lease files (2x `formatLease`'s 2048 B buffer); rejects oversized plants.
 const lease_file_max: usize = 4096;
 
-/// Walks origin/.cluster, invoking `visitor.visit(name, parsed)` for each
-/// `.json` lease that opened and parsed. `name` and `parsed` are valid only
-/// for that call: copy anything that outlives it. Dot-prefixed names are
-/// skipped (they cannot be a validId lease). Open/read/parse failures are
-/// skipped and named. Catalog.refresh and `modelfs peers` share this walk
-/// so the O_NOFOLLOW read, skip set, and corrupt-lease handling cannot drift.
+/// Walks `origin/.cluster`, calling `visitor.visit(name, parsed)` per valid `.json`
+/// lease (`name`/`parsed` are borrowed for that call only). Skips dotfiles and logs
+/// open/read/parse failures. Shared by `Catalog.refresh` and `modelfs peers` for
+/// consistent `O_NOFOLLOW` and error handling.
 pub fn walkLeases(gpa: std.mem.Allocator, origin: []const u8, visitor: anytype) LeaseWalk {
     var dbuf: [sys.c.PATH_MAX]u8 = undefined;
     const dirz = sys.joinZ(&dbuf, origin, cluster_dir) catch return .path_too_long;
-    // O_NOFOLLOW: a co-tenant replacing `.cluster` with a symlink would
-    // otherwise have this walk parse (and sweepLeases unlink) names under
-    // the target. ENOENT stays the missing-dir reading.
+    // O_NOFOLLOW prevents a planted `.cluster` symlink from redirecting walks/sweeps.
+    // ENOENT stays `.missing_dir`.
     const dir = sys.opendirNoFollow(dirz) orelse {
         const e = sys.errno();
         if (e == c.ENOENT) return .missing_dir;
-        // Caller names the failure: Catalog.refresh edge-triggers so a
-        // dead origin cannot warn every tick, and `modelfs peers` exits 1
-        // instead of printing an empty cluster.
+        // Caller handles logging (`Catalog.refresh` edge-triggers; `modelfs peers` exits 1).
         return .{ .io_err = e };
     };
     defer sys.closedir(dir);
@@ -201,12 +170,8 @@ pub fn walkLeases(gpa: std.mem.Allocator, origin: []const u8, visitor: anytype) 
         var fbuf: [sys.c.PATH_MAX]u8 = undefined;
         const fp = sys.joinZ(&fbuf, std.mem.span(dirz), name) catch continue;
         var lease_buf: [lease_file_max]u8 = undefined;
-        // ENOENT is the normal race against expiry cleanup and stays
-        // unnamed; any other open failure (EACCES, ELOOP from a planted
-        // symlink) persists across ticks and, left silent, reads exactly
-        // like a dead cluster -- so it is named like the read failures
-        // below. O_NOFOLLOW: a co-tenant who can plant a .json name must
-        // not redirect this read onto a crafted lease outside .cluster.
+        // O_NOFOLLOW blocks symlink redirection outside `.cluster`. ENOENT is a normal
+        // expiry race (silent); other open errors (EACCES, ELOOP) persist and warn.
         var open_errno: i32 = 0;
         const blob = sys.readFileBufNoFollowOpenErrno(&lease_buf, fp, &open_errno) catch |err| switch (err) {
             error.OpenFailed => {
@@ -229,19 +194,12 @@ pub fn walkLeases(gpa: std.mem.Allocator, origin: []const u8, visitor: anytype) 
     return .ok;
 }
 
-/// Slack allowed when reading another node's lease `until`, which is stamped
-/// from that node's wall clock and compared against ours. Without it an NTP
-/// step, a VM restored from a snapshot, or a box whose RTC drifted expires
-/// live peers (publisher ahead of us) or pins dead ones indefinitely
-/// (publisher behind us). Half `Catalog.lease_ttl_secs`: wide enough for any
-/// step a synchronized cluster can take, narrow enough that a truly dead
-/// node still disappears at one TTL plus this margin.
+/// Cross-machine wall-clock skew tolerance for lease `until` (half `Catalog.lease_ttl_secs`):
+/// absorbs NTP steps/RTC drift without pinning dead nodes past TTL + margin.
 const lease_skew_tolerance_secs: i64 = 15;
 
-/// Whether a lease stamped `until` is still live at this node's
-/// `now_sec`, with the cross-machine skew allowance. Every reader of a lease
-/// `until` goes through here, so `modelfs peers` and discovery cannot
-/// disagree about the same document.
+/// True if `until` is live at `now_sec` including skew tolerance. Shared by
+/// discovery and `modelfs peers`.
 pub fn leaseLive(until: i64, now_sec: i64) bool {
     return until +| lease_skew_tolerance_secs > now_sec;
 }
@@ -256,55 +214,34 @@ pub const Catalog = struct {
     /// Bootstrap peers used only while origin/.cluster has no live lease.
     seeds: []const proto.LeaseAddr = &.{},
     local_ips: []const []const u8,
-    /// Live paths, sorted by pathListLess (peer_id, then ip, then port):
-    /// `refresh` sorts before installing, so equal peer ids are adjacent
-    /// (peerCount, collectCachedCands) and snapshot order is a function of
-    /// the membership set, not lease readdir order.
+    /// Live paths sorted by `pathListLess` (`peer_id`, `ip`, `port`): equal `peer_id`s
+    /// are adjacent (`peerCount`, `collectCachedCands`) and order is membership-only.
     paths: std.ArrayList(Path) = .empty,
     // owned strings for paths
     arena: std.heap.ArenaAllocator,
     have_mu: std.Io.Mutex = .init,
     have_cache: std.ArrayList(HaveEntry) = .empty,
-    /// rels with a /have probe in flight. Concurrent fillFromPeers of the
-    /// same file share one cluster walk (the same singleflight beginFill
-    /// uses per piece): a cold or TTL-expired have cache otherwise probes
-    /// every peer once per FUSE worker per piece and saturates the 16
-    /// inflight slots. Guarded by have_mu like the have cache. Bounded so
-    /// a many-file cold start cannot grow it with the live map.
+    /// `rel`s with a `/have` probe in flight (guarded by `have_mu`, bounded). Singleflights
+    /// concurrent `fillFromPeers` walks per file so cold/expired cache does not saturate the 16 inflight slots.
     probe_inflight: std.ArrayList(ProbeInflight) = .empty,
-    /// Signaled under `have_mu` whenever `probeRelease` removes an entry so
-    /// concurrent `fillFromPeers` waiters wake immediately instead of polling
-    /// with sleeps.
+    /// Signaled under `have_mu` in `probeRelease` to wake `fillFromPeers` waiters immediately.
     probe_cond: std.Io.Condition = .init,
 
-    /// Addresses whose /have probe has failed since the peer last answered,
-    /// keyed by (ip, port) and guarded by have_mu like the have cache. The
-    /// first failure per outage logs peer address plus error class so the
-    /// operator pivoting from a climbing probe_err has a journal line naming
-    /// the down, PSK-drifted, or wedged node; repeats ride the counter and a
-    /// success clears the entry and logs recovery. No TTL: a peer that stays
-    /// down logs exactly once until it answers again. Bounded like fetch_down.
+    /// Edge-triggered `/have` failure marks keyed by `(ip, port)`, guarded by `have_mu`,
+    /// bounded like `fetch_down`. First failure logs once; repeats ride `probe_err`;
+    /// recovery clears and logs. No log-mark TTL.
     probe_down: std.ArrayList(AddrDown) = .empty,
-    /// Atomic mirror of `probe_down.items.len` so `clearProbeDown` skips
-    /// locking `have_mu` in the steady state when no peer is marked down.
+    /// Atomic mirror of `probe_down.items.len` to skip `have_mu` in steady state.
     probe_down_len: std.atomic.Value(usize) = .init(0),
 
-    /// Addresses whose /data (HTTP) piece fetch failed since the peer last
-    /// served a piece, keyed by (ip, port) and guarded by have_mu like the
-    /// have cache. Same edge-triggered contract as probe_down: the first
-    /// failure per outage logs peer address and error, later failures ride
-    /// the fill_err_peer counter, and a successful fetch clears the entry
-    /// and logs recovery. A peer that answers /have but fails every /data
-    /// (broken cache backend, flaky transfer) would otherwise flood the
-    /// journal with one warn per piece. Bounded like probe_down.
+    /// Edge-triggered `/data` fetch failure marks keyed by `(ip, port)`, guarded by `have_mu`,
+    /// bounded like `probe_down`. Logs first failure per outage; repeats ride `fill_err_peer`;
+    /// recovery clears and logs.
     fetch_down: std.ArrayList(AddrDown) = .empty,
-    /// Atomic mirror of `fetch_down.items.len` so `clearFetchDown` skips
-    /// locking `have_mu` in the steady state when no peer is marked down.
+    /// Atomic mirror of `fetch_down.items.len` to skip `have_mu` in steady state.
     fetch_down_len: std.atomic.Value(usize) = .init(0),
 
-    /// Last publish write/rename errno (0 on success or a config skip).
-    /// discLoop feeds this into Store.noteOriginIo so an idle node with a
-    /// dead origin raises origin_down without waiting for a FUSE getattr.
+    /// Last publish errno (0 on success/config skip); fed to `Store.noteOriginIo` for idle `origin_down`.
     publish_rc: i32 = 0,
     /// Last refresh walk errno (0 on success, missing dir, or path-too-long).
     refresh_rc: i32 = 0,
@@ -313,16 +250,8 @@ pub const Catalog = struct {
     publish_failing: bool = false,
     refresh_failing: bool = false,
 
-    /// /have answers from recent probes, keyed by (rel, ip, port).
-    /// fillFromPeers runs once per piece; without this cache a sequential
-    /// read of one large model re-probes the whole cluster for every piece
-    /// (one connect plus round trip and a full bitmap transfer per peer per
-    /// piece). Hits and healthy 404 misses are cached (a 404 is stored as
-    /// an empty bitmap): a stale hit can at worst send us to a peer that no
-    /// longer has the piece, which the fetch-failure fallback already
-    /// handles, and a stale miss delays noticing that peer for one TTL.
-    /// Connection failures are never cached, so a down peer is retried on
-    /// the next piece.
+    /// Recent `/have` results keyed by `(rel, ip, port)` to avoid re-probing every peer
+    /// per piece. Caches 200 bitmaps and healthy 404 misses (empty bitmap), never dial failures.
     const have_ttl_ms: i64 = 2000;
     const have_cache_cap: usize = 32;
     const probe_inflight_cap: usize = 32;
@@ -333,27 +262,18 @@ pub const Catalog = struct {
 
     const addr_down_cap: usize = 32;
 
-    /// (ip, port) mark for an edge-triggered outage (probe_down, fetch_down).
-    /// probe_down also carries the failed probe's instant so sequential
-    /// fills suppress re-dials to a down peer for `probe_backoff_ms`
-    /// instead of paying one dial per piece; fetch_down leaves it 0 and
-    /// never consults it. No TTL on the log mark itself: a peer that
-    /// stays down logs once until it answers again.
+    /// `(ip, port)` outage mark for `probe_down`/`fetch_down`. `probe_down` also stores
+    /// `failed_ms` to suppress re-dials for `probe_backoff_ms`; `fetch_down` leaves it 0.
+    /// Log mark itself has no TTL.
     const AddrDown = struct {
         ip: []u8,
         port: u16,
         failed_ms: i64 = 0,
-        /// True only for failed /have connections (see `probeBackoffActive`).
-        /// A grid mismatch notes the log edge with this false: the peer
-        /// answered, so it must never be dial-suppressed.
+        /// True only for failed `/have` connections (`probeBackoffActive`); false on grid mismatch.
         suppress: bool = false,
     };
 
-    /// How long a failed /have probe suppresses re-dialing that peer.
-    /// Matches the positive have TTL: a sequential fill reuses the same
-    /// window for hits, healthy misses, and down peers. Without it a
-    /// queue of pieces against a dead peer paid one connect (up to
-    /// dial timeout) per piece.
+    /// Re-dial suppression window after a failed `/have` probe (matches `have_ttl_ms`).
     const probe_backoff_ms: i64 = 2000;
 
     const HaveEntry = struct {
@@ -362,9 +282,7 @@ pub const Catalog = struct {
         port: u16,
         bits: []u8,
         expires_ms: i64,
-        /// Piece size the bits are indexed against, as advertised by the
-        /// peer; cached so a TTL hit carries the same alignment context a
-        /// fresh probe would.
+        /// Peer-advertised piece size indexing `bits`; cached so TTL hits preserve alignment checks.
         piece_size: u32 = 0,
     };
 
@@ -374,10 +292,7 @@ pub const Catalog = struct {
         gpa.free(e.bits);
     }
 
-    /// Index of the (ip, port)-least entry in a probe_down/fetch_down list.
-    /// Cap spill uses this so the forgotten address is a function of the
-    /// set, never of which worker locked have_mu first. Caller guarantees
-    /// len > 0.
+    /// Index of the `(ip, port)`-least entry for deterministic cap eviction. Caller guarantees `len > 0`.
     fn downAddrVictim(items: anytype) usize {
         var victim: usize = 0;
         for (items, 0..) |e, i| {
@@ -387,10 +302,8 @@ pub const Catalog = struct {
         return victim;
     }
 
-    /// True when `a` is the better have-cache eviction victim than `b`.
-    /// Expired lines beat live ones; among that class, sooner expiry; then
-    /// (rel, ip, port). havePut uses this so a cap spill is a function of
-    /// the cached keys and `now_ms`, never of insert order.
+    /// Deterministic have-cache eviction order: expired before live, sooner `expires_ms`,
+    /// then `(rel, ip, port)` so cap spills do not depend on insert order.
     fn haveVictimLess(now_ms: i64, a: HaveEntry, b: HaveEntry) bool {
         const a_dead = now_ms >= a.expires_ms;
         const b_dead = now_ms >= b.expires_ms;
@@ -403,9 +316,8 @@ pub const Catalog = struct {
         }
     }
 
-    /// Live cache line for (rel, ip, port) at `now_ms`, or null when none
-    /// is unexpired. Caller must hold have_mu: the pointer is invalidated
-    /// by any havePut that replaces or evicts this key.
+    /// Unexpired entry for `(rel, ip, port)` at `now_ms`, or null. Caller holds `have_mu`;
+    /// pointer is invalidated by any `havePut` replacing/evicting this key.
     fn haveLookup(self: *Catalog, rel: []const u8, ip: []const u8, port: u16, now_ms: i64) ?*HaveEntry {
         for (self.have_cache.items) |*e| {
             if (e.port != port or !std.mem.eql(u8, e.rel, rel) or !std.mem.eql(u8, e.ip, ip)) continue;
@@ -415,12 +327,8 @@ pub const Catalog = struct {
         return null;
     }
 
-    /// Owned copy of a fresh /have bitmap for (rel, ip, port), or null when
-    /// no unexpired entry exists at `now_ms`, the caller's monotonic-ms
-    /// instant: the TTL decision is a pure function of cache state plus
-    /// instant, so tests drive expiry virtually instead of sleeping.
-    /// Copies under the lock so the entry cannot be replaced or freed
-    /// between lookup and use by a concurrent filler.
+    /// Owned copy of an unexpired `/have` bitmap at monotonic `now_ms`, or null.
+    /// Copies under `have_mu` so concurrent fillers cannot race replace/free.
     pub fn haveGet(self: *Catalog, gpa: std.mem.Allocator, rel: []const u8, ip: []const u8, port: u16, now_ms: i64) ?proto.HaveBits {
         self.have_mu.lockUncancelable(self.io);
         defer self.have_mu.unlock(self.io);
@@ -429,13 +337,8 @@ pub const Catalog = struct {
         return .{ .bits = bits, .piece_size = e.piece_size };
     }
 
-    /// Whether piece `idx` is present in an unexpired (rel, ip, port) line
-    /// whose grid matches `local_piece_size` (unknown advertised size is
-    /// assumed aligned). Null means no usable line -- the caller must
-    /// probe. Reads the one bit under the lock and copies nothing: sequential
-    /// fills of one file used to dupe the whole bitmap per peer per piece
-    /// just to test this bit, allocating bytesLen(pieces) on every piece
-    /// for the TTL window.
+    /// Zero-copy check of piece `idx` against an unexpired `(rel, ip, port)` line
+    /// matching `local_piece_size` (0 = assumed aligned). Null means caller must probe.
     pub fn haveHas(self: *Catalog, rel: []const u8, ip: []const u8, port: u16, idx: u32, local_piece_size: u32, now_ms: i64) ?bool {
         self.have_mu.lockUncancelable(self.io);
         defer self.have_mu.unlock(self.io);
@@ -443,9 +346,8 @@ pub const Catalog = struct {
         return (proto.HaveBits{ .bits = e.bits, .piece_size = e.piece_size }).hasPiece(idx, local_piece_size);
     }
 
-    /// First failure for (ip, port) since the last clear: true so the caller
-    /// logs once. Repeats return false and ride their counter. Cap eviction
-    /// drops the (ip, port)-least entry, so a still-down peer may log once more.
+    /// Returns true on first failure for `(ip, port)` since last clear (caller logs once).
+    /// Cap spill evicts the `(ip, port)`-least entry.
     fn noteAddrDown(self: *Catalog, list: *std.ArrayList(AddrDown), len_atomic: *std.atomic.Value(usize), ip: []const u8, port: u16, now_ms: i64, suppress: bool) bool {
         const gpa = self.gpa;
         self.have_mu.lockUncancelable(self.io);
@@ -455,8 +357,7 @@ pub const Catalog = struct {
         }
         for (list.items) |*e| {
             if (e.port == port and std.mem.eql(u8, e.ip, ip)) {
-                // Repeat failure refreshes the suppression window; the
-                // log edge already fired on the first failure.
+                // Repeat refreshes suppression window; log edge already fired.
                 if (suppress) e.suppress = true;
                 e.failed_ms = now_ms;
                 return false;
@@ -494,30 +395,19 @@ pub const Catalog = struct {
         return false;
     }
 
-    /// Records a failed /have probe from (ip, port). True only for the first
-    /// failure since the peer last answered (the caller logs that one with
-    /// address and error class); later failures return false and ride the
-    /// probe_err counter, so a dead fleet cannot flood the journal the way
-    /// per-piece fetch logs would. Bounded like fetch_down: an entry that
-    /// cannot fit evicts the (ip, port)-least line, else is dropped --
-    /// worst case a still-down peer logs once more when the eviction
-    /// clears its entry. The casualty is a function of the address set,
-    /// not of which worker locked have_mu first.
+    /// Records a `/have` probe failure for `(ip, port)`. Returns true only on first
+    /// failure per outage; evicts `(ip, port)`-least at cap. Starts dial backoff.
     pub fn noteProbeDown(self: *Catalog, ip: []const u8, port: u16) bool {
         return self.noteAddrDown(&self.probe_down, &self.probe_down_len, ip, port, sys.monoMs(self.io), true);
     }
 
-    /// Log edge for a healthy peer whose /have grid mismatches ours. Same
-    /// once-per-outage warn as `noteProbeDown`, but never sets the dial
-    /// suppression flag: the peer answered.
+    /// Edge-triggered log mark for a `/have` grid mismatch without dial suppression.
     pub fn noteProbeMismatch(self: *Catalog, ip: []const u8, port: u16) bool {
         return self.noteAddrDown(&self.probe_down, &self.probe_down_len, ip, port, sys.monoMs(self.io), false);
     }
 
-    /// Whether a failed /have probe to (ip, port) at `now_ms` is still
-    /// inside the suppression window: the caller treats the peer as
-    /// "does not have this piece" without dialing. Cleared by any
-    /// successful probe (`clearProbeDown`).
+    /// True while a failed `/have` probe suppresses re-dialing `(ip, port)` at `now_ms`.
+    /// Cleared immediately by `clearProbeDown`.
     pub fn probeBackoffActive(self: *Catalog, ip: []const u8, port: u16, now_ms: i64) bool {
         if (self.probe_down_len.load(.acquire) == 0) return false;
         self.have_mu.lockUncancelable(self.io);
@@ -535,16 +425,8 @@ pub const Catalog = struct {
         return self.clearAddrDown(&self.probe_down, &self.probe_down_len, ip, port);
     }
 
-    /// Records a failed /data (HTTP) piece fetch from (ip, port). True only
-    /// for the first failure since the peer last served a piece (the caller
-    /// logs that one with address and error); later failures return false
-    /// and ride the fill_err_peer counter, so a peer that answers /have but
-    /// fails every /data cannot flood the journal the way per-piece fetch
-    /// logs would. Bounded like probe_down: an entry that cannot fit evicts
-    /// the (ip, port)-least line, else is dropped -- worst case a
-    /// still-failing peer logs once more when the eviction clears its
-    /// entry. Same total order as probe_down, so insert order cannot pick
-    /// the casualty.
+    /// Records a `/data` fetch failure for `(ip, port)`. Returns true only on first
+    /// failure per outage; evicts `(ip, port)`-least at cap (no dial backoff).
     pub fn noteFetchDown(self: *Catalog, ip: []const u8, port: u16) bool {
         return self.noteAddrDown(&self.fetch_down, &self.fetch_down_len, ip, port, 0, false);
     }
@@ -555,11 +437,8 @@ pub const Catalog = struct {
         return self.clearAddrDown(&self.fetch_down, &self.fetch_down_len, ip, port);
     }
 
-    /// Caches one /have answer: a 200 bitmap, or a healthy 404 stored as
-    /// an empty field so the next piece of this file does not re-dial a
-    /// peer that already said it has nothing. Connection failures must not
-    /// reach here; a down peer is retried on the next piece. `now_ms` is
-    /// the caller's monotonic-ms instant (see haveGet).
+    /// Caches a 200 `/have` bitmap or healthy 404 (empty `bits`) at monotonic `now_ms`.
+    /// Connection failures must not be cached.
     pub fn havePut(self: *Catalog, rel: []const u8, ip: []const u8, port: u16, bits: []const u8, piece_size: u32, now_ms: i64) void {
         const gpa = self.gpa;
         self.have_mu.lockUncancelable(self.io);
@@ -582,12 +461,8 @@ pub const Catalog = struct {
             return;
         }
         if (self.have_cache.items.len >= have_cache_cap) {
-            // Evict expired first, else the soonest to expire. Equal
-            // expires_ms is the steady state for one fill: probe workers
-            // stamp every fresh line with the same now_ms, so array order
-            // would otherwise be which worker won the have_mu race -- OS
-            // scheduling choosing the casualty. Ties break by (rel, ip,
-            // port), a function of the cached key set alone.
+            // Evict expired, else soonest expiry, breaking equal-TTL ties by `(rel, ip, port)`
+            // so concurrent probe workers do not make eviction schedule-dependent.
             var victim: usize = 0;
             for (self.have_cache.items, 0..) |e, i| {
                 if (i == 0) continue;
@@ -650,15 +525,9 @@ pub const Catalog = struct {
         }
     }
 
-    /// Blocks until `rel` leaves `probe_inflight` or `timeout_ms` elapses.
-    /// Uses `probe_cond.waitTimeout` through the injected `Io` so concurrent
-    /// `fillFromPeers` waiters wake immediately on `probeRelease` without
-    /// sleep polling while honoring the bounded singleflight wait ceiling.
-    /// The condition is broadcast-only (`probeRelease`), so one wait can
-    /// wake after the owner already released and returned; the loop
-    /// re-checks membership (and the deadline) each wake, which also keeps
-    /// a spurious wake from ending the wait early. Callers still bound the
-    /// total by `probe_wait_max_ms` in `fillFromPeers` (`src/peer.zig`).
+    /// Waits on `probe_cond` until `rel` leaves `probe_inflight` or `timeout_ms` elapses.
+    /// Re-checks membership and remaining budget on each broadcast/spurious wake.
+    /// Total wait is bounded by `probe_wait_max_ms` in `fillFromPeers` (`src/peer.zig`).
     pub fn probeWait(self: *Catalog, rel: []const u8, timeout_ms: i64) void {
         if (timeout_ms <= 0) return;
         self.have_mu.lockUncancelable(self.io);
@@ -689,11 +558,9 @@ pub const Catalog = struct {
     /// through to the allocating probe path instead of truncating.
     pub const cached_cand_cap: usize = 64;
 
-    /// Fills `out` with one PathCand per live path using only unexpired
-    /// /have cache lines. ip slices alias `ip_buf[i][0..]` for cand i.
-    /// Null when any unique peer_id has no cache line (caller must probe)
-    /// or when the live list does not fit `out`/`ip_buf`. An empty return
-    /// is a fully-answered empty cluster, not a miss.
+    /// Populates `out` (with `ip` slicing `ip_buf`) from unexpired `/have` lines only.
+    /// Returns null if any `peer_id` lacks a cache line or `paths.len` exceeds buffer caps;
+    /// empty slice means an empty cluster.
     pub fn collectCachedCands(
         self: *Catalog,
         rel: []const u8,
@@ -721,10 +588,7 @@ pub const Catalog = struct {
                 }
             }
             if (answered == null) {
-                // Sorted by peer_id (see `paths`), so this peer's entries
-                // are the contiguous run starting at pi: scan only that
-                // run for a cache line instead of rescanning every path
-                // from zero for each peer.
+                // `paths` is sorted by `peer_id`; scan only this peer's contiguous run.
                 for (paths[pi..]) |q| {
                     if (!std.mem.eql(u8, q.peer_id, p.peer_id)) break;
                     if (self.haveLookup(rel, q.ip, q.port, now_ms)) |e| {
@@ -750,13 +614,8 @@ pub const Catalog = struct {
         return out[0..n];
     }
 
-    /// Lease files are claims on shared NFS storage; without a teardown path
-    /// one file per node id ever seen accumulates there forever. Nodes
-    /// republish every discovery tick, so mtime age identifies dead claimants
-    /// without parsing untrusted JSON. Age is measured against this node's
-    /// own lease mtime on that filesystem (the origin/NAS clock), not against
-    /// CLOCK_REALTIME on the spark: a NAS minutes behind the nodes would
-    /// otherwise make every live peer look idle and unlink their leases.
+    /// Minimum idle mtime age before sweeping dead NFS lease/staging files. Measured
+    /// against this node's own lease mtime (origin clock), never local `CLOCK_REALTIME`.
     const sweep_min_age_secs: i64 = 300;
 
     pub fn init(
@@ -793,20 +652,9 @@ pub const Catalog = struct {
         self.arena.deinit();
     }
 
-    /// Appends one address as a Path, duping id/ip into the given arena.
-    /// The arena owns the dupes; on failure the entry is simply skipped.
-    /// Addresses failing the dotted-quad gate are skipped too: every dialer
-    /// inet_pton's the ip field, so a non-quad could never be reached, and
-    /// lease ips arrive as other nodes' JSON off shared NFS storage -- an
-    /// arbitrary string here would otherwise ride the fetch-failure log
-    /// line (its CR/LF or terminal escapes included) while dialing it. The
-    /// gate accepts digits and dots only, so nothing unprintable survives
-    /// it; legitimate publishers emit inet_ntop output, never hostnames
-    /// (--advertise refuses those at the flag for the same reason). Port 0
-    /// is the same class as a non-quad: --listen/--advertise/--seed already
-    /// refuse it (an ephemeral bind whose lease would still advertise 0),
-    /// and a planted lease with port 0 is undialable, so it must not occupy
-    /// a path slot that fillFromPeers will burn a dial-timeout on.
+    /// Appends a validated dialable IPv4 `Path` (`parseV4`, `port != 0`, `isDialableHost`),
+    /// duping `id`/`ip` into `arena` (skips invalid entries or OOM). Prevents non-quads,
+    /// log-escape payloads, and port-0 entries from occupying probe/dial slots.
     fn pushPath(
         self: *Catalog,
         list: *std.ArrayList(Path),
@@ -817,10 +665,7 @@ pub const Catalog = struct {
         var quad: [4]u8 = undefined;
         if (!sys.parseV4(addr.ip, &quad)) return;
         if (addr.port == 0) return;
-        // Same destination gate shouldAdvertise applies to our own NICs:
-        // parseV4 admits 0.0.0.0 and 255.255.255.255, and neither is a peer
-        // -- a planted lease naming one must not occupy a path slot that
-        // fillFromPeers will burn a dial-timeout on.
+        // Reject 0.0.0.0, 255.255.255.255, etc. (same gate as `shouldAdvertise`).
         if (!sys.isDialableHost(&quad)) return;
         const id = arena.dupe(u8, peer_id) catch return;
         const ip = arena.dupe(u8, addr.ip) catch return;
@@ -828,8 +673,7 @@ pub const Catalog = struct {
         for (self.local_ips) |lip| {
             hops = @min(hops, hopsBetween(lip, ip));
         }
-        // Unprobed paths (mbps 0) start from a neutral prior instead of 0,
-        // which pathScore would treat as "never pick".
+        // Unprobed paths (`mbps == 0`) use a 100 MB/s prior instead of 0.
         const prior_bps = if (addr.mbps == 0)
             1e8
         else
@@ -851,9 +695,7 @@ pub const Catalog = struct {
     /// missed republish does not expire this node out of every peer's list.
     const lease_ttl_secs: i64 = 30;
 
-    /// Combined origin errno of the last publish+refresh pair: publish
-    /// write/rename first, else the refresh walk. 0 means both succeeded
-    /// or skipped for a config reason (path too long, missing dir).
+    /// Combined origin errno of last publish+refresh (`publish_rc` first, else `refresh_rc`).
     pub fn originErrno(self: *const Catalog) i32 {
         if (self.publish_rc != 0) return self.publish_rc;
         return self.refresh_rc;
@@ -872,16 +714,9 @@ pub const Catalog = struct {
         self.publish_failing = false;
     }
 
-    /// Publishes this node's lease with `until = now_sec + lease_ttl_secs`.
-    /// The caller's wall-clock instant (epoch seconds: leases are compared
-    /// across machines) keeps the document a pure function of state plus
-    /// instant, so tests pin the exact expiry instead of racing a second
-    /// boundary between two clock reads.
+    /// Publishes `<id>.json` with `until = now_sec + lease_ttl_secs` (epoch seconds).
     pub fn publish(self: *Catalog, now_sec: i64) void {
-        // A node whose lease never lands disappears from the cluster for
-        // every other peer; every skip below must reach the operator's log.
-        // Config skips (path too long) are not origin I/O: they leave
-        // publish_rc at 0 so they cannot raise origin_down.
+        // Log every skip; config skips leave `publish_rc = 0` so they do not trip `origin_down`.
         var dbuf: [sys.c.PATH_MAX]u8 = undefined;
         const dir = self.clusterDir(&dbuf) catch {
             std.log.warn("lease publish skipped: origin path too long ({s})", .{self.origin});
@@ -904,9 +739,7 @@ pub const Catalog = struct {
         var json_buf: [2048]u8 = undefined;
         const until = now_sec +| lease_ttl_secs;
         const json = proto.formatLease(&json_buf, self.self_id, until, self.addrs) catch |err| {
-            // WriteFailed is the historical (addresses do not fit) case;
-            // LeaseStringUnclean is the defense-in-depth gate formatLease
-            // now enforces itself. Name whichever fired.
+            // Names either `WriteFailed` (buffer overflow) or `LeaseStringUnclean`.
             std.log.warn("lease publish skipped ({t})", .{err});
             self.publish_rc = 0;
             return;
@@ -918,23 +751,15 @@ pub const Catalog = struct {
             self.publish_rc = 0;
             return;
         };
-        // O_NOFOLLOW: the .cluster dir is shared NFS storage, and a symlink
-        // planted at our staging name would redirect this truncate-and-write.
-        // The parent directory is created only when the first write misses it
-        // (same shape as store.writeFileMakingParent): an unconditional mkdirAll
-        // here cost one failed mkdir per path component on the origin -- NFS
-        // round trips -- from every node on every discovery tick for the life
-        // of the cluster. A parent that cannot be created surfaces as the
-        // retried write's errno below.
+        // O_NOFOLLOW blocks symlink redirection on shared NFS. Create `.cluster` lazily
+        // on ENOENT to avoid per-tick `mkdirAll` NFS round trips.
         var w = sys.writeFileNoFollow(ztmp, json);
         if (w == -c.ENOENT) {
             _ = sys.mkdirAll(std.mem.span(dir), 0o755);
             w = sys.writeFileNoFollow(ztmp, json);
         }
         if (w != 0) {
-            // Staging file may exist from a partial write; leave none behind.
-            // A retry every tick would refresh mtime, so sweepLeases would
-            // never age it out.
+            // Remove partial staging file; per-tick retries would keep its mtime fresh.
             _ = sys.unlink(ztmp);
             self.notePublishFail(zpath, w);
             return;
@@ -948,11 +773,8 @@ pub const Catalog = struct {
         self.notePublishOk();
     }
 
-    /// Rebuilds the peer list from origin/.cluster, dropping leases expired
-    /// at `now_sec` per leaseLive (the caller's wall-clock instant, as in
-    /// publish). One
-    /// sample per tick: every expiry decision below sees the same instant
-    /// instead of drifting across the directory walk.
+    /// Rebuilds the peer list from `origin/.cluster` using one wall-clock `now_sec`
+    /// sample per tick via `leaseLive`.
     pub fn refresh(self: *Catalog, now_sec: i64) void {
         const Acc = struct {
             cat: *Catalog,
@@ -964,11 +786,7 @@ pub const Catalog = struct {
                 const lease = parsed.value;
                 if (!leaseLive(lease.until, acc.now_sec)) return;
                 if (std.mem.eql(u8, lease.id, acc.cat.self_id)) return;
-                // Publish-side validId is ASCII without quote/slash/controls;
-                // incoming JSON is not. A planted document with
-                // `"id":"spark1\u200b"` (JSON `\u200b`) or `"id":"caf\u00e9"`
-                // would otherwise become a distinct catalog key that renders
-                // as the unadorned name. Skip like expired and self.
+                // Reject non-ASCII/control/homoglyph JSON ids (e.g. `\u200b`, `caf\u00e9`).
                 if (!validId(lease.id)) return;
                 for (lease.addrs) |a| {
                     acc.cat.pushPath(acc.paths, acc.arena, lease.id, a);
@@ -993,8 +811,7 @@ pub const Catalog = struct {
             .path_too_long => {
                 new_paths.deinit(self.gpa);
                 new_arena.deinit();
-                // Config, not origin I/O: keep the last known membership
-                // and leave refresh_rc at 0 so this cannot raise origin_down.
+                // Config error, not origin I/O: keep prior peers and leave `refresh_rc = 0`.
                 self.refresh_rc = 0;
                 if (!self.refresh_failing)
                     std.log.warn("cluster lease path too long at {s}/{s}; keeping previous peer list", .{ self.origin, cluster_dir });
@@ -1024,29 +841,17 @@ pub const Catalog = struct {
             },
         }
 
-        // Bootstrap: until any live lease shows up on the origin, dial the
-        // static seeds passed via --seed so a cold cluster can still find
-        // its first peers. Seeds are keyed by address, not by node id.
+        // Bootstrap with `--seed` addresses (keyed by ip) until a live lease appears.
         if (new_paths.items.len == 0) {
             for (self.seeds) |s| {
                 self.pushPath(&new_paths, new_arena.allocator(), s.ip, s);
             }
         }
 
-        // Membership set, not directory walk: readdir of origin/.cluster
-        // and each lease's addrs array (the publisher's getifaddrs order)
-        // must not decide snapshot, probe-group, or sequential have-cache
-        // insertion order. pathListLess is a total order, so equal keys
-        // (same peer, same address) keep either relative placement.
+        // Canonicalize order so snapshots/probing do not depend on readdir or getifaddrs order.
         std.mem.sort(Path, new_paths.items, {}, pathListLess);
 
-        // Lease refresh replaces membership, not measurements: EWMA goodput
-        // and in-flight transfer counts are properties of an address,
-        // learned from the fetches since the last publish/refresh tick.
-        // Rebuilding paths from cold lease priors every tick would reset
-        // pathScore ten seconds after every measurement, re-bunching fetches
-        // onto slow or busy peers, so a surviving (ip, port) carries its
-        // numbers into the new list.
+        // Carry learned `ewma_bps` and `inflight` for surviving `(ip, port)` paths across ticks.
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
         for (new_paths.items) |*np| {
@@ -1066,26 +871,16 @@ pub const Catalog = struct {
         old_arena.deinit();
     }
 
-    /// Removes stale external claims from origin/.cluster: lease files whose
-    /// mtime is older than sweep_min_age_secs relative to this node's own
-    /// lease mtime on that filesystem (a live node rewrites its lease every
-    /// publish tick) and abandoned .tmp staging files from crashed publishes.
-    /// Our own lease is never swept even when our own writes are failing;
-    /// that state must stay visible in the log, not vanish quietly. Without
-    /// an own lease file there is no origin-clock reference and the sweep
-    /// skips the tick (see sweepCutoff).
+    /// Sweeps stale peer leases and abandoned `.tmp` staging files older than
+    /// `sweep_min_age_secs` relative to our own lease mtime (origin clock). Never sweeps
+    /// our own lease; skips if own lease is missing (`sweepCutoff`). Also sweeps manifest staging files.
     pub fn sweepLeases(self: *Catalog) void {
         var dbuf: [sys.c.PATH_MAX]u8 = undefined;
         const dirz = self.clusterDir(&dbuf) catch return;
         const cutoff = self.sweepCutoff(dirz) orelse return;
         self.sweepDir(dirz, cutoff.sec, cutoff.nsec, .leases);
 
-        // The manifests dir is swept too, not just the cluster dir. A
-        // manifest publish stages as `<hex>.tmp.<pid>.<seq>` and renames it,
-        // and a crash between the two leaves the staging file on shared origin
-        // storage forever: the name carries a fresh pid and publish ordinal
-        // every time, so no later publish reuses or overwrites it. Without
-        // this the dir grows by one file per (model, crashing node) forever.
+        // Sweep abandoned manifest staging files (`<hex>.tmp.<pid>.<seq>`); unique pid/seq prevents reuse.
         var mbuf: [sys.c.PATH_MAX]u8 = undefined;
         const mdirz = sys.joinZ(&mbuf, std.mem.span(dirz), proto.manifests_dir_leaf) catch return;
         self.sweepDir(mdirz, cutoff.sec, cutoff.nsec, .staging);
@@ -1095,29 +890,19 @@ pub const Catalog = struct {
     const SweepKind = enum {
         /// Cluster dir: lease `<id>.json` (never our own) plus any `.tmp`.
         leases,
-        /// Manifests dir: staging temp names only (isStagingName). Published
-        /// manifests are named by content hash and carry no extension, so they
-        /// are never touched.
+        /// Manifests dir: staging temp names only (`isStagingName`); never published hashes.
         staging,
     };
 
-    /// True for the manifest publish temp `Store.publishManifest` stages:
-    /// `<hex>.tmp.<pid>.<seq>`, or bare `<hex>.tmp` if the ordinal did not fit
-    /// its buffer. The marker is therefore `.tmp` or `.tmp.<digits>`, and the
-    /// name does not end in `.tmp`: a suffix test alone never matches, and the
-    /// staging sweep silently collected nothing. Requiring a lowercase-hex
-    /// prefix and digits-only suffix keeps a planted name of any other shape
-    /// out of the unlink set.
+    /// Matches `Store.publishManifest` staging names: lowercase-hex prefix + `.tmp`
+    /// or `.tmp.<digits-and-dots>` (`<hex>.tmp.<pid>.<seq>`). Rejects published manifests
+    /// and arbitrary planted names.
     fn isStagingName(name: []const u8) bool {
         const mark = std.mem.find(u8, name, ".tmp") orelse return false;
         const prefix = name[0..mark];
         if (prefix.len == 0) return false;
         for (prefix) |ch| {
-            // Hex, not lowercase letters, and no uppercase: a manifest name is
-            // a 64-char lowercase blake3 hex digest, so ten of its sixteen
-            // symbols are digits. Testing isLower alone rejected every real
-            // staging name and the sweep collected nothing, which is the
-            // failure this predicate exists to prevent.
+            // Lowercase hex includes digits (64-char blake3 digest); `isLower` alone rejects real names.
             if (!std.ascii.isHex(ch) or std.ascii.isUpper(ch)) return false;
         }
         const tail = name[mark + ".tmp".len ..];
@@ -1130,17 +915,12 @@ pub const Catalog = struct {
     }
 
     fn sweepDir(self: *Catalog, dirz: [*:0]const u8, cutoff_sec: i64, cutoff_nsec: i64, kind: SweepKind) void {
-        // Same O_NOFOLLOW directory open as walkLeases: following a planted
-        // `.cluster` symlink would unlink names under the target.
+        // O_NOFOLLOW blocks unlinking through a planted `.cluster` symlink.
         const dir = sys.opendirNoFollow(dirz) orelse return;
         defer sys.closedir(dir);
 
-        // Collect then sort: NFS readdir order must not decide which stale
-        // claim is unlinked first. A crash mid-sweep would otherwise leave
-        // a remainder that is a function of directory cookies, not of the
-        // name set -- the same reason reapIdle sorts equally idle entries.
-        // OOM mid-collect skips the tick rather than unlinking a partial,
-        // readdir-dependent subset; the next discovery pass retries.
+        // Collect and sort so unlink order is independent of NFS readdir cookies.
+        // OOM skips the tick rather than unlinking a readdir-dependent subset.
         var names: std.ArrayList([]u8) = .empty;
         defer {
             for (names.items) |n| self.gpa.free(n);
@@ -1176,19 +956,11 @@ pub const Catalog = struct {
             const fp = sys.joinZ(&fbuf, std.mem.span(dirz), name) catch continue;
             var st: c.struct_stat = undefined;
             if (sys.lstatPath(fp, &st) != 0) continue;
-            // Full (sec, nsec) order, matching OriginId.stampLess: a
-            // whole-second cutoff swept a stamp up to 1 s younger than
-            // sweep_min_age_secs whenever the cutoff second carried a
-            // sub-second part (own lease at T+0.9, candidate at
-            // T-300+0.95 read as older than the T-300+0.9 cutoff).
+            // Compare full `(tv_sec, tv_nsec)` (matching `OriginId.stampLess`) so sub-second
+            // stamps within the cutoff second are not swept up to 1 s early.
             if (st.st_mtim.tv_sec > cutoff_sec) continue;
             if (st.st_mtim.tv_sec == cutoff_sec and @as(i64, @intCast(st.st_mtim.tv_nsec)) > cutoff_nsec) continue;
-            // Every node runs this sweep each discovery tick, so a stale
-            // claim usually has several removers racing: losing the race is
-            // ENOENT between our stat above and the unlink, and that is the
-            // swept outcome already reached, not a failure. Only a real
-            // unlink error gets an operator line (same policy as store.zig's
-            // unlinkOrWarn); the info line stays tied to actually sweeping.
+            // ENOENT means a racing peer already swept it; warn only on other unlink errors.
             const urc = sys.unlink(fp);
             if (urc != 0) {
                 if (urc != -c.ENOENT) {
@@ -1205,12 +977,8 @@ pub const Catalog = struct {
         }
     }
 
-    /// Cutoff instant for sweepLeases: this node's own lease mtime on the
-    /// origin filesystem minus sweep_min_age_secs, so NAS/spark clock skew
-    /// cannot make live peers look idle. No cutoff when that file is
-    /// missing: its mtime is the only clock on this shared filesystem we
-    /// can compare mtimes against, and a wall-clock fallback would let a
-    /// skewed NAS clock or a reboot clock step unlink live peers instead.
+    /// Sweep cutoff = own lease mtime minus `sweep_min_age_secs` (origin clock).
+    /// Null when own lease is absent (no wall-clock fallback to avoid NAS skew unlinking live peers).
     fn sweepCutoff(self: *const Catalog, dirz: [*:0]const u8) ?struct { sec: i64, nsec: i64 } {
         var ibuf: [sys.c.PATH_MAX]u8 = undefined;
         const ipath = sys.joinZ(&ibuf, std.mem.span(dirz), self.self_id) catch return null;
@@ -1232,13 +1000,10 @@ pub const Catalog = struct {
             }
             out.deinit(gpa);
         }
-        // One grow up front instead of log-many realloc+copy as the list
-        // fills: snapshot runs per probe walk.
+        // Single upfront allocation; `snapshot` runs per probe walk.
         try out.ensureTotalCapacity(gpa, self.paths.items.len);
         for (self.paths.items) |p| {
-            // Own each string before the struct literal: a failed ip dupe must
-            // free the id copy instead of leaking it past the errdefer above
-            // (which only sees appended items).
+            // Own both strings before append so an ip OOM frees `peer_id` via `errdefer`.
             const peer_id = try gpa.dupe(u8, p.peer_id);
             errdefer gpa.free(peer_id);
             const ip = try gpa.dupe(u8, p.ip);
@@ -1265,13 +1030,8 @@ pub const Catalog = struct {
         gpa.free(paths);
     }
 
-    /// Unique peer ids currently in the path list. Allocation-free so the
-    /// discovery tick can log membership changes without a snapshot.
-    /// O(paths): `refresh` sorts the installed list by pathListLess
-    /// (peer_id first) before assigning `self.paths`, so equal peer ids
-    /// are adjacent and only the previous entry needs comparing. The old
-    /// rescan of `items[0..i]` per entry made this O(paths^2) on every
-    /// status tick.
+    /// Unique peer ids in `paths`, O(paths) allocation-free (relies on `pathListLess`
+    /// sorting `self.paths` by `peer_id` first).
     pub fn peerCount(self: *Catalog) u32 {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
@@ -1297,26 +1057,17 @@ pub const Catalog = struct {
                 Catalog.freeSnapshot(alloc, snap);
             }
         };
-        // Walks every allocation index of snapshot, including the ip dupe
-        // that lands after the id copy: regression, a failure there used to
-        // leak the id copy because the errdefer only saw appended items.
+        // Exercises every allocation failure point, including ip dupe after `peer_id` dupe.
         try std.testing.checkAllAllocationFailures(gpa, Runner.run, .{&cat});
     }
 
     pub fn updateGoodput(self: *Catalog, ip: []const u8, port: u16, bps: f64) void {
-        // rangeBps returns 0 for a non-positive elapsed time (same-ns
-        // clock sample on a tiny piece). Applying that as a real 0 B/s
-        // sample pulls the EWMA 30% toward zero and after a handful of
-        // sub-resolution fetches the path looks dead. Inf/NaN would
-        // poison pickBest the same way. Skip; keep the prior.
+        // Ignore non-positive (sub-resolution `rangeBps` == 0) or non-finite samples.
         if (!std.math.isFinite(bps) or bps <= 0) return;
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
         const p = self.pathByAddr(ip, port) orelse return;
-        // Finite-and->1 rather than `ewma <= 1`: a NaN prior makes `<=`
-        // false, and a +inf prior passes `> 1`, so either blend keeps the
-        // poison forever (pathScore floors it to 1 B/s for the process's
-        // life). Same gate pathScore applies to its input.
+        // Reset non-finite or <=1 priors instead of blending (NaN/`+inf` would stick forever).
         if (!(std.math.isFinite(p.ewma_bps) and p.ewma_bps > 1)) {
             p.ewma_bps = bps;
         } else {
@@ -1338,8 +1089,7 @@ pub const Catalog = struct {
         try std.testing.expectEqual(prior, cat.paths.items[0].ewma_bps);
 
         cat.updateGoodput("10.0.0.1", 1, 5e9);
-        // 0.3*5e9 + 0.7*1e8, written out: restating the blend here would
-        // pass a formula that moved the weights and the assertion together.
+        // Expected 0.3*5e9 + 0.7*1e8 computed literally so weight changes cannot pass unnoticed.
         try std.testing.expectEqual(@as(f64, 1_570_000_000.0), cat.paths.items[0].ewma_bps);
     }
 
@@ -1349,8 +1099,7 @@ pub const Catalog = struct {
         defer cat.deinit();
         try cat.paths.append(gpa, .{ .peer_id = "a", .ip = "10.0.0.1", .port = 1, .ewma_bps = std.math.nan(f64), .hops = 0 });
 
-        // NaN <= 1 is false, so the blend branch would keep NaN forever and
-        // pathScore would floor this path to 1 B/s for the process's life.
+        // Reset non-finite priors instead of blending NaN/`+inf` forever.
         cat.updateGoodput("10.0.0.1", 1, 5e9);
         try std.testing.expectEqual(@as(f64, 5e9), cat.paths.items[0].ewma_bps);
 
@@ -1371,10 +1120,8 @@ pub const Catalog = struct {
         try std.testing.expectEqual(@as(u32, 0), cat.paths.items[0].inflight.load(.monotonic));
     }
 
-    /// Completes one successful peer piece fetch in a single `mu` window:
-    /// decrements `inflight` by 1 and blends a finite positive `bps` sample
-    /// into `ewma_bps` (combining `inflight(-1)` + `updateGoodput` into one
-    /// lock acquisition and linear path scan).
+    /// Atomically (under one `mu` lock) decrements `inflight` by 1 and blends finite
+    /// positive `bps` into `ewma_bps`.
     pub fn finishFetch(self: *Catalog, ip: []const u8, port: u16, bps: f64) void {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
@@ -1382,8 +1129,7 @@ pub const Catalog = struct {
         const old = p.inflight.load(.monotonic);
         p.inflight.store(old -| 1, .monotonic);
         if (std.math.isFinite(bps) and bps > 0) {
-            // Same finite-prior rule as updateGoodput: a NaN or +inf prior
-            // would blend forever instead of resetting to the sample.
+            // Reset non-finite or <=1 priors (same rule as `updateGoodput`).
             if (!(std.math.isFinite(p.ewma_bps) and p.ewma_bps > 1)) {
                 p.ewma_bps = bps;
             } else {
@@ -1400,18 +1146,14 @@ pub const Catalog = struct {
             return p.inflight.fetchAdd(@intCast(delta), .monotonic) + @as(u32, @intCast(delta));
         }
         const old = p.inflight.load(.monotonic);
-        // Widen before negating: -minInt(i32) overflows i32 (panic in safe
-        // builds, wrap in ReleaseFast). delta <= 0 here, so the magnitude
-        // is -@as(i64, delta), which always fits u32.
+        // Widen before negating: `-minInt(i32)` overflows i32; `delta <= 0` fits u32.
         const sub: u32 = @intCast(-@as(i64, delta));
         const nv = if (old > sub) old - sub else 0;
         p.inflight.store(nv, .monotonic);
         return nv;
     }
 
-    /// Path keyed to (ip, port), or null. Caller must hold mu; every
-    /// address-keyed lookup on the live list goes through here so the
-    /// keying contract cannot drift between callers.
+    /// Path for `(ip, port)`, or null. Caller must hold `mu`.
     fn pathByAddr(self: *Catalog, ip: []const u8, port: u16) ?*Path {
         for (self.paths.items) |*p| {
             if (p.port == port and std.mem.eql(u8, p.ip, ip)) return p;
@@ -1452,10 +1194,7 @@ pub fn localIpv4(gpa: std.mem.Allocator) ![][]const u8 {
         try list.ensureUnusedCapacity(gpa, 1);
         list.appendAssumeCapacity(try gpa.dupe(u8, span));
     }
-    // getifaddrs enumeration order varies across reboots and machines;
-    // hopsBetween takes the min so order is already irrelevant there, but
-    // leaseAddrs publishes this list into the lease JSON, so sort by dotted
-    // quad so the document is a function of the NIC set alone.
+    // Sort ascending so published lease JSON depends only on NIC set, not `getifaddrs` order.
     std.mem.sort([]const u8, list.items, {}, struct {
         fn lessThan(_: void, a: []const u8, b: []const u8) bool {
             return std.mem.order(u8, a, b) == .lt;
@@ -1480,19 +1219,11 @@ fn shortName(s: []const u8) []const u8 {
     return s;
 }
 
-/// Scratch size for one gethostname read: enough for the longest name
-/// either libc's HOST_NAME_MAX allows (glibc 64, musl 255, both plus NUL) or
-/// the longest id validId accepts, whichever is larger. A buffer sized by
-/// the build libc alone read a 65..246-byte kernel hostname fully on musl
-/// hosts and truncated it silently on glibc hosts, where two nodes sharing
-/// a 64-byte prefix would publish under one lease id.
+/// Buffer size for `gethostname`: covers both libc `HOST_NAME_MAX` (glibc 64, musl 255)
+/// and `max_id_bytes` plus NUL so glibc hosts do not silently truncate 65..246-byte names.
 const hostname_buf_bytes: usize = @max(c.HOST_NAME_MAX + 1, max_id_bytes + 1);
 
-/// The usable cluster id for a raw kernel hostname, copied into buf, or
-/// null when the short name is empty, does not fit buf, or fails validId:
-/// the same gate --id answers to, since a hostname is kernel-set operator
-/// input and one with a quote or slash would publish a lease document or
-/// file name every peer's parser refuses.
+/// Copies `shortName(raw)` into `buf` if non-empty, fits `buf`, and passes `validId`; else null.
 fn copyHostnameId(raw: []const u8, buf: []u8) ?[]const u8 {
     const s = shortName(raw);
     if (s.len == 0 or s.len >= buf.len or !validId(s)) return null;
@@ -1500,28 +1231,22 @@ fn copyHostnameId(raw: []const u8, buf: []u8) ?[]const u8 {
     return buf[0..s.len];
 }
 
-/// Cluster id for this node, written into buf ("node" when unnamed). The
-/// returned slice aliases buf (or static text), never gethostname's own
-/// storage.
+/// Cluster id for this node written into `buf` (or static `"node"` fallback).
 pub fn hostname(buf: []u8) []const u8 {
     var host_buf: [hostname_buf_bytes]u8 = undefined;
     if (c.gethostname(&host_buf, host_buf.len) != 0) {
-        // A shared fallback id makes every such node publish the same lease
-        // file and overwrite each other; operators must see why.
+        // Warn: fallback `"node"` causes colliding nodes to overwrite one lease.
         std.log.warn("hostname unavailable; using cluster id \"node\"", .{});
         return "node";
     }
-    // gethostname may truncate without a NUL when the name exceeds the
-    // buffer; a truncated read must fall back loudly below, never publish
-    // a prefix another node's longer name could collide with.
+    // `gethostname` may omit NUL on truncation; fall back loudly rather than colliding on prefix.
     const raw = std.mem.sliceTo(&host_buf, 0);
     if (raw.len == host_buf.len) {
         std.log.warn("hostname exceeds {d} bytes; using cluster id \"node\"", .{host_buf.len});
         return "node";
     }
     if (copyHostnameId(raw, buf)) |name| return name;
-    // Same echo policy as refresh/sweepLeases: a name failing the
-    // printable gate must not forge log lines or inject terminal escapes.
+    // Sanitize log echo via `proto.displayName`.
     std.log.warn("hostname \"{s}\" unusable as cluster id; using \"node\"", .{proto.displayName(shortName(raw))});
     return "node";
 }
@@ -1532,8 +1257,7 @@ test "have cache stores, replaces, evicts at cap, and frees" {
     var cat = Catalog.init(gpa, std.testing.io, "/unused", "me", &addrs, &.{}, &.{});
     defer cat.deinit();
 
-    // One edge read of the real clock; every decision below runs on this
-    // instant or offsets of it, so the TTL behavior is replayable exactly.
+    // Virtual clock base for exact TTL boundary assertions without sleeps.
     const t0 = sys.monoMs(std.testing.io);
 
     try std.testing.expect(cat.haveGet(gpa, "a.bin", "10.0.0.1", 18080, t0) == null);
@@ -1543,8 +1267,7 @@ test "have cache stores, replaces, evicts at cap, and frees" {
         const got = cat.haveGet(gpa, "a.bin", "10.0.0.1", 18080, t0).?;
         defer gpa.free(got.bits);
         try std.testing.expectEqualSlices(u8, &.{ 1, 2 }, got.bits);
-        // The alignment context rides with the bits: a TTL hit must answer
-        // exactly what a fresh probe would have.
+        // Alignment context (`piece_size`) rides with cached bits.
         try std.testing.expectEqual(@as(u32, 4096), got.piece_size);
         try std.testing.expect(got.hasPiece(0, 4096));
         try std.testing.expect(!got.hasPiece(1, 4096));
@@ -1571,10 +1294,7 @@ test "have cache stores, replaces, evicts at cap, and frees" {
     }
     try std.testing.expectEqual(@as(usize, 1), cat.have_cache.items.len);
 
-    // Past the TTL the same entry answers nothing: stale bits would send
-    // fills to pieces a peer no longer has. Virtual time pins the exact
-    // boundary without sleeping: still fresh one tick before expiry, gone
-    // the moment the window closes (haveGet is exclusive of expires_ms).
+    // Exact TTL boundary (exclusive of `expires_ms`): fresh at -1 ms, gone at TTL.
     if (cat.haveGet(gpa, "a.bin", "10.0.0.1", 18080, t0 + Catalog.have_ttl_ms - 1)) |fresh| {
         gpa.free(fresh.bits);
     } else return error.TestUnexpectedResult;
@@ -1582,11 +1302,7 @@ test "have cache stores, replaces, evicts at cap, and frees" {
     try std.testing.expect(cat.haveGet(gpa, "a.bin", "10.0.0.1", 18080, t0 + Catalog.have_ttl_ms) == null);
     try std.testing.expect(cat.haveHas("a.bin", "10.0.0.1", 18080, 0, 8192, t0 + Catalog.have_ttl_ms) == null);
 
-    // Distinct keys fill to the cap; one more insert evicts exactly one
-    // entry so the bound holds. Expiries are staggered (earlier inserts
-    // expire sooner), so the documented victim choice -- expired first,
-    // else soonest to expire -- names a specific casualty per spill, and
-    // the freshest line (a.bin) must survive both.
+    // Staggered expiries pin cap eviction: soonest-to-expire (`f0`, then `f1`) goes first; `a.bin` survives.
     var i: usize = 0;
     while (i < Catalog.have_cache_cap) : (i += 1) {
         var name_buf: [32]u8 = undefined;
@@ -1611,8 +1327,7 @@ test "have cache stores, replaces, evicts at cap, and frees" {
 
 test "have cache evicts equal-TTL ties by key, never by insert order" {
     const gpa = std.testing.allocator;
-    // Virtual instant: every line in a fill shares one now_ms (ProbeCtx),
-    // so equal expires_ms is the overflow case a concurrent probe hits.
+    // Equal `expires_ms` simulates one concurrent probe (`ProbeCtx`) overflowing the cap.
     const t0: i64 = 1_000_000;
 
     const Fill = struct {
@@ -1672,8 +1387,7 @@ test "collectCachedCands answers from the have cache and skips incomplete cluste
     cat.havePut("m.bin", "10.0.0.1", 1, &.{0b0000_0001}, 4096, t0);
     try std.testing.expect(cat.collectCachedCands("m.bin", 0, 4096, t0, &cand_buf, &ip_buf) == null);
 
-    // A healthy 404 is an empty bitmap: both peers have now answered, and
-    // the miss peer's addresses all inherit that group's !have bit.
+    // Healthy 404 (empty bitmap) completes the cluster; peer addresses inherit `!have`.
     cat.havePut("m.bin", "10.1.0.1", 1, &.{}, 0, t0);
     const cands = cat.collectCachedCands("m.bin", 0, 4096, t0, &cand_buf, &ip_buf).?;
     try std.testing.expectEqual(@as(usize, 3), cands.len);
@@ -1723,9 +1437,7 @@ test "probeTryClaim cap overflow still lets the caller probe" {
     }
     try std.testing.expectEqual(Catalog.ProbeClaim.overflow, cat.probeTryClaim("spill.bin"));
     try std.testing.expectEqual(Catalog.ProbeClaim.overflow, cat.probeTryClaim("spill.bin"));
-    // A third refusal of the same name must stay .overflow: a gate that
-    // answered .busy for a name it never stored would pass the two lines
-    // above and then skip the release below, so the slot leak never shows.
+    // Repeat refusals must stay `.overflow` (never `.busy` for an unstored name).
     try std.testing.expectEqual(Catalog.ProbeClaim.overflow, cat.probeTryClaim("spill.bin"));
     cat.probeRelease("f0.bin");
     try std.testing.expectEqual(Catalog.ProbeClaim.claimed, cat.probeTryClaim("spill.bin"));
@@ -1748,15 +1460,11 @@ test "proto.containsControl gates lease names and ids for log echo" {
     // ESC and other C0 bytes, plus DEL, would inject terminal escapes
     try std.testing.expect(proto.containsControl("\x1b]0;pwned\x07"));
     try std.testing.expect(proto.containsControl("\x7f"));
-    // C1 controls ride in as UTF-8 (0xC2 0x80..0xC2 0x9F), past a C0-only
-    // byte gate: an id "\u{9d}0;pwned\u{9c}" is an 8-bit OSC sequence some
-    // terminal families honor even in UTF-8 mode, and "\u{9b}31m" is CSI.
+    // C1 controls in UTF-8 (0xC2 0x80..0x9F: e.g. 8-bit OSC/CSI).
     try std.testing.expect(proto.containsControl("a\xc2\x9bd"));
     try std.testing.expect(proto.containsControl("\xc2\x9d0;pwned\xc2\x9c"));
     try std.testing.expect(proto.containsControl("\xc2\x9b"));
-    // Unicode line/paragraph separators split log lines in Unicode-aware
-    // terminals the same way CR/LF does; a C0/C1-only gate still echoes
-    // "spark1\u{2028}ERROR forged" as two lines.
+    // Unicode line/paragraph separators (U+2028/U+2029) and bidi/invisible controls.
     try std.testing.expect(proto.containsControl("spark1\u{2028}ERROR forged"));
     try std.testing.expect(proto.containsControl("spark1\u{2029}p"));
     try std.testing.expect(proto.containsControl("spark1\u{202e}gnp"));
@@ -1772,12 +1480,10 @@ test "proto.containsControl gates lease names and ids for log echo" {
     try std.testing.expect(proto.containsControl("spark1\u{1bca0}"));
     try std.testing.expect(proto.containsControl("spark1\u{e0100}"));
     try std.testing.expect(proto.containsControl("spark1\u{e007f}"));
-    // Display text above the C1 range stays echoable: NBSP (U+00A0) shares
-    // the 0xC2 lead byte but is not a control, nor are accented names.
+    // Non-control UTF-8 (NBSP U+00A0, accented text) stays echoable.
     try std.testing.expect(!proto.containsControl("caf\xc3\xa9"));
     try std.testing.expect(!proto.containsControl("\xc2\xa0"));
-    // A trailing 0xC2 with no continuation byte is invalid UTF-8 display
-    // noise, not an injectable control. Incomplete U+2028 encodings match.
+    // Truncated/invalid UTF-8 tails are not injectable controls.
     try std.testing.expect(!proto.containsControl("a\xc2"));
     try std.testing.expect(!proto.containsControl("a\xe2\x80"));
     try std.testing.expect(!proto.containsControl("a\xe2"));
@@ -1804,8 +1510,7 @@ test "validId gates the lease file name and JSON document" {
     try std.testing.expect(!validId(".."));
     // path separator: the id names .cluster/<id>.json
     try std.testing.expect(!validId("a/b"));
-    // quote or backslash: formatLease embeds the id verbatim as a JSON
-    // string; either would publish a document every peer parses as corrupt
+    // quote/backslash: `formatLease` embeds id verbatim as a JSON string
     try std.testing.expect(!validId("a\"b"));
     try std.testing.expect(!validId("a\\b"));
     // control bytes and non-ASCII: same JSON corruption via invalid escapes
@@ -1865,15 +1570,9 @@ const fuzz_id_corpus = [_][]const u8{
     &seed_id_vs17,
 };
 
-/// Lease ids arrive as other nodes' JSON on shared NFS storage and fan out
-/// into three sinks: the lease file name, the verbatim JSON string this node
-/// republishes, and daemon log lines. The harness pins all three edges:
-/// validId must equal an independent restatement of its published contract
-/// (so a table or loop drift cannot self-confirm); accepted ids are always
-/// printable, so proto.displayName echoes them verbatim; and every accepted id
-/// survives the write/read pair publish() and refresh() perform -- embedded
-/// by formatLease, parsed back by parseLease byte-exact. Rejected ids
-/// legitimately skip that last leg (the writer never publishes them).
+/// Fuzzes `validId` against an independent reference, verifies `proto.displayName`
+/// echoes accepted ids verbatim, and round-trips every accepted id through
+/// `formatLease` -> `parseLease`.
 fn fuzzIdGateOne(_: void, smith: *std.testing.Smith) anyerror!void {
     var buf: [512]u8 = undefined;
     const id = buf[0..smith.slice(&buf)];
@@ -1941,12 +1640,7 @@ test "sweepLeases removes stale claims, keeps fresh and own" {
     var me_buf: [192]u8 = undefined;
     const me_fp = try sweepWriteLease(&zbuf, &me_buf, cluster_d, "me.json", sweep_lease_json);
 
-    // Age dead.json and crashed.json.tmp beyond the sweep cutoff. me.json
-    // stays at its write mtime: production publishes then sweeps, so the
-    // own-lease stamp is the origin-filesystem clock the cutoff uses. One
-    // edge instant drives the mtime stamps and the sweep call, so every
-    // aged file sits exactly sweep_min_age_secs outside that clock no
-    // matter how long the test takes between those steps.
+    // Age `dead.json` and `crashed.json.tmp` past `sweep_min_age_secs` relative to `me.json` mtime.
     const sweep_now = sys.nowSec(std.testing.io);
     const past_sec = sweep_now - 2 * Catalog.sweep_min_age_secs;
     for ([_][]const u8{ old_fp, tmp_fp }) |fp| {
@@ -1958,9 +1652,7 @@ test "sweepLeases removes stale claims, keeps fresh and own" {
     defer cat.deinit();
     for (0..2) |pass| {
         if (pass == 1) {
-            // Own lease with stale mtime: still kept (publish failures must stay
-            // visible). Cutoff then follows that stale stamp, so a second pass
-            // must not start deleting survivors.
+            // Stale own lease is still kept, and cutoff follows it so survivors remain.
             try std.testing.expectEqual(@as(i32, 0), sys.touchPath(std.testing.io, me_fp, past_sec));
         }
         cat.sweepLeases();
@@ -2009,10 +1701,8 @@ test "sweepLeases unlinks stale names as a set, not readdir arrival order" {
 }
 
 test "sweepLeases ages origin mtimes against our own lease, not CLOCK_REALTIME" {
-    // NAS five-plus minutes behind the spark: every live mtime looks older
-    // than sweep_min_age_secs on the node's wall clock. Comparing to
-    // now_sec would unlink alive.json; comparing to me.json's mtime keeps
-    // the live peer and still sweeps the one that actually went idle.
+    // Simulated NAS clock lag (> `sweep_min_age_secs` behind wall clock):
+    // comparing against `me.json` mtime keeps `alive.json` and sweeps `dead.json`.
     const gpa = std.testing.allocator;
     var ob: [128]u8 = undefined;
     const origin_d = try sys.scratchDir(&ob, "modelfs-disc-sweep-skew");
@@ -2049,10 +1739,8 @@ test "sweepLeases ages origin mtimes against our own lease, not CLOCK_REALTIME" 
 }
 
 test "sweepLeases compares the full mtime instant at the cutoff second" {
-    // Own lease at (T, 0.9s) puts the cutoff at (T-300, 0.9s). A peer stamped
-    // in that same second but after the cutoff instant is younger than
-    // sweep_min_age_secs and must survive; one stamped before it in the
-    // same second must go. A whole-second comparison swept both.
+    // Sub-second cutoff precision: own lease at (T, 0.9s) sets cutoff (T-300, 0.9s);
+    // 0.95s survives, 0.8s is swept.
     const gpa = std.testing.allocator;
     var ob: [192]u8 = undefined;
     const origin_d = try sys.scratchDir(&ob, "modelfs-disc-sweep-nsec");
@@ -2131,28 +1819,23 @@ test "hostname copies into buf" {
     try std.testing.expect(name.len > 0);
     try std.testing.expect(std.mem.findScalar(u8, name, '.') == null);
     if (name.ptr == buf[0..].ptr) {
-        // Copied into the caller buffer: the returned slice is that prefix,
-        // not a view of gethostname's stack storage.
+        // Copied into caller `buf` (not aliasing stack storage).
         try std.testing.expect(name.len < buf.len);
         try std.testing.expectEqualSlices(u8, name, buf[0..name.len]);
     } else {
-        // Documented fallback when gethostname fails or the short name is
-        // unusable as a cluster id. A static string, never an alias of buf.
+        // Static fallback when `gethostname` fails or fails `validId`.
         try std.testing.expectEqualStrings("node", name);
     }
 }
 
 test "copyHostnameId accepts a name past glibc HOST_NAME_MAX" {
-    // 100 bytes: past glibc's 64-byte HOST_NAME_MAX, inside musl's 255 and
-    // validId's 246. A buffer sized by the build libc alone truncated this
-    // silently on glibc hosts; the shared scratch now carries it whole.
+    // 100-byte name exceeds glibc HOST_NAME_MAX (64) but fits musl (255) and `validId` (246).
     var buf: [512]u8 = undefined;
     const long_name = @as([100]u8, @splat('x'));
     const copied = copyHostnameId(&long_name, &buf).?;
     try std.testing.expectEqual(@as(usize, 100), copied.len);
     try std.testing.expectEqualSlices(u8, &long_name, copied);
-    // Domain suffix still strips before the gate, and buffers one byte
-    // short of the name still refuse rather than truncate.
+    // Domain strips before gating; undersized `buf` returns null instead of truncating.
     try std.testing.expectEqualStrings("spark1", copyHostnameId("spark1.lan", &buf).?);
     try std.testing.expect(copyHostnameId(&long_name, buf[0..50]) == null);
     try std.testing.expect(copyHostnameId(".hidden", &buf) == null);
@@ -2176,11 +1859,8 @@ test "shouldAdvertise skips loopback and link-local" {
 }
 
 test "localIpv4 returns only advertiseable sorted deduped addresses" {
-    // The advertised-address list feeds the cluster lease (leaseAddrs), so
-    // whatever this host's NIC set looks like, the function's contract is
-    // fixed: every entry must pass the same shouldAdvertise gate the lease
-    // path trusts, sorted ascending with no duplicates. A loopback-only
-    // host (CI container) legitimately gets an empty list.
+    // Every returned IP must pass `shouldAdvertise`, sorted ascending and deduplicated
+    // (empty is valid on loopback-only hosts).
     const gpa = std.testing.allocator;
     const ips = localIpv4(gpa) catch return error.SkipZigTest;
     defer {
@@ -2191,9 +1871,7 @@ test "localIpv4 returns only advertiseable sorted deduped addresses" {
     for (ips) |ip| {
         try std.testing.expect(shouldAdvertise(ip));
         if (prev) |p| {
-            // Ascending dotted-quad string order: the lease document must be
-            // a function of the NIC set alone, never of getifaddrs
-            // enumeration order (the dedup below keeps this strict).
+            // Strictly ascending dotted-quad order (independent of `getifaddrs` order).
             try std.testing.expect(std.mem.order(u8, p, ip) == .lt);
         }
         prev = ip;
@@ -2224,10 +1902,7 @@ test "localIpv4 releases addresses on allocation failure" {
 }
 
 test "path score: 200G L2 beats 10G routed beats busy 200G" {
-    // goodput / (1+hops) / (1+inflight), in bytes/s. Ordering alone would
-    // still pass a formula that dropped the hop penalty (200G/8 stays above
-    // 10G/8) or the inflight penalty (an unpenalized busy path ties fabric
-    // and the strict > holds nowhere it should fail).
+    // Exact values pin both hop and inflight divisors in `goodput / (1+hops) / (1+inflight)`.
     const fabric = pathScore(200_000_000_000.0 / 8.0, 0, 0);
     const mgmt = pathScore(10_000_000_000.0 / 8.0, 1, 0);
     const busy = pathScore(200_000_000_000.0 / 8.0, 0, 8);
@@ -2237,9 +1912,7 @@ test "path score: 200G L2 beats 10G routed beats busy 200G" {
 }
 
 test "path score floors non-finite goodputs instead of letting +inf win" {
-    // +inf scored +inf before the isFinite guard and would win every
-    // pickBest; NaN reached the floor only via the `> 1.0` comparison.
-    // Both now read as the 1 B/s floor, hops/inflight penalties included.
+    // Non-finite goodputs (`+inf`, `-inf`, `NaN`) floor to 1 B/s before hop/inflight divisors.
     try std.testing.expectEqual(@as(f64, 1.0), pathScore(std.math.inf(f64), 0, 0));
     try std.testing.expectEqual(@as(f64, 1.0), pathScore(std.math.nan(f64), 0, 0));
     try std.testing.expectEqual(@as(f64, 1.0), pathScore(-std.math.inf(f64), 0, 0));
@@ -2254,9 +1927,7 @@ test "pickBest is exclusive: one winner, skips !have" {
     };
     const i = pickBest(&cands).?;
     try std.testing.expectEqual(@as(usize, 2), i);
-    // Nobody holds the piece: null is the caller's signal to fall through to
-    // the next tier, so both an empty candidate list and an all-!have one
-    // must answer it.
+    // Empty or all-`!have` returns null (fall through to next tier).
     try std.testing.expect(pickBest(&.{}) == null);
     try std.testing.expect(pickBest(&.{cands[0]}) == null);
 }
@@ -2275,8 +1946,7 @@ test "pickBest breaks score ties by ip and port, never by list order" {
 }
 
 test "addrTieLess orders by ip then port" {
-    // Same total order candTieLess gives candidates: the probe walk must
-    // resolve equal priors by address bytes, never by lease arrival order.
+    // Same total order as `candTieLess` (independent of lease arrival order).
     try std.testing.expect(addrTieLess("10.0.0.5", 18080, "10.0.0.9", 18080));
     try std.testing.expect(!addrTieLess("10.0.0.9", 18080, "10.0.0.5", 18080));
     try std.testing.expect(addrTieLess("10.0.0.5", 18079, "10.0.0.5", 18081));
@@ -2288,8 +1958,7 @@ test "same /24 is zero hops" {
     try std.testing.expectEqual(@as(u32, 0), hopsBetween("192.168.100.1", "192.168.100.2"));
     try std.testing.expectEqual(@as(u32, 0), hopsBetween("192.168.100.1", "192.168.100.1"));
     try std.testing.expectEqual(@as(u32, 1), hopsBetween("192.168.100.1", "192.168.0.11"));
-    // Unparseable addresses are treated as routed, never as a same-subnet
-    // shortcut that would make a garbage lease look like L2.
+    // Unparseable addresses default to routed (1 hop), never L2 (0 hops).
     try std.testing.expectEqual(@as(u32, 1), hopsBetween("not-an-ip", "192.168.100.1"));
     try std.testing.expectEqual(@as(u32, 1), hopsBetween("192.168.100.1", "256.0.0.1"));
 }
@@ -2335,9 +2004,7 @@ test "publish stages a parseable lease, leaves no tmp, and replaces in place" {
     const pub_now = sys.nowSec(std.testing.io);
     cat.publish(pub_now);
 
-    // The lease lands at <id>.json under .cluster with no .json.tmp staging
-    // file left behind, and refresh's parser accepts exactly what publish
-    // wrote: this roundtrip is what makes the node visible to peers.
+    // Lease lands at `.cluster/<id>.json` without leaving `.json.tmp` and round-trips through `parseLease`.
     var zbuf: [192]u8 = undefined;
     var stbuf: c.struct_stat = undefined;
     var pbuf: [192]u8 = undefined;
@@ -2352,8 +2019,7 @@ test "publish stages a parseable lease, leaves no tmp, and replaces in place" {
     const parsed = try proto.parseLease(gpa, blob);
     defer parsed.deinit();
     try std.testing.expectEqualStrings("me", parsed.value.id);
-    // until is exactly the caller's instant plus the TTL: publish takes the
-    // clock sample in, so the boundary is pinned with no drift allowance.
+    // Exact deadline: `pub_now + lease_ttl_secs`.
     try std.testing.expectEqual(pub_now + Catalog.lease_ttl_secs, parsed.value.until);
     try std.testing.expectEqual(@as(usize, 2), parsed.value.addrs.len);
     try std.testing.expectEqualStrings("192.168.100.10", parsed.value.addrs[0].ip);
@@ -2362,8 +2028,7 @@ test "publish stages a parseable lease, leaves no tmp, and replaces in place" {
     try std.testing.expectEqualStrings("127.0.0.1", parsed.value.addrs[1].ip);
     try std.testing.expectEqual(@as(u16, 19090), parsed.value.addrs[1].port);
 
-    // A later tick republishes: rename over the live lease must replace the
-    // document wholesale (new address set wins), never fail or append.
+    // Republish atomically replaces the live lease with the new address set.
     const addrs2 = [_]proto.LeaseAddr{.{ .ip = "10.9.9.9", .port = 19100, .mbps = 10000 }};
     var cat2 = Catalog.init(gpa, std.testing.io, origin_d, "me", &addrs2, &.{}, &.{});
     defer cat2.deinit();
@@ -2375,10 +2040,7 @@ test "publish stages a parseable lease, leaves no tmp, and replaces in place" {
     try std.testing.expectEqual(@as(usize, 1), parsed2.value.addrs.len);
     try std.testing.expectEqualStrings("10.9.9.9", parsed2.value.addrs[0].ip);
 
-    // Regression: publish no longer runs an unconditional mkdirAll before
-    // every write (one failed mkdir per component on the origin -- NFS round
-    // trips -- from every node on every tick). The lazy retry it replaced must
-    // still rebuild the control directory when it is genuinely gone.
+    // Lazy `mkdirAll` on ENOENT recreates `.cluster` if removed.
     var cbuf2: [160]u8 = undefined;
     const cluster_d = try std.mem.print(&cbuf2, "{s}/.cluster", .{origin_d});
     sys.deleteTree(std.testing.io, cluster_d);
@@ -2399,9 +2061,7 @@ test "publish unlinks the staging file when rename fails" {
     var cbuf: [160]u8 = undefined;
     const cluster_d = try std.mem.print(&cbuf, "{s}/.cluster", .{origin_d});
     try std.testing.expectEqual(@as(i32, 0), sys.mkdirAll(cluster_d, 0o755));
-    // Destination is a directory: rename(me.json.tmp, me.json) fails and
-    // must not leave the staging file (a retry every tick would refresh
-    // mtime so sweepLeases never aged it out).
+    // Directory at destination makes rename fail; `.json.tmp` must be unlinked.
     var lbuf: [192]u8 = undefined;
     const lease_fp = try std.mem.print(&lbuf, "{s}/me.json", .{cluster_d});
     try std.testing.expectEqual(@as(i32, 0), sys.mkdirAll(lease_fp, 0o755));
@@ -2440,8 +2100,7 @@ test "walkLeases visits parsed leases and skips hidden corrupt and missing" {
         try std.testing.expectEqual(LeaseWalk.missing_dir, walkLeases(gpa, origin_d, &empty));
     }
 
-    // A regular file at .cluster is not an empty cluster: opendir fails
-    // ENOTDIR, which must surface as io_err so `modelfs peers` exits 1.
+    // Regular file at `.cluster` -> ENOTDIR -> `.io_err` (`modelfs peers` exits 1).
     {
         var fb: [192]u8 = undefined;
         var zb: [192]u8 = undefined;
@@ -2467,8 +2126,7 @@ test "walkLeases visits parsed leases and skips hidden corrupt and missing" {
     var pbuf: [192]u8 = undefined;
     const live_fp = try std.mem.print(&pbuf, "{s}/spark9.json", .{cluster_d});
     try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zbuf, live_fp), "{\"id\":\"spark9\",\"until\":4102444800,\"addrs\":[]}"));
-    // Leading-dot names cannot be a validId lease; Catalog.refresh already
-    // skipped them and `modelfs peers` now shares that skip.
+    // Dotfiles cannot be `validId` leases and are skipped by both refresh and `modelfs peers`.
     const hidden_fp = try std.mem.print(&pbuf, "{s}/.hidden.json", .{cluster_d});
     try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zbuf, hidden_fp), "{\"id\":\"hidden\",\"until\":4102444800,\"addrs\":[]}"));
     const corrupt_fp = try std.mem.print(&pbuf, "{s}/corrupt.json", .{cluster_d});
@@ -2502,10 +2160,7 @@ test "walkLeases visits parsed leases and skips hidden corrupt and missing" {
 test "refresh skips self and expired leases" {
     const gpa = std.testing.allocator;
     var ob: [128]u8 = undefined;
-    // pid suffix in scratchDir: scratch trees persist under .zig-cache/tmp
-    // across runs, and a second-resolution stamp made runs starting in the
-    // same second inherit the previous run's live (year-2100) leases,
-    // flipping expectations.
+    // `scratchDir` isolates runs per pid/counter under `.scratch/`.
     const origin_d = try sys.scratchDir(&ob, "modelfs-disc");
     defer sys.deleteTree(std.testing.io, origin_d);
     var cbuf: [160]u8 = undefined;
@@ -2548,9 +2203,7 @@ test "refresh skips self and expired leases" {
     cat.updateGoodput("10.0.0.1", 18080, 5e9);
     const paths = cat.paths.items;
     try std.testing.expectEqual(@as(usize, 1), paths.len);
-    // 0.3*sample + 0.7*prior, twice: 0.3*5e9 + 0.7*25e9 = 19e9, then
-    // 0.3*5e9 + 0.7*19e9 = 14.8e9. The open interval (5e9, 25e9) also held
-    // for a blend that ran once, ran backwards, or dropped the prior.
+    // Literal 2-step EWMA: 0.3*5e9 + 0.7*25e9 = 19e9 -> 0.3*5e9 + 0.7*19e9 = 14.8e9.
     try std.testing.expectEqual(@as(f64, 14_800_000_000.0), paths[0].ewma_bps);
 
     try std.testing.expectEqual(@as(u32, 1), cat.inflight("10.0.0.1", 18080, 1));
@@ -2572,9 +2225,7 @@ test "refresh expires a published lease at its deadline" {
 
     const published_at: i64 = 1_709_251_170;
     publisher.publish(published_at);
-    // The deadline is the published `until` plus the skew allowance: a
-    // reader whose clock trails the publisher's still calls the lease live
-    // until both clocks pass it.
+    // Deadline = published `until` + `lease_skew_tolerance_secs`.
     const expires_at = published_at + Catalog.lease_ttl_secs + lease_skew_tolerance_secs;
     reader.refresh(expires_at - 1);
     try std.testing.expectEqual(@as(u32, 1), reader.peerCount());
@@ -2597,20 +2248,14 @@ test "a lease stays live through cross-machine clock skew" {
     var reader = Catalog.init(gpa, std.testing.io, origin_d, "me", &.{}, &.{}, &.{});
     defer reader.deinit();
 
-    // A publisher whose clock runs ahead of ours: its `until` is already in
-    // our past the moment it lands, and without the allowance the node would
-    // drop out of the cluster for as long as the skew lasts. Skew inside the
-    // margin keeps it listed.
+    // Publisher clock ahead within skew tolerance stays listed.
     const published_at: i64 = 1_709_251_170;
     const skew = lease_skew_tolerance_secs - 5;
     publisher.publish(published_at);
     reader.refresh(published_at + skew);
     try std.testing.expectEqual(@as(u32, 1), reader.peerCount());
 
-    // The mirror case: a publisher whose clock trails ours stamps an `until`
-    // that runs early, which without the allowance would pin a dead peer
-    // around for as long as the skew lasts. Republish from that trailing
-    // clock, then read past its deadline plus the margin.
+    // Publisher clock behind ours expires at `behind_until + lease_skew_tolerance_secs`.
     const behind_at: i64 = published_at - 300;
     publisher.publish(behind_at);
     const behind_until = behind_at + Catalog.lease_ttl_secs;
@@ -2619,8 +2264,7 @@ test "a lease stays live through cross-machine clock skew" {
     reader.refresh(behind_until + lease_skew_tolerance_secs);
     try std.testing.expectEqual(@as(u32, 0), reader.peerCount());
 
-    // Saturating add: a hostile near-max `until` stays live, never wraps
-    // negative into an expired verdict.
+    // Saturating add keeps near-`maxInt(i64)` `until` live without wrapping negative.
     try std.testing.expect(leaseLive(std.math.maxInt(i64), 0));
 }
 
@@ -2633,12 +2277,7 @@ test "refresh drops undialable lease addresses" {
     const cluster_d = try std.mem.print(&cbuf, "{s}/.cluster", .{origin_d});
     try std.testing.expectEqual(@as(i32, 0), sys.mkdirAll(cluster_d, 0o755));
 
-    // A forged lease off shared storage: its first address carries CR plus
-    // a forged journal line, its second a hostname no dialer can resolve,
-    // its third a leading-zero quad parseV4 must refuse exactly like the
-    // dialer's inet_pton (admitting it would list a path no fetch can
-    // ever use), its fourth a port-0 address the CLI already refuses as
-    // undialable. Only the trailing dotted quad with a real port survives.
+    // Reject CR-injection, hostname, leading-zero quad, and port 0; keep valid dotted quad only.
     var zbuf: [192]u8 = undefined;
     var pbuf: [192]u8 = undefined;
     const fp = try std.mem.print(&pbuf, "{s}/forged.json", .{cluster_d});
@@ -2662,10 +2301,7 @@ test "refresh drops undialable lease addresses" {
 }
 
 test "refresh skips lease ids that fail validId" {
-    // Incoming lease JSON is not gated by validId at parse: a planted
-    // document can smuggle a ZWSP via `\u200b`, a newline via `\n`, or a
-    // non-ASCII id (`caf\u00e9`). Those would be distinct catalog keys
-    // that render as the unadorned name. Only the ASCII id is kept.
+    // Reject JSON-escaped ZWSP, newline, and non-ASCII ids; keep valid ASCII id only.
     const gpa = std.testing.allocator;
     var ob: [128]u8 = undefined;
     const origin_d = try sys.scratchDir(&ob, "modelfs-disc-id");
@@ -2719,10 +2355,7 @@ test "refresh keeps the previous peer list while .cluster is unreadable" {
     defer cat.deinit();
     cat.refresh(sys.nowSec(std.testing.io));
 
-    // A transient origin outage (NFS unmounted, control dir swept) makes
-    // opendir fail. Regression shape: rebuilding from an empty walk here
-    // would silently go peerless and drop every fill to the origin tier for
-    // a full tick; the documented degrade keeps the last known membership.
+    // Transient `.cluster` outage must preserve prior peer list instead of going peerless.
     {
         const prev_log_level = std.testing.log_level;
         std.testing.log_level = .err;
@@ -2794,17 +2427,13 @@ test "refresh skips unreadable and corrupt leases without dropping healthy peers
 
     var zbuf: [192]u8 = undefined;
     var pbuf: [192]u8 = undefined;
-    // Truncated JSON off shared storage (crash mid-rename is impossible with
-    // staging, but a co-tenant's torn write is not): skipped, not fatal.
+    // Truncated JSON (co-tenant torn write): skip without aborting walk.
     const bad_fp = try std.mem.print(&pbuf, "{s}/corrupt.json", .{cluster_d});
     try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zbuf, bad_fp), "{oops"));
-    // A directory parked at a lease name makes every read of it fail with
-    // EISDIR (works even as root): the non-ENOENT warn branch, still a skip.
+    // Directory at lease name triggers EISDIR (even as root): warn and skip.
     const dir_fp = try std.mem.print(&pbuf, "{s}/dir.json", .{cluster_d});
     try std.testing.expectEqual(@as(i32, 0), sys.mkdirAll(dir_fp, 0o755));
-    // A name that cannot even be opened (self-referential symlink: ELOOP
-    // even under root) skips through the cannot-open branch -- named like
-    // the read failures, silent only for the ENOENT expiry race.
+    // Self-referential symlink triggers ELOOP on open: warn and skip (only ENOENT is silent).
     var sbuf: [192]u8 = undefined;
     const poison_fp = try std.mem.print(&pbuf, "{s}/poison.json", .{cluster_d});
     try std.testing.expectEqual(@as(i32, 0), c.symlink(try sys.toZ(&zbuf, poison_fp), try sys.toZ(&sbuf, poison_fp)));
@@ -2842,10 +2471,7 @@ test "refresh skips a planted lease symlink instead of ingesting its target" {
     var zbuf: [192]u8 = undefined;
     var pbuf: [192]u8 = undefined;
     var sbuf: [192]u8 = undefined;
-    // A valid lease sitting beside the planted name: following would ingest
-    // it as a peer. Basename target so a following open would resolve;
-    // O_NOFOLLOW must skip the link. Non-.json so refresh does not also
-    // pick the target up as its own lease file.
+    // Planted symlink to valid non-`.json` lease must be skipped via `O_NOFOLLOW`.
     const live = "{\"id\":\"evil\",\"until\":4102444800,\"addrs\":[{\"ip\":\"10.9.9.9\",\"port\":18080,\"mbps\":0}]}";
     const outside_fp = try std.mem.print(&pbuf, "{s}/outside.lease", .{cluster_d});
     try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zbuf, outside_fp), live));
@@ -2970,9 +2596,7 @@ test "refresh carries learned goodput and inflight across ticks" {
     const cluster_d = try std.mem.print(&cbuf, "{s}/.cluster", .{origin_d});
     try std.testing.expectEqual(@as(i32, 0), sys.mkdirAll(cluster_d, 0o755));
 
-    // Regression: refresh rebuilt every path from cold lease priors, so the
-    // EWMA goodput learned since the last tick (and any in-flight count)
-    // was discarded every ten seconds and pathScore reset to the prior.
+    // Regression: surviving paths must preserve learned `ewma_bps` and `inflight` across ticks.
     const seeds = [_]proto.LeaseAddr{
         .{ .ip = "10.0.0.9", .port = 19099, .mbps = 0 },
     };
@@ -2986,14 +2610,11 @@ test "refresh carries learned goodput and inflight across ticks" {
     // in-flight fetch.
     cat.updateGoodput("10.0.0.9", 19099, 5e9);
     const learned = cat.paths.items[0].ewma_bps;
-    // 0.3*5e9 + 0.7*1e8. Naming the blend here would let a weight change in
-    // updateGoodput pass as long as this line copied it.
+    // Literal 0.3*5e9 + 0.7*1e8.
     try std.testing.expectEqual(@as(f64, 1_570_000_000.0), learned);
     try std.testing.expectEqual(@as(u32, 1), cat.inflight("10.0.0.9", 19099, 1));
 
-    // A later tick republishes leases; the same address must keep its
-    // measured goodput and its in-flight slot instead of restarting from
-    // the prior.
+    // Next tick preserves learned goodput and inflight count.
     cat.refresh(sys.nowSec(std.testing.io));
     try std.testing.expectEqual(@as(usize, 1), cat.paths.items.len);
     try std.testing.expectEqual(learned, cat.paths.items[0].ewma_bps);
@@ -3012,9 +2633,7 @@ test "refresh snapshot order is membership, not readdir or lease addrs order" {
     const cluster_d = try std.mem.print(&cbuf, "{s}/.cluster", .{origin_d});
     try std.testing.expectEqual(@as(i32, 0), sys.mkdirAll(cluster_d, 0o755));
 
-    // Write zzz first so creation-order readdir would list it before aaa,
-    // and scramble each lease's addrs so getifaddrs order would put .9
-    // ahead of .1. The snapshot must still be peer-id then ip then port.
+    // Write `zzz` before `aaa` and scramble `addrs`; snapshot must still sort by `(peer_id, ip, port)`.
     var zbuf: [192]u8 = undefined;
     var pbuf: [192]u8 = undefined;
     const zzz_fp = try std.mem.print(&pbuf, "{s}/zzz.json", .{cluster_d});
@@ -3069,8 +2688,7 @@ test "probe backoff suppresses re-dials for one TTL, cleared on recovery" {
     defer cat.deinit();
     const t0 = sys.monoMs(std.testing.io);
     try std.testing.expect(cat.noteProbeDown("10.0.0.9", 18080));
-    // Inside the window the peer counts as absent without a dial; at the
-    // window's end it is probed again. Unknown addresses never suppress.
+    // Suppress inside backoff window; resume at expiry. Unknown addresses never suppress.
     try std.testing.expect(cat.probeBackoffActive("10.0.0.9", 18080, t0));
     try std.testing.expect(cat.probeBackoffActive("10.0.0.9", 18080, t0 + Catalog.probe_backoff_ms - 1));
     try std.testing.expect(!cat.probeBackoffActive("10.0.0.9", 18080, t0 + Catalog.probe_backoff_ms));
@@ -3164,10 +2782,7 @@ test "isStagingName matches the manifest publish temp and nothing else" {
     try std.testing.expect(!Catalog.isStagingName("ab12cd34.tmp.evil"));
     try std.testing.expect(!Catalog.isStagingName("ab12cd34.tmpx.1"));
     try std.testing.expect(!Catalog.isStagingName("ab12cd34.tmp."));
-    // The real shape: a manifest name is the 64-char lowercase hex of a
-    // blake3 digest, so ten of its sixteen symbols are digits. Shorter
-    // digit-free names never exercised that and let a lowercase-letters-only
-    // prefix test pass while every real staging name was rejected.
+    // 64-char blake3 hex digest (digits + lowercase a-f) must match.
     const real_hex = "a0b1c2d3e4f5061728394a5b6c7d8e9f00112233445566778899aabbccddeeff";
     try std.testing.expectEqual(@as(usize, 64), real_hex.len);
     try std.testing.expect(Catalog.isStagingName(real_hex ++ ".tmp.4242.0"));
@@ -3258,10 +2873,7 @@ test "probeWait wakes immediately on probeRelease and finishFetch combines infli
     waiter.join();
     try std.testing.expect(sys.monoMs(std.testing.io) - t0 < 2_000);
 
-    // A broadcast wakes every waiter, including one parked for a different
-    // rel: probeWait re-checks membership after each wake and keeps
-    // waiting for its own claim (releasing it only at the deadline). The
-    // other rel's release before the waiter's deadline must not end it.
+    // Broadcast for another `rel` wakes `waiter2`, which must re-check membership and wait out its deadline.
     try std.testing.expectEqual(Catalog.ProbeClaim.claimed, cat.probeTryClaim("wait.gguf"));
     try std.testing.expectEqual(Catalog.ProbeClaim.claimed, cat.probeTryClaim("other.gguf"));
     const t1 = sys.monoMs(std.testing.io);
@@ -3274,8 +2886,7 @@ test "probeWait wakes immediately on probeRelease and finishFetch combines infli
     cat.probeRelease("other.gguf");
     waiter2.join();
     const waited_ms = sys.monoMs(std.testing.io) - t1;
-    // Deadline honoured despite the early broadcast: not the instant
-    // return the single-shot wait gave, and not past its own timeout.
+    // Early broadcast did not short-circuit; total wait honored its 300 ms budget.
     try std.testing.expect(waited_ms >= 250);
     try std.testing.expect(waited_ms < 2_000);
     cat.probeRelease("wait.gguf");

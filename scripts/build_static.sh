@@ -1,9 +1,7 @@
 #!/usr/bin/env bash
-# Build one static single-file release binary: the daemon plus the vendored
-# libfuse3 (.deps/libfuse3-3.16.2) on a musl libc, fully linked -- no
-# interpreter, no shared libraries, ASLR kept via static-PIE. The
-# .github/workflows/release.yml matrix runs this for both targets on every
-# v* tag; locally it needs only zig on PATH.
+# Build one static-PIE musl release binary with vendored libfuse3 (.deps/libfuse3-3.16.2):
+# no PT_INTERP/DT_NEEDED, ASLR kept. Run by .github/workflows/release.yml on v* tags;
+# locally needs only zig on PATH.
 # usage: build_static.sh <x86_64-linux-musl|aarch64-linux-musl> [--prefix DIR]
 set -euo pipefail
 export LC_ALL=C
@@ -93,10 +91,7 @@ if [[ ${elf_rc} -ne 0 ]]; then
     fail "static ELF verification failed for ${target}"
 fi
 
-# wc and a plain cp, not `stat -c%s` and `cp -T --remove-destination`: this
-# script builds the binaries that run on a musl host, so it has to be runnable
-# on one. rm -f before cp is what --remove-destination did, and works
-# everywhere.
+# Use wc and rm -f + cp (not stat -c%s or cp -T --remove-destination) for musl host portability.
 size="$(wc -c <"${bin}" | tr -d '[:space:]')"
 echo "static binary: ${bin} (${size} bytes)"
 if [[ -n "${prefix}" ]]; then

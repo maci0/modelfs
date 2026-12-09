@@ -1,9 +1,7 @@
 #!/usr/bin/env python3
-"""Probe a modelfs peer /ping endpoint with a deliberately wrong bearer token.
+"""Probe peer /ping with an invalid bearer token.
 
-Exits 0 (with a SKIP line) when no peer is listening, so a suite without a
-running cluster is never counted as a pass or a failure; exits 1 when the
-peer fails to reject the unauthenticated request.
+Exits 0 on HTTP 401 or connection refused (prints SKIP); exits 1 otherwise.
 """
 
 import sys
@@ -29,8 +27,7 @@ def main(argv: list[str]) -> int:
     headers = {"Authorization": "Bearer WRONG_TOKEN"}
     req = urllib.request.Request(url, headers=headers)
     try:
-        # Same 30s budget as the other script probes: a peer that accepts but
-        # never answers must fail the probe, not hang the suite.
+        # 30s timeout matches other probes so hung peers fail instead of stalling.
         with peer_ping.open_http(req, timeout=30):
             pass
     except urllib.error.HTTPError as e:
@@ -40,9 +37,7 @@ def main(argv: list[str]) -> int:
         print("✓ rejected invalid PSK with HTTP 401")
         return 0
     except urllib.error.URLError as e:
-        # URLError.reason is typed Any and is absent on some failures, so the
-        # fallback is the error itself; the branch only ever tests it and
-        # prints it, and object is the type both already have.
+        # Narrow URLError.reason (typed Any / optional) to object with fallback to e.
         reason: object = getattr(e, "reason", e)
         if isinstance(reason, ConnectionRefusedError) or "refused" in str(reason).lower():
             print(f"SKIP: no modelfs peer listening on {host}:{port}; start a cluster first")

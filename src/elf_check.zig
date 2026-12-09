@@ -1,8 +1,6 @@
-//! Build-time ELF hardening verifier invoked by `build.zig`'s `checkHardenedElf`.
-//! Fails the build unless the shipped ELF is a PIE (`ET_DYN` + `DF_1_PIE`) with
-//! full RELRO (`PT_GNU_RELRO` + eager binding via `DT_BIND_NOW`/`DF_BIND_NOW`/
-//! `DF_1_NOW`), a non-executable `PT_GNU_STACK` (`RW`), and no `DT_RPATH` or
-//! `DT_RUNPATH`.
+//! Build-time ELF hardening verifier (`build.zig`'s `checkHardenedElf`): requires
+//! PIE (`ET_DYN` + `DF_1_PIE`), full RELRO (`PT_GNU_RELRO` + `DT_BIND_NOW`/`DF_BIND_NOW`/
+//! `DF_1_NOW`), RW `PT_GNU_STACK`, and no `DT_RPATH`/`DT_RUNPATH`.
 const std = @import("std");
 const elf = std.elf;
 

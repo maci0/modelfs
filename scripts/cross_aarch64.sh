@@ -1,11 +1,7 @@
 #!/usr/bin/env bash
-# Cross-compile the spark-node binary the way CI's cross-aarch64 job does:
-# aarch64-linux-gnu.2.39, ReleaseFast, vendored arm64 libfuse3. Extracts the
-# committed .deb files first (scripts/extract_fuse3_arm64.sh). Both
-# .github/workflows/ci.yml and scripts/ci.sh run this, so the flags cannot
-# drift apart the way the old inlined extract recipe used to. The flags come
-# from cross_aarch64_flags in lib.sh, which scripts/repro_check.sh reads too:
-# the reproducibility proof covers the exact recipe this builds.
+# Cross-compile the spark-node binary (aarch64-linux-gnu.2.39, ReleaseFast, vendored arm64
+# libfuse3 via extract_fuse3_arm64.sh). Shared by .github/workflows/ci.yml and scripts/ci.sh;
+# reads cross_aarch64_flags from lib.sh (same flags repro_check.sh verifies).
 set -euo pipefail
 export LC_ALL=C
 export TZ=UTC

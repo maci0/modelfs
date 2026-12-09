@@ -1,23 +1,8 @@
 #!/usr/bin/env bash
-# Arrange and checksum the release assets in a directory, deterministically.
-# .github/workflows/release.yml's publish job runs this instead of inlining
-# the tar and sha256sum recipes in YAML, where no gate could shellcheck them
-# or exercise them. Three steps, in this order:
-#
-#   1. flatten the rel-<target>/ directories the upload/download artifact
-#      steps produce into one directory, giving each binary its release name
-#   2. build modelfs-licenses.tar.gz from the tracked license and NOTICE
-#      files, with normalized archive metadata
-#   3. copy sbom.cdx.json into the dist and write SHA256SUMS over every asset,
-#      in a fixed order
-#
-# The tarball is deterministic: entries in the fixed order of the licenses
-# list below, mtime pinned, uid/gid 0, mode 0644, and a gzip stream
-# carrying no name or timestamp. SOURCE_DATE_EPOCH is honored when set
-# (reproducible-builds.org) and falls back to 0, so the archive is
-# byte-identical either way rather than tracking checkout mtimes.
-# The binary step does not touch the binaries themselves; the release
-# workflow runs the host-arch one as a smoke test after this.
+# Deterministically arrange and checksum release assets for .github/workflows/release.yml:
+# 1. flatten rel-<target>/ dirs into release names (binaries untouched; release.yml smoke-tests host binary)
+# 2. build modelfs-licenses.tar.gz with normalized metadata (fixed order, uid/gid 0, 0644, SOURCE_DATE_EPOCH or 0, gzip -n)
+# 3. copy sbom.cdx.json and write SHA256SUMS in fixed order
 set -euo pipefail
 export LC_ALL=C
 export TZ=UTC
@@ -63,19 +48,12 @@ require_gnu_tools
 DIST="$2"
 [[ -d "${DIST}" ]] || fail "--dist ${DIST} is not a directory"
 
-# The rel- prefix keeps the artifact directories from colliding with the
-# binaries' own names on upload. Flatten to the release names below; the
-# sparks artifact is a single file named just "modelfs", so it is renamed
-# here too.
+# rel- prefixes avoid upload name collisions; flatten to release names (renaming sparks'
+# single "modelfs" file).
 mv_dist() {
     local from="$1" to="$2"
     if [[ ! -e "${from}" ]]; then
-        # A rerun over an already-flattened dist: the artifact was moved by
-        # an earlier pass that then failed before publishing, and the
-        # destination it produced is the one this run would have written.
-        # Treating the missing source as fatal would make the step
-        # un-rerunnable, which is the case the release job hits when a
-        # re-run resumes after the upload step succeeded.
+        # Allow re-runs over an already-flattened dist after a failed publish step.
         [[ -e "${to}" ]] || fail "missing release artifact ${from}"
         echo "already flattened ${to}"
         return 0
@@ -86,17 +64,13 @@ mv_dist "${DIST}/rel-x86_64-linux-musl/modelfs-x86_64-linux-musl" "${DIST}/model
 mv_dist "${DIST}/rel-aarch64-linux-musl/modelfs-aarch64-linux-musl" "${DIST}/modelfs-aarch64-linux-musl"
 mv_dist "${DIST}/rel-sparks/modelfs" "${DIST}/modelfs-aarch64-linux-gnu"
 for rel_dir in rel-x86_64-linux-musl rel-aarch64-linux-musl rel-sparks; do
-    # Only the directories this run emptied: a rerun over a dist whose
-    # rel-* directories an earlier pass already removed has nothing to
-    # remove, and rmdir on a missing path is an error under set -e.
+    # Skip rel-* dirs already removed by an earlier pass (rmdir on missing fails under set -e).
     [[ -d "${DIST}/${rel_dir}" ]] || continue
     rmdir "${DIST}/${rel_dir}" \
         || fail "could not remove the emptied ${rel_dir} directory under ${DIST}"
 done
 
-# Every third-party license the shipped binary and its static inputs carry.
-# A path added here is bundled; a license added to the tree is not, so this
-# list is the one place to update when vendored input changes.
+# Bundled third-party licenses; update this list when vendored inputs change.
 licenses=(
     LICENSE
     .deps/libfuse3-3.16.2/LICENSE
@@ -111,16 +85,12 @@ for f in "${licenses[@]}"; do
     [[ -f "${f}" ]] || fail "license file ${f} is missing; it cannot be bundled"
 done
 
-# gzip reads the tar from a pipe, so it already records no name and no
-# timestamp; -n states that intent rather than relying on it.
+# gzip -n explicitly suppresses filename/timestamp headers even on piped input.
 tar --format=gnu --sort=name --mtime="@${SOURCE_DATE_EPOCH:-0}" --owner=0 --group=0 \
     --numeric-owner --mode=0644 -cf - "${licenses[@]}" \
     | gzip -n >"${DIST}/modelfs-licenses.tar.gz"
 
-# The CycloneDX inventory of every pinned input the binaries were built
-# against (scripts/sbom.py). Shipping it with the release is what lets a
-# downstream consumer run a vuln scanner over what actually shipped, not
-# just what the repo's main branch carried at some earlier tag.
+# Ship the CycloneDX SBOM (scripts/sbom.py) matching the exact released inputs.
 [[ -f sbom.cdx.json ]] || fail "sbom.cdx.json is missing; it cannot be shipped with the release"
 if [[ -f "${DIST}/sbom.cdx.json" ]]; then
     cmp -s sbom.cdx.json "${DIST}/sbom.cdx.json" || fail "dist sbom.cdx.json differs from the tracked inventory"
@@ -128,20 +98,15 @@ else
     cp sbom.cdx.json "${DIST}/sbom.cdx.json"
 fi
 
-# Written fresh so a leftover file from an earlier layout cannot leave a
-# stale digest line in the published list. LC_ALL=C is exported above: the
-# glob expands in collation order, and a locale-dependent order would make
-# the SHA256SUMS bytes themselves differ between runners.
+# Rewrite SHA256SUMS fresh (no stale entries); LC_ALL=C makes glob expansion order deterministic.
 rm -f "${DIST}/SHA256SUMS"
 (
     cd "${DIST}"
-    # Includes modelfs-licenses.tar.gz and sbom.cdx.json, so the lines name
-    # exactly the assets a downloader sees.
+    # Covers binaries, modelfs-licenses.tar.gz, and sbom.cdx.json.
     sha256sum modelfs-* sbom.cdx.json
 ) >"${DIST}/SHA256SUMS"
 cat "${DIST}/SHA256SUMS"
-# upload-artifact does not promise to preserve the executable bit, so set it
-# on every binary rather than assuming it survived the round trip.
+# upload-artifact may drop executable bits; restore +x on every binary.
 chmod +x "${DIST}"/modelfs-x86_64-linux-musl "${DIST}"/modelfs-aarch64-linux-musl \
     "${DIST}"/modelfs-aarch64-linux-gnu
 echo "packaged release assets in ${DIST}"

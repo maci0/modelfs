@@ -1,7 +1,6 @@
-//! Peer wire helpers: range/header parsing, URL codec, bearer auth, the
-//! /have bitmap document, the cluster lease JSON document, and the
-//! origin-relative path gates (`relOk`, `relIsCluster`). Shared by the
-//! HTTP server and client.
+//! Peer wire helpers: range/header parsing, URL codec, bearer auth,
+//! /have bitmap, cluster lease JSON, and origin-relative path gates
+//! (`relOk`, `relIsCluster`). Shared by HTTP server and client.
 const std = @import("std");
 const fuzzcorpus = @import("fuzzcorpus.zig");
 const piece = @import("piece.zig");
@@ -18,9 +17,8 @@ const unreserved_lut: [256]bool = blk: {
     break :blk tbl;
 };
 
-/// RFC 3986 percent-encoding of a path query value. The unreserved set
-/// matches urlDecode: '+' stays '+', spaces become %20, so two spellings
-/// cannot collapse onto one file.
+/// RFC 3986 percent-encoding for path query values. Matches `urlDecode`:
+/// '+' stays '+', spaces encode as %20 so two spellings cannot alias one file.
 pub fn urlEncode(out: []u8, s: []const u8) ![]u8 {
     const hex = "0123456789ABCDEF";
     var n: usize = 0;
@@ -40,11 +38,8 @@ pub fn urlEncode(out: []u8, s: []const u8) ![]u8 {
     return out[0..n];
 }
 
-/// Strict RFC 3986 percent-decoding for the peer protocol's path parameter.
-/// No form-style "+"-as-space translation: this carries a file name, where a
-/// literal '+' and an encoded space (%20) are different bytes -- collapsing
-/// them would let two spellings reach one file while the real "a+b.gguf"
-/// misses.
+/// Strict RFC 3986 percent-decoding for path query values. No form-style
+/// '+'-as-space decoding: literal '+' and %20 are distinct filename bytes.
 pub fn urlDecode(out: []u8, s: []const u8) ![]u8 {
     var n: usize = 0;
     var i: usize = 0;
@@ -88,11 +83,8 @@ pub fn pathOnly(target: []const u8) []const u8 {
 
 pub const Range = struct { start: u64, end: u64 };
 
-/// Unsigned decimal (`1*DIGIT`) as used on the wire for Range,
-/// Content-Range, Content-Length, and X-Piece-Size. Rejects the sign and
-/// underscore forms `std.fmt.parseInt` would accept, so a `+16` or `16_0`
-/// length cannot size a body (or an advertised piece grid) differently
-/// from a Range the same peer sent.
+/// Unsigned decimal (`1*DIGIT`) for Range, Content-Range, Content-Length,
+/// and X-Piece-Size. Rejects signs and '_' that `std.fmt.parseInt` accepts.
 pub fn parseU64Fast(s: []const u8) ?u64 {
     if (s.len == 0) return null;
     var n: u64 = 0;
@@ -105,11 +97,9 @@ pub fn parseU64Fast(s: []const u8) ?u64 {
     return n;
 }
 
-/// Parses the 3-digit status code from an HTTP/1.1 status line.
-/// RFC 9110 `status-code` is `3DIGIT`; a prefix match on `"HTTP/1.1 200"`
-/// would also accept `2000` and `200OK`. A missing reason-phrase is allowed
-/// (`HTTP/1.1 200`); anything other than end-of-line or SP after the code
-/// is not. Prefer this when one head may match several codes.
+/// Parses RFC 9110 `3DIGIT` status code from an HTTP/1.1 status line.
+/// Allows omitted reason-phrase (`HTTP/1.1 200`); requires EOL or SP after
+/// code (rejects `2000`, `200OK`). Prefer when matching multiple codes.
 pub fn httpStatusCode(status_line: []const u8) ?u16 {
     const p = "HTTP/1.1 ";
     if (!std.mem.startsWith(u8, status_line, p)) return null;
@@ -125,9 +115,8 @@ pub fn httpStatusIs(status_line: []const u8, code: u16) bool {
     return httpStatusCode(status_line) == code;
 }
 
-/// Parses an HTTP Range header value ("bytes=start-end"). End is inclusive.
-/// An open-ended form ("bytes=start-") names everything through EOF; the
-/// server clamps the end like any over-long explicit end.
+/// Parses HTTP Range ("bytes=start-end", inclusive). Open-ended
+/// ("bytes=start-") maps end to maxInt(u64), clamped at EOF by server.
 pub fn parseRange(h: []const u8) ?Range {
     const p = "bytes=";
     const s = std.mem.trim(u8, h, " \t");
@@ -145,11 +134,9 @@ pub fn parseRange(h: []const u8) ?Range {
 
 const ContentRange = struct { start: u64, end: u64, complete: u64 };
 
-/// Parses an HTTP Content-Range header value ("bytes start-end/complete").
-/// End is inclusive. An unknown complete length ("bytes start-end/*") is
-/// recorded as maxInt(u64). The fetch client uses this to bind a 206 body
-/// to the range it asked for: Content-Length alone cannot tell a piece at
-/// offset 0 from the piece that was requested.
+/// Parses HTTP Content-Range ("bytes start-end/complete", inclusive; "*" ->
+/// maxInt(u64)). Binds a 206 body to the requested range (Content-Length
+/// alone cannot distinguish offset 0 from the requested piece).
 pub fn parseContentRange(h: []const u8) ?ContentRange {
     const p = "bytes ";
     const s = std.mem.trim(u8, h, " \t");
@@ -186,11 +173,8 @@ pub fn headerGet(head: []const u8, name: []const u8) ?[]const u8 {
     return null;
 }
 
-/// One-pass twin of `headerGet` for two names. Same case-insensitive match
-/// and value trim; first occurrence of each name wins. Prefer this over two
-/// `headerGet` calls on the same head: peer request/reply heads are scanned
-/// for Authorization+Range, X-Piece-Size+Content-Length, or Content-Range+
-/// Content-Length on every connection and every piece body.
+/// Single-pass `headerGet` for two names (case-insensitive, OWS-trimmed,
+/// first match wins). Used on peer request/reply heads to avoid rescanning.
 pub fn headerGet2(head: []const u8, name_a: []const u8, name_b: []const u8) struct { ?[]const u8, ?[]const u8 } {
     var a: ?[]const u8 = null;
     var b: ?[]const u8 = null;
@@ -209,10 +193,8 @@ pub fn headerGet2(head: []const u8, name_a: []const u8, name_b: []const u8) stru
     return .{ a, b };
 }
 
-/// One-pass twin of `headerGet` for three names. Same match and trim as
-/// `headerGet2`; first occurrence of each name wins. `handleConn` uses this
-/// for Authorization+Range+Content-Length so the request head is not
-/// scanned three times.
+/// Single-pass `headerGet` for three names (same rules as `headerGet2`).
+/// Used by `handleConn` for Authorization+Range+Content-Length.
 pub fn headerGet3(head: []const u8, name_a: []const u8, name_b: []const u8, name_c: []const u8) struct { ?[]const u8, ?[]const u8, ?[]const u8 } {
     var a: ?[]const u8 = null;
     var b: ?[]const u8 = null;
@@ -241,10 +223,9 @@ pub fn bearerDigest(token: []const u8) [32]u8 {
     return out;
 }
 
-/// Timing-safe bearer check against a precomputed SHA-256 digest of the
-/// expected secret. Hashing the presented token first keeps comparison
-/// constant-time (always 32 bytes) regardless of token length while avoiding
-/// re-hashing the server's static PSK on every request.
+/// Timing-safe bearer check against a precomputed SHA-256 secret digest.
+/// Hashing the presented token makes compare constant-time (32 bytes)
+/// regardless of length without re-hashing the static server PSK.
 pub fn bearerOkDigest(got: []const u8, want_hash: *const [32]u8) bool {
     const prefix = "Bearer ";
     if (!std.ascii.startsWithIgnoreCase(got, prefix)) return false;
@@ -253,31 +234,23 @@ pub fn bearerOkDigest(got: []const u8, want_hash: *const [32]u8) bool {
     return std.crypto.timing_safe.eql([32]u8, ha, want_hash.*);
 }
 
-/// Timing-safe bearer check. Tokens are hashed with SHA-256 first so a
-/// length mismatch cannot leak through a byte-by-byte compare: the
-/// comparison is always 32 bytes.
+/// Timing-safe bearer check via SHA-256 digests (always 32 bytes; no length leak).
 pub fn bearerOk(got: []const u8, want: []const u8) bool {
     const hb = bearerDigest(want);
     return bearerOkDigest(got, &hb);
 }
 
-/// True when s holds a C0 byte, DEL, a UTF-8 C1 pair (U+0080..U+009F), or
-/// a UTF-8 Default_Ignorable_Code_Point: line/paragraph separators, bidi
-/// and zero-width format controls, variation selectors (BMP, Mongolian
-/// FVS including FVS4, VS17-256), BOM, soft hyphen, CGJ, Hangul fillers,
-/// shorthand format controls, tags, and the rest of that Unicode property.
-/// relOk and discover.printable share this set so a planted name
-/// cannot inject into logs or terminals, or spoof an identity, through
-/// only one of the two gates. Incomplete UTF-8 encodings are display
-/// noise, not controls.
+/// True if `s` contains C0, DEL, UTF-8 C1 (U+0080..U+009F), or UTF-8
+/// Default_Ignorable_Code_Point / invisible Cf (line/paragraph separators,
+/// bidi/zero-width controls, variation selectors incl. Mongolian FVS4 & VS17-256,
+/// BOM, soft hyphen, CGJ, Hangul fillers, shorthand/musical controls, tags).
+/// Shared by `relOk` and `discover.printable` against log/terminal/identity
+/// spoofing. Incomplete UTF-8 is display noise, not a control.
 pub fn containsControl(s: []const u8) bool {
-    // Portable 16-byte SIMD fast path (SSE2 on x86_64, NEON on aarch64):
-    // interpreting bytes as signed i8 maps both C0 (0x00..0x1f) and non-ASCII
-    // (0x80..0xff, negative) to `< 0x20` in a single vector compare, paired
-    // with `== 0x7f` for DEL. Skipped chunks are strictly printable ASCII
-    // (0x20..0x7e), so no multi-byte UTF-8 control can straddle the cut.
-    // Guarded by `s.len >= 16` (matching `relOk`) so short strings jump
-    // straight to the scalar scan without loading vector constants.
+    // 16-byte SIMD fast path (SSE2/NEON): signed i8 `< 0x20` catches C0 and
+    // non-ASCII (0x80..0xff) in one compare; paired with `== 0x7f` for DEL.
+    // Skipped chunks are strictly printable ASCII (0x20..0x7e), so no UTF-8
+    // control can straddle. Guarded by `s.len >= 16` (matching `relOk`).
     var i: usize = 0;
     if (s.len >= 16) {
         const Vec16u = @Vector(16, u8);
@@ -294,9 +267,8 @@ pub fn containsControl(s: []const u8) bool {
     return containsControlBytes(s[i..]);
 }
 
-/// The one echo gate: `s` when it is free of control bytes, else the
-/// caller's `withheld` label. Callers name the field so an address and a peer
-/// id do not both report themselves as a name.
+/// Echo gate: returns `s` if free of control bytes, else caller's `withheld`
+/// label (field-specific so addresses and peer IDs report distinct labels).
 pub fn shownOr(s: []const u8, withheld: []const u8) []const u8 {
     return if (!containsControl(s)) s else withheld;
 }
@@ -322,11 +294,8 @@ test "displayName echoes printable names and withholds the rest" {
 }
 
 test "shownOr returns the input or the caller's withheld label" {
-    // shownOr is the one echo gate callers share; displayName only ever
-    // passes one fixed label, so a drift in shownOr's withheld arm (returning
-    // the tainted string) would hide behind displayName's tests if they
-    // only checked the label text without the alias. Pin both arms and the
-    // pointer alias.
+    // Pin both arms and pointer aliasing directly: displayName passes one fixed
+    // label, which alone would not distinguish a tainted passthrough bug.
     const clean = "node1.json";
     try std.testing.expect(shownOr(clean, "<addr withheld>").ptr == clean.ptr);
     try std.testing.expectEqualStrings("node1.json", shownOr(clean, "<addr withheld>"));
@@ -345,33 +314,26 @@ fn containsControlBytes(s: []const u8) bool {
     return false;
 }
 
-/// UTF-8 C1 and Default_Ignorable sequences refused in identity-bearing
-/// input. Incomplete sequences (truncated prefixes of any matched block)
-/// are not controls.
+/// UTF-8 C1 and Default_Ignorable / invisible Cf sequences refused in
+/// identity-bearing input. Truncated prefixes are not controls.
 pub fn utf8FormatControlAt(s: []const u8, i: usize) bool {
     const ch = s[i];
-    // C1 (U+0080..U+009F) as UTF-8: some terminals still honor 8-bit CSI/OSC.
-    // U+00AD SOFT HYPHEN shares the C2 lead and is Default_Ignorable.
+    // C1 (U+0080..U+009F, 8-bit CSI/OSC) and U+00AD SOFT HYPHEN (Default_Ignorable).
     if (ch == 0xc2 and i + 1 < s.len) {
         const b = s[i + 1];
         if ((b >= 0x80 and b <= 0x9f) or b == 0xad) return true;
     }
     // U+034F COMBINING GRAPHEME JOINER.
     if (ch == 0xcd and i + 1 < s.len and s[i + 1] == 0x8f) return true;
-    // U+061C ARABIC LETTER MARK: a bidi control that is not in the E2 block.
+    // U+061C ARABIC LETTER MARK (bidi control outside E2 block).
     if (ch == 0xd8 and i + 1 < s.len and s[i + 1] == 0x9c) return true;
-    // Remaining Arabic-block Cf (U+0600..U+0605, U+06DD, U+070F, U+0890..
-    // U+0891, U+08E2): number/footnote signs and disputed-ayah marks render
-    // with no glyph of their own, so a planted `x\u{600}y.bin` reads as the
-    // unadorned name while staying a distinct identity. U+061D (Arabic end
-    // of text mark, visible punctuation) is not in this set.
+    // Invisible Arabic-block Cf (U+0600..U+0605, U+06DD, U+070F, U+0890..U+0891, U+08E2); excludes visible U+061D.
     if (ch == 0xd8 and i + 1 < s.len and s[i + 1] >= 0x80 and s[i + 1] <= 0x85) return true;
     if (ch == 0xdb and i + 1 < s.len and s[i + 1] == 0x9d) return true;
     if (ch == 0xdc and i + 1 < s.len and s[i + 1] == 0x8f) return true;
     if (ch == 0xe0 and i + 2 < s.len and s[i + 1] == 0xa2 and (s[i + 2] == 0x90 or s[i + 2] == 0x91)) return true;
     if (ch == 0xe0 and i + 2 < s.len and s[i + 1] == 0xa3 and s[i + 2] == 0xa2) return true;
-    // U+110BD / U+110CD Kaithi number signs and U+13430..U+1343F Egyptian
-    // hieroglyph joiners/insert/overlay controls: Cf with no glyph.
+    // Invisible Cf: Kaithi U+110BD/U+110CD and Egyptian hieroglyph controls U+13430..U+1343F.
     if (ch == 0xf0 and i + 3 < s.len and s[i + 1] == 0x91 and s[i + 2] == 0x82 and s[i + 3] == 0xbd) return true;
     if (ch == 0xf0 and i + 3 < s.len and s[i + 1] == 0x91 and s[i + 2] == 0x83 and s[i + 3] == 0x8d) return true;
     if (ch == 0xf0 and i + 3 < s.len and s[i + 1] == 0x93 and s[i + 2] == 0x90 and s[i + 3] >= 0xb0 and s[i + 3] <= 0xbf) return true;
@@ -382,19 +344,15 @@ pub fn utf8FormatControlAt(s: []const u8, i: usize) bool {
         if (b == 0x85 and (c3 == 0x9f or c3 == 0xa0)) return true;
         // U+17B4 / U+17B5 Khmer inherent vowels (deprecated, invisible).
         if (b == 0x9e and (c3 == 0xb4 or c3 == 0xb5)) return true;
-        // U+180B..U+180D Mongolian free variation selectors; U+180E MVS;
-        // U+180F FVS FOUR.
+        // U+180B..U+180F Mongolian FVS1-4 and MVS.
         if (b == 0xa0 and c3 >= 0x8b and c3 <= 0x8f) return true;
     }
     if (ch == 0xe2 and i + 2 < s.len) {
         const b = s[i + 1];
         const c3 = s[i + 2];
-        // U+200B ZWSP, U+200C ZWNJ, U+200D ZWJ, U+200E LRM, U+200F RLM;
-        // U+2028..U+202E line separators and bidi embeddings/overrides.
+        // U+200B..U+200F ZW/bidi marks; U+2028..U+202E line separators and bidi controls.
         if (b == 0x80 and ((c3 >= 0x8b and c3 <= 0x8f) or (c3 >= 0xa8 and c3 <= 0xae))) return true;
-        // U+2060..U+2064 invisible operators; U+2066..U+2069 bidi isolates;
-        // U+206A..U+206F deprecated format. U+2065 is unassigned in that
-        // run and is refused with them.
+        // U+2060..U+206F invisible ops, bidi isolates, deprecated format (incl. unassigned U+2065).
         if (b == 0x81 and c3 >= 0xa0 and c3 <= 0xaf) return true;
     }
     if (ch == 0xe3 and i + 2 < s.len) {
@@ -404,16 +362,13 @@ pub fn utf8FormatControlAt(s: []const u8, i: usize) bool {
     if (ch == 0xef and i + 2 < s.len) {
         const b = s[i + 1];
         const c3 = s[i + 2];
-        // U+FE00..U+FE0F variation selectors: the same base character with
-        // and without a selector is two identities that render as one.
+        // U+FE00..U+FE0F variation selectors (visually identical distinct identities).
         if (b == 0xb8 and c3 >= 0x80 and c3 <= 0x8f) return true;
-        // U+FEFF BOM / ZWNBSP: a leading BOM is invisible and prefixes a
-        // different identity than the same name without it.
+        // U+FEFF BOM / ZWNBSP.
         if (b == 0xbb and c3 == 0xbf) return true;
         // U+FFA0 HALFWIDTH HANGUL FILLER.
         if (b == 0xbe and c3 == 0xa0) return true;
-        // U+FFF0..U+FFF8 unassigned Default_Ignorable; U+FFF9..U+FFFB
-        // interlinear annotation. U+FFFC/U+FFFD stay visible.
+        // U+FFF0..U+FFFB unassigned Default_Ignorable & interlinear annotation (keeps visible U+FFFC/U+FFFD).
         if (b == 0xbf and c3 >= 0xb0 and c3 <= 0xbb) return true;
     }
     if (ch == 0xf0 and i + 3 < s.len) {
@@ -423,8 +378,7 @@ pub fn utf8FormatControlAt(s: []const u8, i: usize) bool {
         if (s[i + 1] == 0x9d and s[i + 2] == 0x85 and s[i + 3] >= 0xb3 and s[i + 3] <= 0xba) return true;
     }
     if (ch == 0xf3 and i + 3 < s.len) {
-        // U+E0000..U+E0FFF: tags, language tag, VS17-256, and the rest of
-        // that Default_Ignorable block. F3 A0 80 80 .. F3 A3 BF BF.
+        // U+E0000..U+E0FFF tags and VS17-256 (F3 A0 80 80..F3 A3 BF BF).
         const b = s[i + 1];
         if (b >= 0xa0 and b <= 0xa3) {
             const c2 = s[i + 2];
@@ -435,96 +389,53 @@ pub fn utf8FormatControlAt(s: []const u8, i: usize) bool {
     return false;
 }
 
-/// A successful /have answer: the peer's cached-piece bitmap plus the piece
-/// size its bits are indexed against. piece_size 0 means the peer did not
-/// advertise one (an older build); consumers assume alignment for those.
-/// A present X-Piece-Size of 0 is rejected at parse, not stored here.
-///
-/// bits is borrowed: a producer may hand back a view into a live catalog
-/// cache entry, so this type carries no deinit. The one producer that
-/// allocates, `peer.fetchHave`, frees it at its call site with the `gpa` it
-/// was given; see its doc comment.
+/// Successful /have reply: peer's cached-piece bitmap and its `piece_size` grid
+/// (0 = omitted by older peer, assumed aligned; explicit 0 is rejected at parse).
+/// `bits` is borrowed (no deinit); `peer.fetchHave` is the sole allocating
+/// producer and callers free it with the same `gpa`.
 pub const HaveBits = struct {
     bits: []u8,
     piece_size: u32,
 
-    /// True when bit `idx` is set on a grid compatible with `local_piece_size`.
-    /// A mismatched advertised grid is treated as no-answer at this index
-    /// (the fetch falls through) rather than reading bits that cover
-    /// different byte ranges than ours.
+    /// True if bit `idx` is set on a compatible grid; mismatched `piece_size`
+    /// returns false (falls through) rather than misreading foreign piece bounds.
     pub fn hasPiece(self: HaveBits, idx: u32, local_piece_size: u32) bool {
         if (self.piece_size != 0 and self.piece_size != local_piece_size) return false;
         return piece.bitIsSet(self.bits, idx);
     }
 };
 
-/// Upper bound on a bearer token in bytes: no secret longer than this rides
-/// the wire, so it is the token budget every request builder and request-head
-/// buffer must reserve beyond the encoded path. The file form reads up to
-/// this plus a trailing CRLF and trims; the inline form trims then caps.
-/// One constant here keeps the loader's cap and the wire budgets from
-/// drifting apart (a longer legal secret would otherwise overflow
-/// sendRequest's frame and silently disable the peer tier for that node).
+/// Max bearer token bytes on the wire; shared by loader and request/head
+/// buffers so valid secrets never overflow `sendRequest` frames. File loader
+/// reads up to this + trailing CRLF and trims; inline trims then caps.
 pub const max_psk_bytes: usize = 4096;
 
-/// Lower bound on a bearer token in bytes, after surrounding-whitespace
-/// trim. The peer port answers bearer guesses at line rate with no
-/// lockout, so a short secret ("a", "secret") is online-brute-forceable by
-/// any host that can reach the listen port; 32 bytes keeps even a
-/// low-entropy human-chosen passphrase out of that class, and the
-/// documented `openssl rand -hex 32` secret (64 chars) clears it twice
-/// over. Enforced in `loadPsk` (src/main.zig), the one boundary where an
-/// operator-supplied secret enters; the handover image inherits the
-/// running daemon's already-gated secret instead of re-asking, and
-/// `handover.decode` re-checks this floor so a tampered blob carrying a
-/// shorter secret is refused at the memfd read.
+/// Min bearer token bytes after whitespace trim (prevents online brute-force
+/// on the unthrottled peer port; `openssl rand -hex 32` yields 64 chars).
+/// Enforced at `loadPsk` (`src/main.zig`) and re-checked in `handover.decode`.
 pub const min_psk_bytes: usize = 32;
 
-/// Default TCP port of the peer HTTP protocol; every --advertise/--seed
-/// address without an explicit ":PORT" resolves to it. --listen does not: a
-/// bare word there is error.BadListen, never a silent fallback to this.
+/// Default peer HTTP TCP port for `--advertise`/`--seed` without `:PORT`
+/// (not `--listen`, where bare host returns `error.BadListen`).
 pub const default_port: u16 = 18080;
 
-/// The origin's reserved namespace, one level under the origin: the lease
-/// documents live directly in it, the piece-hash manifests in the
-/// `manifests` subdirectory, and every path under it is hidden from the
-/// mount, `/have`, and `/data`. Every layer that names this directory takes
-/// it from here, so a spelling change cannot leave the writer of a lease
-/// disagreeing with the reader of one.
+/// Reserved origin control dir (leases directly under it, piece-hash manifests
+/// in `manifests/`; hidden from mount, `/have`, `/data`). Single source of truth.
 pub const cluster_dir: []const u8 = ".cluster";
 
-/// Last component of `manifests_dir`, for callers that already hold
-/// `<origin>/.cluster` and append one more segment to it.
+/// Leaf segment of `manifests_dir` for appending to `<origin>/.cluster`.
 pub const manifests_dir_leaf: []const u8 = "manifests";
 
-/// `<origin>/.cluster/manifests`. Flat hex names (piece.manifestName), so no
-/// nested directories and no traversal risk; walkLeases only parses .json
-/// files and so never descends here. The lease sweep reaches it by appending
-/// `manifests_dir_leaf` to the `.cluster` path it already holds.
+/// `<origin>/.cluster/manifests` (flat hex `piece.manifestName` files; skipped
+/// by `walkLeases`, which only parses `.json`).
 pub const manifests_dir: []const u8 = cluster_dir ++ "/" ++ manifests_dir_leaf;
 
-/// True when rel is a safe origin-relative path at a trust boundary: not
-/// empty, not absolute, no "." or ".." component, no empty component
-/// (a doubled or trailing slash), no control character. Empty components
-/// are refused because the kernel collapses `//` during path resolution
-/// while cache keys are byte-exact: `"a//b"` and `"a/b"` are distinct keys
-/// that name the same data/meta/pin artifacts, and a fill or cull through
-/// one would alias the other's marks onto shared bytes.
-/// Applied to every externally supplied path before it joins a root (FUSE
-/// handlers and FUSE readdir components, peer HTTP, CLI pin); without it a
-/// peer request can escape the origin/cache trees or forge multi-line
-/// entries in operator logs via \n in a path.
-/// `.cluster` is a sibling policy (`proto.relIsCluster`), not part of
-/// this gate: a leading-dot component is a legal model name.
-/// Control characters are containsControl's set (C0, DEL, UTF-8 C1,
-/// and UTF-8 Default_Ignorable_Code_Point including line separators, bidi
-/// and zero-width format controls, variation selectors, BOM, soft hyphen,
-/// CGJ, Hangul fillers, Mongolian FVS4, shorthand format controls, and tags),
-/// the same displayName applies
-/// before echoing a lease name. Non-control text above that set (NFC/NFD
-/// spellings, astral emoji without a selector, names that are not valid
-/// UTF-8 at all) passes byte-exact; identity is byte equality all the way
-/// down.
+/// True if `rel` is a safe origin-relative path: non-empty, non-absolute, no
+/// "."/".." or empty components (double/trailing '/' would alias distinct cache
+/// keys onto the same kernel path), and no `containsControl` bytes. Applied at
+/// every external boundary (FUSE, peer HTTP, CLI pin) before root joins.
+/// `.cluster` exclusion is separate (`relIsCluster`); non-control UTF-8 and
+/// non-UTF-8 bytes pass byte-exact.
 fn segOk(seg: []const u8) bool {
     if (seg.len == 0) return false;
     if (seg[0] == '.' and (seg.len == 1 or (seg.len == 2 and seg[1] == '.'))) return false;
@@ -533,10 +444,8 @@ fn segOk(seg: []const u8) bool {
 
 pub fn relOk(rel: []const u8) bool {
     if (rel.len == 0 or rel[0] == '/') return false;
-    // Single-pass portable 16-byte SIMD scan (SSE2 on x86_64, NEON on aarch64):
-    // checks for C0/non-ASCII (`@bitCast` to i8 < 0x20), DEL (0x7f), and '/'
-    // simultaneously. Short paths (< 16 B) and tails skip vector setup and run
-    // the pure scalar loop directly.
+    // Single-pass 16-byte SIMD scan (SSE2/NEON) for C0/non-ASCII (i8 < 0x20),
+    // DEL (0x7f), and '/'. Short paths (< 16 B) and tails use the scalar loop.
     var seg_start: usize = 0;
     var i: usize = 0;
     if (rel.len >= 16) {
@@ -553,10 +462,8 @@ pub fn relOk(rel: []const u8) bool {
                 i += 16;
                 continue;
             }
-            // On x86_64 SSE2, `@bitCast(stop)` reuses the `pmovmskb` from
-            // `@reduce(.Or, stop)` and `@ctz` lowers to a single `bsf` instead
-            // of `std.simd.firstTrue`'s 22-insn SSE2 horizontal reduction tree.
-            // On aarch64 NEON (or big-endian), `firstTrue` uses native `uminv`.
+            // On x86_64 SSE2, `@bitCast` + `@ctz` reuses `pmovmskb` + `bsf`
+            // (vs `firstTrue`'s 22-insn tree). NEON/big-endian uses `firstTrue` (`uminv`).
             const lane: usize = if (comptime @import("builtin").target.cpu.arch == .aarch64 or
                 @import("builtin").target.cpu.arch.endian() != .little)
                 std.simd.firstTrue(stop).?
@@ -590,30 +497,21 @@ pub fn relOk(rel: []const u8) bool {
     return segOk(rel[seg_start..]);
 }
 
-/// True when an origin-relative path names the lease directory or a file
-/// under it. Prefix, not substring: a model named `.clusterfoo` is not the
-/// control plane. Applied at every external path boundary after `relOk`
-/// (FUSE `resolveRel`, peer `handleConn`, CLI `cmdPin`) so a PSK holder
-/// cannot hydrate lease JSON as a piece and a local pin cannot mark the
-/// control dir uncullable. It lives in proto, next to `cluster_dir` and
-/// the lease document that lives in it, because store, discover, peer,
-/// fuse_fs and the CLI all name that namespace: putting the predicate in
-/// discover made every one of them depend on the lease-walk module to ask
-/// a path question.
+/// True if `rel` is `.cluster` or under `.cluster/` (prefix, not substring:
+/// `.clusterfoo` is allowed). Applied after `relOk` at FUSE `resolveRel`,
+/// peer `handleConn`, and CLI `cmdPin` to protect the control plane. Lives in
+/// `proto` beside `cluster_dir` so callers avoid depending on `discover`.
 pub fn relIsCluster(rel: []const u8) bool {
     return std.mem.eql(u8, rel, cluster_dir) or
         std.mem.startsWith(u8, rel, cluster_dir ++ "/");
 }
 
 test "the cluster path namespace is spelled once and nests" {
-    // store, discover, peer, fuse_fs and the CLI all name these three. The
-    // manifests dir is the cluster dir plus its leaf by construction, so a
-    // change to either cannot leave a second spelling in the tree.
+    // Single shared spelling across store, discover, peer, fuse_fs, and CLI.
     try std.testing.expectEqualStrings(".cluster", cluster_dir);
     try std.testing.expectEqualStrings("manifests", manifests_dir_leaf);
     try std.testing.expectEqualStrings(".cluster/manifests", manifests_dir);
-    // The leaf is what a caller holding <origin>/.cluster appends, so it
-    // must be the last segment of the joined path and nothing else.
+    // Leaf is the final segment callers append to `<origin>/.cluster`.
     try std.testing.expect(std.mem.endsWith(u8, manifests_dir, "/" ++ manifests_dir_leaf));
     try std.testing.expect(std.mem.startsWith(u8, manifests_dir, cluster_dir ++ "/"));
 }
@@ -643,52 +541,39 @@ test "relOk rejects traversal and absolute paths" {
     // absolute and empty
     try std.testing.expect(!relOk("/etc/passwd"));
     try std.testing.expect(!relOk(""));
-    // doubled and trailing slashes alias a distinct byte key onto the same
-    // on-disk artifacts (`a//b` and `a/b` name the same data/meta/pin file
-    // once the kernel collapses the run), so they must refuse like "." / ".."
+    // Doubled/trailing slashes alias distinct cache keys onto one kernel path.
     try std.testing.expect(!relOk("a//b"));
     try std.testing.expect(!relOk("a/"));
     try std.testing.expect(!relOk("gguf/"));
     // NUL would truncate the path at the syscall boundary
     try std.testing.expect(!relOk("a\x00b"));
-    // CR/LF/ESC must not reach log sinks: a peer-supplied path could forge
-    // multi-line log entries or inject terminal escapes
+    // CR/LF/ESC/TAB/DEL: prevent log-line forgery and terminal escapes.
     try std.testing.expect(!relOk("a\n2026-08-23 INFO forged"));
     try std.testing.expect(!relOk("a\rb"));
     try std.testing.expect(!relOk("\x1b[31mred\x1b[0m"));
     try std.testing.expect(!relOk("a\tb"));
     try std.testing.expect(!relOk("a\x7fb"));
-    // C1 controls arrive UTF-8-encoded (0xC2 0x80..0xC2 0x9F) and several
-    // terminal families honor them as 8-bit OSC/CSI even in UTF-8 mode, so
-    // the same log/terminal-injection class ESC closes needs the C1 pair
-    // closed too.
+    // UTF-8 C1 controls (0xC2 0x80..0x9F): 8-bit CSI/OSC in terminals.
     try std.testing.expect(!relOk("a\xc2\x9bb.bin"));
     try std.testing.expect(!relOk("\xc2\x9d0;pwned\xc2\x9c.bin"));
-    // Unicode line/paragraph separators (U+2028/U+2029) are the remaining
-    // Unicode line terminators after C0/C1: a C0/C1-only gate still lets
-    // "gguf/a\u{2028}ERROR forged.bin" pass and split a journal line.
+    // Unicode line/paragraph separators (U+2028/U+2029) split journal lines.
     try std.testing.expect(!relOk("gguf/a\u{2028}ERROR forged.bin"));
     try std.testing.expect(!relOk("a\u{2029}b.bin"));
-    // Bidi format controls spoof display order in the same log and pin
-    // lines: "gguf/a\u{202e}gnp.bin" renders as a .png next to a .bin.
+    // Bidi format controls spoof display order in logs and pin output.
     try std.testing.expect(!relOk("gguf/a\u{202e}gnp.bin"));
     try std.testing.expect(!relOk("a\u{200e}b.bin"));
     try std.testing.expect(!relOk("a\u{2066}b.bin"));
     try std.testing.expect(!relOk("a\u{061c}b.bin"));
-    // Zero-width format controls in the same E2 80 / E2 81 blocks as the
-    // bidi marks already refused: `gguf/model\u{200b}.bin` renders as
-    // `gguf/model.bin` in the journal and pin lines.
+    // Zero-width format controls collide visually with unadorned names.
     try std.testing.expect(!relOk("gguf/model\u{200b}.bin"));
     try std.testing.expect(!relOk("a\u{200c}b.bin"));
     try std.testing.expect(!relOk("a\u{200d}b.bin"));
     try std.testing.expect(!relOk("a\u{2060}b.bin"));
     try std.testing.expect(!relOk("a\u{206a}b.bin"));
-    // Variation selectors and BOM: the emoji without a selector still
-    // passes below; U+FE0F or a leading U+FEFF is an invisible extra.
+    // Variation selectors and BOM (invisible identity extras).
     try std.testing.expect(!relOk("\u{1f512}\u{fe0f}locked.bin"));
     try std.testing.expect(!relOk("\u{feff}model.bin"));
-    // Remaining Default_Ignorable: `gguf/model\u{ad}.bin` and
-    // `a\u{e0100}.bin` render as the unadorned names.
+    // Remaining Default_Ignorable controls.
     try std.testing.expect(!relOk("gguf/model\u{ad}.bin"));
     try std.testing.expect(!relOk("a\u{34f}b.bin"));
     try std.testing.expect(!relOk("a\u{180b}b.bin"));
@@ -700,13 +585,8 @@ test "relOk rejects traversal and absolute paths" {
 }
 
 test "relOk passes non-ASCII and non-UTF-8 names through byte-exact" {
-    // Paths are bytes at every boundary here: identity is byte equality all
-    // the way down (kernel, cache keys, URL codec), nothing normalizes or
-    // folds. So NFC and NFD spellings of the same display name are two
-    // different files, and a name that is not valid UTF-8 at all is still
-    // legal on Linux filesystems. The gate refuses only control bytes; these
-    // cases pin that a future Unicode-awareness pass cannot quietly start
-    // rejecting or rewriting legal names.
+    // Paths are byte-exact at every boundary (no normalization/folding);
+    // NFC, NFD, astral emoji, and non-UTF-8 Linux names pass if control-free.
     try std.testing.expect(relOk("gguf/权重.gguf"));
     try std.testing.expect(relOk("caf\u{e9}.bin"));
     // Same display name in NFD (e + combining acute): distinct bytes, kept.
@@ -715,11 +595,9 @@ test "relOk passes non-ASCII and non-UTF-8 names through byte-exact" {
     try std.testing.expect(relOk("\u{1f512}locked.bin"));
     // Bare high bytes, not valid UTF-8.
     try std.testing.expect(relOk("\xff\xfe.bin"));
-    // NBSP is U+00A0: same 0xC2 lead byte as the rejected C1 controls but a
-    // continuation above their range, so the C1 gate must not swallow it.
+    // U+00A0 NBSP shares 0xC2 lead with C1 controls but must pass.
     try std.testing.expect(relOk("model\u{a0}v2.bin"));
-    // Incomplete U+2028/bidi/VS encodings are invalid UTF-8 display noise, not
-    // a control, matching a trailing 0xC2 with no C1 continuation.
+    // Truncated UTF-8 control prefixes are display noise, not controls.
     try std.testing.expect(relOk("a\xe2\x80.bin"));
     try std.testing.expect(relOk("a\xe2.bin"));
     try std.testing.expect(relOk("a\xe2\x81.bin"));
@@ -732,8 +610,7 @@ test "relOk passes non-ASCII and non-UTF-8 names through byte-exact" {
     try std.testing.expect(relOk("a\xf3.bin"));
     try std.testing.expect(relOk("a\xf3\xa0.bin"));
     try std.testing.expect(relOk("a\xf3\xa0\x84.bin"));
-    // U+2010 hyphen sits between ZWSP and U+2028 in the same lead-byte run
-    // and is visible punctuation, not a format control.
+    // Visible punctuation/neighbors in the same lead-byte runs must pass.
     try std.testing.expect(relOk("a\u{2010}b.bin"));
     try std.testing.expect(relOk("a\u{ac}b.bin"));
     try std.testing.expect(relOk("a\u{180a}b.bin"));
@@ -799,13 +676,8 @@ const fuzz_rel_corpus = [_][]const u8{
     &seed_rel_unicode,
 };
 
-/// Independent restatement of relOk: empty/absolute refuse, C0/DEL, and
-/// proto.utf8FormatControlAt's set (C1 and Default_Ignorable, including
-/// variation selectors, tags, soft hyphen) refuse, "." / ".." components refuse,
-/// empty components (double slash, trailing slash) refuse too -- a doubled
-/// or trailing slash aliases a distinct byte key onto the same on-disk
-/// artifacts. Walks segments by index instead of splitScalar so a corrupted
-/// splitter cannot self-confirm.
+/// Independent `relOk` oracle: rejects empty/absolute, C0/DEL, `utf8FormatControlAt`,
+/// "."/"..", and empty segments. Walks by index instead of `splitScalar`.
 fn refRelOk(rel: []const u8) bool {
     if (rel.len == 0 or rel[0] == '/') return false;
     var seg_start: usize = 0;
@@ -825,12 +697,8 @@ fn refRelOk(rel: []const u8) bool {
     return true;
 }
 
-/// relOk is the only path-safety gate at every external boundary (FUSE after
-/// the leading slash is stripped, peer HTTP after URL decode, CLI pin). The
-/// FUSE and request-head harnesses call it as a downstream check; this one
-/// drives it as the parser under test, against an independent oracle, on
-/// every byte string including C1 spellings, lone high bytes, and empty
-/// components the unit tests pin by example.
+/// Drives `relOk` directly against `refRelOk` on arbitrary byte strings
+/// (FUSE and request-head fuzzers only call `relOk` downstream).
 fn fuzzRelOkOne(_: void, smith: *std.testing.Smith) anyerror!void {
     var buf: [512]u8 = undefined;
     const rel = buf[0..smith.slice(&buf)];
@@ -929,17 +797,14 @@ pub const LeaseAddr = struct {
     mbps: u32 = 0,
 };
 
-/// One --advertise entry before the effective listen port fills a
-/// missing port. discover.leaseAddrs consumes this; LeaseAddr is the
-/// resolved form published in the lease.
+/// Unresolved `--advertise` entry before the effective listen port is filled
+/// (`discover.leaseAddrs` resolves it into `LeaseAddr`).
 pub const AdvertiseAddr = struct {
     ip: []const u8,
     port: ?u16 = null,
 };
 
-/// Strict base-10 unsigned integer parser: accepts 1+ ASCII digits ('0'..'9')
-/// only, rejecting leading '+'/'-', '_' separators, and whitespace that
-/// `std.fmt.parseInt` allows.
+/// Strict base-10 unsigned int parser (`1*DIGIT` only; rejects signs, '_', spaces).
 pub fn parseStrictUint(comptime T: type, s: []const u8) error{ InvalidCharacter, Overflow }!T {
     if (s.len == 0) return error.InvalidCharacter;
     var acc: T = 0;
@@ -951,14 +816,9 @@ pub fn parseStrictUint(comptime T: type, s: []const u8) error{ InvalidCharacter,
     return acc;
 }
 
-/// Split `HOST[:PORT]` into a `LeaseAddr`. A missing port is `default_port`.
-/// The host slice borrows `s`. An empty host (`""`, `":1234"`) is
-/// `error.BadHostPort`: every consumer inet_pton's the ip field, so the
-/// empty form can only fail later. Port 0 is `error.ZeroPort`: it is a
-/// kernel ephemeral bind, not a dialable address, and a lease or seed that
-/// advertises it is silently unreachable. A port past u16 is
-/// `error.Overflow`. The ip is not checked to be a dotted quad here: a
-/// `--seed` value may still be a hostname that `buildSeeds` resolves.
+/// Splits `HOST[:PORT]` into `LeaseAddr` (default `default_port`; `ip` borrows `s`).
+/// Rejects empty host (`error.BadHostPort`), port 0 (`error.ZeroPort`), and
+/// port > u16 (`error.Overflow`). Hostnames pass through for `--seed`/`buildSeeds`.
 pub fn parseHostPort(s: []const u8) !LeaseAddr {
     if (std.mem.findScalarLast(u8, s, ':')) |i| {
         if (i == 0) return error.BadHostPort;
@@ -979,9 +839,7 @@ test "parseHostPort splits and defaults" {
     try std.testing.expectEqualStrings("spark1", b.ip);
     try std.testing.expectEqual(default_port, b.port);
     try std.testing.expectError(error.Overflow, parseHostPort("h:70000"));
-    // An empty host names no interface: bind/dial inet_pton would reject it
-    // later (a bad --seed silently, on every discovery tick), so refuse it
-    // at the flag boundary instead.
+    // Refuse empty hosts at flag parse time rather than failing later in inet_pton.
     try std.testing.expectError(error.BadHostPort, parseHostPort(""));
     try std.testing.expectError(error.BadHostPort, parseHostPort(":19081"));
     // Port 0 would publish an undialable lease / seed.
@@ -1009,8 +867,7 @@ test "containsControl SIMD path matches scalar scan across all 16-byte lanes" {
     for (0..buf.len + 1) |len| {
         try std.testing.expect(!containsControl(buf[0..len]));
     }
-    // Control bytes, boundary values, and all 256 byte values across SIMD lanes
-    // so any constant drift (e.g., min_print 0x20 vs 0x1f) fails immediately.
+    // Sweep control/boundary bytes and all 256 values across SIMD lanes.
     for (0..36) |pos| {
         for ([_]u8{ 0x00, '\n', '\r', 0x1b, 0x1f, 0x20, 0x7e, 0x7f, 0x80, 0xc2 }) |b| {
             buf[pos] = b;
@@ -1058,11 +915,8 @@ pub fn parseLease(gpa: std.mem.Allocator, json: []const u8) !std.json.Parsed(Lea
 }
 
 pub fn formatLease(buf: []u8, id: []const u8, until: i64, addrs: []const LeaseAddr) ![]u8 {
-    // The verbatim embedding is the contract leaseJsonClean documents, and
-    // the refresh-side parser refuses documents that break it; enforcing
-    // the gate here too means a caller that skips its own validation fails
-    // its publish instead of sending a lease every peer's parser rejects
-    // and silently dropping out of the cluster.
+    // Enforce `leaseJsonClean` at publish time: verbatim embedding without
+    // escaping would otherwise ship unparseable leases that drop this node.
     if (!leaseJsonClean(id)) return error.LeaseStringUnclean;
     for (addrs) |a| {
         if (!leaseJsonClean(a.ip)) return error.LeaseStringUnclean;
@@ -1098,8 +952,7 @@ test "containsControl covers C0 C1 line separators and format controls" {
     try std.testing.expect(!containsControl("a\xf3.bin"));
     try std.testing.expect(!containsControl("a\xf3\xa0.bin"));
     try std.testing.expect(!containsControl("a\xf3\xa0\x84.bin"));
-    // U+2010 hyphen sits in the E2 80 gap between ZWSP and U+2028; visible
-    // punctuation in that block is not a format control.
+    // Visible punctuation in E2 80 block (U+2010 hyphen) is not a control.
     try std.testing.expect(!containsControl("a\u{2010}b"));
     // Neighbours of newly refused Default_Ignorables: visible, kept.
     try std.testing.expect(!containsControl("a\u{ac}b"));
@@ -1110,17 +963,14 @@ test "containsControl covers C0 C1 line separators and format controls" {
     try std.testing.expect(!containsControl("a\u{fffc}b"));
     try std.testing.expect(containsControl("a\nb"));
     try std.testing.expect(containsControl("a\x7fb"));
-    // Word skip must still see a control after a printable-ASCII prefix
-    // longer than 8 bytes, and must not flag a long clean path.
+    // Controls after >8-byte printable ASCII prefix must still be detected.
     try std.testing.expect(!containsControl("gguf/llama-70b-instruct-q4_k_m.gguf"));
     try std.testing.expect(containsControl("gguf/llama-70b-instruct\nq4.gguf"));
     try std.testing.expect(containsControl("gguf/llama-70b-instruct\x7fq4.gguf"));
     try std.testing.expect(containsControl("a\xc2\x9bb"));
     try std.testing.expect(containsControl("a\u{2028}b"));
     try std.testing.expect(containsControl("a\u{2029}b"));
-    // Bidi marks, embeddings, overrides, isolates, and Arabic letter mark:
-    // a path or lease name carrying these spoofs display order in logs and
-    // `modelfs peers` (`gguf/txt.exe` via U+202E) without splitting lines.
+    // Bidi marks, embeddings, overrides, isolates, and U+061C ALM.
     try std.testing.expect(containsControl("a\u{200e}b"));
     try std.testing.expect(containsControl("a\u{200f}b"));
     try std.testing.expect(containsControl("gguf/a\u{202e}gnp.bin"));
@@ -1128,9 +978,7 @@ test "containsControl covers C0 C1 line separators and format controls" {
     try std.testing.expect(containsControl("a\u{2066}b"));
     try std.testing.expect(containsControl("a\u{2069}b"));
     try std.testing.expect(containsControl("a\u{061c}b"));
-    // Zero-width format controls in the same E2 80 / E2 81 blocks: a path
-    // `gguf/model\u{200b}.bin` and a lease id `spark1\u{200b}` render as the
-    // unadorned names while remaining distinct byte identities.
+    // Zero-width format controls in E2 80 / E2 81 blocks.
     try std.testing.expect(containsControl("gguf/model\u{200b}.bin"));
     try std.testing.expect(containsControl("a\u{200c}b"));
     try std.testing.expect(containsControl("a\u{200d}b"));
@@ -1138,13 +986,11 @@ test "containsControl covers C0 C1 line separators and format controls" {
     try std.testing.expect(containsControl("a\u{2062}b"));
     try std.testing.expect(containsControl("a\u{206a}b"));
     try std.testing.expect(containsControl("a\u{206f}b"));
-    // Variation selectors and BOM: a name with U+FE0F or a leading U+FEFF
-    // is a different identity that renders as the unadorned name.
+    // Variation selectors and BOM.
     try std.testing.expect(containsControl("a\u{fe00}b"));
     try std.testing.expect(containsControl("a\u{fe0f}b"));
     try std.testing.expect(containsControl("\u{feff}a"));
-    // Remaining Default_Ignorable_Code_Point: a path `gguf/model\u{ad}.bin`
-    // or a lease id `spark1\u{e0100}` renders as the unadorned name.
+    // Remaining Default_Ignorable_Code_Point values.
     try std.testing.expect(containsControl("gguf/model\u{ad}.bin"));
     try std.testing.expect(containsControl("a\u{34f}b"));
     try std.testing.expect(containsControl("a\u{115f}b"));
@@ -1160,8 +1006,7 @@ test "containsControl covers C0 C1 line separators and format controls" {
     try std.testing.expect(containsControl("a\u{e007f}b"));
     try std.testing.expect(containsControl("a\u{e0100}b"));
     try std.testing.expect(containsControl("a\u{e01ef}b"));
-    // Remaining invisible Cf beyond Default_Ignorable: Arabic number/footnote
-    // signs, Syriac abbreviation mark, Kaithi number signs, Egyptian joiners.
+    // Invisible Cf beyond Default_Ignorable (Arabic, Syriac, Kaithi, Egyptian).
     try std.testing.expect(containsControl("a\u{600}b"));
     try std.testing.expect(containsControl("a\u{605}b"));
     try std.testing.expect(containsControl("a\u{6dd}b"));
@@ -1183,9 +1028,7 @@ test "containsControl covers C0 C1 line separators and format controls" {
     try std.testing.expect(!containsControl("a\u{1342f}b"));
 }
 
-/// Independent restatement of the refused set as Unicode scalar ranges instead
-/// of UTF-8 byte patterns, decoded with std.unicode. C0/DEL are checked here
-/// too so refContainsControl is a complete oracle for containsControl.
+/// Independent Unicode-scalar oracle for refused C0/DEL/C1/Default_Ignorable/Cf set.
 fn isControlScalar(cp: u21) bool {
     if (cp < 0x20 or cp == 0x7f) return true;
     if (cp >= 0x80 and cp <= 0x9f) return true;
@@ -1209,9 +1052,7 @@ fn isControlScalar(cp: u21) bool {
     return false;
 }
 
-/// Oracle for containsControl: a C0/DEL byte, or a valid multi-byte scalar in
-/// the refused set, refuses. Invalid and truncated sequences are display
-/// noise, never controls -- the same contract the byte walker documents.
+/// `containsControl` oracle via `std.unicode`; invalid/truncated UTF-8 is not a control.
 fn refContainsControl(s: []const u8) bool {
     var i: usize = 0;
     while (i < s.len) : (i += 1) {
@@ -1230,9 +1071,7 @@ fn refContainsControl(s: []const u8) bool {
     return false;
 }
 
-/// Per-position oracle for utf8FormatControlAt: the scalar starting at i must
-/// be a refused C1 or Default_Ignorable control. C0/DEL are not this
-/// function's job in either implementation.
+/// Per-position oracle for `utf8FormatControlAt` (refused scalars >= U+0080 only).
 fn refFormatControlAt(s: []const u8, i: usize) bool {
     if (i >= s.len) return false;
     const seq_len = std.unicode.utf8ByteSequenceLength(s[i]) catch return false;
@@ -1288,11 +1127,8 @@ const fuzz_control_corpus = [_][]const u8{
     &seed_ctl_surrogate,
 };
 
-/// The byte-walker control detector gates every external path (relOk,
-/// discover.printable, the FUSE and peer path gates) but its only oracle so
-/// far was itself: refRelOk calls proto.utf8FormatControlAt, so a bug shared
-/// by both is invisible. This harness restates the set from Unicode scalar
-/// values instead of byte patterns, so the two cannot drift together.
+/// Independent scalar-decoded oracle for `containsControl` and `utf8FormatControlAt`
+/// (`refRelOk` calls `utf8FormatControlAt` directly, so this prevents shared drift).
 fn fuzzControlOne(_: void, smith: *std.testing.Smith) anyerror!void {
     var buf: [256]u8 = undefined;
     const s = buf[0..smith.slice(&buf)];
@@ -1314,24 +1150,19 @@ test "url encode decode" {
     try std.testing.expectEqualStrings("gguf%2Ffoo.gguf", e);
     const d = try urlDecode(&dbuf, e);
     try std.testing.expectEqualStrings("gguf/foo.gguf", d);
-    // Strict percent-decoding only: '+' is a literal plus in a path (form
-    // encoding's space meaning would conflate it with %20), uppercase hex,
-    // and every unreserved passthrough
+    // Strict percent-decoding: '+' stays literal, hex is case-insensitive.
     try std.testing.expectEqualStrings("a+b", try urlDecode(&dbuf, "a+b"));
     try std.testing.expectEqualStrings("a b", try urlDecode(&dbuf, "a%20b"));
     try std.testing.expectEqualStrings("/", try urlDecode(&dbuf, "%2f"));
 }
 
 test "url codec round-trips multi-byte UTF-8 names byte for byte" {
-    // A non-ASCII model file name with a space and a slash: every byte above
-    // the unreserved set escapes as %XX and decodes back to the identical
-    // byte sequence -- no split multi-byte sequence, no case or plus folding.
+    // Multi-byte UTF-8 + reserved bytes: escape as %XX and round-trip byte-exact.
     const name = "gguf/llama 70B/权重.gguf";
     var ebuf: [128]u8 = undefined;
     var dbuf: [128]u8 = undefined;
     const enc = try urlEncode(&ebuf, name);
-    // Round-trip alone would still pass if reserved or high bytes rode
-    // through unescaped; the wire form must be percent-encoded.
+    // Verify wire form is actually percent-encoded, not raw passthrough.
     try std.testing.expect(std.mem.find(u8, enc, " ") == null);
     try std.testing.expect(std.mem.find(u8, enc, "/") == null);
     try std.testing.expect(std.mem.find(u8, enc, "\xe6") == null);
@@ -1342,16 +1173,12 @@ test "url codec round-trips multi-byte UTF-8 names byte for byte" {
 }
 
 test "url codec round-trips bytes that are not valid UTF-8" {
-    // Filesystem paths are bytes and need not be UTF-8 at all: the wire
-    // codec must escape-carriage arbitrary high bytes exactly like the
-    // multi-byte UTF-8 case, with no validation or lossy replacement --
-    // a peer serving such a legal name must stay reachable byte-exact.
+    // Non-UTF-8 Linux filenames must percent-escape and round-trip byte-exact.
     const name = "raw \xff\xfe bytes.bin";
     var ebuf: [64]u8 = undefined;
     var dbuf: [64]u8 = undefined;
     const enc = try urlEncode(&ebuf, name);
-    // A pass-through encoder still round-trips; the encoded form must not
-    // contain the raw high bytes or the space.
+    // Verify raw high bytes and spaces are percent-encoded on the wire.
     try std.testing.expect(std.mem.find(u8, enc, " ") == null);
     try std.testing.expect(std.mem.findScalar(u8, enc, 0xff) == null);
     try std.testing.expect(std.mem.findScalar(u8, enc, 0xfe) == null);
@@ -1388,8 +1215,7 @@ test "range and query" {
     try std.testing.expectEqual(@as(u64, 0), one.start);
     try std.testing.expectEqual(@as(u64, 0), one.end);
     try std.testing.expect(parseRange("bytes=0-5foo") == null);
-    // the open-ended form names everything through EOF; the suffix form
-    // (last N bytes) stays unsupported and rejected
+    // Open-ended range maps end to maxInt(u64); suffix form ("bytes=-N") is rejected.
     const open = parseRange("bytes=10-").?;
     try std.testing.expectEqual(@as(u64, 10), open.start);
     try std.testing.expectEqual(@as(u64, std.math.maxInt(u64)), open.end);
@@ -1403,9 +1229,7 @@ test "range and query" {
     try std.testing.expectEqual(@as(u64, std.math.maxInt(u64)), maxr.start);
     try std.testing.expectEqual(@as(u64, std.math.maxInt(u64)), maxr.end);
     try std.testing.expect(parseRange("bytes=0-18446744073709551616") == null);
-    // The same digit-only rule Range uses: a leading sign or interior
-    // underscore is not a length, so Content-Length/X-Piece-Size cannot
-    // accept what Range would refuse.
+    // Digit-only `parseU64Fast` rejects signs, underscores, suffixes, and spaces.
     try std.testing.expectEqual(@as(u64, 0), parseU64Fast("0").?);
     try std.testing.expectEqual(@as(u64, 16), parseU64Fast("016").?);
     try std.testing.expect(parseU64Fast("") == null);
@@ -1542,14 +1366,9 @@ test "headerGet3 matches three headerGet calls in one pass" {
 }
 
 test "headerGet3 retires fewer instructions than headerGet2 plus headerGet" {
-    // Work counter, not wall clock: one pass must beat two walks on the
-    // handleConn Authorization+Range then Content-Length shape. Skips when
-    // perf_event_open is unavailable (paranoid, missing PMU) or the counter
-    // reads zero (virtualized PMU). The previous shape asserted one < two
-    // on a single noisy sample: perf includes interrupts, migrations, and
-    // warmup, so a real regression could pass and a good build could flake.
-    // Assert on the minimum of repeated interleaved samples instead, which
-    // tracks the best-case instruction count for each shape.
+    // Retired-instruction check (not wall clock): single-pass `headerGet3` must
+    // beat `headerGet2` + `headerGet` on the min of interleaved samples. Skips
+    // when `perf_event_open` is unavailable or virtualized PMU reads zero.
     if (@import("builtin").target.os.tag != .linux) return error.SkipZigTest;
     const linux = std.os.linux;
     // Linux UAPI `enum perf_event_read_format` (<linux/perf_event.h>).
@@ -1573,9 +1392,7 @@ test "headerGet3 retires fewer instructions than headerGet2 plus headerGet" {
     defer _ = linux.close(fd);
 
     const head_lit = "GET /data?path=gguf%2Fmodel.gguf HTTP/1.1\r\nHost: 10.0.0.1:18080\r\nAuthorization: Bearer abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ\r\nRange: bytes=0-8388607\r\nX-Piece-Size: 8388608\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-    // Copy to a runtime buffer and pass through an opaque slice barrier each
-    // iteration so ReleaseFast cannot constant-fold or hoist the header scan
-    // out of the timed loop.
+    // Runtime buffer + opaque slice barrier prevents ReleaseFast constant-folding.
     var head_buf = head_lit.*;
     var head_slice: []const u8 = &head_buf;
     const inner: usize = 2000;
@@ -1595,10 +1412,8 @@ test "headerGet3 retires fewer instructions than headerGet2 plus headerGet" {
             const count = std.mem.readInt(u64, buf[0..8], .little);
             const time_enabled = std.mem.readInt(u64, buf[8..16], .little);
             const time_running = std.mem.readInt(u64, buf[16..24], .little);
-            // PERF_EVENT_IOC_RESET clears only `count`; `time_enabled` and
-            // `time_running` accumulate over the lifetime of `pfd`. Track
-            // per-window deltas so one early multiplexing blip cannot poison
-            // every subsequent clean round.
+            // PERF_EVENT_IOC_RESET only resets `count`; track per-window deltas of
+            // cumulative `time_enabled`/`time_running` to ignore multiplexing blips.
             const d_enabled = time_enabled -| prev_enabled.*;
             const d_running = time_running -| prev_running.*;
             prev_enabled.* = time_enabled;
@@ -1658,8 +1473,7 @@ test "HaveBits.hasPiece respects advertised grid" {
     // Past the advertised bitmap is no-answer, not a wrap into byte 0.
     try std.testing.expect(!aligned.hasPiece(8, 4096));
     try std.testing.expect(!aligned.hasPiece(0, 8192));
-    // Absent X-Piece-Size (piece_size 0) is assumed aligned, so a fetcher
-    // talking to an older peer still reads the bits it advertised.
+    // Absent X-Piece-Size (0, older peer) is assumed aligned.
     const unknown = HaveBits{ .bits = &bits, .piece_size = 0 };
     try std.testing.expect(unknown.hasPiece(0, 8192));
 }
@@ -1669,14 +1483,12 @@ test "bearer compare is length-independent" {
     try std.testing.expect(!bearerOk("Bearer secre", "secret"));
     try std.testing.expect(!bearerOk("Bearer secretx", "secret"));
     try std.testing.expect(!bearerOk("secret", "secret"));
-    // Scheme match is case-insensitive (RFC 9110 auth-scheme); a peer that
-    // sent "bearer" must still authenticate. The token itself is not folded.
+    // Auth scheme is case-insensitive (RFC 9110); token is case-sensitive.
     try std.testing.expect(bearerOk("bearer secret", "secret"));
     try std.testing.expect(bearerOk("BEARER secret", "secret"));
     try std.testing.expect(!bearerOk("Bearer Secret", "secret"));
     try std.testing.expect(!bearerOk("Basic secret", "secret"));
-    // headerGet trims the header value, but interior padding after the
-    // scheme still reaches here; surrounding space/tab on the token is trim.
+    // Trim surrounding space/tab around token after scheme.
     try std.testing.expect(bearerOk("Bearer  secret", "secret"));
     try std.testing.expect(bearerOk("Bearer secret\t", "secret"));
     try std.testing.expect(!bearerOk("Bearer ", "secret"));
@@ -1702,8 +1514,7 @@ test "lease json roundtrip" {
     try std.testing.expectEqual(@as(u16, 18080), parsed.value.addrs[1].port);
     try std.testing.expectEqual(@as(u32, 10000), parsed.value.addrs[1].mbps);
 
-    // Lease documents come off shared NFS storage: unknown fields from a
-    // newer peer must be tolerated...
+    // Tolerate unknown fields from newer peers on shared NFS...
     {
         const extended = "{\"id\":\"n1\",\"until\":5,\"addrs\":[],\"proto_version\":9}";
         const p = try parseLease(std.testing.allocator, extended);
@@ -1713,16 +1524,11 @@ test "lease json roundtrip" {
     // ...while malformed JSON is rejected, not half-parsed.
     try std.testing.expectError(error.UnexpectedEndOfInput, parseLease(std.testing.allocator, "{\"id\":"));
     try std.testing.expectError(error.SyntaxError, parseLease(std.testing.allocator, "not json at all"));
-    // Well-formed JSON missing the required addrs list is malformed too:
-    // a peer publishing such a document must fail closed here, never read
-    // downstream as an empty-address (unreachable) or empty-cluster node.
+    // Missing required fields (`addrs`, `id`) must fail closed.
     try std.testing.expectError(error.MissingField, parseLease(std.testing.allocator, "{\"id\":\"n1\",\"until\":5}"));
     try std.testing.expectError(error.MissingField, parseLease(std.testing.allocator, "{\"until\":5,\"addrs\":[]}"));
 
-    // The writer refuses an undersized buffer instead of truncating: publish
-    // ships this document verbatim to every peer, so a torn tail would look
-    // like a corrupt lease and drop the node from the cluster silently. The
-    // exact fit succeeds byte-for-byte; one byte short is refused whole.
+    // Undersized buffer must fail whole (`WriteFailed`), never truncate.
     var tight: [128]u8 = undefined;
     const single = [_]LeaseAddr{.{ .ip = "192.168.0.11", .port = default_port, .mbps = 7 }};
     const full = try formatLease(&tight, "spark1", 1710000060, &single);
@@ -1730,16 +1536,12 @@ test "lease json roundtrip" {
     try std.testing.expectEqualStrings(full, try formatLease(tight[0..need], "spark1", 1710000060, &single));
     try std.testing.expectError(error.WriteFailed, formatLease(tight[0 .. need - 1], "spark1", 1710000060, &single));
 
-    // Invalid UTF-8, DEL, and truncated UTF-8 are refused whole too: the
-    // verbatim embedding would otherwise publish bytes every peer's
-    // parser rejects (SyntaxError), dropping the node from the cluster.
+    // Refuse invalid/truncated UTF-8 and DEL that would emit unparseable JSON.
     try std.testing.expectError(error.LeaseStringUnclean, formatLease(&tight, "\xff", 1710000060, &single));
     try std.testing.expectError(error.LeaseStringUnclean, formatLease(&tight, "a\xc3", 1710000060, &single));
     try std.testing.expectError(error.LeaseStringUnclean, formatLease(&tight, "a\x7fb", 1710000060, &single));
     try std.testing.expectError(error.LeaseStringUnclean, formatLease(&tight, "spark1", 1710000060, &[_]LeaseAddr{.{ .ip = "\xff", .port = default_port }}));
-    // A valid non-ASCII UTF-8 id (e.g. "caf\xc3\xa9") is still clean here:
-    // validId at the publish site is the ASCII gate, formatLease's job is
-    // only to never publish unreadable JSON.
+    // Valid UTF-8 passes here; `discover.validId` is the ASCII gate at publish.
     try std.testing.expect((try formatLease(&tight, "caf\xc3\xa9", 1710000060, &single)).len > 0);
 }
 
@@ -1767,18 +1569,10 @@ const fuzz_lease_corpus = [_][]const u8{
     &seed_lease_extreme_addrs,
 };
 
-/// True when s survives formatLease's verbatim embedding: the writer does
-/// no JSON escaping, so a quote, backslash, or C0 byte would publish a
-/// document every peer's parser refuses, and invalid UTF-8 would publish
-/// bytes std.json refuses on read (SyntaxError). Producers gate ids
-/// through discover.validId (printable ASCII); this mirrors just the
-/// JSON-hostile part of that gate, plus UTF-8 validity, so a caller that
-/// bypasses validId (a future non-ASCII id) cannot publish a lease whose
-/// own peers reject as corrupt and silently drop the node from the
-/// cluster. DEL (0x7f) is also rejected: it is not valid in a JSON string
-/// per RFC 8259's unescaped range and validId already excludes it.
-/// Note: a lone-surrogate escape (`\uD800`) is rejected by the parser
-/// itself (SyntaxError), so no parsed lease ever carries one here.
+/// True if `s` is safe for `formatLease`'s verbatim JSON embedding: valid UTF-8
+/// with no C0, DEL (0x7f), '"', or '\\'. Mirrors the JSON-safety half of
+/// `discover.validId` so callers bypassing `validId` cannot publish unreadable
+/// leases. (Lone-surrogate escapes are already rejected by `std.json`.)
 fn leaseJsonClean(s: []const u8) bool {
     if (!std.unicode.utf8ValidateSlice(s)) return false;
     for (s) |ch| {
@@ -1787,12 +1581,8 @@ fn leaseJsonClean(s: []const u8) bool {
     return true;
 }
 
-/// Lease documents cross a trust boundary twice: written by one node onto
-/// shared NFS storage, parsed by every peer (refresh, `modelfs peers`).
-/// The harness asserts fail-closed parsing, determinism across re-reads,
-/// and the writer contract: any parsed document whose strings carry no
-/// JSON-hostile bytes must survive a formatLease/parseLease cycle with all
-/// values intact. Documents with hostile ids legitimately skip that leg.
+/// Fuzzes shared-NFS lease docs: fail-closed parsing, deterministic re-reads,
+/// and lossless `formatLease`/`parseLease` round-trips for `leaseJsonClean` docs.
 fn fuzzLeaseDocOne(_: void, smith: *std.testing.Smith) anyerror!void {
     const gpa = std.testing.allocator;
     var doc_buf: [512]u8 = undefined;
@@ -1839,16 +1629,10 @@ test "fuzz lease document parsing fails closed and round-trips clean docs" {
     try std.testing.fuzz({}, fuzzLeaseDocOne, .{ .corpus = &fuzz_lease_corpus });
 }
 
-// The URL codec is one wire contract split across the peer trust boundary:
-// clients escape model paths into the query string (sendRequest) and servers
-// decode them back (the relOk gate). Only the decode half sits inside the
-// request-head harness, so an encoder/decoder drift there -- say a "+"
-// folding or case-insensitive hex change on one side alone -- would silently
-// split one file into two spellings instead of failing loudly. This harness
-// pins the pair end to end.
+// End-to-end URL codec fuzz harness pinning `urlEncode` (`sendRequest`) and
+// `urlDecode` (`relOk` gate) together against drift across the trust boundary.
 
-/// RFC 3986 unreserved set, derived independently of urlEncode's lookup
-/// table so a corrupted table cannot self-confirm the length oracle below.
+/// Independent RFC 3986 unreserved check (avoids reusing `unreserved_lut`).
 fn codecUnreserved(ch: u8) bool {
     return switch (ch) {
         'A'...'Z', 'a'...'z', '0'...'9', '-', '_', '.', '~' => true,
@@ -1862,8 +1646,7 @@ fn expectedEncodedLen(s: []const u8) usize {
     return n;
 }
 
-/// Two framed slices per corpus entry: the path the client encodes, then an
-/// arbitrary wire form fed straight into the decoder.
+/// Two framed slices per corpus entry: client path to encode, then raw wire input.
 fn codecEntry(comptime name: []const u8, comptime wire: []const u8) [8 + name.len + wire.len]u8 {
     var out: [8 + name.len + wire.len]u8 = undefined;
     std.mem.writeInt(u32, out[0..4], @intCast(name.len), .little);
@@ -1898,13 +1681,8 @@ const fuzz_codec_corpus = [_][]const u8{
     &seed_codec_expanded_utf8,
 };
 
-/// Asserts the codec contract from both ends of the trust boundary: the
-/// encoded form's length matches an independent RFC 3986 oracle exactly
-/// (tight buffer succeeds, one byte short refuses), carries only unreserved
-/// bytes and complete uppercase-hex escapes, decodes back to the original
-/// bytes, and the decoder alone never asks for more room than its input --
-/// so server-side callers sizing buffers off the query length cannot be
-/// made to fail by any crafted request line.
+/// Asserts exact encoded length vs RFC 3986 oracle (exact fit / -1 overflow),
+/// valid unreserved/%XX output, lossless round-trip, and `dec.len <= wire.len`.
 fn fuzzUrlCodecOne(_: void, smith: *std.testing.Smith) anyerror!void {
     var name_buf: [256]u8 = undefined;
     const name = name_buf[0..smith.slice(&name_buf)];
@@ -1954,25 +1732,13 @@ test "fuzz url codec round-trips across the peer trust boundary" {
     try std.testing.fuzz({}, fuzzUrlCodecOne, .{ .corpus = &fuzz_codec_corpus });
 }
 
-// headerGet, queryGet, parseRange, parseContentRange, and httpStatusIs
-// are the extraction layer every untrusted-byte decision rides:
-// Authorization on both server and client, Content-Length and
-// X-Piece-Size sizing the bitmap allocation, the path= query parameter
-// feeding the relOk gate, the Range clamp before origin reads,
-// Content-Range binding a 206 body to the offset the fetch asked for,
-// and the 3-digit status gate that decides whether a /have 200, /have
-// 404, or /data 206 is even a reply. The harnesses above execute them
-// on every input but read their expectations back through these same
-// functions -- a drift there (returning the last duplicate instead of
-// the first, matching a prefix of the name, trimming more than OWS,
-// wrapping a 21-digit value, treating `2000` as `200`) would reconfirm
-// itself in every assertion and ship silently. These oracles restate
-// each contract independently so the fuzzer sees the difference.
+// Independent oracles for wire extractors (`headerGet`, `queryGet`, `parseRange`,
+// `parseContentRange`, `httpStatusIs`) so parser drift (duplicate precedence,
+// prefix matching, OWS trimming, overflow, `2000` vs `200`) cannot self-confirm.
 
 fn refHeaderGet(head: []const u8, name: []const u8) ?[]const u8 {
-    // Manual offset walk instead of splitSequence: skip the status/request
-    // line, then scan lines until the blank terminator, honoring exact-name
-    // case-insensitive matches and space/tab-only OWS trimming.
+    // Manual offset walk (not `splitSequence`): skip line 1, stop at blank line,
+    // case-insensitive exact-name match, space/tab OWS trim.
     const first_end = std.mem.find(u8, head, "\r\n") orelse return null;
     var pos: usize = first_end + 2;
     while (pos <= head.len) {
@@ -2007,11 +1773,8 @@ fn refQueryGet(target: []const u8, key: []const u8) ?[]const u8 {
     return null;
 }
 
-/// Overflow via parseInt's machinery instead of parseU64Fast's hand-rolled
-/// mul/add ladder, so a corrupted ladder cannot self-confirm (same shape as
-/// main.zig's refParseSize). The digit pre-scan keeps parseInt's sign and
-/// underscore tolerance out of the accepted set. Test-only; peer.zig
-/// aliases this copy instead of carrying a second one.
+/// Digit-only `u64` oracle using `std.fmt.parseInt` (independent of `parseU64Fast`
+/// mul/add ladder). Test-only; aliased by `peer.zig`.
 pub fn refDigitsU64(s: []const u8) ?u64 {
     if (s.len == 0) return null;
     for (s) |ch| {
@@ -2061,9 +1824,8 @@ fn refParseContentRange(h: []const u8) ?ContentRange {
     return .{ .start = start, .end = end, .complete = complete };
 }
 
-/// Independent restatement of httpStatusIs: "HTTP/1.1" SP 3DIGIT, then
-/// end-of-line or SP. Digit math instead of parseU64Fast so a corrupted
-/// 3-digit slice cannot self-confirm.
+/// Independent `httpStatusIs` oracle: `"HTTP/1.1 " 3DIGIT (EOL / SP)`.
+/// Uses direct digit math instead of `parseU64Fast`.
 pub fn refHttpStatusIs(status_line: []const u8, code: u16) bool {
     const tag = "HTTP/1.1 ";
     if (status_line.len < tag.len + 3) return false;
@@ -2078,9 +1840,7 @@ pub fn refHttpStatusIs(status_line: []const u8, code: u16) bool {
     return status_line[tag.len + 3] == ' ';
 }
 
-/// Five framed slices per corpus entry: the raw head, the header name to
-/// look up in it, the request target queryGet scans, the Range value, and
-/// the Content-Range value the fetch client binds a 206 body against.
+/// Five framed slices per corpus entry: head, header name, target, Range, Content-Range.
 fn extractEntry(
     comptime head: []const u8,
     comptime name: []const u8,
@@ -2240,14 +2000,9 @@ const fuzz_extract_corpus = [_][]const u8{
     &seed_extract_status_bare,
 };
 
-/// Asserts each extractor against its independent oracle on arbitrary bytes:
-/// identical accept/reject and identical values for headerGet, queryGet,
-/// parseRange, parseContentRange, and httpStatusIs; a canonically
-/// reformatted accepted range, Content-Range, or 3-digit status reparses
-/// to the same bounds/code; and the first-match-wins property the wire
-/// depends on holds for duplicated headers and repeated query keys
-/// (synthesized only when the fuzzed name/key cannot corrupt the frame
-/// itself).
+/// Checks `headerGet`, `queryGet`, `parseRange`, `parseContentRange`, and
+/// `httpStatusIs` against independent oracles, canonical reparse round-trips,
+/// and first-match-wins on duplicated headers/query keys.
 fn fuzzExtractorsOne(_: void, smith: *std.testing.Smith) anyerror!void {
     var head_buf: [512]u8 = undefined;
     const head = head_buf[0..smith.slice(&head_buf)];
@@ -2334,10 +2089,7 @@ fn fuzzExtractorsOne(_: void, smith: *std.testing.Smith) anyerror!void {
         } else try std.testing.expect(got == null);
     }
 
-    // First match wins on both extraction layers, spelled out because the
-    // reply-side allocation sizes ride exactly the first Content-Length a
-    // peer sends. Synthesis needs a name/key free of frame bytes; hostile
-    // spellings stay covered by the oracle legs above.
+    // First-match-wins check for frame-safe names/keys (e.g. first Content-Length).
     const clean = struct {
         fn frame(s: []const u8) bool {
             for (s) |ch| {
@@ -2357,8 +2109,7 @@ fn fuzzExtractorsOne(_: void, smith: *std.testing.Smith) anyerror!void {
         try std.testing.expectEqualStrings("2", queryGet(dup, name).?);
     }
 
-    // Drawn after the five framed slices so existing corpus entries keep
-    // their field mapping; 200/206/404 already ran on the status line.
+    // Drawn last to preserve corpus field mapping; 200/206/404 already checked.
     {
         const status_end = std.mem.find(u8, head, "\r\n") orelse head.len;
         const drawn: u16 = @truncate(smith.value(u64));

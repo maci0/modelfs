@@ -1,8 +1,6 @@
-//! Local piece cache: per-file
-//! bitfields with persisted sidecars, hydration claims, pinning, hole-punch
-//! culling (in-memory and disk-only victims), and the cache/origin artifact
-//! path helpers CLI verify/dupes use (`cacheMetaPath`, `sidecarPieceSize`,
-//! `manifestPath`, `manifestsDirPath`).
+//! Local piece cache: per-file bitfields, persisted sidecars, hydration claims,
+//! pinning, hole-punch culling (in-memory and disk-only), and CLI verify/dupes
+//! path helpers (`cacheMetaPath`, `sidecarPieceSize`, `manifestPath`, `manifestsDirPath`).
 const std = @import("std");
 const piece = @import("piece.zig");
 const proto = @import("proto.zig");
@@ -15,59 +13,40 @@ const c = sys.c;
 /// and `modelfs status` reads it. Not a piece sidecar (`data/`, `meta/`, `pin/`).
 pub const status_file = "status.json";
 
-/// Process-lifetime operation counters, published in status.json every
-/// discovery tick (plus one summary log line per tick while anything moved).
-/// This is the daemon's metrics surface: per-event logs would flood the
-/// journal at piece granularity, so steady-state work lands here instead and
-/// only failures stay in the log. Atomics because FUSE handlers, peer HTTP
-/// handlers, and background workers all bump them concurrently.
+/// Process-lifetime atomic counters (bumped concurrently by FUSE, peer HTTP,
+/// and background workers), published in status.json and one summary log line
+/// per discovery tick while anything moved (steady-state work stays out of logs).
 pub const Stats = struct {
-    /// FUSE read outcomes. reads_err counts service-side failures only:
-    /// origin stat failure, cache-entry OOM, hydration failure, or a failed
-    /// cache read. Caller misuse (traversal paths, bad offsets, EISDIR) stays
-    /// uncounted so the error rate tracks service health, not client bugs.
+    /// FUSE read outcomes. `reads_err` counts service failures only (origin stat,
+    /// entry OOM, hydration, cache read), excluding caller misuse (traversal, bad offsets, EISDIR).
     reads_ok: std.atomic.Value(u64) = .init(0),
     reads_err: std.atomic.Value(u64) = .init(0),
-    /// Fully-cached FUSE reads: ensureRange was skipped and the cache
-    /// served the range. Hit rate is reads_warm / reads_ok; a node whose
-    /// cache is not earning its keep shows fills climbing and this flat.
+    /// Fully-cached FUSE reads (skipped `ensureRange`; cache served range).
+    /// Hit rate = `reads_warm / reads_ok`.
     reads_warm: std.atomic.Value(u64) = .init(0),
     bytes_read: std.atomic.Value(u64) = .init(0),
-    /// Cumulative wall time inside mf_read, every op included (warm path
-    /// pays two clock reads). Divided by attempted reads it is the average
-    /// read latency the tick line publishes; nothing else in this daemon
-    /// answers "reads got slow".
+    /// Cumulative `mf_read` wall time across all ops (warm path pays two clock reads);
+    /// divided by attempted reads gives tick average read latency.
     read_nanos: std.atomic.Value(u64) = .init(0),
     reads_completed: std.atomic.Value(u64) = .init(0),
-    /// FUSE open failures for service reasons, the open-side twin of
-    /// reads_err: a cache entry the daemon could not build (allocation
-    /// failure) or an origin size it cannot read. Every FUSE read traverses
-    /// an open, so without this counter a mount whose entry allocations
-    /// fail answers ENOMEM to every client while status.json and the tick
-    /// line stay flat -- the identical failure on the read path already
-    /// moves reads_err, this one moved nothing.
+    /// Service-side FUSE open failures (entry allocation failure or unreadable origin
+    /// size); open-side twin of `reads_err` so allocation failures surfaced at open
+    /// move status.json and the tick line.
     opens_err: std.atomic.Value(u64) = .init(0),
-    /// Cache-entry warmup failures after a create already landed on the
-    /// origin. The create itself succeeds (mf_create reports the client's
-    /// syscall, not the warmup), so this is counted apart from opens_err:
-    /// an engine looping create/write on a mount that cannot hold entries
-    /// is otherwise visible only as one warning per create.
+    /// Cache-entry warmup failures after `mf_create` succeeded on origin; counted
+    /// separately from `opens_err` because the client's create syscall still succeeds.
     create_warmup_err: std.atomic.Value(u64) = .init(0),
     writes_ok: std.atomic.Value(u64) = .init(0),
     writes_err: std.atomic.Value(u64) = .init(0),
     bytes_written: std.atomic.Value(u64) = .init(0),
-    /// Cumulative wall time inside mf_write. wr_us on the tick line is the
-    /// only signal that origin writes stalled (NFS), the write-side twin of
-    /// read_nanos.
+    /// Cumulative `mf_write` wall time; drives tick `wr_us` (origin/NFS write stalls).
     write_nanos: std.atomic.Value(u64) = .init(0),
     writes_completed: std.atomic.Value(u64) = .init(0),
     fsync_ok: std.atomic.Value(u64) = .init(0),
     fsync_err: std.atomic.Value(u64) = .init(0),
     fsync_nanos: std.atomic.Value(u64) = .init(0),
     fsync_completed: std.atomic.Value(u64) = .init(0),
-    /// Metadata operation latencies: getattr, open, statfs (ns).
-    /// Every FUSE request traverses getattr; without these the tick line
-    /// only answers "data reads got slow" while metadata storms stay invisible.
+    /// Metadata op latencies (ns) for `getattr`, `open`, and `statfs`.
     getattr_nanos: std.atomic.Value(u64) = .init(0),
     open_nanos: std.atomic.Value(u64) = .init(0),
     statfs_nanos: std.atomic.Value(u64) = .init(0),
@@ -76,80 +55,57 @@ pub const Stats = struct {
     fills_origin: std.atomic.Value(u64) = .init(0),
     bytes_from_peer: std.atomic.Value(u64) = .init(0),
     bytes_from_origin: std.atomic.Value(u64) = .init(0),
-    /// Content-Length of accepted /have 200 and /data 206 replies.
-    /// Counted when the status goes on the wire, not after the body drain, so a
-    /// client that has already read the reply cannot race the bump. Truncated
-    /// sends keep the count and a warn. A serving node is otherwise
-    /// indistinguishable from an idle one: http_5xx only moves when replies fail.
+    /// Content-Length of accepted `/have` 200 and `/data` 206 replies, counted when
+    /// status goes on the wire (before body drain, avoiding client races). Truncated
+    /// sends keep the count and log a warning.
     bytes_to_peer: std.atomic.Value(u64) = .init(0),
-    /// Cumulative wall time per piece fill by tier, claim through cache
-    /// write. This is the stall a FUSE reader or a fetching peer eats on a
-    /// miss; peer-serving origin hydrations count here too.
+    /// Cumulative piece-fill wall time by tier (claim through cache write),
+    /// including peer-serving origin hydrations.
     fill_peer_nanos: std.atomic.Value(u64) = .init(0),
     fill_origin_nanos: std.atomic.Value(u64) = .init(0),
-    /// Fill failures by tier: peer fetch failed (fell through to origin or
-    /// EIO), origin read failed, cache write refused hydrated bytes, and
-    /// peer bytes rejected by digest verification (fill_err_verify: the
-    /// fetched bytes did not match the trusted hash, so they were discarded
-    /// and the piece refilled from origin).
+    /// Fill failures by tier: peer fetch failed (fell through to origin or EIO),
+    /// origin read failed, cache write failed, or peer bytes failed digest verification
+    /// (`fill_err_verify`: discarded and refilled from origin).
     fill_err_peer: std.atomic.Value(u64) = .init(0),
     fill_err_origin: std.atomic.Value(u64) = .init(0),
     fill_err_cache: std.atomic.Value(u64) = .init(0),
     fill_err_verify: std.atomic.Value(u64) = .init(0),
-    /// Peer /data replies dropped because the cached bytes being
-    /// served failed at-rest verification against their trusted digest (hole
-    /// zeros, bit rot, local tamper). The fetching peer falls through to
-    /// the next path or the origin, so the fleet keeps serving; this counter
-    /// is how a node whose cache is silently corrupt is visible in status.json.
+    /// Peer `/data` replies dropped after cached bytes failed at-rest digest checks
+    /// (holes, bit rot, local tamper); fetcher falls back to another peer or origin.
     serve_verify_fail: std.atomic.Value(u64) = .init(0),
-    /// /have probes that failed for reasons other than a healthy 404 miss
-    /// (dead peer, auth mismatch, malformed reply). A fleet silently
-    /// degraded to NFS-only shows here while reads keep succeeding.
+    /// `/have` probe failures other than 404 misses (dead peer, auth mismatch,
+    /// malformed reply), exposing silent degradation to NFS-only.
     probe_err: std.atomic.Value(u64) = .init(0),
-    /// Discovery-tick lease publish write/rename failures. An idle node
-    /// with a dead origin never touches getattr/read, so without this the
-    /// outage is only origin_down in status.json and the tick line stays
-    /// silent. One increment per failed publish, not per FUSE op.
+    /// Discovery-tick lease publish write/rename failures (1 per failed publish);
+    /// surfaces dead-origin outages on idle nodes in tick logs, not just `origin_down`.
     lease_err: std.atomic.Value(u64) = .init(0),
-    /// getattr/open/readdir origin-infrastructure failures (EIO/ESTALE/
-    /// ETIMEDOUT). md_us is time, not outcomes: an NFS outage during `ls`
-    /// would otherwise look like a slow-but-healthy metadata interval.
+    /// Origin-infrastructure failures (EIO/ESTALE/ETIMEDOUT) in `getattr`/`open`/`readdir`,
+    /// distinguishing NFS outages from slow metadata (`md_us`).
     meta_err: std.atomic.Value(u64) = .init(0),
     pieces_culled: std.atomic.Value(u64) = .init(0),
-    /// Peer HTTP server: accepted /have 200 and /data 206 replies, rejected
-    /// bearer tokens, and 5xx replies served. http_ok is the missing half of
-    /// the error rate: without it a node serving pieces looks idle.
+    /// Peer HTTP server outcomes: accepted `/have` 200 and `/data` 206 (`http_ok`),
+    /// rejected bearer tokens, and 5xx replies.
     http_ok: std.atomic.Value(u64) = .init(0),
     http_unauthorized: std.atomic.Value(u64) = .init(0),
     http_5xx: std.atomic.Value(u64) = .init(0),
     http_send_err: std.atomic.Value(u64) = .init(0),
-    /// Connections dropped for incomplete or unroutable request heads, plus
-    /// requests answered with HTTP 400. Counts each rejection once without
-    /// a per-rejection warning; the inflight cap does not bound their rate.
+    /// Connections dropped for incomplete/unroutable heads plus HTTP 400 replies;
+    /// counted once without per-rejection warnings (unbounded by the inflight cap).
     http_malformed: std.atomic.Value(u64) = .init(0),
-    /// Connections closed unaccepted because every inflight slot was taken:
-    /// work this node actively refused while it looked up from the outside.
-    /// Without the count a saturated server is indistinguishable from a
-    /// quiet one -- fetchers time out and nothing on this node says why.
+    /// Connections closed unaccepted because all inflight slots were taken,
+    /// surfacing server saturation in status.json and tick logs.
     http_dropped: std.atomic.Value(u64) = .init(0),
-    /// Unsupported HTTP methods (non-GET). Deduplicated at warn level; every
-    /// occurrence still counts here so a probing campaign is not silent.
+    /// Unsupported HTTP methods (non-GET); warn-deduplicated, counted per hit.
     http_405: std.atomic.Value(u64) = .init(0),
-    /// Cumulative wall time inside /have and /data handlers.
-    /// http_us on the tick line is the serving-side twin of rd_us: without it
-    /// a node whose peer replies are slow looks healthy (http_ok climbing,
-    /// inflight low between requests). 401, 405, malformed heads, and /ping
-    /// stay untimed: /ping is liveness, and timing it would make a health
-    /// check fire an otherwise-idle tick line of zeros.
+    /// Cumulative `/have` and `/data` handler wall time (drives tick `http_us`).
+    /// Excludes 401, 405, malformed heads, and `/ping` so health checks do not emit
+    /// idle tick lines.
     http_nanos: std.atomic.Value(u64) = .init(0),
     http_completed: std.atomic.Value(u64) = .init(0),
 
-    /// Consistent copy of every counter for diffing between discovery ticks
-    /// and for status.json formatting. Snap's field list is the single
-    /// source of truth for what gets published: snap() below loads these
-    /// fields generically and statusJson emits them generically, so a new
-    /// counter rides every output by adding its three declarations here --
-    /// never by editing a format string in another module.
+    /// Snapshot of all counters for tick diffs and `status.json`. Single source of
+    /// truth: `snap()` and `statusJson` iterate its fields generically, so adding a
+    /// counter only requires declarations here.
     pub const Snap = struct {
         reads_ok: u64 = 0,
         reads_err: u64 = 0,
@@ -198,9 +154,7 @@ pub const Stats = struct {
         http_completed: u64 = 0,
     };
 
-    // Every Stats counter must have a Snap counterpart, or it compiles fine
-    // while silently dropping out of every published output (status.json,
-    // the tick line); make the omission a compile error instead.
+    // Require every Stats counter to have a Snap field so none are silently omitted.
     comptime {
         for (@typeInfo(Stats).@"struct".field_names) |name| {
             if (!@hasField(Snap, name)) @compileError("Stats." ++ name ++ " has no Snap counterpart; the counter would never be published");
@@ -216,34 +170,23 @@ pub const Stats = struct {
     }
 };
 
-/// ENOENT is the expected already-gone case; any other unlink failure would
-/// leave stale cache artifacts that a same-size recreate can resurrect.
-/// Callers span forget, distrust, and the reaper's purges, so the line names
-/// the artifact rather than attributing itself to one of them.
+/// Unlinks an artifact, warning on errors other than ENOENT (stale artifacts can
+/// resurrect on same-size recreate). Shared by `forget`, `distrust`, and reaper purges.
 fn unlinkOrWarn(path_z: [*:0]const u8, what: []const u8, rel: []const u8) void {
     const rc = sys.unlink(path_z);
     if (rc != 0 and rc != -c.ENOENT)
         std.log.warn("cannot remove cached {s} for {s} (errno {d})", .{ what, rel, -rc });
 }
 
-/// Origin file identity used to detect a same-size rewrite that size-only
-/// reconciliation cannot see (another node's FUSE write, or a direct write
-/// into the origin tree). Trailer on `meta/*.pieces` and on origin
-/// piece-hash manifests; optional, so older sidecars and manifests still
-/// load. An unknown identity skips the check.
+/// Origin file identity detecting same-size rewrites invisible to size-only
+/// reconciliation (remote FUSE or direct origin writes). Optional trailer on
+/// `meta/*.pieces` and origin manifests; unknown identity skips the check.
 ///
-/// The stamp is (mtime, ctime) + ino, never mtime alone. mtime is
-/// wall-clock-derived: a writer whose clock steps backward (NTP correction,
-/// suspend-resume with a stale RTC) stamps a rewrite with an mtime at or
-/// before the previous write's, and an explicit `utimensat` can pin mtime
-/// to any value -- both read as "NFS lag" to an mtime-only comparison, so
-/// stale cached pieces kept serving the old bytes. ctime is set by the
-/// kernel on every metadata/content change and cannot be set from
-/// userspace, so a rewrite that preserves mtime (same-tick write, pinned
-/// mtime, backward clock step) still moves ctime and is detected. The
-/// pre-ctime 24-byte trailer remains decodable under the mtime-only rules
-/// (`ctime_known` false), so a mixed-version fleet degrades to the v1
-/// checks instead of refusing each other's artifacts.
+/// Uses `(mtime, ctime) + ino`, never mtime alone: NTP steps, stale RTCs, or
+/// `utimensat` can leave mtime older or unchanged (looking like NFS lag), whereas
+/// kernel-maintained `ctime` advances on every metadata/content change. Legacy
+/// 24-byte v1 trailers (`ctime_known = false`) decode under mtime-only rules for
+/// mixed-version fleet compatibility.
 const ExchangeSlot = struct { a: []u8 = "", b: []u8 = "", id_a: OriginId = .{}, id_b: OriginId = .{}, epoch_a: u64 = 0, epoch_b: u64 = 0, used: bool = false };
 
 pub const OriginId = struct {
@@ -253,9 +196,7 @@ pub const OriginId = struct {
     ctime_sec: i64 = 0,
     ctime_nsec: i64 = 0,
     known: bool = false,
-    /// False for a v1 (24-byte) trailer or an unknown identity: no ctime
-    /// stamp was recorded, so the predicates fall back to the mtime-only
-    /// rules exactly as before ctime existed.
+    /// False for v1 (24-byte) trailers or unknown identity; falls back to mtime-only rules.
     ctime_known: bool = false,
 
     /// Writers emit the v2 layout; readers accept v1 at the trailer sites.
@@ -274,8 +215,7 @@ pub const OriginId = struct {
         };
     }
 
-    /// Lexicographic (sec, nsec) stamp order: the second field only ever
-    /// breaks a tie on the first.
+    /// Lexicographic `(sec, nsec)` comparison.
     fn stampLess(a_sec: i64, a_nsec: i64, b_sec: i64, b_nsec: i64) bool {
         if (a_sec != b_sec) return a_sec < b_sec;
         return a_nsec < b_nsec;
@@ -285,33 +225,25 @@ pub const OriginId = struct {
         return a_sec == b_sec and a_nsec == b_nsec;
     }
 
-    /// True when `observed` is a different object or a strictly newer write
-    /// of the same object. A rewrite counts when either stamp advances:
-    /// mtime can be pinned or stepped backward by a clock correction, and
-    /// ctime never moves backward for a completed change, so an older mtime
-    /// beside a newer ctime is a rewrite, not lag. NFS attribute lag still
-    /// presents both stamps older together and keeps the entry.
+    /// True when `observed` is a different inode or strictly newer write. Either
+    /// advancing stamp counts (handles pinned/stepped mtime via ctime); NFS lag
+    /// leaves both stamps older and keeps the entry.
     fn contentChanged(recorded: OriginId, observed: OriginId) bool {
         if (!recorded.known or !observed.known) return false;
         if (recorded.ino != observed.ino) return true;
         if (stampLess(recorded.mtime_sec, recorded.mtime_nsec, observed.mtime_sec, observed.mtime_nsec)) return true;
-        // ctime joins only when both sides carry a stamp (both v2; a mixed
-        // v1/v2 pair falls back to the mtime-only rule above, so a legacy
-        // manifest still matches a current entry instead of retry-looping).
+        // Mixed v1/v2 falls back to mtime-only so legacy manifests still match.
         if (recorded.ctime_known != observed.ctime_known) return false;
         return stampLess(recorded.ctime_sec, recorded.ctime_nsec, observed.ctime_sec, observed.ctime_nsec);
     }
 
-    /// True when `observed` names the same inode with both stamps strictly
-    /// older than `recorded` (e.g. lagging NFS attribute cache or a reader
-    /// stat that raced a concurrent write on this node). Mixed stamps are
-    /// not lag: a newer ctime condemns the entry even when mtime went back.
+    /// True when `observed` is the same inode with stamps older than `recorded`
+    /// (NFS lag or concurrent local write race); a newer ctime disqualifies lag.
     fn strictlyOlderSameIno(recorded: OriginId, observed: OriginId) bool {
         if (!recorded.known or !observed.known) return false;
         if (recorded.ino != observed.ino) return false;
         const mtime_older = stampLess(observed.mtime_sec, observed.mtime_nsec, recorded.mtime_sec, recorded.mtime_nsec);
-        // Mixed v1/v2: no comparable ctime stamp, so mtime order alone
-        // decides lag, exactly as before ctime existed.
+        // Mixed v1/v2: mtime order alone decides lag.
         if (recorded.ctime_known != observed.ctime_known) return mtime_older;
         const ctime_older = stampLess(observed.ctime_sec, observed.ctime_nsec, recorded.ctime_sec, recorded.ctime_nsec);
         const mtime_newer = stampLess(recorded.mtime_sec, recorded.mtime_nsec, observed.mtime_sec, observed.mtime_nsec);
@@ -321,10 +253,8 @@ pub const OriginId = struct {
             (mtime_older or ctime_older) and !mtime_newer and !ctime_newer;
     }
 
-    /// Both sides named and the same object at the same stamps. Manifest
-    /// load uses this (not contentChanged): a newer published identity
-    /// is a rewrite this node has not observed yet, and must not mix
-    /// those hashes into the current entry.
+    /// Exact known identity match (used by manifest load so a newer rewrite's
+    /// hashes never mix into an entry this node has not reconciled).
     pub fn eql(a: OriginId, b: OriginId) bool {
         if (!a.known or !b.known) return false;
         if (a.ctime_known != b.ctime_known)
@@ -334,12 +264,9 @@ pub const OriginId = struct {
             stampEql(a.ctime_sec, a.ctime_nsec, b.ctime_sec, b.ctime_nsec);
     }
 
-    /// True when this identity is a strictly newer write than `st`'s mtime.
-    /// A piece-hash manifest sampled at `st` then predates the rewrite and
-    /// must not fill `Cached.hashes` (it still names the previous object's
-    /// digests at the same file_size). ctime joins the check for the same
-    /// reason mtime alone is not a rewrite clock: a pinned-mtime rewrite
-    /// still advances ctime past the sampled artifact.
+    /// True when this identity is strictly newer than `st`'s mtime or ctime,
+    /// meaning a manifest sampled at `st` predates a rewrite (including pinned-mtime
+    /// rewrites) and must not populate `Cached.hashes`.
     fn newerThanMtime(self: OriginId, st: c.struct_stat) bool {
         if (!self.known) return false;
         if (stampLess(st.st_mtim.tv_sec, @as(i64, @intCast(st.st_mtim.tv_nsec)), self.mtime_sec, self.mtime_nsec)) return true;
@@ -354,8 +281,7 @@ pub const OriginId = struct {
         std.mem.writeInt(i64, out[32..40], self.ctime_nsec, .little);
     }
 
-    /// Appends the v2 trailer at body.len in buf, returning the extended
-    /// slice. Callers size buf for body + trailer when known.
+    /// Appends the v2 trailer at `body.len` in `buf` (caller sizes `buf` for both).
     fn appendTo(self: OriginId, buf: []u8, body: []const u8) []const u8 {
         var trailer: [encoded_len]u8 = undefined;
         self.write(&trailer);
@@ -363,15 +289,10 @@ pub const OriginId = struct {
         return buf[0 .. body.len + encoded_len];
     }
 
-    /// Floor-carry normalization for one (sec, nsec) stamp off shared
-    /// storage. The kernel only ever writes `0 <= nsec < 1_000_000_000`,
-    /// and the predicates order `(sec, nsec)` lexicographically, so an
-    /// out-of-range nanosecond field from a planted trailer would alias
-    /// a different instant (100 s + 2 s of nanoseconds reading below the
-    /// kernel's 101 s stamp). Carry whole seconds into the second field;
-    /// a carry past the i64 end saturates at the last representable stamp
-    /// instead of wrapping into the opposite century. Kernel-written
-    /// trailers are already normalized and pass through unchanged.
+    /// Floor-carries out-of-range `nsec` (`0 <= nsec < 1_000_000_000`) into `sec`
+    /// with saturation at `i64` bounds so planted shared-storage trailers cannot
+    /// alias stamps under lexicographic `(sec, nsec)` order. Kernel stamps pass
+    /// through unchanged.
     fn normalizeStamp(sec: i64, nsec: i64) struct { sec: i64, nsec: i64 } {
         const carry = @divFloor(nsec, 1_000_000_000);
         const rem = nsec -| carry *| 1_000_000_000;
@@ -399,8 +320,7 @@ pub const OriginId = struct {
         };
     }
 
-    /// Decodes a legacy v1 (24-byte) trailer: mtime and ino only, so
-    /// `ctime_known` stays false and the mtime-only rules apply.
+    /// Decodes a legacy v1 (24-byte) trailer (`mtime`, `ino`; `ctime_known = false`).
     fn readV1(blob: *const [encoded_len_v1]u8) OriginId {
         const m = normalizeStamp(
             std.mem.readInt(i64, blob[0..8], .little),
@@ -414,8 +334,7 @@ pub const OriginId = struct {
         };
     }
 
-    /// Decodes either trailer length (manifest `identity_len` 24 or 40,
-    /// sidecar trailing bytes). Any other length is an unknown identity.
+    /// Decodes a 24-byte (v1) or 40-byte (v2) trailer; other lengths return unknown.
     fn readSized(blob: []const u8) OriginId {
         if (blob.len == encoded_len) return read(blob[0..encoded_len]);
         if (blob.len == encoded_len_v1) return readV1(blob[0..encoded_len_v1]);
@@ -424,21 +343,17 @@ pub const OriginId = struct {
 };
 
 pub const Store = struct {
-    /// Idle window a file must exceed before a cached piece may be punched:
-    /// cullBatch picks candidates this stale, and punchPiece revalidates under
-    /// the file lock so a read/fill/transfer inside the window is never culled.
+    /// Minimum idle window before culling a piece (`cullBatch` picks stale
+    /// candidates; `punchPiece` revalidates under `file.mu`).
     const recency_secs: i64 = 10;
 
-    /// Cache data files hold origin bytes. 0600 so a local user who cannot
-    /// read the origin (FUSE default_permissions) cannot read the cache copy.
-    /// Sidecars and pin markers share this mode via writeFileOwnerOnly.
+    /// Owner-only mode for cached data, sidecars, and pins (`writeFileOwnerOnly`)
+    /// so users blocked by origin permissions/FUSE `default_permissions` cannot read them.
     const cache_data_mode: c.mode_t = 0o600;
 
-    /// Owner-only directories under the cache root (`data/`, `meta/`, `pin/`
-    /// and every nested parent). 0755 would let a local user blocked by
-    /// origin modes and FUSE `default_permissions` list which weights are
-    /// cached or pinned. Leftover 0755 dirs (pre-0700 daemons) are tightened
-    /// on ensureLayout; mkdirAll does not chmod an existing name.
+    /// Owner-only mode for cache dirs (`data/`, `meta/`, `pin/`, nested parents)
+    /// to prevent unprivileged listing; leftover 0755 dirs are tightened in
+    /// `ensureLayout` (`mkdirAll` leaves existing modes unchanged).
     const cache_dir_mode: c.mode_t = 0o700;
 
     gpa: std.mem.Allocator,
@@ -448,72 +363,42 @@ pub const Store = struct {
     piece_size: u32,
     water: cull.Water = .{},
     stats: Stats = .{},
-    /// Edge-triggered origin I/O outage flag. FUSE getattr/open/read/write
-    /// and originPread/originPwrite share this so an NFS outage logs once
-    /// (path + errno) instead of once per syscall, and recovery logs once
-    /// too, the same shape as cullLoop's statfs suspension. Discovery-tick
-    /// lease publish/refresh feed it as well (`tickCluster`), so an idle
-    /// node with a dead origin is visible without waiting for a FUSE op.
-    /// status.json publishes it as origin_down (0/1) so `modelfs status`
-    /// answers whether NFS is currently failing. Peer HTTP keeps its
-    /// per-request origin-stat warns: that path is already bounded by the
-    /// inflight cap. Origin pread/pwrite still raise this flag, so a fill
-    /// or peer /data hydration that hits EIO after a successful stat is not
-    /// silent in status.json.
+    /// Edge-triggered origin I/O outage flag shared by FUSE getattr/open/read/write,
+    /// `originPread`/`originPwrite`, and `tickCluster` lease publish/refresh: logs
+    /// failure (path + errno) and recovery once, and publishes `origin_down` (0/1)
+    /// in `status.json`. Peer HTTP keeps its bounded per-request origin-stat warns,
+    /// while origin pread/pwrite still raise this flag on post-stat EIO.
     origin_io_down: std.atomic.Value(bool) = .init(false),
-    /// Edge-triggered origin refusal flag: the journal-only twin of
-    /// origin_io_down for a full or unwritable origin (ENOSPC, EDQUOT,
-    /// EROFS, EACCES, EPERM). Those errnos are not NFS outages, so they
-    /// deliberately leave origin_down at 0, but before this flag the whole
-    /// class was journal-silent: a client ingested into a full origin and
-    /// saw nothing but `writes_err` climbing on the tick line, with no
-    /// path, no errno, and no way to tell "disk full" from "permissions
-    /// changed". Same edge-triggered shape as origin_io_down (first
-    /// failure names what and where, the next success names recovery), and
-    /// not published in status.json: it describes a state of the origin,
-    /// not liveness of this daemon.
+    /// Journal-only edge-triggered flag for origin write refusals (ENOSPC, EDQUOT,
+    /// EROFS, EACCES, EPERM): logs first failure (what/where/errno) and recovery
+    /// once without raising `origin_down` or appearing in `status.json` (origin
+    /// capacity/permissions state, not NFS outage or daemon liveness).
     origin_refused: std.atomic.Value(bool) = .init(false),
-    /// Publish ordinal for the manifest temp name (see publishManifest).
-    /// A counter, not the OS thread id: the thread that wins a close is a
-    /// scheduling outcome, so a name built from it left a differently named
-    /// `.tmp.*` behind on every crash of the same run, and nothing replayed
-    /// to the same names.
+    /// Monotonic ordinal for manifest temp names (`publishManifest`), avoiding
+    /// thread-id-based `.tmp.*` names that leak across crashes.
     manifest_seq: std.atomic.Value(u32) = .init(0),
     mu: std.Io.Mutex = .init,
     files: std.StringHashMapUnmanaged(*Cached) = .empty,
-    /// Relative paths currently undergoing out-of-lock on-disk artifact
-    /// maintenance (`punchDiskBatch`, `punchDiskUnclaimed`, `reapIdle` purge,
-    /// `forget`, `distrust`). Protected by `mu`. Holding per-path membership
-    /// here lets `fsync`, `fallocate(PUNCH_HOLE)`, and `unlink` run outside
-    /// `mu` so warm lookups for unrelated files never stall, while operations
-    /// on the same path wait on `disk_ops_cond`.
+    /// Paths currently in out-of-lock disk maintenance (`punchDiskBatch`,
+    /// `punchDiskUnclaimed`, `reapIdle` purge, `forget`, `distrust`), guarded by
+    /// `mu` + `disk_ops_cond` so unrelated paths do not stall on fsync/punch/unlink.
     disk_ops: std.StringHashMapUnmanaged(void) = .empty,
     disk_ops_cond: std.Io.Condition = .init,
-    /// Per-path-bucket purge epochs bumped under `mu` after every mutation of
-    /// on-disk cache artifacts (data/meta unlink or rewrite). Sharding by path
-    /// hash eliminates cross-path false invalidations during concurrent unlink/
-    /// create/reap churn while preserving exact same-path race detection for
-    /// `getIdentified`, `getIdentifiedGuarded`, `applyWriteThrough`,
-    /// `warmupCreated`, and `punchDiskBatch`.
+    /// Path-hash-sharded purge epochs bumped under `mu` after on-disk data/meta
+    /// unlink or rewrite; detects same-path races in `getIdentified`,
+    /// `getIdentifiedGuarded`, `applyWriteThrough`, `warmupCreated`, and `punchDiskBatch`.
     purge_epochs: [purge_epoch_shards]u64 = @splat(0),
-    /// Bounded replay ledger for RENAME_EXCHANGE (see renameOrigin): the
-    /// last completed exchanges keyed by the two names and the inode pair
-    /// they held, so a FUSE retry after a lost reply is told from a
-    /// distinct second exchange. Fixed ring under `mu`; never grows.
+    /// Fixed replay ledger under `mu` for `RENAME_EXCHANGE` (`renameOrigin`), keying
+    /// the last 16 exchanges by names and inode pair to distinguish FUSE retries.
     exchange_ring: [16]ExchangeSlot = @splat(.{}),
     exchange_ring_next: usize = 0,
-    /// How long a transient manifest-load failure waits before the next
-    /// attempt (a field so tests shrink it; 3 s in production). Cheap:
-    /// expectedHash consults the timestamp per miss against the caller's
-    /// monotonic-ms instant, so the origin is re-read at most once per
-    /// interval while fills are active, and a simulator drives the
-    /// interval without sleeping.
+    /// Backoff (ms) after transient manifest-load failures (3 s default; field so
+    /// tests shrink it). `expectedHash` checks against caller monotonic-ms so origin
+    /// re-reads are rate-limited without sleeping in simulations.
     manifest_retry_ms: i64 = 3000,
-    /// Byte-budgeted lock-free pool of reusable `piece_size` hydration buffers
-    /// (same atomic-bitmask slot design as `fuse_fs.State.read_bufs`). Caps
-    /// pooled memory at 64 MiB (up to 8 slots at 8 MiB, 4 at 16 MiB, 1 at
-    /// 64 MiB; larger piece sizes fall back to `gpa.alloc`), avoiding
-    /// per-piece `mmap`/page-fault/`munmap` TLB shootdowns during cold loads.
+    /// Lock-free atomic-bitmask pool of reusable `piece_size` hydration buffers
+    /// (like `fuse_fs.State.read_bufs`), capped at 64 MiB (<=8 slots at 8 MiB, 4 at
+    /// 16 MiB, 1 at 64 MiB; larger sizes use `gpa.alloc`) to avoid per-piece mmap churn.
     hydrate_taken: std.atomic.Value(u8) = .init(0),
     hydrate_bufs: [hydrate_pool_slots]?[]u8 = @splat(null),
 
@@ -534,8 +419,7 @@ pub const Store = struct {
         }
     };
 
-    /// Claims a reusable `piece_size` buffer from the store's pool when a slot
-    /// is available within the 64 MiB pool budget, else falls back to `gpa`.
+    /// Claims a pooled `piece_size` buffer within the 64 MiB budget, else `gpa.alloc`.
     pub fn claimHydrateBuf(self: *Store) ?HydrateBuf {
         const ps: usize = self.piece_size;
         const max_slots: usize = if (ps == 0 or ps > hydrate_pool_max_bytes)
@@ -571,195 +455,123 @@ pub const Store = struct {
         rel: []u8,
         size: u64,
         mu: std.Io.Mutex = .init,
-        /// Signaled (broadcast under `mu`) whenever a `filling` claim clears or
-        /// `dead` is stamped so waiting callers in `beginFill` wake immediately
-        /// instead of polling with sleeps.
+        /// Broadcast under `mu` when a `filling` claim clears or `dead` is set
+        /// so `beginFill` waiters wake immediately.
         fill_cond: std.Io.Condition = .init,
         bits: piece.Bitfield,
-        /// In-flight fill claims: piece index -> `writes` sampled at beginFill.
-        /// completeFill drops a claim whose generation no longer matches, so a
-        /// peer fill cannot land over bytes this node just wrote through.
+        /// In-flight fill claims: piece index -> `writes` at `beginFill`;
+        /// `completeFill` drops claims whose generation changed after a write-through.
         filling: std.AutoHashMapUnmanaged(u32, u64) = .empty,
         cache_fd: c_int = -1,
         last_access: std.atomic.Value(i64) = .init(0),
-        /// Reader-writer content lock (`content_mu` then `file.mu`):
-        /// - Exclusive (`lockContent`): write-through `copyIntoCache`,
-        ///   `punchPiece`/`punchPieces`, `healPieceIfGen`, and size mutations
-        ///   (`reconcile`, `mf_truncate`, `cacheFillIdentified`). Sets
-        ///   `content_active = true` with `seq_cst` to pair with `beginXfer`.
-        /// - Shared (`lockSharedUncancelable`): `completeFill` of disjoint
-        ///   unmarked pieces (does NOT set `content_active`, so concurrent
-        ///   cold fills run in parallel and never stall warm reads or peer
-        ///   `/data` serves on the same file), and `beginXfer`'s contended
-        ///   slow path.
+        /// Content RwLock (`content_mu` -> `file.mu`):
+        /// - Exclusive (`lockContent`): `copyIntoCache`, `punchPiece`/`punchPieces`,
+        ///   `healPieceIfGen`, size mutations (`reconcile`, `mf_truncate`, `cacheFillIdentified`);
+        ///   sets `content_active = true` (`seq_cst`) for `beginXfer`.
+        /// - Shared (`lockSharedUncancelable`): disjoint `completeFill` (leaves
+        ///   `content_active` false so cold fills run parallel to warm reads/peer `/data`)
+        ///   and `beginXfer`'s contended slow path.
         content_mu: std.Io.RwLock = .init,
-        /// Set with `seq_cst` while an exclusive content mutator holds
-        /// `content_mu`. Pairs with `beginXfer`'s `xfer.fetchAdd(1, .seq_cst)`
-        /// + `content_active.load(.seq_cst)` so uncontended warm reads claim
-        /// `xfer` without acquiring `content_mu`, while any concurrent mutator
-        /// either observes `xfer != 0` or forces `beginXfer` onto `content_mu`.
+        /// Set (`seq_cst`) while an exclusive mutator holds `content_mu`. Pairs with
+        /// `beginXfer`'s `xfer.fetchAdd(1, .seq_cst)` + `content_active.load(.seq_cst)`
+        /// for lock-free warm reads while racing mutators observe `xfer != 0` or force slow path.
         content_active: std.atomic.Value(bool) = .init(false),
-        /// Count of local origin mutations observed on this entry (write-through,
-        /// distrust, truncate wipe). Nonzero means peer bytes for this path
-        /// may predate those mutations; hydrates take the origin instead.
+        /// Local origin mutation count (write-through, distrust, truncate wipe);
+        /// nonzero forces origin hydrations so stale peer bytes cannot win.
         writes: u64 = 0,
-        /// Monotonic counter incremented under `file.mu` on every applied local
-        /// write-through (including identical-hash retries where `writes` stays
-        /// unchanged to avoid disturbing unrelated fills). Paired with `writes`
-        /// in `WriteBase` so concurrent out-of-order writers always detect each
-        /// other even when the newer writer hits the identical-content fast path.
+        /// Monotonic counter incremented under `file.mu` on every applied write-through
+        /// (including identical-hash retries where `writes` stays unchanged), paired
+        /// with `writes` in `WriteBase` to detect out-of-order concurrent writers.
         write_seq: u64 = 0,
-        /// Monotonic counter incremented under `file.mu` whenever
-        /// `healPieceIfGen` clears a corrupt piece mark. Paired with
-        /// `writes` in `VerifyExpect.hash` so a second concurrent verifier
-        /// cannot ABA-evict a piece freshly refilled after the first healed it
-        /// (without bumping `writes`, which would disable peer fills).
+        /// Monotonic counter incremented under `file.mu` when `healPieceIfGen` clears a
+        /// corrupt piece; paired with `writes` in `VerifyExpect.hash` to prevent ABA
+        /// eviction of a refilled piece without bumping `writes` (which disables peer fills).
         heal_gen: u64 = 0,
-        /// Serializes manifest publication (snapshot -> write temp -> rename ->
-        /// clear `manifest_dirty`) for this entry so concurrent `mf_release`
-        /// closes cannot overwrite a newer origin manifest with a stale one.
-        /// Lock order: `manifest_mu` -> `file.mu` (never held with `store.mu`,
-        /// `content_mu`, or `sidecar_mu`).
+        /// Serializes manifest publish (snapshot -> write temp -> rename -> clear
+        /// `manifest_dirty`) across concurrent `mf_release` closes.
+        /// Lock order: `manifest_mu` -> `file.mu` (never held with `store.mu`/`content_mu`/`sidecar_mu`).
         manifest_mu: std.Io.Mutex = .init,
-        /// Serializes out-of-`file.mu` sidecar writes (`persistSidecar`) and
-        /// sidecar unlinks/purges (`forget`, `distrust`, `persistDiscardedWipe`)
-        /// so `finishPiece` releases `file.mu` before doing 4
-        /// VFS syscalls while never racing artifact removal or older snapshots.
+        /// Serializes out-of-`file.mu` sidecar writes (`persistSidecar`) and unlinks/purges
+        /// (`forget`, `distrust`, `persistDiscardedWipe`) so `finishPiece` avoids VFS I/O under `file.mu`.
         /// Lock order: `store.mu` / `content_mu` -> `sidecar_mu` -> `file.mu`.
         sidecar_mu: std.Io.Mutex = .init,
-        /// Monotonic counter of bitfield/sidecar state updates under `file.mu`,
-        /// paired with `saved_bits_gen` for group-commit coalescing in
-        /// `persistSidecar`.
+        /// Bitfield/sidecar update gen under `file.mu`, paired with `saved_bits_gen` for coalescing.
         bits_gen: u64 = 0,
         saved_bits_gen: u64 = 0,
-        /// Active owners of this pointer, including 1 reference owned by
-        /// `Store.files` while the entry is in the map. External references are
-        /// acquired under `store.mu` via `get`/`lookupRef` and dropped via
-        /// `releaseFile`; removing the entry from `Store.files` (`forget`,
-        /// `reapIdle`, `Store.deinit`) drops the map's reference. Whoever drops
-        /// the final reference (`1 -> 0`) destroys the entry; losing threads
-        /// never touch `file` again after `fetchSub`.
+        /// Reference count (includes 1 held by `Store.files`). Acquired under `store.mu`
+        /// (`get`/`lookupRef`), dropped by `releaseFile` or map removal (`forget`,
+        /// `reapIdle`, `Store.deinit`); the `1 -> 0` drop destroys the entry.
         refs: std.atomic.Value(u32) = .init(0),
-        /// Set under `file.mu` when the entry is removed from the map so
-        /// outstanding holders refuse further cache opens or sidecar saves.
+        /// Set under `file.mu` on map removal so remaining holders refuse cache opens/sidecar saves.
         dead: std.atomic.Value(bool) = .init(false),
-        /// Peer transfers currently streaming through this entry (the whole
-        /// /data span: hydration plus send) and cache reads in flight (the
-        /// FUSE read path from the bit sample through pread, plus readCache).
-        /// punchPiece refuses to hole a piece while this is nonzero: bytes
-        /// in flight are read straight from the pages a punch would cut, and
-        /// the fetching peer (or the FUSE reader) would get hole zeros.
-        /// copyIntoCache refuses to pwrite while this is nonzero for the
-        /// same reason: a write-through under sendfile mixes new bytes into
-        /// the in-flight copy. Recency stamping alone cannot provide this
-        /// -- a single stalled sendfile chunk, a slow hydrate of the next
-        /// piece in a straddling read, or a pread can outlast recency_secs.
+        /// Active peer `/data` transfers (hydration + send) and in-flight cache reads
+        /// (FUSE read bit-sample through pread, plus `readCache`). While nonzero,
+        /// `punchPiece` refuses hole-punching and `copyIntoCache` refuses pwrite to
+        /// avoid serving hole zeros or mixed bytes (recency stamping alone cannot protect
+        /// stalls outlasting `recency_secs`).
         xfer: std.atomic.Value(u32) = .init(0),
-        /// Trusted per-piece content digests (blake3 of the piece bytes),
-        /// keyed by piece index. Sources: the origin piece-hash manifest
-        /// (published by the node that wrote or fully read the file), origin
-        /// fills (the origin is the trust root), and this node's own
-        /// write-throughs. Peer fills verify against a digest before admit;
-        /// serves verify cached bytes against one before streaming. Read and
-        /// written under file.mu; cleared on size change, forget, and
-        /// distrust. Digests survive punchPiece (they are the expectation a
-        /// refill must meet), so a culled piece refills verified.
+        /// Trusted per-piece blake3 digests keyed by piece index (from origin manifests,
+        /// origin fills, or local write-throughs). Peer fills verify before admit; serves
+        /// verify cached bytes before streaming. Guarded by `file.mu`; cleared on size
+        /// change, `forget`, and `distrust`, but preserved across `punchPiece` for verified refills.
         hashes: std.AutoHashMapUnmanaged(u32, [piece.digest_len]u8) = .empty,
-        /// file.size at the last manifest load attempt. null = never
-        /// successfully loaded for the current size; a manifest whose
-        /// recorded file_size differs from the entry's is stale and
-        /// contributes nothing. Read/written under file.mu.
+        /// `file.size` at the last successful manifest load (`null` = not loaded for
+        /// current size; mismatched `file_size` manifests are ignored). Guarded by `file.mu`.
         manifest_size: ?u64 = null,
-        /// Monotonic-ms instant after which a failed manifest load may be
-        /// retried, compared to the caller's `now_ms` (see expectedHash).
-        /// A transient failure (absent file, stale NFS negative cache,
-        /// torn write) must not disable peer fills for the entry's whole
-        /// lifetime: the writer publishes at close, which can be moments
-        /// after this node's first fill. Read/written under file.mu.
+        /// Monotonic-ms instant after which a failed manifest load may retry against
+        /// caller `now_ms` (`expectedHash`), so transient misses (writer close lag,
+        /// negative NFS cache, torn write) do not permanently disable peer fills. Guarded by `file.mu`.
         manifest_retry_at: i64 = 0,
-        /// One manifest load in flight for this entry. The retry gate alone
-        /// is not a singleflight: the origin read sits outside file.mu, so
-        /// every FUSE worker hydrating a piece of the same cold file sees
-        /// the same (manifest_size, manifest_retry_at) and starts its own
-        /// read of an artifact that reaches max_manifest_bytes, turning one
-        /// NFS read into one per worker. The winner loads; the losers fall
-        /// through to the hash lookup and take the origin for their piece
-        /// (the same answer a node with no manifest gets), rather than
-        /// waiting. Read/written under file.mu; cleared by tryLoadManifest
-        /// on every exit, including its early returns.
+        /// Singleflight flag for out-of-`file.mu` manifest loads so concurrent cold-file
+        /// workers do not multiply `max_manifest_bytes` NFS reads. Winner loads; losers
+        /// fall back to hash lookup/origin without waiting. Guarded by `file.mu`; cleared
+        /// on every `tryLoadManifest` exit.
         manifest_loading: bool = false,
-        /// Trusted hashes changed since the last origin publish (admit,
-        /// write-through, or a size-change wipe). mf_release publishes when
-        /// set. Read/written under file.mu.
+        /// True when trusted hashes changed (admit, write-through, size wipe) since last `mf_release` publish (`file.mu`).
         manifest_dirty: bool = false,
-        /// Monotonic counter incremented under `file.mu` on every mutation
-        /// that sets `manifest_dirty = true` (including in-place digest
-        /// replacements that leave `writes`, `size`, and `hashes.count()`
-        /// unchanged), checked by `publishManifest` before clearing
-        /// `manifest_dirty`.
+        /// Monotonic counter incremented under `file.mu` on every `manifest_dirty = true`
+        /// update (including in-place digest swaps); checked by `publishManifest` before clearing dirty.
         manifest_gen: u64 = 0,
-        /// Origin mtime/ino last observed for this path. A later get() whose
-        /// origin stat is a different ino or a newer mtime wipes marks the
-        /// way a size change does, so a same-size rewrite cannot serve the
-        /// previous file's bytes. Unknown until the first origin-stat'd
-        /// get() or a sidecar trailer loads.
+        /// Last observed origin identity (from origin-stat'd `get()` or sidecar trailer);
+        /// a newer stamp or changed inode wipes cached marks like a size change.
         origin_id: OriginId = .{},
-        /// True when `truncateCacheFd` skipped `ftruncate(cache_fd, ...)`
-        /// because `xferBusy()` was nonzero. Cleared once `truncateCacheFd`
-        /// runs (or `openCacheUnlocked` reopens and truncates the fd) on a
-        /// later `reconcile` after transfers drain. Protected by `file.mu`.
+        /// Set when `truncateCacheFd` skipped `ftruncate(cache_fd, ...)` due to `xferBusy()`;
+        /// cleared on a later `reconcile` (or `openCacheUnlocked` reopen) once transfers drain (`file.mu`).
         truncate_deferred: bool = false,
-        /// Origin identity of the last `applyTruncate` wipe this entry
-        /// applied, and the size it left. A FUSE replay of that same
-        /// truncate (lost reply, kernel retry) re-stats the same origin
-        /// identity at the same size; when the entry still records it and
-        /// no write, refill, or reconcile has disturbed the cached state
-        /// since (`writes`/`write_seq`/`bits_gen` all unchanged), the
-        /// replay is a no-op instead of a second wipe that would throw
-        /// away pieces refilled after the first call. Protected by
-        /// `file.mu`; unknown (`.known == false`) until a truncate lands.
+        /// Identity, size, and generations (`writes`/`write_seq`/`bits_gen`) of the last
+        /// `applyTruncate` wipe, guarded by `file.mu`. A FUSE retry observing the same
+        /// identity/size with unchanged generations is a no-op so refilled pieces survive.
         truncate_applied_id: OriginId = .{},
         truncate_applied_size: u64 = 0,
         truncate_applied_writes: u64 = 0,
         truncate_applied_write_seq: u64 = 0,
         truncate_applied_bits_gen: u64 = 0,
         truncate_applied: bool = false,
-        /// Conservative negative-cache flag set by `punchPieces`/`punchPiece`
-        /// when `bits.lastSet() == null` and `filling.count() == 0`, cleared
-        /// under `file.mu` whenever a bit is set (`finishPiece`,
-        /// `copyIntoCacheLocked`). Lets `cullMemBatch` Phase 1 skip already-
-        /// emptied idle entries waiting for `reapIdle` without burning global
-        /// `Store.mu` pagination rounds, `lstat`, and exclusive `content_mu`
-        /// locks. Defaults `false` so entries created or mutated directly in
-        /// unit tests remain visible to culling.
+        /// Conservative negative-cache flag set by `punchPieces`/`punchPiece` when
+        /// `bits.lastSet() == null` and `filling.count() == 0`; cleared under `file.mu`
+        /// on any bit set (`finishPiece`, `copyIntoCacheLocked`). Lets `cullMemBatch`
+        /// Phase 1 skip already-emptied entries (defaults `false` for unit-test visibility).
         cull_empty: std.atomic.Value(bool) = .init(false),
 
-        /// Caller holds `file.mu`. Marks the manifest dirty and advances
-        /// `manifest_gen` so an in-flight `publishManifest` cannot clear
-        /// `manifest_dirty` across this update.
+        /// Caller holds `file.mu`. Marks manifest dirty and bumps `manifest_gen` so an
+        /// in-flight `publishManifest` cannot clear `manifest_dirty`.
         fn markManifestDirty(self: *Cached) void {
             self.manifest_dirty = true;
             self.manifest_gen += 1;
         }
 
-        /// Stamps monotonic last-access seconds only when the second actually
-        /// advances, avoiding redundant cache-line-dirtying stores across
-        /// concurrent warm reads within the same second.
+        /// Updates monotonic `last_access` only when `now_sec` changes to avoid cache-line churn.
         pub fn touch(self: *Cached, now_sec: i64) void {
             if (self.last_access.load(.monotonic) != now_sec)
                 self.last_access.store(now_sec, .monotonic);
         }
 
-        /// Two-epoch bit-packed transfer counter inside `xfer: atomic(u32)`:
-        /// - bit 31: `active_epoch` (`0` or `1`) for newly arriving transfers
-        /// - bit 30: `drain0` (epoch 0 has pre-invalidation transfers draining)
-        /// - bit 29: `drain1` (epoch 1 has pre-invalidation transfers draining)
-        /// - bits 14..27: `count1` (14-bit count of active epoch-1 transfers)
-        /// - bits  0..13: `count0` (14-bit count of active epoch-0 transfers)
-        /// Steady-state warm reads use wait-free `fetchAdd` / `fetchSub` with
-        /// zero CAS retries; invalidations switch `active_epoch` to an
-        /// undrained epoch so overlapping post-invalidation readers never
-        /// starve `invalPending()` or self-block their own fills.
+        /// Two-epoch bit-packed `xfer: atomic(u32)`:
+        /// - bit 31: `active_epoch` (`0`/`1`) for new transfers
+        /// - bits 30, 29: `drain0`, `drain1` (pre-invalidation transfers draining)
+        /// - bits 14..27, 0..13: 14-bit active counts `count1`, `count0`
+        /// Warm reads use wait-free `fetchAdd`/`fetchSub`; invalidations flip
+        /// `active_epoch` to an undrained epoch so new readers cannot starve `invalPending()`.
         pub const xfer_active_bit: u32 = 1 << 31;
         pub const xfer_drain0_bit: u32 = 1 << 30;
         pub const xfer_drain1_bit: u32 = 1 << 29;
@@ -780,24 +592,20 @@ pub const Store = struct {
             return if (epoch == 0) (raw & xfer_count_mask) else ((raw >> xfer_count_shift1) & xfer_count_mask);
         }
 
-        /// True while any FUSE read or peer /data send is using this entry's
-        /// bitfield buffer or cache fd in either epoch. Pairs with
+        /// True while any FUSE read or peer `/data` send holds either epoch; pairs with
         /// `beginXferEpoch` (`seq_cst`) and `releaseXferEpoch` (`acq_rel`).
         pub fn xferBusy(self: *const Cached) bool {
             return (self.xfer.load(.seq_cst) & xfer_counts_mask) != 0;
         }
 
-        /// True while pre-invalidation transfers are still draining in either
-        /// epoch; `beginFill` and `completeFillMarked` defer writing `cache_fd`
-        /// until every draining epoch empties to zero.
+        /// True while pre-invalidation transfers drain in either epoch; `beginFill` and
+        /// `completeFillMarked` defer `cache_fd` writes until draining epochs reach zero.
         pub fn invalPending(self: *const Cached) bool {
             return (self.xfer.load(.acquire) & xfer_drains_mask) != 0;
         }
 
-        /// Marks whichever epoch(s) currently have active transfers as draining
-        /// and points `active_epoch` at an undrained epoch so newly arriving
-        /// readers do not prolong the drain. Called under `file.mu` whenever
-        /// piece marks are cleared while transfers may be reading `cache_fd`.
+        /// Marks active epoch(s) as draining and flips `active_epoch` to an undrained epoch;
+        /// called under `file.mu` when clearing marks while transfers may read `cache_fd`.
         pub fn markInvalidatedUnderXfer(self: *Cached) void {
             var cur = self.xfer.load(.seq_cst);
             while (true) {
@@ -817,10 +625,8 @@ pub const Store = struct {
             }
         }
 
-        /// Wait-free fast-path release of one transfer in `epoch`: single
-        /// `fetchSub(unit, .acq_rel)` in the common (non-draining) case, with a
-        /// conditional CAS only on the rare `1 -> 0` quiescence edge of a
-        /// draining epoch to clear its drain bit and route new arrivals to it.
+        /// Wait-free `fetchSub(unit, .acq_rel)` release; only the `1 -> 0` edge of a
+        /// draining epoch CAS-clears its drain bit and routes new arrivals back to it.
         fn releaseXferEpoch(self: *Cached, epoch: u1) void {
             const unit = xferUnit(epoch);
             const prev = self.xfer.fetchSub(unit, .acq_rel);
@@ -854,10 +660,8 @@ pub const Store = struct {
         }
     };
 
-    /// Drops one reference (caller ref from `get`/`lookupRef`, or the map's own
-    /// ref dropped by `forget`/`reapIdle`/`deinit`). The caller that drops the
-    /// final reference (`1 -> 0`) destroys the entry; no other thread touches
-    /// `file` after its `fetchSub`.
+    /// Drops one ref (caller ref from `get`/`lookupRef` or map ref from `forget`/
+    /// `reapIdle`/`deinit`); the `1 -> 0` drop destroys `file` (no access after `fetchSub`).
     pub fn releaseFile(self: *Store, file: *Cached) void {
         if (file.refs.fetchSub(1, .acq_rel) == 1) file.deinit(self.gpa);
     }
@@ -872,46 +676,28 @@ pub const Store = struct {
         };
     }
 
-    /// True when `e` is an origin-infrastructure outage. The edge-triggered
-    /// journal (first failure logs path+errno, recovery logs "origin recovered")
-    /// is for these three: a busy FUSE storm must not flood the journal, and
-    /// an operator grepping for recovery must be looking at NFS/transport
-    /// health, not at a single path. Every other errno is a path-level
-    /// answer (ENOENT, ELOOP from O_NOFOLLOW, EACCES, ENOSPC, ENAMETOOLONG)
-    /// and stays counted in reads_err/writes_err without raising the flag --
-    /// a planted-symlink write would otherwise look like the origin died,
-    /// then log "origin recovered" on the next successful op of a different
-    /// file. A refusal still gets a journal line, on its own flag
-    /// (`originRefused`); only origin_down stays 0 for it. replyOriginStat
-    /// keeps its own 404/400/502 split: a peer fetch
-    /// still needs to tell "nobody has this file" from "this node cannot
-    /// stat the origin", including ELOOP through a looping parent.
+    /// True for origin-infrastructure outages (EIO, ESTALE, ETIMEDOUT), which drive the
+    /// edge-triggered `origin_io_down` journal/recovery messages and `origin_down`.
+    /// Path-level errnos (ENOENT, ELOOP, ENAMETOOLONG, etc.) stay in `reads_err`/`writes_err`
+    /// only; refusals use `originRefused` (`origin_down` stays 0). `replyOriginStat` keeps
+    /// its own 404/400/502 split (including ELOOP).
     pub fn originIoOutage(e: i32) bool {
         return e == c.EIO or e == c.ESTALE or e == c.ETIMEDOUT;
     }
 
-    /// True when the origin answered but refused the operation for a reason
-    /// an operator has to act on: no space, no quota, a read-only export, or
-    /// a permissions change. Each names one fix, so the first one logs; the
-    /// rest stay counted in writes_err/reads_err like every other path-level
-    /// errno. ENOENT, EISDIR, ELOOP, and ENAMETOOLONG are excluded: they are
-    /// ordinary workload answers (a raced unlink, a planted symlink) and
-    /// logging them would bury the refusals that matter.
+    /// True for actionable origin refusals (ENOSPC, EDQUOT, EROFS, EACCES, EPERM),
+    /// logged edge-triggered on `origin_refused`. Excludes routine workload errnos
+    /// (ENOENT, EISDIR, ELOOP, ENAMETOOLONG).
     pub fn originRefused(e: i32) bool {
         return e == c.ENOSPC or e == c.EDQUOT or e == c.EROFS or e == c.EACCES or e == c.EPERM;
     }
 
-    /// First origin failure of a class logs path and errno; later ones of the
-    /// same class stay counted-only until a success (rc >= 0) clears the
-    /// flags. `what` names the syscall ("stat", "write") so the line is
-    /// greppable. Failure and recovery are class-specific because the fixes
-    /// differ: an NFS outage is `origin recovered`, a full origin is
-    /// `origin refusals recovered`. A success clears both, since the origin
-    /// answering at all is what each flag claims to be watching.
+    /// Logs the first origin failure per class (`originIoOutage` vs `originRefused`)
+    /// with syscall `what`, `rel`, and errno; subsequent failures stay counted-only
+    /// until `rc >= 0` clears both flags and logs class-specific recovery.
     pub fn noteOriginIo(self: *Store, rel: []const u8, rc: i32, what: []const u8) void {
         if (rc >= 0) {
-            // Shared load avoids two exclusive atomic RMWs (`xchg`) on Store's
-            // hot cache line on every successful origin syscall in steady state.
+            // Shared load avoids exclusive RMWs on `Store`'s hot cache line in steady state.
             if (self.origin_io_down.load(.monotonic) and self.origin_io_down.swap(false, .monotonic))
                 std.log.info("origin recovered", .{});
             if (self.origin_refused.load(.monotonic) and self.origin_refused.swap(false, .monotonic))
@@ -934,10 +720,8 @@ pub const Store = struct {
         var it = self.files.iterator();
         while (it.next()) |e| {
             const f = e.value_ptr.*;
-            // Map holds 1 ref; anything > 1 means a handler the drain wait
-            // gave up on still holds the entry. Leave the map's ref pinned and
-            // leak it so a late releaseFile cannot free against a torn-down
-            // allocator.
+            // Map holds 1 ref; >1 means an undrained handler still holds `file`.
+            // Leak it so a late `releaseFile` cannot free against a torn-down allocator.
             if (f.refs.load(.acquire) != 1) {
                 std.log.warn("store shutdown: {s} still referenced; leaking entry", .{f.rel});
                 continue;
@@ -961,9 +745,8 @@ pub const Store = struct {
         }
     }
 
-    /// Waits while an out-of-lock disk maintenance operation (`punchDiskBatch`,
-    /// `reapIdle`, `forget`, `distrust`) owns `rel`. Caller holds `self.mu` on
-    /// entry and exit.
+    /// Waits while out-of-lock disk maintenance (`punchDiskBatch`, `reapIdle`,
+    /// `forget`, `distrust`) owns `rel`. Caller holds `self.mu` on entry and exit.
     fn waitDiskOpLocked(self: *Store, rel: []const u8) void {
         while (self.disk_ops.contains(rel)) {
             self.disk_ops_cond.waitUncancelable(self.io, &self.mu);
@@ -981,17 +764,13 @@ pub const Store = struct {
     }
 
     pub fn originPath(self: *const Store, buf: []u8, rel: []const u8) ![*:0]u8 {
-        // Empty rel names the origin root (FUSE "/"). Anything else joins
-        // this root and must already have passed relOk at the trust
-        // boundary; refuse here too so a missed gate cannot escape the tree
-        // via ".." components. NameTooLong is the only error joinZ returns,
-        // and callers already map it to ENAMETOOLONG.
+        // Empty `rel` names origin root ("/"); defense-in-depth `relOk` check blocks
+        // traversal (`NameTooLong` matches `joinZ` and callers map it to ENAMETOOLONG).
         if (rel.len != 0 and !proto.relOk(rel)) return error.NameTooLong;
         return sys.joinZ(buf, self.origin, rel);
     }
 
-    /// Joins cache/<sub>/<rel> (rel empty names the subdir itself): one
-    /// policy for every artifact path under the cache root.
+    /// Joins `cache/<sub>/<rel>` (empty `rel` names `sub` itself).
     fn cacheSubPath(self: *const Store, buf: []u8, sub: []const u8, rel: []const u8) ![*:0]u8 {
         if (rel.len != 0 and !proto.relOk(rel)) return error.NameTooLong;
         var mid: [sys.c.PATH_MAX]u8 = undefined;
@@ -1009,9 +788,8 @@ pub const Store = struct {
         return sys.appendExt(buf, n, ".pieces");
     }
 
-    /// Piece size recorded in `meta/<rel>.pieces`, or null when the sidecar
-    /// is missing, unreadable, or not a usable header. `modelfs verify` uses
-    /// this so it checks against the grid the daemon wrote, not `--piece`.
+    /// Piece size from `meta/<rel>.pieces`, or null if missing/unreadable/invalid
+    /// (used by `modelfs verify` instead of `--piece`).
     pub fn sidecarPieceSize(self: *const Store, rel: []const u8) ?u32 {
         var buf: [sys.c.PATH_MAX]u8 = undefined;
         const z = self.cacheMetaPath(&buf, rel) catch return null;
@@ -1032,12 +810,8 @@ pub const Store = struct {
     }
 
     pub fn ensureLayout(self: *const Store) i32 {
-        // The cache root holds status.json (0600) and the handover names
-        // update.req/update.ack. A 0755 root lets any local uid search it:
-        // plant a symlink at status.json.tmp.<pid> or update.req staging and
-        // the daemon's O_NOFOLLOW write/rename races them, and read the
-        // ack/req names. The daemon's uid owns the root, so 0700 costs
-        // nothing; status readers already run as that uid or root.
+        // Tighten cache root to 0700 so unprivileged local uids cannot search it or
+        // race `status.json.tmp.<pid>` / `update.req` / `update.ack` with symlinks.
         {
             var rbuf: [sys.c.PATH_MAX]u8 = undefined;
             const rp = sys.joinZ(&rbuf, self.cache, "") catch return -sys.c.ENAMETOOLONG;
@@ -1048,19 +822,14 @@ pub const Store = struct {
             const p = self.cacheSubPath(&buf, sub, "") catch return -sys.c.ENAMETOOLONG;
             const rc = sys.mkdirAll(std.mem.span(p), cache_dir_mode);
             if (rc != 0) return rc;
-            // mkdirAll leaves an existing dir's mode alone (EEXIST + is-dir).
-            // A leftover 0755 `data/` from an older daemon is world-listable
-            // even when the files inside are 0600; fchmod through an
-            // O_DIRECTORY|O_NOFOLLOW fd so a planted symlink cannot steer
-            // the mode change onto another tree.
+            // `mkdirAll` leaves existing dir modes intact; tighten legacy 0755 dirs
+            // via `O_DIRECTORY|O_NOFOLLOW` `fchmod` so planted symlinks cannot steer it.
             tightenCacheDir(p);
         }
         return 0;
     }
 
-    /// Owner-only the named cache directory. Best-effort: a failure leaves
-    /// the mkdirAll mode in place (0700 for a new dir, leftover for an
-    /// existing one) the same way openCache ignores a failed data fchmod.
+    /// Best-effort 0700 `fchmod` on a cache dir via `O_DIRECTORY|O_NOFOLLOW`.
     fn tightenCacheDir(path_z: [*:0]const u8) void {
         const fd = sys.open(path_z, c.O_RDONLY | c.O_DIRECTORY | c.O_NOFOLLOW, 0);
         if (fd < 0) return;
@@ -1068,12 +837,9 @@ pub const Store = struct {
         _ = c.fchmod(fd, cache_dir_mode);
     }
 
-    /// lstat semantics: the origin is shared storage other parties can write
-    /// (the .cluster threat model applies to model names too), so a planted
-    /// final symlink must surface as S_IFLNK -- every caller's S_IFREG gate
-    /// then rejects it fail-closed instead of stat'ing the link's target.
-    /// Paired with the O_NOFOLLOW opens in originPread/originPwrite, which
-    /// close the window between this sample and any later open.
+    /// `lstat` on shared origin so planted final symlinks surface as `S_IFLNK` and
+    /// fail callers' `S_IFREG` checks; paired with `O_NOFOLLOW` opens in
+    /// `originPread`/`originPwrite` to close the TOCTOU window.
     pub fn statOrigin(self: *Store, rel: []const u8, st: *c.struct_stat) i32 {
         var buf: [sys.c.PATH_MAX]u8 = undefined;
         const p = self.originPath(&buf, rel) catch return -c.ENAMETOOLONG;
@@ -1082,13 +848,9 @@ pub const Store = struct {
         return rc;
     }
 
-    /// True when `rel`'s live entry already records the empty file named by
-    /// `origin_id` as the create `mf_create` just applied, with no write,
-    /// refill, or reconcile since: exactly the state one create leaves, so
-    /// a FUSE replay of that create converges without the second
-    /// detach-and-distrust. A distinct second create after bytes landed
-    /// finds a moved identity or generation and answers false, keeping
-    /// the truncate-and-distrust it always had. Caller holds no lock.
+    /// True when `rel`'s live entry already reflects an empty `mf_create` for
+    /// `origin_id` with no intervening write, refill, or reconcile, letting a FUSE
+    /// create replay skip a second detach-and-distrust. Caller holds no lock.
     pub fn createReplayApplied(self: *Store, rel: []const u8, origin_id: OriginId) bool {
         if (!origin_id.known) return false;
         const file = self.lookupRef(rel) orelse return false;
@@ -1116,13 +878,9 @@ pub const Store = struct {
         return sys.lstatPath(p, &st) == 0;
     }
 
-    /// Every rel under cache/pin/, sorted, for `modelfs pins` and the
-    /// disaster-recovery pin capture (docs/recovery.md section A). The
-    /// walk mirrors walkData's gates: O_NOFOLLOW opendir, lstat per
-    /// entry, only regular files count, only relOk names count, and a
-    /// `.cluster` rel is skipped because pin refuses it at the CLI
-    /// boundary. A missing pin dir is an empty list. Returns null on an
-    /// allocation failure; the caller decides the refusal.
+    /// Sorted list of rels under `cache/pin/` for `modelfs pins` and DR capture
+    /// (`docs/recovery.md` section A). Mirrors `walkData` gates (`O_NOFOLLOW`, `lstat`,
+    /// regular files, `relOk`, skip `.cluster`). Missing dir -> empty; OOM -> null.
     pub fn listPins(self: *const Store, gpa: std.mem.Allocator) ?[]const []u8 {
         var out: std.ArrayList([]u8) = .empty;
         errdefer {
@@ -1183,9 +941,7 @@ pub const Store = struct {
         return rc;
     }
 
-    /// Unlinks the data/meta[/pin] artifacts keyed to rel. A path that no
-    /// longer fits PATH_MAX cannot name an existing artifact, so build
-    /// failures join ENOENT as already-gone.
+    /// Unlinks `data`/`meta` (and `pin` if `include_pin`); `PATH_MAX` failures count as absent.
     fn unlinkArtifacts(self: *Store, rel: []const u8, include_pin: bool) void {
         var buf: [sys.c.PATH_MAX]u8 = undefined;
         if (self.cacheDataPath(&buf, rel)) |cp| unlinkOrWarn(cp, "data", rel) else |_| {}
@@ -1199,30 +955,14 @@ pub const Store = struct {
         self.unlinkArtifacts(rel, true);
     }
 
-    /// Drop all cache state keyed to rel. The namespace mutates through
-    /// origin-side unlink and rename while cache identity is the path, so the
-    /// in-memory entry (bits, open fd to a possibly unlinked inode) and the
-    /// data/meta/pin artifacts must die with it: a same-size recreate would
-    /// otherwise serve the previous file's bytes through resurrected bits.
-    /// Map removal, artifact unlinks, and eviction share one store.mu window
-    /// so a concurrent get() cannot recreate the entry (and hydrate fresh
-    /// bytes into it) between removal and unlink. Concurrent holders keep
-    /// their reference alive until releaseFile; whoever holds the last
-    /// reference frees the entry.
-    ///
-    /// The open cache fd is deliberately NOT closed here even though holders'
-    /// references pin the entry: a reference holder may be past openCache()
-    /// and about to pwrite/pread/sendfile on that exact descriptor. Closing
-    /// it now lets the kernel hand the number to the next open() (another
-    /// file's cache fd), turning the holder's I/O into writes to an
-    /// unrelated cached file. Leaving it open keeps every outstanding use
-    /// pointed at the purged (unlinked) inode, where late I/O is harmless;
-    /// Cached.deinit closes it with the entry.
-    /// Unlinks both `cache/data/<rel>` and `meta/<rel>.pieces` while keeping
-    /// `cache/pin/<rel>` intact. Used by `detachAndDistrust` so a detached
-    /// entry's open `cache_fd` remains isolated on an unlinked orphan inode
-    /// (preventing late writes or replacement truncates from aliasing the same
-    /// on-disk data inode) while preserving operator pin markers.
+    /// Unlinks `cache/data/<rel>` and `meta/<rel>.pieces` while keeping `cache/pin/<rel>`
+    /// (used by `detachAndDistrust`). Note on cache-state drops (`forget`/`detachAndDistrust`):
+    /// - Map removal, artifact unlink, and eviction serialize per-path so a concurrent
+    ///   `get()` cannot resurrect stale bits on a same-size recreate.
+    /// - Open `cache_fd` is deliberately NOT closed until `Cached.deinit`: closing while
+    ///   ref holders are past `openCache()` risks fd-number reuse redirecting late I/O
+    ///   onto an unrelated cached file, whereas unlinking `data/` isolates the fd on an
+    ///   orphan inode where late I/O is harmless.
     fn unlinkDataAndMeta(self: *Store, rel: []const u8) void {
         self.unlinkArtifacts(rel, false);
     }
@@ -1232,13 +972,9 @@ pub const Store = struct {
         self.detachInner(rel, true);
     }
 
-    /// Detaches any live entry for `rel` from `Store.files` (stamping `dead`
-    /// and bumping `purge_epoch`) and unlinks `cache/data/<rel>` and
-    /// `meta/<rel>.pieces`, preserving `cache/pin/<rel>`. Unlinking `data/`
-    /// restores the orphan-inode isolation invariant `forget` relies on so
-    /// outstanding holders of the detached entry cannot alias a replacement
-    /// entry's data inode. Never inserts into `Store.files`, so calling it on
-    /// an already-unlinked path cannot resurrect a zombie entry.
+    /// Detaches any live entry for `rel` (`dead = true`, bumps `purge_epoch`) and unlinks
+    /// `data/` and `meta/` while preserving `pin/` (orphan-inode isolation without
+    /// resurrecting a zombie map entry).
     pub fn detachAndDistrust(self: *Store, rel: []const u8) void {
         self.detachInner(rel, false);
     }
@@ -1257,10 +993,7 @@ pub const Store = struct {
         self.purge_epochs[purgeBucket(rel)] +%= 1;
     }
 
-    /// The one artifact sweep detachInner runs with or without a live
-    /// entry: forget takes pin too, detachAndDistrust keeps it. Named so
-    /// the two arms cannot drift on which files exist (unlinkDataAndMeta
-    /// previously restated purgeArtifacts minus the pin unlink).
+    /// Shared artifact sweep for `detachInner` (`forget` includes `pin/`; `detachAndDistrust` keeps it).
     fn detachArtifacts(self: *Store, rel: []const u8, purge_all: bool) void {
         if (purge_all) {
             self.purgeArtifacts(rel);
@@ -1277,10 +1010,8 @@ pub const Store = struct {
             defer self.mu.unlock(self.io);
             self.waitDiskOpLocked(rel);
             if (self.files.fetchRemove(rel)) |kv| detached = kv.value;
-            // Claim per-path ownership in `disk_ops` so `file.mu` and artifact
-            // unlinks run outside `store.mu` without stalling unrelated warm
-            // lookups. Fall back inline under `store.mu` on OOM so invalidation
-            // is never dropped.
+            // Claim `disk_ops` so `file.mu` and unlinks run outside `store.mu`;
+            // fall back inline under `store.mu` on OOM so invalidation is never dropped.
             if (self.disk_ops.put(self.gpa, rel, {})) |_| {
                 owned_disk_op = true;
             } else |_| {
@@ -1303,10 +1034,8 @@ pub const Store = struct {
         }
         if (owned_disk_op) {
             if (detached) |file| {
-                // Hold `sidecar_mu` across BOTH the `dead` stamp and artifact
-                // unlink so any concurrent out-of-`file.mu` `persistSidecar`
-                // either completes before the unlink or sees `dead == true` and
-                // writes nothing.
+                // Hold `sidecar_mu` across `dead` stamp and unlink so concurrent
+                // `persistSidecar` finishes before unlink or sees `dead == true`.
                 file.sidecar_mu.lockUncancelable(self.io);
                 defer file.sidecar_mu.unlock(self.io);
                 file.mu.lockUncancelable(self.io);
@@ -1327,26 +1056,16 @@ pub const Store = struct {
             self.disk_ops_cond.broadcast(self.io);
             self.mu.unlock(self.io);
         }
-        // Drop the map's 1 reference outside store.mu: if no external caller
-        // holds a reference, releaseFile destroys the entry cleanly without
-        // touching `file` after `fetchSub`.
+        // Drop map ref outside `store.mu`; destroys entry if last ref.
         if (detached) |file| self.releaseFile(file);
     }
 
-    /// Drops trust in every cached byte keyed to rel after a write whose
-    /// post-write size could not be observed: unlinks the persisted sidecar
-    /// and clears the live entry's marks, so no read can serve pre-write
-    /// bytes as current. Unlike forget, data files and pins stay: the bytes
-    /// on disk are intact, they just cannot be proven current, and unmarked
-    /// pieces refill over them on demand. Uses `disk_ops` so the sidecar unlink
-    /// and `file.mu` run outside `store.mu` while blocking concurrent builders
-    /// and purges for the same path.
+    /// Drops trust in cached bytes for `rel` when post-write size is unknown: unlinks
+    /// the sidecar and clears live marks while keeping data/pins intact (unmarked
+    /// pieces refill on demand). Uses `disk_ops` so unlinks/`file.mu` run outside `store.mu`.
     pub fn distrust(self: *Store, rel: []const u8) void {
         var mbuf: [sys.c.PATH_MAX]u8 = undefined;
-        // A sidecar path that does not fit cannot name an on-disk artifact,
-        // but live marks still have to drop: returning here used to leave
-        // a map entry's bits set after a write whose size could not be
-        // observed, so the next read served pre-write cache bytes as current.
+        // Even if the sidecar path exceeds PATH_MAX, still drop live marks below.
         const mp: ?[*:0]u8 = self.cacheMetaPath(&mbuf, rel) catch blk: {
             std.log.warn("cannot name piece sidecar for {s}; dropping live cache marks", .{rel});
             break :blk null;
@@ -1383,10 +1102,8 @@ pub const Store = struct {
         }
         if (owned_disk_op) {
             {
-                // Acquire exclusive `content_mu` -> `sidecar_mu` -> `file.mu`
-                // strictly outside `self.mu` so a concurrent `copyIntoCacheLocked`
-                // or `persistSidecar` cannot resurrect stale marks/hashes/sidecar
-                // after distrust unlinks `meta/<rel>.pieces`.
+                // Lock order outside `self.mu`: exclusive `content_mu` -> `sidecar_mu` -> `file.mu`
+                // so concurrent `copyIntoCacheLocked`/`persistSidecar` cannot resurrect stale state.
                 if (pinned) |file| self.lockContent(file);
                 defer if (pinned) |file| self.unlockContent(file);
                 if (pinned) |file| file.sidecar_mu.lockUncancelable(self.io);
@@ -1400,10 +1117,7 @@ pub const Store = struct {
                     file.writes += 1;
                     file.bits_gen += 1;
                     file.saved_bits_gen = file.bits_gen;
-                    // Same trust drop for digests: the pre-write bytes they
-                    // describe are no longer provably current, and a stale
-                    // expectation would reject the origin's current bytes on
-                    // every refill.
+                    // Drop pre-write digests so stale expectations do not reject current origin bytes.
                     self.clearHashes(file);
                 }
             }
@@ -1416,13 +1130,9 @@ pub const Store = struct {
         }
     }
 
-    /// Outcome of loading a sidecar: `bits` is always sized for the caller's
-    /// geometry. `discarded` is true when a sidecar was present but unusable
-    /// (wrong piece/file size, corrupt, unreadable). The in-memory field is
-    /// then empty; the caller must persist that wipe or a restart can decode
-    /// the old sidecar at the previous size and serve its marks over new
-    /// bytes. A missing sidecar is not discarded: first touch stays empty
-    /// on disk until a fill actually lands.
+    /// Sidecar load result; `bits` is always sized for caller geometry. `discarded`
+    /// is true when a present sidecar was unusable (mismatch/corrupt/unreadable), so
+    /// caller must persist the empty field; missing sidecar (ENOENT) is not discarded.
     const LoadedBits = struct {
         bits: piece.Bitfield,
         discarded: bool,
@@ -1438,23 +1148,16 @@ pub const Store = struct {
             error.OpenFailed => {
                 if (open_errno != c.ENOENT)
                     std.log.warn("cannot read piece sidecar for {s} (errno {d}); treating cache as empty", .{ rel, open_errno });
-                // Non-ENOENT is a present sidecar we could not read: persist
-                // the empty field so a later open of the previous size cannot
-                // decode it. ENOENT is not a discard.
+                // Non-ENOENT = present but unreadable; persist empty field to prevent old-size decode.
                 return .{
                     .bits = try piece.Bitfield.init(self.gpa, piece.count(file_size, self.piece_size)),
                     .discarded = open_errno != c.ENOENT,
                     .id = .{},
                 };
             },
-            // Allocation failure propagates: callers turn it into EIO/500
-            // instead of a cold entry pretending nothing was stored (the
-            // same policy as beginFill's claim OOM).
+            // Propagate OOM (callers map to EIO/500, matching `beginFill` claim OOM).
             error.OutOfMemory => return error.OutOfMemory,
-            // An unreadable or oversized sidecar degrades to "nothing
-            // cached" like the corrupt case below, but the reason must
-            // reach the log or a failing meta tree looks exactly like an
-            // always-cold cache.
+            // Log unreadable/oversized sidecar so failing `meta/` is visible, then start empty.
             else => {
                 std.log.warn("cannot read piece sidecar for {s}: {t}; treating cache as empty", .{ rel, err });
                 return .{
@@ -1465,12 +1168,8 @@ pub const Store = struct {
             },
         };
         defer self.gpa.free(blob);
-        // A truncated or corrupt sidecar (torn writeFile, crash mid-save) must
-        // degrade to "nothing cached", never poison every read of the file.
-        // The reset is also named here: it means this file's cached state was
-        // discarded and everything re-hydrates over origin/peers, which an
-        // operator should be able to tell from the log instead of guessing why
-        // the cache went cold.
+        // Truncated/corrupt sidecar degrades to empty cache and logs a warning
+        // so cache cold-starts are visible rather than poisoning reads.
         const bits = piece.Bitfield.decode(self.gpa, blob, self.piece_size, file_size) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.BadBitfield => {
@@ -1482,21 +1181,16 @@ pub const Store = struct {
                 };
             },
         };
-        // decode() already returns an empty field on a geometry mismatch;
-        // that empty field is only in RAM until we persist it. A sidecar
-        // whose recorded size matches the loader's is kept as-is.
+        // `decode()` returns empty bits on geometry mismatch; mark `discarded` so caller persists it.
         const stale = blob.len >= 16 and std.mem.eql(u8, blob[0..4], piece.magic) and
             (std.mem.readInt(u32, blob[4..8], .little) != self.piece_size or
                 std.mem.readInt(u64, blob[8..16], .little) != file_size);
         if (stale) return .{ .bits = bits, .discarded = true, .id = .{} };
-        // Optional identity trailer after the bit bytes. Older sidecars omit
-        // it (or carry the 24-byte v1 form); a rewrite then has no ctime
-        // stamp to compare until the next save.
+        // Optional v1 (24B) or v2 (40B) identity trailer after bit bytes.
         var id = OriginId{};
         const trailer_off = 16 + bits.bytes.len;
         if (blob.len >= trailer_off + OriginId.encoded_len_v1) {
-            // Exact trailer length only: Bitfield.decode already refused a
-            // sidecar whose trailer is neither absent, v1, nor v2.
+            // Exact length guaranteed: `Bitfield.decode` rejects invalid trailer sizes.
             id = OriginId.readSized(blob[trailer_off..]);
             if (OriginId.contentChanged(id, origin_id)) {
                 @memset(bits.bytes, 0);
@@ -1506,10 +1200,8 @@ pub const Store = struct {
         return .{ .bits = bits, .discarded = false, .id = id };
     }
 
-    /// Persists the entry's current bits after a discarded sidecar load.
-    /// Caller must not hold file.mu. A forget that raced the insert has
-    /// already unlinked artifacts and stamped dead: saving then would
-    /// recreate a sidecar over a name that no longer exists.
+    /// Persists empty bits after a discarded sidecar load (caller must not hold
+    /// `file.mu`); skips if a racing `forget` already stamped `dead`.
     fn persistDiscardedWipe(self: *Store, file: *Cached) void {
         file.sidecar_mu.lockUncancelable(self.io);
         defer file.sidecar_mu.unlock(self.io);
@@ -1519,12 +1211,8 @@ pub const Store = struct {
         _ = self.saveBits(file, false);
     }
 
-    /// Writes data at path under root/sub, creating the parent directory only
-    /// when the first open reports ENOENT. Steady-state saves pay zero mkdir
-    /// syscalls: an unconditional mkdirAll here cost one failed mkdir per path
-    /// component on every piece fill and write-through for the life of the
-    /// daemon. Failure semantics match the old best-effort mkdir: a parent
-    /// that cannot be created surfaces as the retried write's errno.
+    /// Writes `data` at `path_z`, calling `mkdirAll` only on ENOENT so steady-state
+    /// fills/write-throughs pay zero `mkdir` syscalls; parent creation errors surface on retry.
     fn writeFileMakingParent(path_z: [*:0]const u8, data: []const u8, durable: bool) i32 {
         const w = if (durable)
             sys.writeFileOwnerOnlyDurable(path_z, data)
@@ -1538,24 +1226,14 @@ pub const Store = struct {
             sys.writeFileOwnerOnly(path_z, data);
     }
 
-    /// Persists the entry's current bits. Caller must hold file.mu: encode
-    /// reads bits/size under it. False means the sidecar was not updated
-    /// (encode failure, unwritable path, torn write); callers that gate
-    /// destructive disk work on persisted state must treat false as
-    /// "do not proceed". `durable` fsyncs the sidecar before returning:
-    /// required for punchPiece, where the cleared field must reach stable
-    /// storage before the hole is cut (a plain write lets delayed allocation
-    /// land the punch first, and power loss then leaves the old sidecar
-    /// claiming filled over hole zeros). Fill-path saves stay best-effort;
-    /// losing one only costs a refill over intact bytes.
+    /// Persists `file.bits` under `file.mu`; returns false on encode/write failure
+    /// (callers gating destructive disk work must abort). `durable` fsyncs the sidecar
+    /// before return (required by `punchPiece` so cleared bits hit disk before holes);
+    /// fill saves stay best-effort.
     pub fn saveBits(self: *Store, file: *Cached, durable: bool) bool {
-        // A forgotten entry must never recreate or overwrite a sidecar at its
-        // old rel: forget already unlinked it, and a new file may now own the
-        // name. Callers hold file.mu, which serializes with forget's dead stamp.
+        // Forgotten entries never recreate sidecars (`file.mu` serializes with `forget`'s `dead` stamp).
         if (file.dead.load(.acquire)) return false;
-        // Stack for any sidecar that fits (16 KiB of bits is a 1 TiB file at
-        // the default 8 MiB piece): a piece fill used to heap-allocate a
-        // copy of bits the entry already holds, once per hydrated piece.
+        // Stack buffer covers files up to 1 TiB at 8 MiB pieces (16 KiB bits), avoiding per-fill heap allocs.
         const id_extra: usize = if (file.origin_id.known) OriginId.encoded_len else 0;
         const need = file.bits.encodedLen() + id_extra;
         var stack: [16 * 1024]u8 = undefined;
@@ -1589,12 +1267,9 @@ pub const Store = struct {
         return true;
     }
 
-    /// Persists the sidecar for `file` outside `file.mu` under `file.sidecar_mu`
-    /// with group-commit coalescing: if a concurrent writer already persisted a
-    /// snapshot at or past `target_gen`, returns immediately with zero syscalls;
-    /// otherwise encodes the current bitfield under a brief `file.mu` window,
-    /// releases `file.mu`, performs the 4 VFS syscalls off `file.mu`, and
-    /// advances `saved_bits_gen`. Caller must NOT hold `file.mu`.
+    /// Persists sidecar outside `file.mu` under `file.sidecar_mu` with group-commit
+    /// coalescing: skips if `saved_bits_gen >= target_gen`, else snapshots under brief
+    /// `file.mu`, runs VFS I/O unlocked, and advances `saved_bits_gen`. Caller must NOT hold `file.mu`.
     fn persistSidecar(self: *Store, file: *Cached, target_gen: u64) void {
         file.sidecar_mu.lockUncancelable(self.io);
         defer file.sidecar_mu.unlock(self.io);
@@ -1644,23 +1319,13 @@ pub const Store = struct {
         file.mu.unlock(self.io);
     }
 
-    /// Brings a live entry in line with a freshly observed origin size and
-    /// identity. Size mismatch is the existing wipe; a same-size rewrite
-    /// (newer mtime or different ino) is the same wipe, because the bits
-    /// still name the previous object's pieces. An unknown identity is
-    /// adopted without wiping so the next rewrite is visible. Callers that
-    /// have no origin stat pass OriginId{} and keep size-only behavior.
-    /// The wipe empties the bitfield and truncates the cache fd so stale
-    /// pieces cannot serve the new inode, and persists the emptied field
-    /// best-effort. The save closes the crash window decode cannot: a
-    /// sidecar whose recorded size equals the loader's decodes cleanly, so
-    /// an unsaved wipe let a crash here reload the pre-reset marks as soon
-    /// as the file was back at the last-saved length, serving old bytes or
-    /// hole zeros as current. A transfer in flight (Cached.xferBusy) takes
-    /// the in-place route: the bits are cleared in the current buffer and
-    /// the field is re-sized by the next reconcile that finds no reader.
-    /// Must be called WITHOUT store.mu held (it takes content_mu then
-    /// file.mu internally).
+    /// Reconciles a live entry against freshly observed origin `file_size` and
+    /// `origin_id`. Size mismatch or same-size rewrite (different ino or newer mtime/ctime)
+    /// wipes bits, clears hashes, truncates `cache_fd`, and persists the wipe best-effort
+    /// (preventing crash reload of stale marks at the old size). Unknown `origin_id` is
+    /// adopted without wiping; passing `OriginId{}` keeps size-only behavior. While
+    /// `xferBusy()`, wipes in place and defers resize/ftruncate to the next idle reconcile.
+    /// Caller must NOT hold `store.mu` (locks `content_mu` -> `file.mu`).
     pub const GuardedEntry = union(enum) {
         entry: *Cached,
         raced,
@@ -1679,10 +1344,8 @@ pub const Store = struct {
     }
 
     fn reconcileInner(self: *Store, f: *Cached, guard: ?WriteBase, file_size: u64, origin_id: OriginId) !GuardedEntry {
-        // Size and identity are mutated under file.mu; an unlocked compare
-        // races a concurrent truncate and can skip a needed wipe, or two
-        // getters that both sampled a mismatch can each swap in an empty
-        // field, the second wiping a fill that landed between them.
+        // Check size/identity under `file.mu` to avoid skipping a truncate wipe or
+        // letting two getters wipe a fill that landed between them.
         const want_bits = piece.count(file_size, self.piece_size);
         f.mu.lockUncancelable(self.io);
         if (guardRaced(f, guard)) {
@@ -1700,11 +1363,8 @@ pub const Store = struct {
             const need_adopt = origin_id.known and !f.origin_id.known;
             f.mu.unlock(self.io);
             if (!need_adopt) return .{ .entry = f };
-            // Re-validate under `sidecar_mu -> file.mu`: if a concurrent
-            // thread adopted a conflicting `origin_id`, changed `f.size`, or
-            // left a healable deferred
-            // resize/truncate while `f.mu` was dropped, fall through to the
-            // exclusive `lockContent` path instead of silently skipping it.
+            // Re-validate under `sidecar_mu -> file.mu`; if a concurrent update
+            // conflicted or left a healable deferred resize/truncate, fall through to `lockContent`.
             f.sidecar_mu.lockUncancelable(self.io);
             f.mu.lockUncancelable(self.io);
             if (guardRaced(f, guard)) {
@@ -1731,13 +1391,8 @@ pub const Store = struct {
             f.mu.unlock(self.io);
         }
         var nb = try piece.Bitfield.init(self.gpa, want_bits);
-        // content_mu first, then file.mu: the same order copyIntoCache,
-        // completeFill, and punchPiece use. Taking only file.mu let a
-        // concurrent pwrite land, then this ftruncate cut those bytes,
-        // then the filler's mark published the hole as cached data.
-        // Readers read size/bits/cache_fd while holding file.mu, and the
-        // ftruncate sits in the same window so cache_fd cannot be closed
-        // (entry destroyed by the last releaser) between capture and use.
+        // Lock order `content_mu -> file.mu` (matching `copyIntoCache`/`completeFill`/`punchPiece`):
+        // serializes `ftruncate` against concurrent pwrites and holds `cache_fd` valid across use.
         self.lockContent(f);
         defer self.unlockContent(f);
         f.mu.lockUncancelable(self.io);
@@ -1754,17 +1409,15 @@ pub const Store = struct {
         const size_chg2 = f.size != file_size;
         const content_chg2 = OriginId.contentChanged(f.origin_id, origin_id);
         if (!size_chg2 and !content_chg2) {
-            // Heal a bitfield resize or ftruncate that was deferred while a
-            // prior transfer held `xferBusy()`, preserving valid marks below
-            // min(old, new) without allocating under locks.
+            // Heal deferred bitfield resize or `ftruncate` once `xferBusy()` clears,
+            // preserving valid marks below `min(old, new)` without allocating under locks.
             var ob: ?piece.Bitfield = null;
             var nb_used = false;
             if (!f.xferBusy()) {
                 var healed_bits = false;
                 if (f.bits.nbits != want_bits) {
                     const keep_bits = @min(f.bits.nbits, want_bits);
-                    // Floor: only whole bytes copy verbatim; the partial
-                    // tail byte below is masked to `rem_bits_count` bits.
+                    // Copy whole bytes verbatim; mask the partial tail byte to `rem_bits_count`.
                     const full_bytes = @divFloor(@as(usize, keep_bits), 8);
                     if (full_bytes > 0) @memcpy(nb.bytes[0..full_bytes], f.bits.bytes[0..full_bytes]);
                     const rem_bits_count: u3 = @intCast(keep_bits -| @as(u32, @intCast(full_bytes * 8)));
@@ -1788,14 +1441,9 @@ pub const Store = struct {
         }
         var ob: ?piece.Bitfield = null;
         if (f.xferBusy()) {
-            // Wipe in place instead of swapping: a reader under xfer is
-            // indexing f.bits.bytes right now, and the swap would free that
-            // buffer (resize reallocs; the assignment drops the last
-            // reference a few lines below). Same invalidation, same
-            // persistence; the field is re-sized by the next reconcile that
-            // finds no reader, and until then it can only under-report marks
-            // (a grow) or over-report nothing (all bits cleared), both of
-            // which refill.
+            // Wipe in place while `xferBusy()` so active readers' `f.bits.bytes` slice
+            // stays live; next idle reconcile resizes the bitfield (until then, bits only
+            // under-report or read zero, both triggering refills).
             @memset(f.bits.bytes, 0);
             f.markInvalidatedUnderXfer();
             nb.deinit(self.gpa);
@@ -1805,32 +1453,26 @@ pub const Store = struct {
         }
         f.size = file_size;
         f.writes += 1;
-        // Digests described the pre-resize / pre-rewrite bytes: they can
-        // no longer gate refills of the new content.
+        // Clear pre-resize/pre-rewrite digests.
         self.clearHashes(f);
         if (origin_id.known) f.origin_id = origin_id;
         truncateCacheFd(f, file_size);
-        // Same best-effort save mf_truncate pairs with its own swap: the
-        // reset must outlive the process to count as an invalidation.
+        // Persist reset best-effort (like `mf_truncate`) so invalidation survives crashes.
         _ = self.saveBits(f, false);
         f.mu.unlock(self.io);
         if (ob) |*old| old.deinit(self.gpa);
         return .{ .entry = f };
     }
 
-    /// Caller holds file.mu. Records `origin_id` when the entry has none.
-    /// Persists only when there are marks to protect: first-touch of a new
-    /// file must not create an empty sidecar.
+    /// Records `origin_id` under `file.mu` when unknown; saves only if marks exist (avoids empty sidecars).
     fn adoptOriginIdLocked(self: *Store, f: *Cached, origin_id: OriginId) void {
         if (!origin_id.known or f.origin_id.known) return;
         f.origin_id = origin_id;
         if (f.bits.lastSet() != null) _ = self.saveBits(f, false);
     }
 
-    /// References a map hit found while holding store.mu, releases the lock,
-    /// and returns the entry reconciled to file_size and origin identity; on
-    /// reconcile failure the reference is released before the error escapes
-    /// (the one cleanup rule all three lookup sites in get() must share).
+    /// Takes a ref on a `store.mu` map hit, unlocks `store.mu`, and reconciles
+    /// (releasing the ref on error).
     fn refHitUnlocking(self: *Store, hit: *Cached, file_size: u64, origin_id: OriginId) !*Cached {
         _ = hit.refs.fetchAdd(1, .monotonic);
         self.mu.unlock(self.io);
@@ -1840,20 +1482,14 @@ pub const Store = struct {
         };
     }
 
-    /// Returns a referenced entry: the caller owns one reference and must
-    /// releaseFile it. References are taken under store.mu so an entry cannot
-    /// be evicted between lookup and refcount bump. A newly built entry is
-    /// born stamped with `now_sec` (the caller's monotonic instant, as in
-    /// punchPiece/cullBatch/reapIdle): recency decisions stay pure functions of
-    /// state plus caller-supplied instants, so simulation drives them without
-    /// touching the wall clock.
+    /// Returns a referenced entry (caller must `releaseFile`). Refs are taken under
+    /// `store.mu` to race-guard eviction; new entries stamp caller's monotonic `now_sec`
+    /// so recency logic stays deterministic without wall-clock reads.
     pub fn get(self: *Store, rel: []const u8, file_size: u64, now_sec: i64) !*Cached {
         return self.getIdentified(rel, file_size, OriginId{}, now_sec);
     }
 
-    /// Like get(), with the origin identity from the stat that produced
-    /// `file_size`. A same-size rewrite (newer mtime or different ino) wipes
-    /// marks the way a size change does. Callers without a stat use get().
+    /// Like `get()`, with origin identity so same-size rewrites wipe marks like size changes.
     pub fn getIdentified(self: *Store, rel: []const u8, file_size: u64, origin_id: OriginId, now_sec: i64) !*Cached {
         return switch (try self.getIdentifiedInner(rel, file_size, origin_id, now_sec, null, false)) {
             .entry => |f| f,
@@ -1861,12 +1497,9 @@ pub const Store = struct {
         };
     }
 
-    /// Like `getIdentified`, tied to a pre-`statOrigin` `WriteBase` snapshot so
-    /// a concurrent `mf_write`, `mf_truncate`, `mf_unlink`, or `mf_rename`
-    /// between `statOrigin` and cache lookup/reconcile cannot roll back
-    /// `Cached.size`/`origin_id` or resurrect a zombie entry for an unlinked
-    /// path. Returns `.raced` when the pre-stat base diverged so the caller
-    /// re-stats origin cleanly.
+    /// Like `getIdentified`, guarded by a pre-`statOrigin` `WriteBase` so concurrent
+    /// writes/truncates/unlinks/renames cannot roll back size/identity or resurrect
+    /// zombies; returns `.raced` to trigger caller re-stat.
     pub fn getIdentifiedGuarded(
         self: *Store,
         base: WriteBase,
@@ -1878,8 +1511,7 @@ pub const Store = struct {
         if (base.file) |bf| {
             return switch (try self.reconcileInner(bf, base, file_size, origin_id)) {
                 .entry => |f| {
-                    // Caller still pins `base.file` (released by its defer);
-                    // take an independent reference for the returned handle.
+                    // Take an independent ref for the returned handle (`base.file` stays owned by caller).
                     _ = f.refs.fetchAdd(1, .monotonic);
                     return .{ .entry = f };
                 },
@@ -1892,10 +1524,8 @@ pub const Store = struct {
         };
     }
 
-    /// Read-only cache entry loader for out-of-process tools (`cmdVerify`):
-    /// decodes `meta/<rel>.pieces` and adopts `origin_id` in memory only,
-    /// never writing `persistDiscardedWipe` or `saveBits` to disk so running
-    /// alongside a live daemon cannot clobber or resurrect live sidecar bits.
+    /// Read-only loader for out-of-process tools (`cmdVerify`): decodes sidecar and
+    /// adopts `origin_id` in memory only, never writing sidecars over a live daemon.
     pub fn getIdentifiedReadOnly(self: *Store, rel: []const u8, file_size: u64, origin_id: OriginId, now_sec: i64) !*Cached {
         return switch (try self.getIdentifiedInner(rel, file_size, origin_id, now_sec, null, true)) {
             .entry => |f| f,
@@ -1909,41 +1539,21 @@ pub const Store = struct {
         raced_live,
     };
 
-    /// Discarded builds getIdentifiedInner tolerates before failing fast
-    /// with error.Contended. The budget is deliberately far above the
-    /// guarded callers 4-pass re-stat budget in fuse_fs.zig/peer.zig: a
-    /// bare get() under a forget storm legitimately discards thousands of
-    /// builds (the forget-racing-releaseFile test hammers one path), and
-    /// the disk_ops arm waits out each owner before discarding anyway, so
-    /// only a purge storm actually spins here. The bound exists so that
-    /// storm fails fast instead of livelocking the caller; it is not a
-    /// tuning knob.
+    /// Max discarded builds in `getIdentifiedInner` before returning `error.Contended`
+    /// (livelock bound under purge storms, not a tuning knob; intentionally far above
+    /// `raced_attempts_max` because bare `get()` under forget storms retries legitimately).
     const rebuilds_max: u32 = 100000;
 
-    /// Passes a guarded caller (`getIdentifiedGuarded`) tolerates when a
-    /// concurrent purge/rename keeps racing its stat->insert window before
-    /// it stops retrying and falls back (open succeeds cache-less,
-    /// read bypasses to origin, peer serve replies 500). One constant for
-    /// every `while (true) : (attempt += 1)` guarded loop in fuse_fs.zig
-    /// and peer.zig so the five sites cannot drift to different budgets:
-    /// four passes is one try plus three re-stats, long enough for a
-    /// transient mutation storm to settle without masking a wedged path.
+    /// Guarded-lookup retry budget (1 try + 3 re-stats) shared by all five
+    /// `getIdentifiedGuarded` loops in `fuse_fs.zig`/`peer.zig` before fallback
+    /// (cache-less open, origin-bypass read, peer 500).
     pub const raced_attempts_max: u32 = 4;
 
     fn getIdentifiedInner(self: *Store, rel: []const u8, file_size: u64, origin_id: OriginId, now_sec: i64, want_epoch: ?u64, read_only: bool) !EpochInsert {
-        // Every pass probes the map first and serves a hit without any disk
-        // I/O under the global lock; warm callers end there. A miss builds
-        // the entry (sidecar read + decode) outside the lock so one cold
-        // open cannot serialize every other get/forget/cull behind disk I/O.
-        // A racing builder loses the insert below and discards its copy. A
-        // racing artifact mutation (forget, reap purge, disk punch) bumps
-        // purge_epoch between the sample and the insert check; that build is
-        // then discarded -- its bits could describe pieces whose bytes were
-        // just unlinked or holed -- and the attempt restarts from a fresh
-        // map probe and epoch sample. Bounded by rebuilds_max discarded
-        // builds (counted below, after construction): past that the path
-        // is mutating under every reload, so fail with error.Contended
-        // instead of spinning the caller.
+        // Probe map first (zero disk I/O under `store.mu` on warm hits). On miss,
+        // read/decode sidecar unlocked, then re-check `disk_ops` and `purge_epoch`
+        // under `store.mu`: discard and retry if another builder won or a concurrent
+        // forget/reap/disk-punch bumped `purge_epoch` (bounded by `rebuilds_max` -> `error.Contended`).
         var rebuilds: u32 = 0;
         while (true) {
             self.mu.lockUncancelable(self.io);
@@ -1968,10 +1578,7 @@ pub const Store = struct {
             const epoch0 = self.purgeEpochLocked(rel);
             self.mu.unlock(self.io);
 
-            // Constructed in a scope so the errdefers cover only the build:
-            // once f.* is assigned, f owns every field and all later cleanup
-            // goes through f.deinit (double-free otherwise: an early error
-            // return would fire both the errdefers and the deinit path).
+            // Scoped build so `errdefer`s fire only before `f` owns all fields (avoids double-free).
             var discarded = false;
             var adopted_marks = false;
             const f = blk: {
@@ -1998,8 +1605,7 @@ pub const Store = struct {
                 break :blk raw;
             };
 
-            // A build counts as discarded only here, past construction:
-            // map hits and winner-take-all returns above never pay.
+            // Count only post-construction rebuilds (fast map hits never pay).
             rebuilds += 1;
             if (rebuilds > rebuilds_max) {
                 f.deinit(self.gpa);
@@ -2044,23 +1650,16 @@ pub const Store = struct {
                 f.deinit(self.gpa);
                 return err;
             };
-            // Born with 2 references: 1 owned by `self.files` (dropped on
-            // forget/reap/deinit) and 1 owned by this caller.
+            // 2 refs on insert: 1 for `self.files` (forget/reap/deinit) + 1 for caller.
             f.refs.store(2, .release);
             self.mu.unlock(self.io);
             if (read_only) return .{ .entry = f };
-            // Same persist-the-wipe contract as reconcile on the hit
-            // path: a discarded sidecar left on disk would decode cleanly
-            // at its recorded size after a crash, serving pre-wipe marks
-            // over post-wipe content. Also persist a newly adopted OriginId
-            // trailer when loading a legacy trailer-less marked sidecar under
-            // an epoch-guarded insert (first-touch empty files write nothing).
+            // Persist discarded-sidecar wipes (so crash recovery cannot reload stale
+            // marks) and newly adopted `OriginId` trailers on marked legacy sidecars
+            // under epoch-guarded inserts (first-touch empty files write nothing).
             if (discarded or adopted_marks) self.persistDiscardedWipe(f);
-            // Epoch-guarded inserts (`want_epoch != null`) already initialized
-            // `f.size`, `f.bits`, and `f.origin_id` to match `(file_size, origin_id)`.
-            // Calling `reconcile` after unlocking `self.mu` would risk rolling
-            // back a concurrent `mf_write`/`mf_truncate` that landed immediately
-            // after publication.
+            // Epoch-guarded inserts (`want_epoch != null`) already match `(file_size, origin_id)`;
+            // calling `reconcile` unlocked could roll back a concurrent `mf_write`/`mf_truncate`.
             if (want_epoch != null) return .{ .entry = f };
             const reconciled = self.reconcile(f, file_size, origin_id) catch |err| {
                 self.releaseFile(f);
@@ -2070,8 +1669,7 @@ pub const Store = struct {
         }
     }
 
-    /// Referenced lookup without size reconciliation or creation, for
-    /// callers that only need the live entry if one exists.
+    /// Referenced lookup without creating or reconciling an entry.
     pub fn lookupRef(self: *Store, rel: []const u8) ?*Cached {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
@@ -2080,23 +1678,15 @@ pub const Store = struct {
         return f;
     }
 
-    /// Frees every entry that is unreferenced, quiescent for at least
-    /// min_idle_secs, unpinned, not mid-fill, and holds nothing worth keeping:
-    /// idle entries get their fd closed; entries that are still fully empty
-    /// are evicted outright (their data/meta/pin artifacts carry no cached
-    /// bytes). This bounds the per-path bookkeeping, not the map itself: an
-    /// entry that has cached a piece is never evicted before its unlink, so
-    /// the files map still grows with the number of distinct model paths this
-    /// node has ever read. The cache bound is a separate, deliberate question
-    /// (see cull.zig for what does drop cached entries).
+    /// Closes fds on unreferenced entries idle >= `min_idle_secs` (unpinned, no active
+    /// fills/transfers) and evicts fully empty ones (purging their empty artifacts).
+    /// Entries with cached pieces stay in `files` until unlinked or culled (`cull.zig`).
     pub fn reapIdle(self: *Store, now_sec: i64, min_idle_secs: i64) void {
         var cands: std.ArrayList(*Cached) = .empty;
         defer cands.deinit(self.gpa);
 
-        // Phase 1 is memory-only under store.mu: pin idle unreferenced
-        // entries. pinExists (a stat) and the bitfield scan used to run
-        // here, holding the same global lock every get() takes behind
-        // O(files) disk I/O -- the same split cullBatch already made.
+        // Phase 1 (memory-only under `store.mu`): pin idle unreferenced entries so
+        // `pinExists` stats and bitfield scans run outside `store.mu`.
         {
             self.mu.lockUncancelable(self.io);
             defer self.mu.unlock(self.io);
@@ -2108,9 +1698,7 @@ pub const Store = struct {
                 if (now_sec -| f.last_access.load(.monotonic) < min_idle_secs) continue;
                 _ = f.refs.fetchAdd(1, .monotonic);
                 cands.append(self.gpa, f) catch {
-                    // A partial list is HashMap iteration order. Drop every
-                    // pin and skip the round so an OOM cannot reap a
-                    // hash-order prefix; the next tick retries the full set.
+                    // On OOM, drop all pins and skip this round rather than reaping a hash-order prefix.
                     _ = f.refs.fetchSub(1, .monotonic);
                     for (cands.items) |pinned| _ = pinned.refs.fetchSub(1, .monotonic);
                     cands.clearRetainingCapacity();
@@ -2119,32 +1707,22 @@ pub const Store = struct {
             }
         }
 
-        // Hash-map iteration order must not decide which equally idle
-        // empty entries are unlinked first (a crash mid-reap would otherwise
-        // leave a different remainder from the same set). Same total order
-        // cullBatch already uses for equal-recency files.
+        // Sort by `rel` for deterministic unlink order (matching `cullBatch`).
         std.mem.sort(*Cached, cands.items, {}, struct {
             fn lessThan(_: void, a: *Cached, b: *Cached) bool {
                 return std.mem.order(u8, a.rel, b.rel) == .lt;
             }
         }.lessThan);
 
-        // Phase 2: close idle fds; drop entries that still hold pieces or
-        // a pin. lastSet returns on the first set bit from the end;
-        // filled() scanned the whole field to count. pinExists is a stat
-        // and must not run under store.mu.
+        // Phase 2: close idle fds and filter out pinned/non-empty entries outside `store.mu`
+        // (`lastSet` stops at the first set bit from the end).
         var n_evict: usize = 0;
         for (cands.items) |f| {
             var evict = false;
             f.mu.lockUncancelable(self.io);
-            // Same xfer gate punchPiece, truncateCacheFd, and copyIntoCache
-            // take: a peer sendfile or FUSE warm read is inside the cache fd
-            // without holding a fill claim, and copyIntoCache runs pwriteAll
-            // outside file.mu under content_active while forget leaves cache_fd
-            // open for outstanding holders until Cached.deinit. Closing under
-            // any active holder or dead entry hands the fd number to the next
-            // open -- bytes flowing to a different file. Gate on !dead,
-            // refs == 2 (map + this reapIdle pin only), and !content_active.
+            // Gate fd close on `!dead`, `refs == 2` (map + this pin), `!content_active`,
+            // no fills, and `!xferBusy()` so closing cannot hand the fd number to a new
+            // open while a warm read, sendfile, `copyIntoCache`, or detached holder uses it.
             if (!f.dead.load(.acquire) and
                 f.refs.load(.acquire) == 2 and
                 !f.content_active.load(.seq_cst) and
@@ -2169,11 +1747,8 @@ pub const Store = struct {
         }
         if (n_evict == 0) return;
 
-        // Phase 3: detach under store.mu and claim per-path membership in
-        // disk_ops so artifact unlinks and the final pin recheck run OUTSIDE
-        // store.mu without stalling warm lookups for unrelated files, while
-        // getIdentified/forget/distrust for the same path wait until the purge
-        // completes and purge_epoch bumps.
+        // Phase 3: detach under `store.mu` and claim `disk_ops` so pin recheck/unlinks
+        // run outside `store.mu` while same-path ops wait until `purge_epoch` bumps.
         for (cands.items[0..n_evict]) |f| {
             const claimed = blk: {
                 self.mu.lockUncancelable(self.io);
@@ -2195,9 +1770,8 @@ pub const Store = struct {
                     f.mu.unlock(self.io);
                     break :blk false;
                 }
-                // Stamp dead under f.mu and drop the map's 1 reference; our
-                // reapIdle pin keeps refs == 1 so f.rel stays valid across the
-                // out-of-lock purge until the releaseFile below.
+                // Stamp `dead` under `f.mu` and drop map ref; our pin keeps `refs == 1`
+                // so `f.rel` stays valid through out-of-lock purge until `releaseFile`.
                 f.dead.store(true, .release);
                 f.mu.unlock(self.io);
                 _ = f.refs.fetchSub(1, .release);
@@ -2211,8 +1785,7 @@ pub const Store = struct {
             if (!self.pinExists(f.rel)) self.purgeArtifacts(f.rel);
             self.mu.lockUncancelable(self.io);
             _ = self.disk_ops.remove(f.rel);
-            // Same builder-invalidation contract as forget: a get() whose
-            // sidecar read raced this purge must not publish its stale bits.
+            // Bump `purge_epoch` (like `forget`) so racing `get()` builders discard stale bits.
             self.bumpPurgeEpochLocked(f.rel);
             self.disk_ops_cond.broadcast(self.io);
             self.mu.unlock(self.io);
@@ -2226,23 +1799,15 @@ pub const Store = struct {
         return self.openCacheUnlocked(file);
     }
 
-    /// Give up a claim taken by beginFill: the piece stays unmarked and
-    /// a later round refills it. This is the only abort entry point, so a
-    /// caller cannot publish a bit, a length, and a digest it never got.
+    /// Releases a `beginFill` claim without setting bits or digests (only abort entry point).
     pub fn abortFill(self: *Store, file: *Cached, idx: u32, now_sec: i64) void {
         _ = self.finishPiece(file, idx, false, 0, null, now_sec);
     }
 
-    /// `hash`, when set, is the digest of the bytes that just landed; it is
-    /// recorded alongside the bit so the piece carries a trusted hash from
-    /// birth (the fill paths hash the in-hand buffer, so a rehash of the
-    /// cache copy later has a reference to compare against). Recording under
-    /// file.mu keeps the digest tied to the admitted fill's generation and
-    /// geometry. Content invalidation drops hashes through clearHashes;
-    /// punching only clears the mark and retains the trusted digest for
-    /// refill verification. Only the fill paths inside this file reach it:
-    /// an abort goes through abortFill, so the ok arm's file.mu
-    /// precondition cannot be skipped from outside.
+    /// Completes a `beginFill` claim under `file.mu`; if `ok` and generation/geometry
+    /// match, sets bit `idx` and records optional trusted `hash` (retaining digests across
+    /// `punchPiece`; content invalidations drop them via `clearHashes`). Internal to fill
+    /// paths; external aborts use `abortFill`.
     fn finishPiece(self: *Store, file: *Cached, idx: u32, ok: bool, fill_len: u32, hash: ?[piece.digest_len]u8, now_sec: i64) bool {
         var marked = false;
         var target_gen: u64 = 0;
@@ -2250,10 +1815,7 @@ pub const Store = struct {
         {
             file.mu.lockUncancelable(self.io);
             defer file.mu.unlock(self.io);
-            // A forget that raced this fill removed the entry and unlinked its
-            // artifacts while the claim was in flight: drop the claim but
-            // persist nothing. Saving here would recreate a sidecar naming
-            // filled pieces over a data file that no longer exists.
+            // Racing `forget` stamped `dead`: drop claim without recreating a sidecar.
             if (file.dead.load(.acquire)) {
                 _ = file.filling.remove(idx);
                 file.fill_cond.broadcast(self.io);
@@ -2262,42 +1824,25 @@ pub const Store = struct {
             const gen = file.filling.get(idx);
             _ = file.filling.remove(idx);
             if (ok) {
-                // completeFill's pre-I/O skip samples writes under this lock,
-                // then drops it for the pwrite. A truncate, distrust, or
-                // size reconcile that lands in that window bumps writes (and
-                // may have swapped bits). Marking the fill's bytes would
-                // publish pre-mutation content over the new inode.
+                // Re-check `writes` under `file.mu`: a truncate/distrust/reconcile
+                // after `completeFill`'s pre-I/O check bumps `writes`.
                 if (gen) |g| {
-                    // Two invalidations meet at this mark. The generation
-                    // catches a truncate/distrust/reconcile that bumped writes
-                    // mid-fill. The length catches the other grow interplay: a
-                    // write-through grow widens the piece WITHOUT bumping
-                    // writes until its own copyIntoCache lands, so a fill
-                    // claimed at the old short geometry could otherwise
-                    // complete inside that window and set a bit naming bytes
-                    // the cache fd only partially holds -- the grow's mark
-                    // drop cannot see it, because the bit was not set yet.
-                    // Re-derive the length from the CURRENT size at the mark
-                    // instant.
+                    // Gate on both `writes` (catches truncate/distrust/reconcile) and current
+                    // `piece.len` (catches a write-through grow that widened this piece before
+                    // bumping `writes` in `copyIntoCache`, preventing a short fill from marking
+                    // a widened piece).
                     if (g == file.writes and piece.len(file.size, idx, self.piece_size) == fill_len and idx < file.bits.nbits and !file.invalPending()) {
                         file.bits.set(idx);
                         file.cull_empty.store(false, .release);
                         file.bits_gen += 1;
                         target_gen = file.bits_gen;
                         marked = true;
-                        // Landing bytes is access. The claim's stamp predates the fill,
-                        // so a fill slower than recency_secs would leave this fresh piece
-                        // punchable the moment the filling claim cleared, before the
-                        // reader's readCache gets its own stamp in.
+                        // Stamp access on completion so slow fills (> `recency_secs`) are not punched before read.
                         file.touch(now_sec);
                         if (hash) |h| {
                             if (file.hashes.getOrPut(self.gpa, idx)) |gop| {
-                                // Only dirty the manifest when the digest is
-                                // new or changed: peer-hydrated pieces already
-                                // hold the identical digest loaded from the
-                                // origin manifest, so dirtying unconditionally
-                                // would make every peer reader rewrite the
-                                // manifest on close.
+                                // Dirty manifest only on new/changed digest (peer fills already
+                                // match manifest digests and must not rewrite it on close).
                                 if (!gop.found_existing or !piece.digestEql(&gop.value_ptr.*, &h)) {
                                     gop.value_ptr.* = h;
                                     file.markManifestDirty();
@@ -2309,9 +1854,8 @@ pub const Store = struct {
                     }
                 }
             }
-            // Broadcast right before unlocking `file.mu` (zero VFS I/O under
-            // `file.mu`) so waiting `beginFill` threads wake immediately and
-            // warm reads on this file never stall behind sidecar syscalls.
+            // Broadcast before unlocking `file.mu` (zero VFS I/O under `file.mu`) so
+            // `beginFill` waiters wake immediately and warm reads do not stall on sidecars.
             file.fill_cond.broadcast(self.io);
             is_set = marked or file.bits.get(idx);
         }
@@ -2319,30 +1863,21 @@ pub const Store = struct {
         return is_set;
     }
 
-    /// Outcome of claiming one piece for a fill (the claim/sample contract
-    /// both fill paths -- FUSE read hydration and peer /data hydration --
-    /// must share, kept here so they cannot drift apart):
+    /// Shared claim/sample outcome for FUSE and peer `/data` fill paths.
     pub const FillClaim = union(enum) {
         /// Already filled, including by a concurrent filler that finished
         /// while we waited on its claim.
         filled,
-        /// The entry died under the claim (`forget` raced this fill), or a
-        /// truncate shrank the file below this piece: the caller moves on
-        /// without treating it as an error or as data; the piece stays
-        /// unmarked (a later grow preserves marks, so a bogus bit would
-        /// survive).
+        /// Entry died (`forget` raced) or shrank below `idx`; caller moves on
+        /// without error and leaves the piece unmarked.
         raced,
         /// Byte length to fill.
         len: u32,
     };
 
-    /// Claims exclusive fill of piece idx and samples its byte length in one
-    /// file.mu window: the bit check, the length sample, and the claim land
-    /// together, so a concurrent truncate cannot open a gap where the length
-    /// disagrees with the bit finishPiece will set. A persistent allocation
-    /// failure surfaces as an error instead of spinning forever: an unbounded
-    /// retry here would wedge the reader (FUSE read, peer hydrate) with no
-    /// timeout and no signal.
+    /// Atomically checks bit, samples byte length, and claims exclusive fill of `idx`
+    /// under `file.mu` (preventing truncate geometry races). Propagates OOM instead of
+    /// spinning forever.
     pub fn beginFill(self: *Store, file: *Cached, idx: u32, now_sec: i64) !FillClaim {
         file.mu.lockUncancelable(self.io);
         defer file.mu.unlock(self.io);
@@ -2351,20 +1886,16 @@ pub const Store = struct {
             if (file.bits.get(idx)) return .filled;
             const gop = try file.filling.getOrPut(self.gpa, idx);
             if (gop.found_existing) {
-                // Wait on `fill_cond` through the injected `Io` so concurrent
-                // readers of the same cold piece wake immediately when the
-                // winning filler finishes (no sleep-polling tail latency).
+                // Wait on `fill_cond` so concurrent cold-piece readers wake immediately on finish.
                 file.fill_cond.waitUncancelable(self.io, &file.mu);
                 continue;
             }
             gop.value_ptr.* = file.writes;
-            // A fill in flight is access: it must keep punchPiece (which
-            // rechecks recency under the same lock) from culling under it.
+            // Stamp access so `punchPiece` recency recheck cannot cull an in-flight fill.
             file.touch(now_sec);
             const ln = piece.len(file.size, idx, self.piece_size);
             if (ln == 0) {
-                // The truncate won: drop the claim unmarked, persist nothing
-                // (the bits did not change).
+                // Truncate shrank past `idx`: release claim unmarked without persisting.
                 _ = file.filling.remove(idx);
                 file.fill_cond.broadcast(self.io);
                 return .raced;
@@ -2373,27 +1904,18 @@ pub const Store = struct {
         }
     }
 
-    /// Lands one claimed fill: writes buf at the piece offset and marks the
-    /// piece only when every byte reached the cache fd, so an unmarked piece
-    /// refills instead of serving hole zeros. Returns 0 on success (including
-    /// when a local write-through already won the piece or invalidated this
-    /// claim), else the negative errno from the write. `now_sec` is the
-    /// caller's monotonic instant for the completion stamp (finishPiece).
-    /// `hash` is the digest of buf's bytes (callers hash the in-hand buffer
-    /// at admit; null for paths that cannot, which leaves the piece without
-    /// a trusted hash until an origin fill or the manifest supplies one).
+    /// Writes `buf` for a claimed fill and marks `idx` only if all bytes reach `cache_fd`.
+    /// Returns 0 on success (including superseded/invalidated claims), else negative errno.
+    /// `now_sec` stamps completion in `finishPiece`; `hash` records the buffer's trusted
+    /// digest if known (null leaves piece unhashed until origin fill or manifest load).
     pub fn completeFill(self: *Store, file: *Cached, idx: u32, buf: []const u8, hash: ?[piece.digest_len]u8, now_sec: i64) i32 {
         return self.completeFillMarked(file, idx, buf, hash, now_sec, null);
     }
 
-    /// Like `completeFill`, also reporting in `marked_out` whether piece `idx`
-    /// is marked after completion (observed under `file.mu` without an extra
-    /// `bitSet` lock trip). Takes `content_mu` shared (not exclusive, and
-    /// without setting `content_active`) so concurrent cold fills of disjoint
-    /// unmarked pieces execute in parallel without blocking warm FUSE reads or
-    /// peer `/data` serves on the same file, while remaining mutually exclusive
-    /// with `copyIntoCache`, `punchPiece`/`punchPieces`, `healPieceIfGen`, and
-    /// size mutations.
+    /// Like `completeFill`, reporting whether `idx` is marked in `marked_out` under the
+    /// same `file.mu` lock. Holds `content_mu` shared (leaving `content_active` false) so
+    /// disjoint cold fills run in parallel with warm reads/peer `/data`, while excluding
+    /// `copyIntoCache`, `punchPiece`/`punchPieces`, `healPieceIfGen`, and size mutations.
     pub fn completeFillMarked(self: *Store, file: *Cached, idx: u32, buf: []const u8, hash: ?[piece.digest_len]u8, now_sec: i64, marked_out: ?*bool) i32 {
         file.content_mu.lockSharedUncancelable(self.io);
         defer file.content_mu.unlockShared(self.io);
@@ -2405,10 +1927,7 @@ pub const Store = struct {
             if (already_set) break :blk true;
             const gen = file.filling.get(idx) orelse break :blk true;
             if (gen != file.writes) break :blk true;
-            // A grow that landed after the claim widened this piece: the
-            // claimed bytes describe the old short geometry and must not
-            // even hit the cache fd (finishPiece's length gate is the
-            // authoritative one; this just skips the pointless pwrite).
+            // Skip pointless pwrite if a grow widened `idx` after claim (`finishPiece` enforces authoritatively).
             if (piece.len(file.size, idx, self.piece_size) != buf.len) break :blk true;
             break :blk false;
         };
@@ -2436,10 +1955,8 @@ pub const Store = struct {
         return w;
     }
 
-    /// True when this node has mutated the path through the mount (or dropped
-    /// trust after a write whose post-size could not be observed). Peer
-    /// `/have` bits for the path can predate that mutation; hydrates must
-    /// take origin bytes rather than resurrect pre-write peer data.
+    /// True if this node locally mutated or distrusted `file` (`writes != 0`),
+    /// forcing origin hydrations instead of potentially stale peer `/have` data.
     pub fn wroteLocally(self: *Store, file: *Cached) bool {
         file.mu.lockUncancelable(self.io);
         defer file.mu.unlock(self.io);
@@ -2449,19 +1966,14 @@ pub const Store = struct {
     pub fn hasPiece(self: *Store, file: *Cached, idx: u32, now_sec: i64) bool {
         file.mu.lockUncancelable(self.io);
         defer file.mu.unlock(self.io);
-        // Probing a piece is read intent: stamping under this same lock keeps
-        // punchPiece's recency revalidation from holing the piece between
-        // this answer and the caller's read of it, including across a
-        // multi-piece hydration whose later pieces fill past the window
-        // (per-piece claim stamps alone go stale mid-loop).
+        // Stamp access under `file.mu` so `punchPiece` cannot hole `idx` between probe
+        // and read, including across multi-piece hydrations exceeding `recency_secs`.
         file.last_access.store(now_sec, .monotonic);
         return file.bits.get(idx);
     }
 
-    /// Locked bit probe without re-stamping recency. Used by miss/post-fill
-    /// paths (`ensureRange`, `hydratePiece`) that already hold `xfer`, avoiding
-    /// unsynchronized reads of `file.bits.bytes` against concurrent
-    /// `finishPiece`/`copyIntoCache` bit mutations on the same byte.
+    /// Locked bit probe without touching recency (for `ensureRange`/`hydratePiece`
+    /// under `xfer`, avoiding unsynchronized reads against `finishPiece`/`copyIntoCache`).
     pub fn bitSet(self: *Store, file: *Cached, idx: u32) bool {
         file.mu.lockUncancelable(self.io);
         defer file.mu.unlock(self.io);
@@ -2470,10 +1982,8 @@ pub const Store = struct {
 
     pub const RangeReady = enum { filled, missing, mismatch };
 
-    /// Stamp recency once and check both live geometry and piece marks for
-    /// `span` at `file_size`. Returns `.mismatch` if the entry died or a
-    /// concurrent resize changed the covered piece length (checking the last
-    /// covered piece proves every earlier covered piece is full-sized too).
+    /// Stamps recency and checks live geometry + marks for `span` at `file_size`;
+    /// returns `.mismatch` if dead or resized (checking the last piece covers earlier ones).
     pub fn touchRangeMatches(self: *Store, file: *Cached, span: piece.Span, file_size: u64, now_sec: i64) RangeReady {
         file.mu.lockUncancelable(self.io);
         defer file.mu.unlock(self.io);
@@ -2490,13 +2000,9 @@ pub const Store = struct {
         return .missing;
     }
 
-    /// Locked check that `file` is live, piece `idx` still has byte length
-    /// `want_len`, and whether its bit is set. Used by peer `hydrateRange` and
-    /// `verifyRange` so a concurrent shrink/grow + refill under `xfer` never
-    /// triggers false at-rest corruption heals or serves sparse hole tails.
-    /// Also reports `.mismatch` for unfillable missing pieces (`invalPending()`
-    /// or `idx >= file.bits.nbits`) so `hydrateRange` fails fast before
-    /// claiming a `HydrateBuf`.
+    /// Locked check of liveness, `want_len`, and bit state for peer `hydrateRange`/
+    /// `verifyRange` (avoids false corruption heals or sparse hole tails under `xfer`;
+    /// reports `.mismatch` when `invalPending()` or OOB so `hydrateRange` skips `HydrateBuf`).
     pub fn pieceReady(self: *Store, file: *Cached, idx: u32, want_len: u32) RangeReady {
         file.mu.lockUncancelable(self.io);
         defer file.mu.unlock(self.io);
@@ -2507,11 +2013,8 @@ pub const Store = struct {
         return .missing;
     }
 
-    /// Upper bound on a manifest blob read from shared storage. A fully
-    /// hashed file at the default 8 MiB grid costs 36 bytes per piece, so
-    /// this bounds files up to ~14 TiB; anything larger is treated as a
-    /// missing manifest (origin fills, no peer verification) rather than an
-    /// unbounded allocation from an untrusted artifact.
+    /// Cap on manifest blobs read from shared storage (~14 TiB at 8 MiB pieces, 36 B/piece);
+    /// larger artifacts are treated as missing (origin fills) to bound untrusted allocations.
     pub const max_manifest_bytes: usize = 64 * 1024 * 1024;
 
     /// `<origin>/.cluster/manifests`.
@@ -2528,18 +2031,10 @@ pub const Store = struct {
         return sys.joinZ(buf, std.mem.span(d), name);
     }
 
-    /// Trusted digest for piece idx, or null (the piece then fills from
-    /// origin: without a trusted reference its bytes are unverifiable, so
-    /// no peer may supply them). Loads the origin manifest lazily, once per
-    /// entry size, so a cold entry can verify peer fills without a prior
-    /// origin fill. `now_ms` is the caller's monotonic-ms instant: the
-    /// retry gate is a pure function of `manifest_retry_at` plus this
-    /// sample, so tests drive a transient miss without sleeping (the same
-    /// seam haveGet uses for TTL). Caller must not hold file.mu (the load
-    /// reads the origin). Returns under a fresh lock; a wipe that raced
-    /// the load (size change, same-size rewrite, distrust) bumps `writes`
-    /// and clears the map, and tryLoadManifest then refuses to merge so
-    /// the lookup misses and the piece origin-fills.
+    /// Returns trusted digest for `idx` or null (unverifiable -> origin fill). Lazily
+    /// loads the origin manifest once per entry size outside `file.mu` (caller must not
+    /// hold `file.mu`); retry backoff uses caller monotonic `now_ms` (`manifest_retry_at`).
+    /// Concurrent wipes bump `writes` and clear hashes so stale loads do not merge.
     pub const VerifyExpect = union(enum) {
         hash: struct {
             digest: [piece.digest_len]u8,
@@ -2561,12 +2056,9 @@ pub const Store = struct {
         return .unhashed_ready;
     }
 
-    /// Single-lock lookup for `peer.verifyRange`: classifies locally first
-    /// (`tryLoadManifest` only fills gaps in `file.hashes`, so a local hash hit
-    /// or `.not_ready` entry never needs an NFS manifest read), then loads the
-    /// origin manifest if due and returns either the trusted digest paired with
-    /// `(writes, heal_gen)` or `.unhashed_ready`/`.not_ready` without a second
-    /// `file.mu` lock trip.
+    /// Single-lock lookup for `peer.verifyRange`: classifies locally first (local hits
+    /// or `.not_ready` skip NFS), else loads the manifest if due and returns digest +
+    /// `(writes, heal_gen)` or `.unhashed_ready`/`.not_ready`.
     pub fn verifyExpect(self: *Store, file: *Cached, idx: u32, want_len: u32, now_ms: i64) VerifyExpect {
         file.mu.lockUncancelable(self.io);
         const cur = self.classifyVerifyLocked(file, idx, want_len);
@@ -2589,18 +2081,13 @@ pub const Store = struct {
 
     pub fn expectedHash(self: *Store, file: *Cached, idx: u32, now_ms: i64) ?[piece.digest_len]u8 {
         file.mu.lockUncancelable(self.io);
-        // `tryLoadManifest` only fills gaps in `file.hashes`: if this piece
-        // already has a local trusted digest, return it without hitting NFS.
+        // Return local trusted digest without hitting NFS (`tryLoadManifest` fills gaps only).
         if (file.hashes.get(idx)) |h| {
             file.mu.unlock(self.io);
             return h;
         }
-        // A failed load is retried after manifest_retry_ms: the writer
-        // publishes the manifest at close, which may land after this node's
-        // first fill (and an NFS negative cache can hide it briefly). The
-        // claim is the singleflight half: `due` alone lets every concurrent
-        // hydrator of this file start its own origin read, and the retry
-        // stamp it would write lands only after that read returns.
+        // Retry failed loads after `manifest_retry_ms` (close publish / NFS negative cache);
+        // `manifest_loading` singleflights concurrent hydrators.
         if (file.dead.load(.acquire) or
             file.manifest_size == file.size or
             file.manifest_retry_at > now_ms or
@@ -2616,11 +2103,9 @@ pub const Store = struct {
         return self.tryLoadManifest(file, idx, gen0, size0, now_ms, null, null);
     }
 
-    /// Fetches and merges the origin piece-hash manifest for file.rel, once
-    /// per entry size, then releases `manifest_loading` and returns
-    /// `file.hashes.get(idx)` in one `file.mu` critical section (2 lock trips
-    /// total across `expectedHash` + `tryLoadManifest`, and 1 NFS stat via
-    /// `fstat` inside `readFileAllocNoFollowStat` instead of a second `lstat`).
+    /// Loads and merges the origin manifest once per size, then clears `manifest_loading`
+    /// and returns `file.hashes.get(idx)` in one `file.mu` critical section (2 lock trips
+    /// total with `expectedHash`; 1 NFS stat via `fstat` in `readFileAllocNoFollowStat`).
     fn tryLoadManifest(self: *Store, file: *Cached, idx: u32, gen0: u64, size0: u64, now_ms: i64, verify_want_len: ?u32, verify_out: ?*VerifyExpect) ?[piece.digest_len]u8 {
         const Outcome = union(enum) {
             retry,
@@ -2635,9 +2120,7 @@ pub const Store = struct {
         const outcome: Outcome = blk: {
             var pbuf: [sys.c.PATH_MAX]u8 = undefined;
             const p = self.manifestPath(&pbuf, file.rel) catch {
-                // Path-too-long will not shrink; remembering it avoids retrying
-                // a join that cannot succeed, but the operator must still see
-                // why peer fills for this file stay unverified.
+                // Path won't shrink: remember size to avoid retries, and warn why peer fills are unverified.
                 std.log.warn("piece manifest path does not fit for {s}; peer fills unverified", .{file.rel});
                 break :blk .remember_size;
             };
@@ -2645,19 +2128,14 @@ pub const Store = struct {
             var mst: c.struct_stat = undefined;
             const raw = sys.readFileAllocNoFollowStat(self.gpa, p, max_manifest_bytes, &open_errno, &mst) catch |err| switch (err) {
                 error.OpenFailed => {
-                    // ENOENT is the normal "not yet published" reading and stays
-                    // silent; any other open failure is an origin problem this
-                    // node will hit again and deserves a line. Both are
-                    // transient: the writer's close may publish moments later,
-                    // so retry after manifest_retry_ms instead of remembering
-                    // the absence for the entry's lifetime.
+                    // ENOENT is silent ("not yet published"); other open errors warn.
+                    // Both retry after `manifest_retry_ms` in case writer publishes on close.
                     if (open_errno != c.ENOENT)
                         std.log.warn("piece manifest open failed for {s} (errno {d}); peer fills unverified", .{ file.rel, open_errno });
                     break :blk .retry;
                 },
                 error.FileTooBig => {
-                    // An oversized artifact will not shrink; remembering it is
-                    // correct and avoids a 64 MiB read every retry interval.
+                    // Oversized manifest won't shrink; remember size to avoid repeated 64 MiB reads.
                     std.log.warn("piece manifest oversized for {s}; peer fills unverified", .{file.rel});
                     break :blk .remember_size;
                 },
@@ -2672,19 +2150,14 @@ pub const Store = struct {
                 std.log.warn("corrupt piece manifest for {s}; peer fills unverified", .{file.rel});
                 break :blk .retry;
             };
-            // The name exists but is not a manifest; retry in case a real
-            // manifest lands on the next publish.
+            // Non-manifest content; retry in case a valid manifest is published later.
             const mf = m orelse break :blk .retry;
             entries_to_free = mf.entries;
             break :blk .{ .loaded = .{ .mf = mf, .mst = mst } };
         };
 
-        // Single critical section: clear `manifest_loading`, apply the outcome,
-        // and return the looked-up digest. Discard stale outcomes before
-        // touching `manifest_size` or `manifest_retry_at`: a concurrent
-        // rewrite/truncate/distrust that bumped `file.writes` and called
-        // `clearHashes` must not have its reset clobbered by a pre-mutation
-        // `.remember_size` or `.retry` result.
+        // Apply outcome and clear `manifest_loading` under one `file.mu` window; discard
+        // stale outcomes if `dead`/`writes`/`size` changed so resets are never clobbered.
         file.mu.lockUncancelable(self.io);
         defer {
             if (verify_out) |vo| vo.* = self.classifyVerifyLocked(file, idx, verify_want_len.?);
@@ -2702,17 +2175,12 @@ pub const Store = struct {
             },
             .loaded => |res| {
                 const mf = res.mf;
-                // A manifest is only a trust reference when it names THIS file's
-                // current size on THIS node's grid; anything else is stale or
-                // foreign and must not gate peer fills (a stale manifest would
-                // reject the origin's current bytes, which are authoritative).
+                // Ignore manifests for a different `file_size` or `piece_size` grid.
                 if (file.size != mf.file_size or self.piece_size != mf.piece_size) {
                     file.manifest_size = file.size;
                     return file.hashes.get(idx);
                 }
-                // A same-size rewrite leaves the previous object's manifest at
-                // this path's hex name. Identity mismatch retries like a
-                // missing file: the writer publishes the new identity at close.
+                // Identity mismatch on same-size rewrite: retry until writer publishes at close.
                 if (mf.identity) |raw_any| {
                     const mid = OriginId.readSized(raw_any[0..mf.identity_len]);
                     if (file.origin_id.known and !OriginId.eql(mid, file.origin_id)) {
@@ -2721,14 +2189,11 @@ pub const Store = struct {
                     }
                 }
                 if (file.origin_id.newerThanMtime(res.mst)) {
-                    // Writer has not republished for this identity yet: retry,
-                    // do not remember the stale blob as "loaded for this size".
+                    // Manifest predates `origin_id`: retry instead of remembering stale blob.
                     file.manifest_retry_at = now_ms +| self.manifest_retry_ms;
                     return file.hashes.get(idx);
                 }
-                // Manifest entries fill gaps only: a local origin fill or
-                // write-through is the trust root for that piece. Reserve once
-                // so a 70 GiB manifest does not repeatedly realloc under file.mu.
+                // Fill gaps only (local origin fills/write-throughs win); pre-reserve to avoid reallocs under `file.mu`.
                 const extra: u32 = @intCast(@min(mf.entries.len, std.math.maxInt(u32)));
                 file.hashes.ensureTotalCapacity(self.gpa, file.hashes.count() +| extra) catch |err| {
                     std.log.warn("cannot reserve trusted hashes for {s} ({t}); entries still load one by one", .{ file.rel, err });
@@ -2748,35 +2213,24 @@ pub const Store = struct {
         return file.hashes.get(idx);
     }
 
-    /// Publishes this entry's trusted hashes to origin as the file's
-    /// piece-hash manifest (under .cluster/manifests/). Any node that wrote
-    /// the file or filled pieces from origin can publish; readers fetch it
-    /// as the trust reference that makes peer fills verifiable. Entries are
-    /// filtered to the current size, sorted by idx, and encoded with the
-    /// exact codec, so concurrent publishers converge on one blob. A no-op
-    /// when nothing changed or nothing is worth publishing. Caller must not
-    /// hold file.mu (the write hits the origin); mf_release is the natural
-    /// caller. Failure is logged and leaves the flag set so a later release
-    /// retries.
+    /// Publishes trusted hashes to `<origin>/.cluster/manifests/` (filtered to current
+    /// size, sorted by `idx`, exact codec so concurrent publishers converge). No-op if
+    /// clean or empty. Caller must NOT hold `file.mu` (hits origin; `mf_release` calls
+    /// it). Failures log and leave `manifest_dirty` set for retry on next release.
     pub fn publishManifest(self: *Store, file: *Cached) void {
-        // Fast clean check before taking `manifest_mu`: read-only closes on an
-        // already-published file pay no extra lock contention.
+        // Fast clean check before `manifest_mu` so read-only closes avoid contention.
         {
             file.mu.lockUncancelable(self.io);
             defer file.mu.unlock(self.io);
             if (file.dead.load(.acquire)) return;
             if (!file.manifest_dirty or file.hashes.count() == 0) return;
         }
-        // Serialize snapshot -> temp write -> rename -> dirty-clear per entry
-        // so two concurrent `mf_release` closes cannot let an older publish
-        // rename over a newer one after the newer publish cleared manifest_dirty.
+        // Serialize snapshot -> temp write -> rename -> dirty-clear across concurrent closes.
         file.manifest_mu.lockUncancelable(self.io);
         defer file.manifest_mu.unlock(self.io);
 
-        // Snapshot size, write generation, identity, and trusted hashes in one
-        // file.mu window, then write outside it: the origin write (NFS) must
-        // not pin file.mu, and keeping size and origin_id in the same critical
-        // section prevents publishing a mismatched pair.
+        // Snapshot size, `writes`, `origin_id`, and hashes together under `file.mu` so
+        // origin I/O runs unlocked without publishing a mismatched `(size, origin_id)`.
         var entries: std.ArrayList(piece.ManifestEntry) = .empty;
         defer entries.deinit(self.gpa);
         var fsize: u64 = 0;
@@ -2830,14 +2284,9 @@ pub const Store = struct {
             return;
         };
         var tbuf: [sys.c.PATH_MAX]u8 = undefined;
-        // Temp name unique per publish: libfuse runs releases on a thread
-        // pool, so two closes of one entry can publish concurrently, and a
-        // shared .tmp let the second O_TRUNC open tear the first's
-        // half-written temp before its rename landed. The pid keeps two
-        // nodes publishing the same origin-side manifest apart (a manifest
-        // name is the file's blake3, not the node's), and the store's
-        // publish ordinal separates concurrent closes within one node
-        // without naming a thread.
+        // Per-publish temp name (`.tmp.<pid>.<manifest_seq>`): `pid` separates nodes
+        // publishing the same content-hashed path; `manifest_seq` separates concurrent
+        // FUSE release threads without naming OS thread IDs.
         const ztmp = blk: {
             var sbuf: [32]u8 = undefined;
             const ext = std.mem.print(&sbuf, ".tmp.{d}.{d}", .{
@@ -2851,12 +2300,8 @@ pub const Store = struct {
         };
         var w = sys.writeFileNoFollow(ztmp, enc);
         if (w == -c.ENOENT) {
-            // First publish for this file (or after an operator wiped
-            // .cluster): create the manifests dir, same lazy-mkdir shape as
-            // lease publish (an unconditional mkdirAll would cost one failed
-            // mkdir per publish for the life of the cluster). A dir path
-            // past PATH_MAX cannot name a creatable directory, so the second
-            // write below fails and takes the retry path it already has.
+            // Lazy-create `.cluster/manifests` on ENOENT (matches lease publish; avoids
+            // per-publish failed mkdirs). PATH_MAX errors fail on the retry write below.
             var mid: [sys.c.PATH_MAX]u8 = undefined;
             if (self.manifestsDirPath(&mid)) |d| {
                 _ = sys.mkdirAll(std.mem.span(d), 0o755);
@@ -2876,10 +2321,7 @@ pub const Store = struct {
         }
         file.mu.lockUncancelable(self.io);
         defer file.mu.unlock(self.io);
-        // Clear the flag only when neither a new digest, an in-place piece
-        // overwrite (writes bumped), nor a size change landed during the origin
-        // write: any of those means the just-written blob is stale and the
-        // flag must stay set for the next release.
+        // Clear `manifest_dirty` only if no digest, overwrite, or resize landed during publish.
         if (file.dead.load(.acquire)) return;
         if (file.manifest_dirty and
             file.manifest_gen == snap_gen and
@@ -2891,21 +2333,12 @@ pub const Store = struct {
         }
     }
 
-    /// Clears a piece's mark after its cached bytes failed at-rest
-    /// verification (`peer.verifyRange`), so the next fill re-hydrates
-    /// from origin -- the serving node self-heals instead of failing every
-    /// serve of the piece until a cull or `modelfs verify`. The bytes are
-    /// left in place (no punch): the trusted digest is kept as the refill's
-    /// expectation, and the fetching node's own verify-before-admit
-    /// (hydratePiece) rejects any torn bytes a concurrent refill could
-    /// introduce into an in-flight send. Same lock discipline as
-    /// punchPiece: content_mu then file.mu. Returns `true` only when the
-    /// entry is still live, still at `(want_writes, want_heal_gen)`, still has
-    /// piece length `want_len`, and still has bit `idx` set; returns `false`
-    /// when a concurrent same-size rewrite, resize, forget, or an earlier
-    /// verifier's heal+refill already superseded the verified generation so
-    /// valid replacement bytes are never falsely evicted or double-counted in
-    /// `serve_verify_fail`.
+    /// Self-heals a piece that failed at-rest verification (`peer.verifyRange`) by
+    /// clearing its bit under `content_mu -> file.mu` (bytes stay unpunched; trusted
+    /// digest stays for refill verification; `hydratePiece` rejects torn refills).
+    /// Returns true only if live, `(writes, heal_gen)` and `want_len` still match, and
+    /// bit `idx` was set, preventing false eviction or double-counting after concurrent
+    /// rewrite/resize/forget/heal.
     pub fn healPieceIfGen(self: *Store, file: *Cached, idx: u32, want_writes: u64, want_heal_gen: u64, want_len: u32) bool {
         self.lockContent(file);
         defer self.unlockContent(file);
@@ -2922,13 +2355,9 @@ pub const Store = struct {
         return true;
     }
 
-    /// Drops every trusted hash and the manifest-load state: a size change
-    /// (reconcile, cacheFillIdentified shrink), distrust, or forget means the old
-    /// digests describe bytes that no longer exist and would reject the
-    /// origin's current ones. Sets manifest_dirty so the next release
-    /// republishes a manifest matching the new state (or drops stale
-    /// expectations for a shrunk file). Caller must hold file.mu; mf_truncate
-    /// and the size reconcile paths call it under that lock.
+    /// Clears all trusted hashes and manifest-load state under `file.mu` (on size
+    /// change, `distrust`, `forget`, or `mf_truncate`) and marks `manifest_dirty` so
+    /// the next release republishes.
     pub fn clearHashes(_: *Store, file: *Cached) void {
         file.hashes.clearRetainingCapacity();
         file.manifest_size = null;
@@ -2936,22 +2365,16 @@ pub const Store = struct {
         file.markManifestDirty();
     }
 
-    /// Caller holds file.mu. True when every piece overlapping [off, off+n)
-    /// against this size sample is marked filled. The FUSE warm-read path
-    /// uses this under the size-sample lock so a fully-cached range skips
-    /// ensureRange's per-piece lock round trips. A range the bitfield cannot
-    /// name (piece index past u32, after count() clamps) is never filled:
-    /// cover() of that tail is empty, which would otherwise look like a hit
-    /// and serve hole zeros.
+    /// Caller holds `file.mu`. True when every piece overlapping `span` at `file_size`
+    /// is marked filled. Returns false for ranges past `piece.rangeTracked` (`u32`
+    /// piece-index clamp) so empty `cover()` tails never read as hits.
     pub fn rangeFilled(file: *Cached, span: piece.Span, file_size: u64, piece_size: u32) bool {
         if (!piece.rangeTracked(span, file_size, piece_size)) return false;
         const cov = piece.cover(span, file_size, piece_size);
         return file.bits.allSet(cov.start, cov.end);
     }
 
-    /// Writes one piece at its offset into an already-opened cache fd. Internal
-    /// step of `completeFillMarked`; the bit that makes the bytes visible is
-    /// set in `finishPiece` on success only.
+    /// Writes `buf` at piece `idx` into `fd` (`finishPiece` sets the bit on success).
     fn writePieceFd(self: *Store, fd: c_int, idx: u32, buf: []const u8) i32 {
         const off = piece.offset(idx, self.piece_size);
         const n = sys.pwriteAll(fd, buf, off);
@@ -2960,30 +2383,20 @@ pub const Store = struct {
         return 0;
     }
 
-    /// Claim an in-flight cache-fd transfer. Pair with endXfer. Uncontended
-    /// reads run lock-free via Dekker's `seq_cst` pair against `lockContent`:
-    /// `xfer.fetchAdd(1, .seq_cst)` followed by `content_active.load(.seq_cst)`
-    /// guarantees that either a concurrent writer (`copyIntoCache`,
-    /// `punchPiece`, size mutation) observes `xferBusy() == true` or this
-    /// caller observes `content_active == true`, backs off, and serializes
-    /// through `content_mu` (shared, so readers do not serialize with each
-    /// other or with `completeFill`). `readCache` still increments `xfer`
-    /// directly so it can land while `punchPiece` holds `content_mu` and abort
-    /// the hole at the post-`saveBits` recheck.
-    /// Claim an in-flight cache-fd transfer in the currently active epoch and
-    /// return that epoch to pass to `endXferEpoch`. Wait-free on uncontended
-    /// warm reads (single `fetchAdd(unit, .seq_cst)` + `content_active.load`),
-    /// switching to the undrained epoch if an invalidation just flipped
-    /// `active_epoch`, and serializing on shared `content_mu` only when an
-    /// exclusive content mutator is active.
+    /// Claims an in-flight cache-fd transfer in `active_epoch` (pair with `endXferEpoch`).
+    /// Wait-free on uncontended warm reads via Dekker `seq_cst` against `lockContent`
+    /// (`xfer.fetchAdd(unit, .seq_cst)` + `content_active.load(.seq_cst)`): either a
+    /// concurrent mutator sees `xferBusy()`, or this caller sees `content_active` and
+    /// serializes on shared `content_mu` (still parallel with other readers/`completeFill`).
+    /// Switches once to an undrained epoch if an invalidation just flipped `active_epoch`.
+    /// (`readCache` bumps `xfer` directly so it can abort `punchPiece` at post-`saveBits` recheck.)
     pub fn beginXferEpoch(self: *Store, file: *Cached) u1 {
         var epoch: u1 = @truncate(file.xfer.load(.monotonic) >> 31);
         var prev = file.xfer.fetchAdd(Cached.xferUnit(epoch), .seq_cst);
         std.debug.assert(Cached.xferCount(prev, epoch) < Cached.xfer_count_mask);
         if (!file.content_active.load(.seq_cst)) {
             if ((prev & Cached.xferDrainBit(epoch)) == 0) return epoch;
-            // Raced an invalidation that marked `epoch` draining: if the other
-            // epoch is undrained, switch once so we don't prolong the drain.
+            // Raced invalidation on `epoch`: switch once if the other epoch is undrained.
             if ((prev & Cached.xferDrainBit(epoch ^ 1)) == 0) {
                 file.releaseXferEpoch(epoch);
                 epoch ^= 1;
@@ -3007,8 +2420,7 @@ pub const Store = struct {
         file.releaseXferEpoch(epoch);
     }
 
-    /// Fixed-epoch (epoch 0) compatibility wrapper for tests and callers that
-    /// pair `beginXfer`/`endXfer` without carrying an epoch token.
+    /// Epoch-0 compatibility wrapper pairing `beginXfer`/`endXfer` without an epoch token.
     pub fn beginXfer(self: *Store, file: *Cached) void {
         const prev = file.xfer.fetchAdd(Cached.xferUnit(0), .seq_cst);
         std.debug.assert(Cached.xferCount(prev, 0) < Cached.xfer_count_mask);
@@ -3025,13 +2437,8 @@ pub const Store = struct {
     }
 
     pub fn readCache(self: *Store, file: *Cached, buf: []u8, off: u64, now_sec: i64) isize {
-        // Same in-flight protection serveData gives peer sends: punchPiece
-        // must not hole a piece while bytes are being read from the cache fd
-        // (the FUSE warm-read path), or the pread lands on the fresh hole and
-        // serves zeros behind bits the caller already trusted. The claim is
-        // taken before openCache so a read parked on file.mu behind the
-        // punch's critical section is already visible to punchPiece's
-        // post-save re-check instead of slipping under the hole cut.
+        // Claim `xfer` before `openCache` so a read waiting on `file.mu` is visible to
+        // `punchPiece`'s post-`saveBits` recheck and cannot read hole zeros.
         const ep: u1 = @truncate(file.xfer.load(.monotonic) >> 31);
         const prev = file.xfer.fetchAdd(Cached.xferUnit(ep), .monotonic);
         std.debug.assert(Cached.xferCount(prev, ep) < Cached.xfer_count_mask);
@@ -3040,26 +2447,17 @@ pub const Store = struct {
         return preadCacheFd(file, fd, buf, off, now_sec);
     }
 
-    /// pread of a cache fd the caller already resolved. Caller holds `xfer`
-    /// (mf_read's beginXferEpoch, or readCache's own claim) and does NOT hold
-    /// file.mu: the open and the recency stamp happened under that lock, and
-    /// this runs after it was released so the pread never pins the entry
-    /// lock across NVMe latency. A negative fd is returned unchanged.
+    /// `pread` on an opened `cache_fd` outside `file.mu` (caller holds `xfer`);
+    /// returns negative `fd` unchanged.
     fn preadCacheFd(file: *Cached, fd: i32, buf: []u8, off: u64, now_sec: i64) isize {
         if (fd < 0) return fd;
         file.touch(now_sec);
         return sys.preadAll(fd, buf, off);
     }
 
-    /// Serves one read range from the cache copy, falling back to the
-    /// authoritative origin bytes when the cache tier answers nothing at all
-    /// (open or pread failure: broken or full cache fs). Claims `beginXferEpoch`
-    /// BEFORE locking `file.mu` so no hole punch, overwrite, or truncate can
-    /// land between unlocking `file.mu` and `preadCacheFd`.
-    ///
-    /// Bytes past `piece.trackedEnd` have no bit and a sparse cache pread
-    /// returns hole zeros as a successful read, so those ranges go to origin
-    /// without touching the cache fd.
+    /// Serves a read from cache, falling back to origin on cache open/pread failure or
+    /// bytes past `piece.trackedEnd` (untracked sparse tails). Claims `beginXferEpoch`
+    /// before `file.mu` so no punch, overwrite, or truncate lands between unlock and `pread`.
     pub fn readServed(self: *Store, file: *Cached, buf: []u8, off: u64, now_sec: i64, cache_hit: ?*bool) isize {
         const ep = self.beginXferEpoch(file);
         defer self.endXferEpoch(file, ep);
@@ -3067,21 +2465,16 @@ pub const Store = struct {
         return self.readServedLocked(file, buf, off, now_sec, cache_hit, false);
     }
 
-    /// Like `readServed`, for callers (`serveHydrated` miss path, `streamRange`
-    /// fallback) that do not hold `file.mu` but already hold `beginXferEpoch(file)`,
-    /// avoiding redundant `xfer` atomic RMWs around the cache `pread`. Re-checks
-    /// `rangeFilled` under `file.mu` so a concurrent shrink/grow or bit-clearing
-    /// write while `file.mu` was dropped falls back to `originPread` instead of
-    /// serving unhydrated sparse-hole zeros from an untruncated `cache_fd`.
+    /// Like `readServed` for callers already holding `beginXferEpoch` without `file.mu`
+    /// (`serveHydrated`, `streamRange`). Re-checks `rangeFilled` under `file.mu` so a
+    /// concurrent shrink/grow or wipe falls back to `originPread` instead of sparse zeros.
     pub fn readServedClaimed(self: *Store, file: *Cached, buf: []u8, off: u64, now_sec: i64, cache_hit: ?*bool) isize {
         file.mu.lockUncancelable(self.io);
         return self.readServedLocked(file, buf, off, now_sec, cache_hit, true);
     }
 
-    /// Like readServed, but the caller already holds file.mu (mf_read sampled
-    /// size and bits under it) and `xfer` (mf_read's beginXferEpoch). Releases
-    /// the lock before any pread or origin open. The pread takes no second xfer
-    /// claim: the caller's covers the hole-under-pread window.
+    /// Like `readServed` for callers already holding `file.mu` and `beginXferEpoch`
+    /// (`mf_read`); releases `file.mu` before any I/O.
     pub fn readServedHeld(self: *Store, file: *Cached, buf: []u8, off: u64, now_sec: i64, cache_hit: ?*bool) isize {
         return self.readServedLocked(file, buf, off, now_sec, cache_hit, false);
     }
@@ -3101,22 +2494,14 @@ pub const Store = struct {
             @min(buf.len, @as(usize, @intCast(fsize - off)));
         const filled = !check_bits or dead or clamped_len == 0 or
             rangeFilled(file, .{ .off = off, .len = clamped_len }, fsize, self.piece_size);
-        // Resolve the fd in the same window as the size/bit sample: the warm
-        // path (mf_read) already holds this lock, so a cached file with an
-        // open fd pays no second lock trip. Released before the pread so the
-        // entry lock is never held across NVMe latency.
+        // Resolve `cache_fd` under the same `file.mu` window, then unlock before `pread`.
         const fd: i32 = if (!dead and filled and clamped_len > 0) self.openCacheUnlocked(file) else -1;
         file.mu.unlock(self.io);
-        // A forget (unlink, rename-over) that raced the hydration left the
-        // entry dead: pieces this span was supposed to hydrate are sparse
-        // holes in the surviving cache fd, and answering from it would serve
-        // hole zeros behind a successful reply. Origin is the trust root;
-        // go there instead (ENOENT for an unlinked name is the right answer).
+        // Dead entry (raced `forget`): fall back to origin (ENOENT if unlinked) instead
+        // of serving sparse holes from the surviving `cache_fd`.
         if (dead) return self.originPread(file.rel, buf, off);
-        // Clamp to the sampled entry size: when a shrink races `mf_read` while
-        // `xfer` is held, `truncateCacheFd` intentionally defers `ftruncate`,
-        // leaving `cache_fd` longer than `fsize`. Reading `buf` unclamped
-        // would serve stale pre-truncate bytes or sparse hole zeros past EOF.
+        // Clamp to `fsize`: a concurrent shrink under `xfer` defers `ftruncate`,
+        // leaving `cache_fd` longer than `fsize`.
         if (off >= fsize) return 0;
         const slice = buf[0..clamped_len];
         if (!filled or !piece.rangeTracked(.{ .off = off, .len = slice.len }, fsize, self.piece_size))
@@ -3134,11 +2519,8 @@ pub const Store = struct {
         return self.originPread(file.rel, slice, off);
     }
 
-    /// Opens `rel` on the origin for reading with the same hostile-tree
-    /// contract as `originPread` (O_NOFOLLOW / O_NONBLOCK). Negative on
-    /// failure. Caller closes. A span fill that hydrates many pieces
-    /// opens once here and preads per piece instead of paying an NFS
-    /// open/close per piece.
+    /// Opens `rel` on origin read-only (`O_NOFOLLOW | O_NONBLOCK`, matching `originPread`);
+    /// returns negative errno on failure. Caller closes (amortizes NFS open across span fills).
     pub fn originOpenRead(self: *Store, rel: []const u8) c_int {
         var path: [sys.c.PATH_MAX]u8 = undefined;
         const p = self.originPath(&path, rel) catch return -c.ENAMETOOLONG;
@@ -3151,9 +2533,7 @@ pub const Store = struct {
         return fd;
     }
 
-    /// Reads `buf` at `off` from a fd returned by `originOpenRead`.
-    /// A negative fd is the open's errno, returned unchanged so callers
-    /// keep the same error split as the open-per-piece path.
+    /// `pread` from an `originOpenRead` fd (returns negative `fd` unchanged).
     pub fn originPreadFd(self: *Store, rel: []const u8, fd: c_int, buf: []u8, off: u64) isize {
         if (fd < 0) return fd;
         const n = sys.preadAll(fd, buf, off);
@@ -3162,12 +2542,8 @@ pub const Store = struct {
     }
 
     pub fn originPread(self: *Store, rel: []const u8, buf: []u8, off: u64) isize {
-        // O_NOFOLLOW: a symlink planted at this name on the shared origin
-        // would otherwise have the daemon read the link's target (resolved
-        // client-side) and serve those bytes to peers. ELOOP fails closed.
-        // O_NONBLOCK: a FIFO at the name must not hang a FUSE worker or
-        // peer /data hydration (same contract as lease reads); ignored on
-        // regular files.
+        // `O_NOFOLLOW` rejects planted origin symlinks (ELOOP); `O_NONBLOCK` prevents
+        // FIFOs from hanging FUSE/peer workers (ignored on regular files).
         const fd = self.originOpenRead(rel);
         if (fd < 0) return fd;
         defer sys.close(fd);
@@ -3181,12 +2557,8 @@ pub const Store = struct {
     fn originPwriteWithIo(self: *Store, rel: []const u8, buf: []const u8, off: u64, comptime write: anytype, comptime close: anytype) isize {
         var path: [sys.c.PATH_MAX]u8 = undefined;
         const p = self.originPath(&path, rel) catch return -c.ENAMETOOLONG;
-        // Same O_NOFOLLOW contract as every other daemon write into a tree
-        // someone else can plant names in (writeFileNoFollow, openCache): a
-        // planted symlink must not redirect this truncate-and-write onto an
-        // arbitrary daemon-writable file. O_NONBLOCK: a FIFO at the name
-        // must not hang the FUSE write path; O_WRONLY of a reader-less
-        // FIFO then fails ENXIO instead of blocking.
+        // `O_NOFOLLOW` blocks planted-symlink redirects; `O_NONBLOCK` fails reader-less
+        // FIFOs with ENXIO instead of hanging FUSE writes.
         const fd = sys.open(p, c.O_WRONLY | c.O_NOFOLLOW | c.O_NONBLOCK, 0);
         if (fd < 0) {
             const rc = sys.negErrno();
@@ -3204,12 +2576,9 @@ pub const Store = struct {
         return n;
     }
 
-    /// fsync/fdatasync the origin name. FUSE's default ENOSYS for an
-    /// unwired `fsync` is converted to success by the kernel (`no_fsync`),
-    /// so an ingest that called fsync would report durability without an
-    /// NFS COMMIT. Open is O_RDONLY: COMMIT is per-inode, and a reader
-    /// must be able to fsync a file it cannot write. O_NOFOLLOW / O_NONBLOCK
-    /// match originPread (planted symlink, FIFO).
+    /// `fsync`/`fdatasync` on origin (wiring prevents FUSE `no_fsync` from faking NFS
+    /// COMMIT). Opens `O_RDONLY | O_NOFOLLOW | O_NONBLOCK` (COMMIT is per-inode, so
+    /// readers can fsync unwritable files; matches `originPread` symlink/FIFO guards).
     pub fn originFsync(self: *Store, rel: []const u8, data_only: bool) i32 {
         var path: [sys.c.PATH_MAX]u8 = undefined;
         const p = self.originPath(&path, rel) catch return -c.ENAMETOOLONG;
@@ -3226,63 +2595,40 @@ pub const Store = struct {
         return sc;
     }
 
-    /// Filesystem stats for the origin name. A planted final symlink would
-    /// otherwise make statfs(2) report the target's filesystem (df of a
-    /// link to `/` leaks the host root's size/free through the mount).
-    /// ELOOP matches originPread/originPwrite: open O_NOFOLLOW, not lstat
-    /// then statfs, so a racer cannot swap the name to a link in between.
+    /// `statfs` on origin via `O_NOFOLLOW` open (`statfsNoFollow`), preventing planted
+    /// symlinks (or lstat->statfs TOCTOU) from leaking another filesystem's stats.
     pub fn originStatfs(self: *const Store, rel: []const u8, vs: *c.struct_statfs) i32 {
         var buf: [sys.c.PATH_MAX]u8 = undefined;
         const p = self.originPath(&buf, rel) catch return -c.ENAMETOOLONG;
         return sys.statfsNoFollow(p, vs);
     }
 
-    /// Origin unlink plus cache-identity drop, with FUSE-retry semantics.
-    /// Forget runs even when the origin name is already gone: a FUSE retry
-    /// after the first attempt unlinked then crashed (or lost the reply)
-    /// would otherwise leave data/meta/pin in place, and a same-size
-    /// recreate would serve the deleted file's bytes. Forget also runs
-    /// before the unlink so a crash between the two steps cannot leave a
-    /// filled sidecar over a name that is already gone. The empty rel
-    /// (FUSE "/") is the origin root itself and is not a cache key --
-    /// skipping forget there keeps unlink of the mount root from targeting
-    /// cache/data. A lost reply after a successful unlink is retried as
-    /// ENOENT; if the name is already gone the second call is success,
-    /// matching one unlink (and rmdirOrigin). A directory at that name
-    /// stays EISDIR, the origin's own POSIX answer.
+    /// Unlinks `rel` on origin and drops cache state (FUSE-retry idempotent: ENOENT -> 0,
+    /// matching `rmdirOrigin`; dirs keep EISDIR). Calls `forget` both before and after
+    /// unlink (including on ENOENT) so crashes/retries cannot leave stale sidecars;
+    /// skips `forget` for empty `rel` (FUSE "/") to avoid targeting `cache/data`.
     pub fn unlinkOrigin(self: *Store, rel: []const u8) i32 {
         var buf: [sys.c.PATH_MAX]u8 = undefined;
         const op = self.originPath(&buf, rel) catch return -c.ENAMETOOLONG;
         if (rel.len != 0) self.forget(rel);
         const rc = sys.unlink(op);
-        // A racer's get() between the first forget and the unlink may have
-        // rebuilt an entry over the still-live origin name; drop it now that
-        // the name is gone (or was already gone).
+        // Drop any entry rebuilt between the first `forget` and `unlink`.
         if (rel.len != 0) self.forget(rel);
         if (rc == -c.ENOENT) return 0;
         return rc;
     }
 
-    /// Origin rename plus cache-identity drop of both names. Flags ride
-    /// through to renameat2 (RENAME_NOREPLACE/EXCHANGE) so the origin's own
-    /// semantics answer, matching mf_rename. Forget runs before and after
-    /// the origin rename, and on every errno including ENOENT, so a retry
-    /// after a completed rename cannot leave either name's sidecar
-    /// describing the pre-rename inode. Empty names are not cache keys
-    /// (same mount-root skip as unlinkOrigin). The origin errno is returned
-    /// as-is.
+    /// Renames `orel` -> `nrel` on origin via `renameat2` (`flags` preserved for
+    /// `RENAME_NOREPLACE`/`RENAME_EXCHANGE`), calling `forget` on non-empty names before
+    /// and after (even on error) so retries cannot leave pre-rename sidecars.
     pub fn renameOrigin(self: *Store, orel: []const u8, nrel: []const u8, flags: c_uint) i32 {
         var a: [sys.c.PATH_MAX]u8 = undefined;
         var b: [sys.c.PATH_MAX]u8 = undefined;
         const oa = self.originPath(&a, orel) catch return -c.ENAMETOOLONG;
         const ob = self.originPath(&b, nrel) catch return -c.ENAMETOOLONG;
-        // RENAME_EXCHANGE is its own inverse: a FUSE retry after a lost
-        // reply would swap the pair back, undoing a completed exchange.
-        // A bounded ring records the inode pair each completed exchange
-        // leaves at (orel, nrel); an identical retry naming that pair is
-        // the replay, and converges without touching the origin. Any
-        // intervening write, unlink, or third exchange moves an inode
-        // (or the pair through the ring) and the call runs for real.
+        // `RENAME_EXCHANGE` is self-inverse: check `exchange_ring` (keyed by names,
+        // inode/OriginId pair, and purge epochs) so a FUSE retry after a lost reply
+        // converges without swapping back; any intervening mutation runs for real.
         const is_exchange = (flags & c.RENAME_EXCHANGE) != 0 and !std.mem.eql(u8, orel, nrel);
         if (is_exchange) {
             var sa: c.struct_stat = undefined;
@@ -3345,20 +2691,9 @@ pub const Store = struct {
                     }
                 }
             }
-            // FUSE retry after a lost reply: the rename already landed, so
-            // the retry sees ENOENT at the old name with the new name in
-            // place. A first-call ENOENT (old name never existed) has no
-            // new name either. Only the first proves the destination now
-            // holds the moved file, so only it converges to success;
-            // returning ENOENT here makes the retry report failure and
-            // risks a client re-creating the old name over a moved file.
-            // RENAME_NOREPLACE is the exception: a destination that exists
-            // is exactly the collision the flag refuses, and treating it
-            // as proof the earlier call landed would report success for a
-            // rename that never moved anything (a replay of a refused
-            // NOREPLACE, or a plain ENOENT racing a file created at the
-            // destination). The kernel replays the same flags, so the
-            // first call's EEXIST already answered that case.
+            // FUSE retry convergence: ENOENT with a non-dir at destination proves a
+            // prior rename succeeded before a lost reply -> return 0. Excluded for
+            // `RENAME_NOREPLACE`, where an existing destination is a refused collision.
             if (e == -c.ENOENT and (flags & c.RENAME_NOREPLACE) == 0) {
                 var lst: c.struct_stat = undefined;
                 if (sys.lstatPath(ob, &lst) == 0 and (lst.st_mode & c.S_IFMT) != c.S_IFDIR) return 0;
@@ -3367,12 +2702,8 @@ pub const Store = struct {
         return e;
     }
 
-    /// Origin mkdir with FUSE-retry semantics. A lost reply after a
-    /// successful mkdir is retried as EEXIST; if the name is already a
-    /// directory the second call is success, matching one mkdir. A
-    /// non-directory at that name (file, symlink) stays EEXIST, the
-    /// origin's own POSIX answer. Empty rel is the origin root: mkdir of
-    /// an existing directory still converges.
+    /// Origin `mkdir` with FUSE-retry convergence: EEXIST on an existing directory
+    /// returns 0 (including empty `rel`); non-directories keep EEXIST.
     pub fn mkdirOrigin(self: *const Store, rel: []const u8, mode: c.mode_t) i32 {
         var buf: [sys.c.PATH_MAX]u8 = undefined;
         const op = self.originPath(&buf, rel) catch return -c.ENAMETOOLONG;
@@ -3384,12 +2715,8 @@ pub const Store = struct {
         return rc;
     }
 
-    /// Origin rmdir with FUSE-retry semantics. A lost reply after a
-    /// successful rmdir is retried as ENOENT; if the name is already gone
-    /// the second call is success, matching one rmdir. A non-directory at
-    /// that name stays ENOTDIR and a non-empty directory stays ENOTEMPTY,
-    /// the origin's own POSIX answers. Empty rel is the origin root and
-    /// is EBUSY: rmdir of FUSE "/" must not delete the export.
+    /// Origin `rmdir` with FUSE-retry convergence: ENOENT returns 0; non-dir/non-empty
+    /// keep ENOTDIR/ENOTEMPTY; empty `rel` (FUSE "/") returns EBUSY.
     pub fn rmdirOrigin(self: *const Store, rel: []const u8) i32 {
         if (rel.len == 0) return -c.EBUSY;
         var buf: [sys.c.PATH_MAX]u8 = undefined;
@@ -3399,14 +2726,9 @@ pub const Store = struct {
         return rc;
     }
 
-    /// Growth past a size that was not piece-aligned widens the short last
-    /// piece: a set mark there described only the bytes the old size held,
-    /// so carrying it across the grow would claim a full piece the cache fd
-    /// never held, and warm reads of the gap would serve hole zeros. Drop
-    /// that one mark and its stale digest before the size moves; the write
-    /// landing through copyIntoCache re-marks the piece via fullCover once
-    /// it actually completes it. Caller holds file.mu (plus content_mu on
-    /// the paths that take both).
+    /// Before growing past a non-piece-aligned `file.size`, clears the short last piece's
+    /// mark and stale digest so warm reads cannot serve hole zeros (`copyIntoCache` re-marks
+    /// once complete). Caller holds `file.mu` (and `content_mu` on content-locked paths).
     pub fn dropWideningPieceMark(self: *Store, file: *Cached) void {
         if (file.size == 0 or file.size % @as(u64, self.piece_size) == 0) return;
         const k: u32 = @intCast(@min(file.size / @as(u64, self.piece_size), @as(u64, std.math.maxInt(u32))));
@@ -3415,25 +2737,17 @@ pub const Store = struct {
             file.bits.clear(k);
             std.log.warn("growing {s} widens short piece {d}; its mark dropped and the piece refills", .{ file.rel, k });
         }
-        // A hash-only removal rides manifest_dirty and the next release's
-        // manifest publish instead (the sidecar does not carry hashes).
+        // Hash-only removal rides `manifest_dirty` on close (sidecars don't store hashes);
+        // save sidecar only when a bit was cleared to avoid doubling sequential-ingest writes.
         if (file.hashes.remove(k)) file.markManifestDirty();
-        // Sidecar work only when a bit was actually cleared: the
-        // never-piece-aligned sequential ingest hits the grow on every
-        // chunk, and an unconditional save would double its sidecar writes.
-        // A hash-only removal rides manifest_dirty and the next release's
-        // manifest publish instead (the sidecar does not carry hashes).
         if (cleared) {
             file.markInvalidatedUnderXfer();
             _ = self.saveBits(file, false);
         }
     }
 
-    /// The one lock order for mutating a Cached's size: content_mu then
-    /// file.mu, taken and released as a pair. Every size mutation
-    /// (reconcile, cacheFillIdentified, mf_truncate, a write-through grow)
-    /// goes through here, so a site cannot take file.mu alone and let a
-    /// concurrent completeFill publish pre-mutation content.
+    /// Canonical lock pair for size mutations (`content_mu` -> `file.mu`), preventing
+    /// concurrent `completeFill` from publishing pre-mutation bytes.
     pub fn lockContentAndState(self: *Store, file: *Cached) void {
         self.lockContent(file);
         file.mu.lockUncancelable(self.io);
@@ -3444,25 +2758,18 @@ pub const Store = struct {
         self.unlockContent(file);
     }
 
-    /// Record `end` as the entry's size and widen the bitfield to cover it.
-    /// The caller holds the lockContentAndState pair. Marks for bytes
-    /// below the old size stay valid, except the old last piece when the
-    /// old size was not piece-aligned: its mark only covered the bytes the
-    /// old size held, so carrying it across would claim bytes the cache fd
-    /// never wrote. A no-op when the entry is already at or past `end`.
+    /// Advances `file.size` to `end` and grows `bits` under `lockContentAndState`
+    /// (no-op if `end <= file.size`). Preserves marks below old size except a short
+    /// unaligned tail piece (`dropWideningPieceMark`).
     pub fn growToLocked(self: *Store, file: *Cached, end: u64) void {
         if (end <= file.size) return;
         self.dropWideningPieceMark(file);
         if (file.xferBusy()) {
-            // resize reallocs the buffer a reader under xfer is walking, so
-            // the realloc is deferred rather than done under it. The
-            // recorded size still moves, so the appended bytes are tracked
-            // by the next open.
+            // Defer realloc while `xferBusy()` so active readers' `bits` slice stays valid.
             std.log.warn("bitfield grow deferred for {s} while a read is in flight; appended pieces refill", .{file.rel});
         } else {
             file.bits.resize(self.gpa, piece.count(end, self.piece_size)) catch {
-                // OOM leaves the field undersized: appended pieces stay
-                // unmarked and re-hydrate instead of serving hole zeros.
+                // On OOM, keep undersized bitfield so appended pieces stay unmarked and refill.
                 std.log.warn("bitfield grow failed for {s}; appended pieces refill", .{file.rel});
             };
         }
@@ -3496,10 +2803,8 @@ pub const Store = struct {
         return .{ .file = null, .writes = 0, .write_seq = 0, .epoch = epoch };
     }
 
-    /// Applies one completed FUSE `mf_write` (`data` at `[off, end)`) to the
-    /// cache without resurrecting entries forgotten by a concurrent `unlink`/
-    /// `rename` or causing cache/origin split-brain against a concurrent
-    /// `truncate`/`O_TRUNC`/`distrust`/`mf_write`.
+    /// Applies a completed FUSE `mf_write` (`data` at `[off, end)`) to the cache
+    /// without resurrecting unlinked/renamed entries or colliding with concurrent mutations.
     pub fn applyWriteThrough(
         self: *Store,
         base: WriteBase,
@@ -3514,9 +2819,7 @@ pub const Store = struct {
         if (base.file) |bf| {
             if (osize == null) {
                 if (bf.dead.load(.acquire)) {
-                    // `bf` may have been detached by a concurrent writer while
-                    // a reader inserted a replacement entry caching pre-write
-                    // bytes: detach/distrust without resurrecting unlinked paths.
+                    // Detach/distrust any replacement entry without resurrecting unlinked paths.
                     self.detachAndDistrust(rel);
                     return;
                 }
@@ -3537,13 +2840,8 @@ pub const Store = struct {
                     defer bf.mu.unlock(self.io);
                     const foreign_ino = origin_id.known and bf.origin_id.known and origin_id.ino != bf.origin_id.ino;
                     const external_grow = sz > @max(bf.size, end);
-                    // Detached entry (`bf.dead`), concurrent mutation
-                    // (`bf.writes != base.writes` or `bf.write_seq != base.write_seq`),
-                    // shrink (`sz < bf.size`), cross-node inode replacement
-                    // (`foreign_ino`), or external growth past our write
-                    // (`external_grow`): detach any live entry and unlink
-                    // `data/` + `meta/` (preserving `pin/`), without inserting
-                    // a zombie entry if unlinked.
+                    // Dead entry, concurrent mutation (`writes`/`write_seq`), shrink, inode swap,
+                    // or external growth past our write -> detach/distrust (preserving `pin/`).
                     if (bf.dead.load(.acquire) or
                         bf.writes != base.writes or
                         bf.write_seq != base.write_seq or
@@ -3587,10 +2885,8 @@ pub const Store = struct {
         };
         const file = switch (inserted) {
             .entry => |f| f,
-            // Concurrent unlink/rename/distrust/reap (or unrelated path) bumped
-            // `purge_epoch`, or another open/write inserted a live entry:
-            // detach/distrust `rel` so no stale entry or on-disk sidecar
-            // survives, while never inserting a zombie entry for an unlinked path.
+            // Concurrent purge or live insert raced `base.epoch`: detach/distrust
+            // `rel` without inserting a zombie entry for an unlinked path.
             .raced_purge, .raced_live => {
                 self.detachAndDistrust(rel);
                 return;
@@ -3609,9 +2905,7 @@ pub const Store = struct {
                 file.mu.lockUncancelable(self.io);
                 defer file.mu.unlock(self.io);
                 const foreign_ino = origin_id.known and file.origin_id.known and origin_id.ino != file.origin_id.ino;
-                // A concurrent truncate/rewrite/write-through/distrust/detach
-                // between `getIdentifiedInner` and `lockContent` must not be
-                // overwritten by this earlier write.
+                // Abort if another mutation landed between `getIdentifiedInner` and `lockContent`.
                 if (file.dead.load(.acquire) or
                     file.size != target_size or
                     file.writes != 0 or
@@ -3637,17 +2931,11 @@ pub const Store = struct {
         if (need_detach) self.detachAndDistrust(rel);
     }
 
-    /// Applies one completed FUSE `ftruncate(rel, new_size)` to the cache using
-    /// the pre-truncate `WriteBase` snapshot and post-truncate origin stat. Any
-    /// concurrent write, truncate, unlink/recreate, inode swap, or size drift
-    /// detaches and distrusts `rel` (preserving pins) instead of stamping a
-    /// stale `new_size` onto a newer live entry. Always wipes cached bits and
-    /// hashes even when `bf.size == new_size` so concurrent `truncate(0)` +
-    /// `truncate(N)` within the same mtime tick cannot serve stale cached bytes.
-    /// Exception: a replay of the truncate this entry already applied (same
-    /// origin identity and size, generations untouched since) is a no-op, so
-    /// running the operation twice ends in the state of running it once
-    /// instead of discarding every piece refilled in between on each retry.
+    /// Applies a completed FUSE `ftruncate(rel, new_size)` using pre-truncate `WriteBase`
+    /// and post-truncate origin stat. Concurrent mutations/drift detach and distrust `rel`
+    /// (preserving pins). Always wipes bits and hashes even when `bf.size == new_size`
+    /// (closes same-tick `truncate(0)` + `truncate(N)`), except a FUSE replay matching
+    /// the already-applied identity, size, and generations (`writes`/`write_seq`/`bits_gen`).
     pub fn applyTruncate(
         self: *Store,
         base: WriteBase,
@@ -3671,15 +2959,8 @@ pub const Store = struct {
             self.lockContentAndState(bf);
             defer self.unlockContentAndState(bf);
             const foreign_ino = origin_id.known and bf.origin_id.known and origin_id.ino != bf.origin_id.ino;
-            // FUSE replay of the truncate this entry already applied: the
-            // post-truncate stat names the identical origin identity at the
-            // identical size, and writes/write_seq/bits_gen are exactly what
-            // the applied wipe left, so no write, refill, or reconcile has
-            // touched the cached state since. Wiping again would only throw
-            // away whatever those generations say is still there and detach
-            // in-flight writers on a stale base. A distinct second truncate
-            // (even to the same size after new bytes refilled) moves a
-            // generation or the identity and falls through to the wipe.
+            // Idempotent FUSE replay: identical post-truncate identity/size and unchanged
+            // generations (`writes`/`write_seq`/`bits_gen`) -> no-op; any intervening change wipes.
             const replay = bf.truncate_applied and
                 bf.truncate_applied_id.eql(origin_id) and
                 bf.truncate_applied_size == new_size and
@@ -3727,10 +3008,7 @@ pub const Store = struct {
                     self.clearHashes(bf);
                     _ = self.saveBits(bf, false);
                     truncateCacheFd(bf, bf.size);
-                    // Remember this wipe so a replayed truncate (same
-                    // identity, same size, generations untouched) converges
-                    // as a no-op. Recorded only here, never for `.raced`
-                    // detaches: those applied nothing.
+                    // Record applied wipe for replay convergence (never recorded on detach).
                     bf.truncate_applied = true;
                     bf.truncate_applied_id = origin_id;
                     bf.truncate_applied_size = new_size;
@@ -3745,10 +3023,8 @@ pub const Store = struct {
         return rc;
     }
 
-    /// Best-effort cache entry warmup after `mf_create` detached any prior
-    /// entry. Samples `purge_epoch`, stats origin for the actual current size
-    /// and identity (never hardcoding 0), and inserts only if no concurrent
-    /// write/open/unlink raced via `getIdentifiedInner`.
+    /// Best-effort cache warmup after `mf_create` detached any prior entry: stats origin
+    /// for actual size/identity and inserts via `getIdentifiedInner` only if `purge_epoch` holds.
     pub fn warmupCreated(self: *Store, rel: []const u8, now_sec: i64) !void {
         self.mu.lockUncancelable(self.io);
         const epoch = self.purgeEpochLocked(rel);
@@ -3766,12 +3042,8 @@ pub const Store = struct {
         switch (res) {
             .entry => |f| {
                 defer self.releaseFile(f);
-                // Record the just-created origin identity the way
-                // `applyTruncate` records its wipe, so a FUSE replay of
-                // this create (lost reply) can be told from a distinct
-                // second create: the replay finds the identical identity
-                // at size 0 with generations untouched, while any write in
-                // between moved the identity and/or a generation.
+                // Record size-0 create identity like `applyTruncate` so a FUSE create replay
+                // is distinguishable from a distinct second create after writes landed.
                 if (osize == 0 and !f.dead.load(.acquire)) {
                     f.mu.lockUncancelable(self.io);
                     defer f.mu.unlock(self.io);
@@ -3792,27 +3064,21 @@ pub const Store = struct {
         }
     }
 
-    /// Copies bytes this node just wrote through the mount into the local
-    /// cache and marks the pieces they fully span, recording the post-write
-    /// origin identity so a later getIdentified does not treat this node's
-    /// own write as a foreign rewrite (NFS mtime lag is ignored: an older
-    /// stamp is not adopted). Call only when the observed origin size equals
-    /// `end`; any other size goes through get()'s conservative reset.
+    /// Copies local mount write bytes into cache, marks fully spanned pieces, and adopts
+    /// post-write `origin_id` (ignoring older same-ino NFS lag). Call only when observed
+    /// origin size equals `end`; other sizes use `get()`'s reset.
     pub fn cacheFillIdentified(self: *Store, rel: []const u8, end: u64, off: u64, data: []const u8, origin_id: OriginId, now_sec: i64) void {
         const file = blk: {
             if (self.lookupRef(rel)) |f| break :blk f;
             break :blk self.getIdentified(rel, end, origin_id, now_sec) catch {
-                // Same contract as copyIntoCache's failures: say why reads
-                // will fall back to origin instead of skipping silently.
+                // Log why reads fall back to origin (matching `copyIntoCache`).
                 std.log.warn("cache fill skipped for {s} (no cache entry); reads fall back to origin", .{rel});
                 return;
             };
         };
         defer self.releaseFile(file);
 
-        // Hold exclusive content_mu across BOTH the size/identity update and
-        // copyIntoCacheLocked so each write chunk takes 1 content_mu + 2 file.mu
-        // trips instead of 2 content_mu + 3 file.mu trips.
+        // Hold exclusive `content_mu` across both size/identity update and `copyIntoCacheLocked`.
         var dropped: ?piece.Bitfield = null;
         defer if (dropped) |*ob| ob.deinit(self.gpa);
         self.lockContent(file);
@@ -3825,22 +3091,16 @@ pub const Store = struct {
             if (end > file.size) {
                 self.growToLocked(file, end);
             } else if (end < file.size) {
-                // Entry is longer than the observed origin: someone truncated
-                // externally. Reset like reconcile instead of keeping marks
-                // for bytes past the new end, and persist the reset like it does:
-                // the old sidecar's recorded size decodes cleanly again once the
-                // file is back at that length, which would resurrect pre-shrink
-                // marks over new content after a crash. writes++ invalidates a
-                // fill claimed against the old generation; truncateCacheFd
-                // cuts the tail the same way reconcile does.
+                // External shrink (`end < file.size`): reset bits, clear hashes, bump
+                // `writes` (invalidates old-gen fills), truncate `cache_fd`, and persist
+                // the reset best-effort (like `reconcile`).
                 if (!file.xferBusy()) {
                     if (piece.Bitfield.init(self.gpa, piece.count(end, self.piece_size))) |nb| {
                         dropped = file.bits;
                         file.bits = nb;
                         file.size = end;
                         file.writes += 1;
-                        // Same digest wipe as reconcile: the shrink invalidates
-                        // every expectation, not just the tail's.
+                        // Clear all digests on shrink (matching `reconcile`).
                         self.clearHashes(file);
                         truncateCacheFd(file, end);
                         _ = self.saveBits(file, false);
@@ -3853,12 +3113,8 @@ pub const Store = struct {
                         return;
                     }
                 } else {
-                    // A read holds this entry's bitfield buffer; swapping it
-                    // would free storage that read is still indexing. Wipe
-                    // in place instead, exactly as the OOM branch above does:
-                    // marks cannot survive a shrink of the recorded size, and
-                    // clearing the same buffer is the one mutation an
-                    // unlocked probe tolerates (it sees a clear and refills).
+                    // Reader holds `xfer`: wipe `bits` in place instead of swapping/freeing
+                    // the slice being read (next idle reconcile resizes).
                     @memset(file.bits.bytes, 0);
                     file.markInvalidatedUnderXfer();
                     file.size = end;
@@ -3869,9 +3125,7 @@ pub const Store = struct {
                 }
             }
             file.touch(now_sec);
-            // Own write: adopt a newer/unknown identity so the next
-            // getIdentified does not wipe the copy we are about to mark.
-            // An older mtime on the same ino is NFS lag and is ignored.
+            // Adopt newer/unknown own-write identity (ignores older same-ino NFS lag).
             recordWriteOriginIdLocked(file, origin_id);
             file.write_seq += 1;
             if (!self.shouldCopyWriteLocked(file, off, data.len)) {
@@ -3885,12 +3139,9 @@ pub const Store = struct {
         _ = self.copyIntoCacheLocked(file, off, data, pre_cfd, pre_writes);
     }
 
-    /// Caller holds `file.mu`. True when a write at `[off, off+data_len)` must
-    /// touch the local cache fd: either it fully covers at least one piece
-    /// (which will be marked filled) or it overlaps an already-marked piece
-    /// (which must be patched in place). Sub-piece writes landing solely on
-    /// unmarked pieces (the normal FUSE ingest shape at `--piece >= 2M`) skip
-    /// dead local NVMe `pwriteAll` writes and orphan cache block allocations.
+    /// Caller holds `file.mu`. True if `[off, off+data_len)` must touch `cache_fd`
+    /// (fully covers >=1 piece or overlaps a marked piece); sub-piece writes on
+    /// unmarked pieces skip dead local NVMe writes.
     fn shouldCopyWriteLocked(self: *const Store, file: *const Cached, off: u64, data_len: usize) bool {
         const cov = piece.fullCover(.{ .off = off, .len = data_len }, self.piece_size);
         if (cov.start < cov.end) return true;
@@ -3902,11 +3153,8 @@ pub const Store = struct {
         return false;
     }
 
-    /// Caller holds exclusive `content_mu` and `file.mu`. Finishes a sub-piece
-    /// write that touches no marked piece and covers no full piece: bumps
-    /// `writes` to invalidate any racing fill claim, drops stale digests on
-    /// overlapped pieces, and persists the sidecar only if other pieces carry
-    /// marks (so updated size/origin_id stays durable with them).
+    /// Caller holds exclusive `content_mu` + `file.mu`. Finishes a sub-piece write on
+    /// unmarked pieces: bumps `writes`, drops overlapped digests, persists only if marks exist.
     fn finishUncachedWriteLocked(self: *Store, file: *Cached, off: u64, data_len: usize) bool {
         if (file.dead.load(.acquire)) return false;
         file.writes += 1;
@@ -3919,36 +3167,20 @@ pub const Store = struct {
         return true;
     }
 
-    /// Caller holds `file.mu`. Records a post-write origin identity on a live
-    /// entry without wiping marks (same-ino older mtime is NFS lag and is
-    /// ignored).
+    /// Records post-write `origin_id` under `file.mu` without wiping marks (ignores older same-ino lag).
     fn recordWriteOriginIdLocked(file: *Cached, id: OriginId) void {
-        // Never overwrite a known different inode without invalidating marks:
-        // a local pwrite cannot change st_ino, so a different ino means another
-        // node replaced the path on origin.
+        // Local pwrite cannot change `st_ino`; never overwrite a different known inode without wiping.
         if (id.known and (!file.origin_id.known or (file.origin_id.ino == id.ino and OriginId.contentChanged(file.origin_id, id))))
             file.origin_id = id;
     }
 
-    /// Copies a landed origin write into the cache fd and marks the pieces it
-    /// fully spans, so reads serve the copy instead of re-hydrating over NFS.
-    /// A retry whose fully-covered pieces are already marked re-pwrites but
-    /// does not bump the write generation or rewrite the sidecar: the copy
-    /// is already applied. Returns false when the copy did not land or
-    /// pieces could not be marked; overlapping marks are then cleared so a
-    /// warm read or `/have` cannot serve pre-write cache bytes, and those
-    /// pieces refill from origin.
-    /// The copy never truncates the cache fd: concurrent fills of one entry
-    /// land overlapping appends outside any shared lock, and an absolute
-    /// ftruncate here could shrink the shared descriptor below bytes another
-    /// writer had already committed, leaving filled bits naming holes it cut.
-    /// pwrite extends the fd to its own end by itself, so growth needs no
-    /// truncate; a fresh openCache sizes the descriptor under file.mu.
-    /// A peer sendfile or FUSE read holds xfer across the cache fd; pwrite
-    /// under that transfer mixes new bytes into the in-flight copy. Skip
-    /// the pwrite then: a retry of bytes already in the cache (matching
-    /// hashes) is a no-op, and any other overlapping range is unmarked so
-    /// readers refill from origin.
+    /// Copies a landed origin write into `cache_fd` and marks fully spanned pieces
+    /// (identical-hash retries on already-marked pieces skip bumping `writes`/sidecar).
+    /// Returns false if copy/mark failed, clearing overlapping marks so readers refill
+    /// from origin. Never truncates `cache_fd` (pwrite extends on its own; `ftruncate`
+    /// could cut concurrent appends). Skips pwrite while `xferBusy()` (to avoid mixing
+    /// bytes into active sendfile/pread), keeping identical-hash retries as no-ops and
+    /// unmarking anything else.
     pub fn copyIntoCache(self: *Store, file: *Cached, off: u64, data: []const u8) bool {
         self.lockContent(file);
         defer self.unlockContent(file);
@@ -3966,10 +3198,8 @@ pub const Store = struct {
         return self.copyIntoCacheLocked(file, off, data, pre_cfd, pre_writes);
     }
 
-    /// Caller holds exclusive `content_mu` (via `lockContent`) and does NOT
-    /// hold `file.mu`. Reuses `pre_cfd` opened in the caller's preceding
-    /// `file.mu` window and verifies `file.writes == pre_writes` on re-lock so
-    /// even a `distrust` OOM fallback cannot have stale bits/hashes resurrected.
+    /// Caller holds exclusive `content_mu`, NOT `file.mu`. Reuses `pre_cfd` and checks
+    /// `file.writes == pre_writes` on re-lock so `distrust`'s OOM fallback stays intact.
     pub fn copyIntoCacheLocked(self: *Store, file: *Cached, off: u64, data: []const u8, pre_cfd: ?i32, pre_writes: u64) bool {
         const busy = file.xferBusy();
         var copied = false;
@@ -3987,32 +3217,19 @@ pub const Store = struct {
                 }
             }
         }
-        // Marking, the write generation, and the sidecar save share file.mu:
-        // saveBits encodes size/bits, and a concurrent truncate may swap and
-        // free them. Bump writes even when the cache copy failed: the origin
-        // already has the new bytes, and a later peer fill would resurrect
-        // pre-write content.
+        // Update bits, `writes`, and sidecar under `file.mu`; bump `writes` even on copy
+        // failure since origin already has new bytes (prevents stale peer fills).
         file.mu.lockUncancelable(self.io);
         defer file.mu.unlock(self.io);
-        // Same dead-entry contract as finishPiece: a forget that raced this
-        // write-through unlinked these artifacts; marking plus saving would
-        // resurrect a sidecar claiming filled pieces over missing bytes.
+        // Dead entry (raced `forget`): never mark or recreate a sidecar.
         if (file.dead.load(.acquire)) return false;
-        // If `distrust`'s OOM fallback bumped `writes` while `pwriteAll` ran
-        // off `file.mu`, refuse to mark or save stale bits/hashes.
+        // `distrust` OOM fallback bumped `writes` during pwrite: do not mark/save stale bits.
         if (file.writes != pre_writes) copied = false;
         const cov = piece.fullCover(.{ .off = off, .len = data.len }, self.piece_size);
-        // Already applied: every fully-covered piece is marked. A FUSE
-        // retry after a lost reply re-pwrites the same bytes; bumping
-        // writes again would drop in-flight fills of other pieces, and
-        // rewriting the sidecar is a mutation a punch round could observe.
-        // Partial writes (empty fullCover) still bump: they must invalidate
-        // an in-flight fill of the overlapping piece so it cannot overwrite
-        // the patch with stale whole-piece bytes. But "all marked" cannot
-        // tell a retry from a same-size rewrite: re-hash the in-hand
-        // buffer against the recorded digests. Unchanged keeps the fast
-        // path (including when xfer blocked the pwrite: the cache already
-        // holds these bytes); changed falls through so the writes bump.
+        // Identical-content retry fast path: if `[off, off+data.len)` aligns to already-
+        // marked full pieces whose digests match `data`, return true without bumping
+        // `writes` or rewriting sidecar (avoids aborting unrelated fills; works even if
+        // `xfer` skipped pwrite). Partial writes and changed digests fall through.
         var hash_start = cov.start;
         var first_hash: ?[piece.digest_len]u8 = null;
         if (cov.start < cov.end and
@@ -4036,12 +3253,8 @@ pub const Store = struct {
         var bits_changed = false;
         if (copied) {
             file.writes += 1;
-            // Trusted hashes for the fully-covered pieces: the write buffer
-            // holds exactly their bytes (fullCover), so each digest is the
-            // piece's content identity without a cache readback. Boundary
-            // pieces are only partially covered: their cached content is now
-            // a mix of old and new bytes, so their previous digest no longer
-            // describes them and must not gate a refill.
+            // Hash fully-covered pieces directly from `data`; drop stale digests on
+            // partially-covered boundary pieces.
             const span = piece.cover(.{ .off = off, .len = data.len }, file.size, self.piece_size);
             var i = hash_start;
             while (i < cov.end) : (i += 1) {
@@ -4070,10 +3283,7 @@ pub const Store = struct {
                 if (file.hashes.remove(i)) file.markManifestDirty();
             }
         } else {
-            // Origin has the new bytes; this node's cache does not. writes
-            // already forces peer fills onto origin, but a hit of an already
-            // marked piece skips hydration and would serve the pre-write
-            // cache copy -- and /have would advertise it to the fleet.
+            // Copy skipped/failed: bump `writes` and clear overlapped marks/digests so readers/peers refill.
             file.writes += 1;
             const overlap = piece.cover(.{ .off = off, .len = data.len }, file.size, self.piece_size);
             var i = overlap.start;
@@ -4082,24 +3292,18 @@ pub const Store = struct {
                     file.bits.clear(i);
                     bits_changed = true;
                 }
-                // The covered pieces' digests described pre-write bytes; the
-                // refill that follows records fresh ones.
+                // Drop pre-write digest; refill records the new one.
                 if (file.hashes.remove(i)) file.markManifestDirty();
             }
             if (bits_changed) file.markInvalidatedUnderXfer();
         }
-        // Skip persisting an all-zero sidecar when no bit changed (e.g.
-        // sub-piece 128 KiB FUSE ingest chunks before any piece is marked):
-        // dropWideningPieceMark already persisted any cleared widening mark,
-        // and an absent sidecar decodes as empty on restart. When any bit is
-        // set, save so the updated file.size / origin_id stays durable with
-        // those marks.
+        // Skip writing an all-zero sidecar when no bit changed (sub-piece ingests);
+        // save whenever any bit changed or remains set so `size`/`origin_id` stays durable.
         if (bits_changed or file.bits.lastSet() != null) _ = self.saveBits(file, false);
         return copied;
     }
 
-    /// Null when the cache filesystem cannot be stat'ed; callers must not
-    /// read that as "plenty free" without saying so.
+    /// Cache filesystem free %, or null on `statfs` error (never silently treated as 100%).
     pub fn freePercentChecked(self: *const Store) ?u32 {
         var vs: c.struct_statfs = undefined;
         var z: [sys.c.PATH_MAX]u8 = undefined;
@@ -4109,10 +3313,7 @@ pub const Store = struct {
     }
 
     test "freePercentChecked is non-null on a real cache and null on a missing one" {
-        // The null arm suspends culling and logs once (cullLoop); reading it as
-        // "100% free" would silently disable culling until the disk filled.
-        // A store on a real scratch cache must report a percentage; a store
-        // whose cache path does not exist must report null, never 100.
+        // Missing cache path must yield null (suspending culling in `cullLoop`), never 100%.
         const gpa = std.testing.allocator;
         var ob: [128]u8 = undefined;
         var cb: [128]u8 = undefined;
@@ -4132,34 +3333,20 @@ pub const Store = struct {
         try std.testing.expect(bad.freePercentChecked() == null);
     }
 
-    /// Punches piece idx when it may be culled at instant `now_sec`. The
-    /// caller's monotonic instant keeps the decision a pure function of
-    /// entry state plus time, drivable virtually in tests; cull drivers
-    /// sample sys.monoSec(io) once per round. Holds content_mu across the
-    /// hole so a concurrent copyIntoCache cannot mark bytes this punch cut.
+    /// Hole-punches piece `idx` if cullable at monotonic `now_sec` (caller-supplied for
+    /// deterministic tests); holds `content_mu -> file.mu` so `copyIntoCache` cannot mark a hole.
     pub fn punchPiece(self: *Store, file: *Cached, idx: u32, now_sec: i64) bool {
-        // content_mu first, then file.mu: the same order copyIntoCache and
-        // completeFill use. Taking only file.mu let a punch hole a piece
-        // between copyIntoCache's pwrite and mark, after which the mark
-        // published hole zeros as cached model data.
+        // Lock order `content_mu -> file.mu` prevents punching between `copyIntoCache`'s pwrite and mark.
         self.lockContent(file);
         defer self.unlockContent(file);
         file.mu.lockUncancelable(self.io);
         defer file.mu.unlock(self.io);
-        // Revalidate recency under the file lock: cullBatch picked this file on
-        // a >=10s idle sample, but a read, fill, or peer transfer may have
-        // started since (its stamp lands under this same lock). Punching a
-        // piece mid-transfer would serve hole zeros and the peer would mark
-        // them filled.
+        // Revalidate recency under `file.mu` in case a read/fill/transfer started since `cullBatch` sampled it.
         if (now_sec -| file.last_access.load(.monotonic) < recency_secs) return false;
         if (self.pinExists(file.rel)) return false;
-        // A fill still writing this piece: punching now would ship hole
-        // zeros the same way a mid-send punch would, and completeFill would
-        // then mark them filled.
+        // Skip pieces with an in-flight fill claim.
         if (file.filling.contains(idx)) return false;
-        // Bytes of this entry may be mid-send to a fetching peer (stalled
-        // socket, multi-piece response): punching now ships hole zeros that
-        // the peer cannot tell from real data and will mark filled.
+        // Skip while any peer send or FUSE read holds `xfer` (would serve hole zeros).
         if (file.xferBusy()) return false;
         if (!file.bits.get(idx)) return false;
         const fd = if (file.cache_fd >= 0) file.cache_fd else self.openCacheUnlocked(file);
@@ -4169,15 +3356,9 @@ pub const Store = struct {
         }
         const off = piece.offset(idx, self.piece_size);
         const ln = piece.len(file.size, idx, self.piece_size);
-        // Write-ahead order: the cleared mark must be durable before the hole
-        // exists. Hole first, persist second, a crash between the two leaves
-        // the sidecar claiming filled over punched bytes, and post-restart
-        // reads serve hole zeros as cached model data -- the one corruption
-        // every other guard in this file exists to prevent. The save below is
-        // fsync'ed (durable=true), so "persisted" means on stable storage, not
-        // merely handed to delayed allocation: every crash point is safe.
-        // Cleared bits over intact bytes merely refill; only a completed
-        // durable save authorizes the punch.
+        // Write-ahead durability: fsync cleared sidecar (`durable = true`) BEFORE punching
+        // so crashes never leave a sidecar claiming filled over hole zeros (cleared bits
+        // over intact bytes merely refill).
         file.bits.clear(idx);
         if (!self.saveBits(file, true)) {
             // The on-disk sidecar still says filled; keep bytes and mark.
@@ -4185,12 +3366,8 @@ pub const Store = struct {
             _ = self.saveBits(file, false);
             return false;
         }
-        // A cache read (FUSE warm read) that started while the durable save
-        // ran is now visible via xfer: the recency re-check at the top of
-        // this function predates the save (which can stall on fsync), and a
-        // read landing during it would otherwise pread the hole about to be
-        // cut here. The cut is deferred, not lost: the read's drop lets the
-        // next cull round finish the job.
+        // Recheck `xfer` after `fsync`: a warm read starting during `saveBits` would read
+        // a newly punched hole; defer the punch to the next cull round.
         if (file.xferBusy()) {
             file.bits.set(idx);
             _ = self.saveBits(file, false);
@@ -4198,32 +3375,25 @@ pub const Store = struct {
         }
         const punched = sys.punchHole(fd, off, ln);
         if (punched != 0) {
-            // Bytes stay: restore the mark in memory and on disk so reads
-            // keep serving the cached copy and LRU state stays truthful.
+            // Punch failed (bytes intact): restore mark in memory and on disk.
             std.log.warn("piece punch failed for {s} piece {d} (errno {d}); mark restored", .{ file.rel, idx, -punched });
             file.bits.set(idx);
             _ = self.saveBits(file, false);
             return false;
         }
-        // Counted, not logged: sustained culling evicts up to 16 pieces per round,
-        // and a per-piece info line floods the journal; the total lands in
-        // status.json and the discovery tick's summary instead.
+        // Counted in stats (not per-piece logged) to avoid flooding the journal during sustained culling.
         if (file.filling.count() == 0 and file.bits.lastSet() == null)
             file.cull_empty.store(true, .release);
         _ = self.stats.pieces_culled.fetchAdd(1, .monotonic);
         return true;
     }
 
-    /// Maximum pieces punched per durable sidecar `fsync` in `punchPieces` and
-    /// `punchDiskBatch`.
+    /// Max pieces punched per durable sidecar `fsync` in `punchPieces` and `punchDiskBatch`.
     const punch_batch_cap: u32 = 16;
 
-    /// Punches up to `max_punches` (capped at `punch_batch_cap` per durable
-    /// fsync) unpinned pieces from `file` in a single `lockContent` + `file.mu`
-    /// window, issuing one durable sidecar `fsync` and coalescing contiguous
-    /// piece runs into single `fallocate(PUNCH_HOLE)` syscalls. Restores marks
-    /// for any run whose punch fails or if a concurrent `xfer` races the
-    /// durable save.
+    /// Punches up to `min(max_punches, punch_batch_cap)` unpinned pieces under one
+    /// `lockContent` + `file.mu` window with a single durable sidecar `fsync` and
+    /// coalesced `fallocate(PUNCH_HOLE)` syscalls; restores marks on punch error or `xfer` race.
     fn punchPieces(self: *Store, file: *Cached, max_punches: u32, now_sec: i64) u32 {
         if (max_punches == 0) return 0;
         self.lockContent(file);
@@ -4267,8 +3437,7 @@ pub const Store = struct {
             return 0;
         }
 
-        // `picked[0..n_pick]` is strictly descending: coalesce contiguous runs
-        // (`picked[j] == picked[j+1] + 1`) into one `punchHole` syscall each.
+        // `picked` is strictly descending; coalesce contiguous runs into single `punchHole` calls.
         var punched_count: u32 = 0;
         var any_restored = false;
         var run_start: usize = 0;
@@ -4299,11 +3468,8 @@ pub const Store = struct {
         return punched_count;
     }
 
-    /// Caller holds file.mu. Cuts the live cache descriptor to `new_size`
-    /// unless a peer /data send is streaming from it: ftruncate would punch
-    /// holes under sendfile and the fetching peer would mark those zeros
-    /// filled. xfer is held across that send (serveData); a later truncate
-    /// or a reopen after reapIdle closed the fd still applies the cut.
+    /// Caller holds `file.mu`. Truncates `cache_fd` to `new_size`, or sets `truncate_deferred`
+    /// while `xferBusy()` (avoids punching holes under active sendfile/reads).
     pub fn truncateCacheFd(file: *Cached, new_size: u64) void {
         if (file.cache_fd < 0) {
             file.truncate_deferred = false;
@@ -4321,28 +3487,21 @@ pub const Store = struct {
 
     /// Caller must hold file.mu.
     fn openCacheUnlocked(self: *Store, file: *Cached) i32 {
-        // A forgotten entry must never open or ftruncate cache/data/<rel>:
-        // forget already unlinked its artifacts, and a newly created file at
-        // the same rel may now own that path.
+        // Forgotten entries never open/ftruncate `cache/data/<rel>` (a new file may own the name).
         if (file.dead.load(.acquire)) return -c.ENOENT;
         if (file.cache_fd >= 0) return file.cache_fd;
         var buf: [sys.c.PATH_MAX]u8 = undefined;
         const p = self.cacheDataPath(&buf, file.rel) catch return -c.ENAMETOOLONG;
         const parent = sys.parentOf(std.mem.span(p));
-        // O_NOFOLLOW on the data file: it is opened O_RDWR|O_CREAT and then
-        // ftruncate'd/pwritten, so a symlink planted at this name in a
-        // writable cache tree would turn the daemon into an arbitrary-file
-        // truncate/write primitive. The parent directory is created only when
-        // the first open misses it (same shape as writeFileMakingParent): a
-        // reopen after the reaper closed the fd pays no mkdir walk.
+        // `O_NOFOLLOW` prevents symlink redirects on `O_RDWR|O_CREAT` + `ftruncate`;
+        // lazy `mkdirAll` on ENOENT avoids mkdir walks on reopen.
         var fd = sys.open(p, c.O_RDWR | c.O_CREAT | c.O_NOFOLLOW, cache_data_mode);
         if (fd < 0 and sys.errno() == c.ENOENT) {
             _ = sys.mkdirAll(parent, cache_dir_mode);
             fd = sys.open(p, c.O_RDWR | c.O_CREAT | c.O_NOFOLLOW, cache_data_mode);
         }
         if (fd < 0) return sys.negErrno();
-        // O_CREAT's mode is ignored when the name already exists, so a
-        // leftover 0644 data file from an older daemon is tightened here.
+        // Tighten legacy 0644 files (`O_CREAT` ignores mode on existing files).
         _ = c.fchmod(fd, cache_data_mode);
         if (sys.ftruncate(fd, file.size) != 0) {
             const e = sys.negErrno();
@@ -4354,9 +3513,7 @@ pub const Store = struct {
         return fd;
     }
 
-    /// Opens `cache/data/<rel>` read-only without `O_CREAT`, `fchmod`, or
-    /// `ftruncate`. Used by out-of-process `cmdVerify` so verifying alongside a
-    /// live daemon never creates or truncates a cache data file.
+    /// Read-only `O_NOFOLLOW|O_NONBLOCK` open of `cache/data/<rel>` for `cmdVerify` (no create/truncate).
     pub fn openCacheReadOnly(self: *const Store, rel: []const u8) i32 {
         var buf: [sys.c.PATH_MAX]u8 = undefined;
         const p = self.cacheDataPath(&buf, rel) catch return -c.ENAMETOOLONG;
@@ -4365,11 +3522,8 @@ pub const Store = struct {
         return fd;
     }
 
-    /// In-memory LRU sample size. cullBatch punches at most 16 pieces per round,
-    /// so collecting every idle file allocated and sorted O(files) and pinned
-    /// them all until the punch finished. 32 oldest is large enough that a
-    /// handful of pinned or empty entries cannot hide a punchable victim,
-    /// and small enough that the pins and the insertion walk stay bounded.
+    /// Bounded LRU sample size per `cullMemBatch` page (large enough to look past
+    /// pinned/empty entries without O(files) pins/sorting).
     const idle_sample_cap: usize = 32;
 
     const IdleCand = struct { f: *Cached, at: i64 };
@@ -4379,9 +3533,8 @@ pub const Store = struct {
         return std.mem.order(u8, rel, b.f.rel) == .lt;
     }
 
-    /// Inserts one idle live entry into the oldest-first sample, replacing
-    /// the youngest when full. True when `f` occupies a slot (its pin stays);
-    /// false when it lost to the current sample (caller drops the pin).
+    /// Inserts an idle entry into oldest-first `cands`, evicting the youngest when full;
+    /// returns true if kept (pin retained), false if rejected (caller drops pin).
     fn considerIdle(cands: *[idle_sample_cap]IdleCand, count: *usize, f: *Cached, at: i64) bool {
         const slot = if (count.* < idle_sample_cap) blk: {
             const s = count.*;
@@ -4409,10 +3562,8 @@ pub const Store = struct {
         return self.cullOneOnDisk(now_sec);
     }
 
-    /// Punch up to `max_punches` LRU unpinned pieces in one round, taking at
-    /// most one in-memory map sample and at most one `walkData` directory scan
-    /// (instead of repeating `walkData` up to `max_punches` times when disk-only
-    /// orphans dominate). Returns the number of pieces punched.
+    /// Punches up to `max_punches` LRU unpinned pieces across in-memory entries then
+    /// at most one `walkData` disk scan; returns pieces punched.
     pub fn cullBatch(self: *Store, now_sec: i64, max_punches: u32) u32 {
         if (max_punches == 0) return 0;
         var done = self.cullMemBatch(now_sec, max_punches);
@@ -4423,11 +3574,8 @@ pub const Store = struct {
     }
 
     fn cullMemBatch(self: *Store, now_sec: i64, max_punches: u32) u32 {
-        // Paginate across `idle_sample_cap`-sized windows ordered by
-        // `(last_access, rel)`: when the oldest 32 entries are pinned or
-        // already culled empty (waiting for `reapIdle`), advance the cursor to
-        // strictly newer idle entries instead of stalling in-memory culling
-        // and falling through to full-tree `walkData` scans every tick.
+        // Paginate `idle_sample_cap` windows ordered by `(last_access, rel)` so pinned
+        // or empty entries do not stall in-memory culling into full `walkData` scans.
         var done: u32 = 0;
         var has_cursor = false;
         var cursor_at: i64 = 0;
@@ -4437,8 +3585,7 @@ pub const Store = struct {
         while (done < max_punches) {
             var cands: [idle_sample_cap]IdleCand = undefined;
             var n: usize = 0;
-            // Phase 1 under store.mu is memory-only: an atomic last_access load
-            // plus a reference pin per sampled idle entry.
+            // Phase 1 under `store.mu` (memory-only): sample and pin idle candidates.
             self.mu.lockUncancelable(self.io);
             var it = self.files.iterator();
             while (it.next()) |e| {
@@ -4455,8 +3602,7 @@ pub const Store = struct {
             self.mu.unlock(self.io);
             if (n == 0) break;
 
-            // Record the tail cursor before releasing references so the next
-            // page (if needed) starts strictly past this full window.
+            // Save tail cursor before dropping refs so the next page starts strictly past it.
             const full_page = n == idle_sample_cap;
             var next_cursor_ok = false;
             if (full_page and cands[n - 1].f.rel.len <= cursor_rel_buf.len) {
@@ -4466,9 +3612,7 @@ pub const Store = struct {
                 next_cursor_ok = true;
             }
 
-            // Phase 2 runs outside every lock, LRU first: punchPieces
-            // revalidates recency, pin, mid-fill, and bit state under
-            // content_mu then file.mu.
+            // Phase 2 unlocked (LRU first): `punchPieces` revalidates under `content_mu -> file.mu`.
             {
                 defer for (cands[0..n]) |cd| self.releaseFile(cd.f);
                 for (cands[0..n]) |cd| {
@@ -4496,29 +3640,20 @@ pub const Store = struct {
         at_nsec: i64,
     };
 
-    /// Disk-only victims one data-tree walk samples. The walk costs
-    /// O(cache files) readdir+stat calls; sampling several lets cullOneOnDisk
-    /// and cullDiskBatch amortize the scan across multiple punches.
+    /// Disk-only victims sampled per `walkData` scan to amortize readdir+lstat cost.
     const walk_sample_cap: usize = 8;
 
     fn cullOneOnDisk(self: *Store, now_sec: i64) bool {
         var data: [sys.c.PATH_MAX]u8 = undefined;
         const root = sys.joinZ(&data, self.cache, "data") catch {
-            // A cache path that does not fit PATH_MAX leaves disk culling
-            // with no victims every round while cullLoop still reports a
-            // culling phase; name it once per round instead of the silent
-            // return that read as "nothing punchable" beside the
-            // punchDiskBatch warn for the same rel-level failure.
+            // Warn once per round on PATH_MAX rather than silently reporting no victims.
             std.log.warn("disk cull skipped; cache data path for {s} does not fit; bytes stay cached", .{proto.displayName(self.cache)});
             return false;
         };
         var victims: [walk_sample_cap]DiskVictim = undefined;
         var count: usize = 0;
         self.walkData(std.mem.span(root), "", &victims, &count, 0);
-        // Oldest first: one LRU punch per sampled victim. punchPiece and
-        // punchDisk revalidate pin, mid-fill, and bit state under their own
-        // locks, so a stale sample wastes one attempt before the next
-        // candidate instead of ending the round.
+        // Oldest first; `punchPiece`/`punchDisk` revalidate pin, fills, and bits under lock.
         var punched = false;
         for (victims[0..count]) |*v| {
             const rel = v.rel[0..v.len];
@@ -4557,23 +3692,16 @@ pub const Store = struct {
                     if (got < want) break;
                 }
             } else {
-                // One batched call per disk victim: punches up to remaining
-                // budget in a single fsync (or punches an unclaimed orphan's
-                // whole extent once without spinning on its unchanged st_size).
+                // Batched disk punch: up to remaining budget in one fsync (or full extent for unclaimed orphans).
                 done += self.punchDiskBatch(rel, max_punches - done);
             }
         }
         return done;
     }
 
-    /// True when (at, len, rel) names an older cull candidate than the
-    /// sampled one: ctime ascending, then the same tie-break the single-best
-    /// scan used (shorter rel wins a ctime tie), then rel bytes. The full
-    /// order keeps the victim sample a function of durable state alone;
-    /// stopping at (at, len) would let readdir arrival order decide which of
-    /// several same-size same-ctime orphans the sample holds. ctime, not
-    /// mtime: a file whose writer's clock stepped backward carries an old
-    /// mtime on fresh bytes, and mtime order would cull it first.
+    /// Total LRU order for disk victims: `ctime` ascending (immune to backward mtime
+    /// clock steps), then shorter `rel`, then lexicographic `rel` (eliminates readdir
+    /// order dependence).
     fn victimOlder(at: i64, at_nsec: i64, len: usize, rel: []const u8, v: *const DiskVictim) bool {
         if (at != v.at) return at < v.at;
         if (at_nsec != v.at_nsec) return at_nsec < v.at_nsec;
@@ -4581,10 +3709,8 @@ pub const Store = struct {
         return std.mem.order(u8, rel, v.rel[0..v.len]) == .lt;
     }
 
-    /// Inserts one candidate into the oldest-first victim sample, replacing
-    /// the youngest when full. A candidate that does not beat the current
-    /// worst entry leaves the sample untouched. Shifts only the live `rel`
-    /// prefix of each `DiskVictim` instead of swapping full `PATH_MAX` structs.
+    /// Inserts candidate into oldest-first `victims`, evicting youngest when full and
+    /// shifting only live `rel` prefixes (not full `PATH_MAX` structs).
     fn considerVictim(victims: *[walk_sample_cap]DiskVictim, count: *usize, nrel: []const u8, at: i64, at_nsec: i64) void {
         const slot = if (count.* < walk_sample_cap) blk: {
             const s = count.*;
@@ -4612,37 +3738,23 @@ pub const Store = struct {
         @memcpy(v.rel[0..nrel.len], nrel);
     }
 
-    /// Deepest data/<a>/<b>/... nesting the on-disk cull scan will enter.
-    /// Entries are sampled with lstat (no final-symlink follow): a symlink
-    /// planted in a writable cache tree must neither be descended into as a
-    /// directory nor sampled as a cull victim, or punchDisk would resolve
-    /// rels whose INTERMEDIATE components leave the tree and fallocate-hole
-    /// an arbitrary daemon-writable file outside the cache. Past the depth
-    /// bound entries are simply invisible to disk culling.
+    /// Max nesting depth for `walkData`. Entries use `lstat` (no symlink follow) so
+    /// planted cache symlinks can neither be descended into nor punched outside cache.
     const walk_max_depth: u32 = 64;
 
     fn walkData(self: *Store, dir_path: []const u8, rel: []const u8, victims: *[walk_sample_cap]DiskVictim, count: *usize, depth: u32) void {
         if (depth >= walk_max_depth) return;
         var z: [sys.c.PATH_MAX]u8 = undefined;
         const dz = sys.toZ(&z, dir_path) catch return;
-        // O_NOFOLLOW: lstat of a child can see S_IFDIR then a racer swap
-        // the name to a symlink before this opendir; following would list
-        // (and consider as cull victims) names under the target.
+        // `O_NOFOLLOW` closes the lstat->opendir symlink-swap TOCTOU window.
         const dir = sys.opendirNoFollow(dz) orelse return;
         defer sys.closedir(dir);
         while (sys.readdir(dir)) |ent| {
             const name = sys.dirName(ent);
-            // Skip the directory's own `.` / `..` only. relOk allows a
-            // leading-dot component (`.hidden.gguf`, `dir/.cache/w.bin`),
-            // and those files occupy cache blocks like any other: treating
-            // every `.*` name as non-cache would leave them invisible to
-            // disk culling after a restart, filling the cache fs past the
-            // watermarks. Lease walks skip every leading-dot name because
-            // validId refuses those ids; this tree is user paths.
+            // Skip only `.` and `..`; leading-dot user paths (`relOk`) occupy cache blocks
+            // and must remain visible to disk culling (unlike lease walks).
             if (name.len == 0 or std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
-            // Same component gate FUSE readdir uses: a planted cache name
-            // with a newline or ZWSP is not a path this daemon would create,
-            // and joining it would put control bytes in a cull-victim rel.
+            // Reject control/invalid component names (matching FUSE `readdir`).
             if (!proto.relOk(name)) continue;
             var child: [sys.c.PATH_MAX]u8 = undefined;
             const cp = sys.joinZ(&child, dir_path, name) catch continue;
@@ -4660,12 +3772,7 @@ pub const Store = struct {
             }
             if ((st.st_mode & c.S_IFMT) != c.S_IFREG) continue;
             if (st.st_blocks == 0) continue;
-            // Once the sample is full, considerVictim would discard any
-            // candidate that does not beat the youngest sampled entry (same
-            // victimOlder predicate): skip the pin stat and the files-map
-            // probe for those outright, so a large cache under sustained
-            // culling pays one lstat per data file per round instead of an
-            // extra stat and a global-lock hash probe for every file.
+            // Prune against worst sampled victim before taking `store.mu` or `pinExists` stat.
             if (count.* == walk_sample_cap and
                 !victimOlder(st.st_ctim.tv_sec, @intCast(st.st_ctim.tv_nsec), nrel.len, nrel, &victims[walk_sample_cap - 1])) continue;
             self.mu.lockUncancelable(self.io);
@@ -4681,19 +3788,14 @@ pub const Store = struct {
         return self.punchDiskBatch(rel, 1) > 0;
     }
 
-    /// Punches up to `max_punches` (capped at 16 per durable fsync) pieces from
-    /// an on-disk cache victim with one open/fstat/loadBits, one durable
-    /// sidecar fsync, and coalesced contiguous `punchHole` syscalls. If the
-    /// sidecar holds no marks (unclaimed orphan), punches its entire extent
-    /// once via `punchDiskUnclaimed` and returns `1` (or `0` on refusal).
+    /// Punches up to `min(max_punches, 16)` pieces from an on-disk victim with one
+    /// open/fstat/`loadBits`, one durable sidecar fsync, and coalesced `punchHole` calls
+    /// (unclaimed empty sidecars delegate full-extent punch to `punchDiskUnclaimed`).
     fn punchDiskBatch(self: *Store, rel: []const u8, max_punches: u32) u32 {
         if (max_punches == 0) return 0;
         if (self.pinExists(rel)) return 0;
-        // Sample `purge_epoch` BEFORE opening `cache/data/<rel>`: if a
-        // concurrent `forget` or `reapIdle` unlinks data+meta and bumps
-        // `purge_epoch` after `open(dp)`, sampling after `open` would adopt
-        // the post-forget epoch and let `punchDiskUnclaimed` resurrect the
-        // deleted sidecar for an already-forgotten path.
+        // Sample `purge_epoch` before opening `cache/data/<rel>` so a concurrent `forget`/
+        // `reapIdle` cannot let `punchDiskUnclaimed` resurrect a deleted sidecar.
         const epoch0 = blk: {
             self.mu.lockUncancelable(self.io);
             defer self.mu.unlock(self.io);
@@ -4743,8 +3845,7 @@ pub const Store = struct {
             n_pick += 1;
         }
 
-        // Encode into a 16 KiB stack buffer with heap fallback (same shape as
-        // saveBits); both failures bail before anything is mutated.
+        // Encode into 16 KiB stack buffer with heap fallback (like `saveBits`).
         const id_extra: usize = if (loaded.id.known) OriginId.encoded_len else 0;
         const need = loaded.bits.encodedLen() + id_extra;
         var stack: [16 * 1024]u8 = undefined;
@@ -4770,12 +3871,8 @@ pub const Store = struct {
             std.log.warn("bitfield save skipped for {s}; cache path does not fit; piece {d} stays cached", .{ rel, first_idx });
             return 0;
         };
-        // Claim per-path ownership in `disk_ops` under `store.mu` so the
-        // durable sidecar fsync and hole-punch run OUTSIDE `store.mu` without
-        // blocking warm lookups for unrelated files. `getIdentified`, `forget`,
-        // and `distrust` wait on `disk_ops` for this exact `rel`, preserving
-        // the invariant that no live entry can be inserted or purged while the
-        // sidecar rewrite and punch are in flight.
+        // Claim `disk_ops` under `store.mu` so fsync/punch run unlocked while same-path
+        // `getIdentified`/`forget`/`distrust` wait (preserving no-live-entry invariant).
         {
             self.mu.lockUncancelable(self.io);
             defer self.mu.unlock(self.io);
@@ -4783,12 +3880,7 @@ pub const Store = struct {
             if (self.purgeEpochLocked(rel) != epoch0) return 0;
             if (self.disk_ops.contains(rel)) return 0;
             self.disk_ops.put(self.gpa, rel, {}) catch {
-                // The claim is what keeps a concurrent getIdentified/forget
-                // from inserting or purging this rel while the durable
-                // sidecar rewrite and punch run below; without it this
-                // victim is simply not culled this round, same end state
-                // as the contains() refusals above, but the reason (OOM,
-                // not a lost race) must be visible beside them.
+                // OOM claiming `disk_ops`: skip culling this victim and log the reason.
                 std.log.warn("disk punch skipped for {s}; cannot claim disk-op ownership; bytes stay cached", .{proto.displayName(rel)});
                 return 0;
             };
@@ -4801,10 +3893,7 @@ pub const Store = struct {
             self.disk_ops_cond.broadcast(self.io);
             self.mu.unlock(self.io);
         }
-        // Write-ahead (same contract as punchPiece): the cleared field is
-        // persisted durably before any destructive step. A save failure leaves
-        // the old sidecar standing and nothing punched; a crash after the save
-        // but before the punch costs only a refill over intact bytes.
+        // Write-ahead (like `punchPiece`): durably persist cleared sidecar before punching.
         const w = sys.writeFileOwnerOnlyDurable(mp, blob);
         if (w != 0) {
             std.log.warn("bitfield save failed for {s} (errno {d}); piece {d} stays cached", .{ rel, -w, first_idx });
@@ -4834,19 +3923,10 @@ pub const Store = struct {
         return punched_count;
     }
 
-    /// Reclaims a data file that no sidecar vouches for: the decoded field
-    /// is empty because the sidecar is missing (crash between the data write
-    /// and its first save), stale against the current piece grid or file
-    /// size (decode resets on ps/fs mismatch), or already cleared while
-    /// blocks remain allocated (crash between a durable clear and the
-    /// punch). No mark claims these bytes, so hole-punching the whole extent
-    /// cannot serve hole zeros behind a bit; leaving them, however, makes
-    /// them invisible to every later cull round -- lastSet finds nothing to
-    /// punch and this scan used to bail -- so sustained pressure could hold
-    /// the watermark below bcull forever against victims that free nothing.
-    /// Same write-ahead contract as the per-piece path: the cleared field is
-    /// persisted durably before any destructive step, under the same
-    /// store.mu window and builder-epoch guard.
+    /// Reclaims a data file whose decoded sidecar is empty (missing sidecar, grid/size
+    /// mismatch, or crash between durable clear and punch) by durably saving the empty
+    /// sidecar under `disk_ops` + `purge_epoch` guard, then hole-punching the full extent
+    /// so unclaimed orphans cannot pin watermarks forever.
     fn punchDiskUnclaimed(self: *Store, rel: []const u8, fd: c_int, size: u64, bits: piece.Bitfield, epoch0: u64) bool {
         if (size == 0) return false;
         const need = bits.encodedLen();
@@ -4888,9 +3968,7 @@ pub const Store = struct {
         mutated = true;
         const punched = sys.punchHole(fd, 0, size);
         if (punched != 0) {
-            // The durable sidecar above already clears every mark, so reads
-            // refill over these bytes on demand; a failed punch only delays
-            // the space reclaim to the next sampled round.
+            // Durable cleared sidecar already landed; failed punch just defers space reclaim.
             std.log.warn("unclaimed-byte punch failed for {s} (errno {d}); bytes stay until the next round", .{ rel, -punched });
             return false;
         }
@@ -4909,10 +3987,7 @@ test "noteOriginIo edge-triggers infrastructure origin failures" {
     std.testing.log_level = .err;
     defer std.testing.log_level = prev_log_level;
 
-    // Path-level answers must not raise the outage flag: an operator
-    // grepping for "origin recovered" would otherwise see a flap on every
-    // ENOENT the workload throws, and a planted symlink (ELOOP) or a
-    // permission/space refusal would look like NFS died.
+    // Path-level errnos (ENOENT, EISDIR, ELOOP, EACCES) must not flip `origin_io_down`.
     st.noteOriginIo("gone.bin", -c.ENOENT, "stat");
     try std.testing.expect(!st.origin_io_down.load(.monotonic));
     st.noteOriginIo("dir.bin", -c.EISDIR, "write");
@@ -4929,8 +4004,7 @@ test "noteOriginIo edge-triggers infrastructure origin failures" {
     try std.testing.expect(Store.originIoOutage(c.ESTALE));
     try std.testing.expect(Store.originIoOutage(c.ETIMEDOUT));
 
-    // A refusal is not an outage, but it is journaled: the two classes carry
-    // separate flags, so the recovery line names the fix the operator needs.
+    // Refusals use their own flag (`origin_refused`), distinct from `origin_io_down`.
     try std.testing.expect(Store.originRefused(c.ENOSPC));
     try std.testing.expect(Store.originRefused(c.EDQUOT));
     try std.testing.expect(Store.originRefused(c.EROFS));
@@ -4944,17 +4018,14 @@ test "noteOriginIo edge-triggers infrastructure origin failures" {
     try std.testing.expect(st.origin_refused.load(.monotonic));
     st.noteOriginIo("ok.bin", 0, "write");
     try std.testing.expect(!st.origin_refused.load(.monotonic));
-    // An outage failure never raises the refusal flag: origin_down answers
-    // the NFS question, and a second class would double the journal lines
-    // for one incident.
+    // Outage failures never raise `origin_refused`.
     st.noteOriginIo("a.bin", -c.EIO, "stat");
     try std.testing.expect(!st.origin_refused.load(.monotonic));
     try std.testing.expect(st.origin_io_down.load(.monotonic));
     st.noteOriginIo("a.bin", 0, "stat");
     try std.testing.expect(!st.origin_io_down.load(.monotonic));
 
-    // First infrastructure failure raises the flag; a second one stays quiet
-    // so a busy FUSE read storm cannot flood the journal.
+    // Edge-triggered: first outage raises flag; subsequent ones stay quiet.
     st.noteOriginIo("a.bin", -c.EIO, "stat");
     try std.testing.expect(st.origin_io_down.load(.monotonic));
     st.noteOriginIo("b.bin", -c.ESTALE, "stat");
@@ -4968,9 +4039,8 @@ test "noteOriginIo edge-triggers infrastructure origin failures" {
 }
 
 test "originPread and originPwrite raise and clear origin_io_down" {
-    // Fill, peer /have stat, and write-through I/O used to skip noteOriginIo:
-    // getattr/open could succeed (or never run) while an EIO pread left
-    // origin_down at 0. Success must also clear a prior outage.
+    // Fill, peer `/have` stat, and write-through I/O must also drive `noteOriginIo`
+    // (raising `origin_down` on EIO and clearing on success).
     const gpa = std.testing.allocator;
     var ob: [128]u8 = undefined;
     var cb: [128]u8 = undefined;
@@ -5102,8 +4172,7 @@ test "rangeFilled is true only when every covered piece is marked" {
     try std.testing.expect(!Store.rangeFilled(&file, .{ .off = 0, .len = 33 }, 64, ps));
     try std.testing.expect(!Store.rangeFilled(&file, .{ .off = 32, .len = 16 }, 64, ps));
     try std.testing.expect(Store.rangeFilled(&file, .{ .off = 100, .len = 8 }, 64, ps));
-    // Piece-size 1 past 4 GiB: cover() of the tail is empty (indexAt
-    // clamps), which used to look filled.
+    // Piece-size 1 past 4 GiB: `cover()` tail is empty (`indexAt` clamps); must not look filled.
     const tail_off: u64 = std.math.maxInt(u32);
     try std.testing.expect(!Store.rangeFilled(&file, .{ .off = tail_off, .len = 8 }, tail_off + 100, 1));
     try std.testing.expect(!Store.rangeFilled(&file, .{ .off = tail_off - 10, .len = 20 }, tail_off + 100, 1));
@@ -5118,9 +4187,8 @@ test "cacheFillIdentified grows entry preserving earlier piece marks" {
     const cache_d = try sys.scratchDir(&cb, "modelfs-c-fill");
     defer sys.deleteTree(std.testing.io, cache_d);
 
-    // Piece size 16: a sequential ingest of three chunks must keep every
-    // fully-written piece marked. Regression: the write path went through
-    // reconcile on each growth, wiping all marks but the last chunk's.
+    // Sequential 3-chunk ingest (piece_size=16) must retain earlier marks across growth
+    // (regression: growing via `reconcile` wiped all prior marks).
     var st = Store.init(gpa, std.testing.io, origin_d, cache_d, 16);
     defer st.deinit();
     try std.testing.expectEqual(@as(i32, 0), st.ensureLayout());
@@ -5174,15 +4242,12 @@ test "cacheFillIdentified grows entry preserving earlier piece marks" {
         defer st.releaseFile(f);
         f.mu.lockUncancelable(std.testing.io);
         try std.testing.expectEqual(@as(u64, 48), f.size);
-        // Piece 2 spans two appends, so neither write alone fully covers
-        // it; it stays unmarked until a read hydrates it (per-write
-        // marking, as documented on fullCover).
+        // Piece 2 spans two appends (neither covers it fully via `fullCover`); stays unmarked.
         try std.testing.expectEqual(@as(u32, 2), f.bits.filled());
         f.mu.unlock(std.testing.io);
     }
 
-    // Marked pieces [0..32] serve directly from the cache copy; unmarked
-    // sub-piece tail [32..48] stays unallocated locally and hydrates from origin.
+    // Marked [0..32] serves from cache; unmarked sub-piece tail [32..48] hydrates from origin.
     var w2_piece: [16]u8 = undefined;
     @memset(&w2_piece, 0xBB);
     var rd: [32]u8 = undefined;
@@ -5195,11 +4260,9 @@ test "cacheFillIdentified grows entry preserving earlier piece marks" {
 }
 
 test "a fill claimed at the old short geometry cannot mark the widened piece" {
-    // The other half of the grow interplay: a hydration claimed while the
-    // file was 40 bytes must not mark piece 2 after a concurrent write-
-    // through grows the file to 48. The grow does not bump writes until its
-    // own copyIntoCache lands, so the generation check alone has a window;
-    // finishPiece re-derives the piece length at the mark instant.
+    // Grow interplay: a fill claimed at size 40 must not mark piece 2 after a concurrent
+    // write-through grows to 48 (grow does not bump `writes` until `copyIntoCache`, so
+    // `finishPiece` re-checks `piece.len` at mark time).
     const gpa = std.testing.allocator;
     var ob: [128]u8 = undefined;
     var cb: [128]u8 = undefined;
@@ -5237,8 +4300,7 @@ test "a fill claimed at the old short geometry cannot mark the widened piece" {
     try std.testing.expectEqual(@as(isize, 8), st.originPwrite("race.bin", &tail, 40));
     st.cacheFillIdentified("race.bin", 48, 40, &tail, OriginId{}, now);
 
-    // The stale 8-byte completion must be dropped without even touching the
-    // cache fd, and the mark instant itself refuses a mismatched length.
+    // Stale 8-byte completion must be dropped without writing `cache_fd` or marking.
     var short: [8]u8 = undefined;
     @memset(&short, 0xAA);
     var dig: [piece.digest_len]u8 = undefined;
@@ -5246,8 +4308,7 @@ test "a fill claimed at the old short geometry cannot mark the widened piece" {
     try std.testing.expectEqual(@as(i32, 0), st.completeFill(f, 2, &short, dig, now));
     try std.testing.expect(!f.bits.get(2));
 
-    // Direct pin of finishPiece's gate: a claim at the current geometry
-    // marks only when the fill length matches it.
+    // Pin `finishPiece`'s length gate directly: only a matching-length fill marks.
     try std.testing.expect((try st.beginFill(f, 2, now)) == .len);
     _ = st.finishPiece(f, 2, true, 8, dig, now);
     try std.testing.expect(!f.bits.get(2));
@@ -5269,12 +4330,8 @@ test "cacheFillIdentified grow drops a hydrated short tail's mark instead of wid
     std.testing.log_level = .err;
     defer std.testing.log_level = prev_log_level;
 
-    // Piece size 16: a hydrated short tail (piece 2 holds only bytes
-    // [32,40)) followed by a write landing past the grown gap must not
-    // carry piece 2's mark across the grow. Regression: the grow preserved
-    // every mark, so the bit silently widened from "bytes [32,40) cached"
-    // to "bytes [32,48) cached" while the cache fd never held [40,44) --
-    // a warm read served hole zeros as model data.
+    // Growing past a hydrated short tail (piece 2 = [32,40)) with a write at [44,48)
+    // must drop piece 2's mark so warm reads cannot serve hole zeros for [40,44).
     var st = Store.init(gpa, std.testing.io, origin_d, cache_d, 16);
     defer st.deinit();
     try std.testing.expectEqual(@as(i32, 0), st.ensureLayout());
@@ -5293,9 +4350,7 @@ test "cacheFillIdentified grow drops a hydrated short tail's mark instead of wid
         const f = st.lookupRef("grow.bin").?;
         defer st.releaseFile(f);
         f.mu.lockUncancelable(std.testing.io);
-        // A read hydrated the short tail: piece 2 marked with the digest of
-        // the 8 bytes the old size held, exactly what completeFill records
-        // for a short last piece.
+        // Hydrate short tail piece 2 (8 bytes) with its digest.
         try std.testing.expect(!f.bits.get(2));
         f.bits.set(2);
         var h: [piece.digest_len]u8 = undefined;
@@ -5304,9 +4359,7 @@ test "cacheFillIdentified grow drops a hydrated short tail's mark instead of wid
         f.mu.unlock(std.testing.io);
     }
 
-    // A co-writer appended [40,44) on another node; this node's next chunk
-    // lands at [44,48) with the observed origin size == end, the shape
-    // mf_write fills through cacheFillIdentified.
+    // Co-writer appended [40,44); this node writes [44,48) with origin size == end.
     var w2: [4]u8 = undefined;
     @memset(&w2, 0xBB);
     try std.testing.expectEqual(@as(isize, 4), st.originPwrite("grow.bin", &w2, 44));
@@ -5318,9 +4371,7 @@ test "cacheFillIdentified grow drops a hydrated short tail's mark instead of wid
         f.mu.lockUncancelable(std.testing.io);
         defer f.mu.unlock(std.testing.io);
         try std.testing.expectEqual(@as(u64, 48), f.size);
-        // Earlier full pieces keep their marks; the widened piece does not:
-        // [40,44) was never in this node's cache fd, and this write started
-        // above it, so nothing re-completed piece 2.
+        // Earlier full pieces stay marked; widened piece 2 is unmarked ([40,44) not cached).
         try std.testing.expect(f.bits.get(0));
         try std.testing.expect(f.bits.get(1));
         try std.testing.expect(!f.bits.get(2));
@@ -5363,12 +4414,8 @@ test "cacheFillIdentified resets every mark when an external truncate shrinks th
         f.mu.unlock(std.testing.io);
     }
 
-    // Someone else truncates the shared origin to 32 bytes and rewrites the
-    // final full piece -- the shape mf_write observes when a co-writer shrank
-    // the file between our writes (observed origin size == this write's end).
-    // Regression class: keeping any mark across an external shrink would let
-    // a bit name bytes whose content the truncator replaced or removed, and
-    // reads would serve them as cached model data without a refill.
+    // External shrink to 32 + rewrite of piece 1 (`origin size == end`): must not retain
+    // pre-shrink marks that could serve replaced or truncated bytes.
     {
         var zb: [160]u8 = undefined;
         const fd = sys.open(try sys.toZ(&zb, fp), c.O_WRONLY, 0);
@@ -5387,24 +4434,19 @@ test "cacheFillIdentified resets every mark when an external truncate shrinks th
         try std.testing.expectEqual(@as(u64, 32), f.size);
         try std.testing.expectEqual(@as(u32, 2), f.bits.nbits);
         try std.testing.expect(!f.bits.get(2));
-        // ...and the reset is conservative like reconcile's: even piece
-        // 0, whose bytes the truncate did not touch, refills rather than
-        // trusting pre-shrink marks. Only the post-shrink write's own fully
-        // covered piece is marked.
+        // Conservative reset (like `reconcile`): piece 0 clears too; only the new write's piece marks.
         try std.testing.expect(!f.bits.get(0));
         try std.testing.expect(f.bits.get(1));
         try std.testing.expectEqual(@as(u32, 1), f.bits.filled());
         f.mu.unlock(std.testing.io);
-        // Same fd cut reconcile makes: the tail the truncator removed
-        // must not remain readable on the live cache descriptor.
+        // Live `cache_fd` is truncated to match (like `reconcile`).
         var post: c.struct_stat = undefined;
         try std.testing.expect(f.cache_fd >= 0);
         try std.testing.expectEqual(@as(i32, 0), sys.fstat(f.cache_fd, &post));
         try std.testing.expectEqual(@as(u64, 32), @as(u64, @intCast(post.st_size)));
     }
 
-    // The persisted sidecar names exactly this state, so a restart cannot
-    // load the pre-shrink marks back over the rewritten file.
+    // Persisted sidecar matches so a restart cannot resurrect pre-shrink marks.
     var mb: [sys.c.PATH_MAX]u8 = undefined;
     const mp = try st.cacheMetaPath(&mb, "ext.bin");
     const blob = try sys.readFileAlloc(gpa, mp, 4096);
@@ -5429,8 +4471,7 @@ test "get reconciles an externally shrunken origin by wiping marks and truncatin
     defer st.deinit();
     try std.testing.expectEqual(@as(i32, 0), st.ensureLayout());
 
-    // Warm entry at 64 bytes: pieces 0 and 3 cached, sidecar saved, cache fd
-    // opened (openCache sizes it to the entry with ftruncate).
+    // Warm 64-byte entry with pieces 0 and 3 cached, sidecar saved, and `cache_fd` opened.
     const f = try st.get("shrunk.bin", 64, sys.monoSec(std.testing.io));
     f.mu.lockUncancelable(std.testing.io);
     f.bits.set(0);
@@ -5442,11 +4483,8 @@ test "get reconciles an externally shrunken origin by wiping marks and truncatin
     try std.testing.expectEqual(@as(i32, 0), sys.fstat(f.cache_fd, &pre));
     try std.testing.expectEqual(@as(u64, 64), @as(u64, @intCast(pre.st_size)));
 
-    // The sibling grow case (32 -> 64) is covered above; this is the other
-    // direction, as mf_read observes after a co-writer truncated the shared
-    // origin: the hit path must reconcile DOWN too. reconcile's contract
-    // is an empty field sized for the new length plus an fd truncate, so no
-    // stale piece can serve bytes past (or underneath) the new end.
+    // External shrink (64 -> 32): hit path `reconcile` must wipe bits, resize to 32,
+    // and truncate `cache_fd` so no stale tail bytes survive.
     const f2 = try st.get("shrunk.bin", 32, sys.monoSec(std.testing.io));
     try std.testing.expectEqual(f, f2);
     st.releaseFile(f2);
@@ -5457,8 +4495,7 @@ test "get reconciles an externally shrunken origin by wiping marks and truncatin
     try std.testing.expectEqual(@as(u32, 0), f.bits.filled());
     f.mu.unlock(std.testing.io);
 
-    // The open descriptor was cut with the entry: reads through it can no
-    // longer reach the truncated-away tail.
+    // Open `cache_fd` was truncated down with the entry.
     var post: c.struct_stat = undefined;
     try std.testing.expectEqual(@as(i32, 0), sys.fstat(f.cache_fd, &post));
     try std.testing.expectEqual(@as(u64, 32), @as(u64, @intCast(post.st_size)));
@@ -5478,8 +4515,7 @@ test "size reconciliation persists the wipe so a restart cannot reload stale mar
     defer st.deinit();
     try std.testing.expectEqual(@as(i32, 0), st.ensureLayout());
 
-    // Warm entry at 64 bytes: pieces 0 and 3 marked and saved, so the
-    // sidecar on disk vouches for two filled pieces of a 64-byte grid.
+    // Warm 64-byte entry with pieces 0 and 3 marked and persisted.
     var mb: [sys.c.PATH_MAX]u8 = undefined;
     const mp = try st.cacheMetaPath(&mb, "rc.bin");
     {
@@ -5497,12 +4533,8 @@ test "size reconciliation persists the wipe so a restart cannot reload stale mar
         try std.testing.expectEqual(@as(u32, 2), side.filled());
     }
 
-    // The create-truncate shape (mf_create stats a zero-length file through
-    // get): reconcile wipes the marks in memory, and the wipe must reach
-    // the sidecar before returning. Regression: the reset lived only in RAM,
-    // so a crash here let the next daemon load decode the old sidecar
-    // cleanly against a file back at 64 bytes -- pre-truncate marks served
-    // over post-truncate content.
+    // Create-truncate (`get` at size 0): `reconcile` must persist the wipe to the sidecar
+    // so a crash + regrow to 64 cannot reload pre-truncate marks.
     {
         const g = try st.get("rc.bin", 0, sys.monoSec(std.testing.io));
         defer st.releaseFile(g);
@@ -5511,15 +4543,13 @@ test "size reconciliation persists the wipe so a restart cannot reload stale mar
     {
         const blob = try sys.readFileAlloc(gpa, mp, 4096);
         defer gpa.free(blob);
-        // Exactly what a restarted daemon loading against a regrown 64-byte
-        // file would decode: empty, not the old two marks.
+        // Restart against a regrown 64-byte file must decode empty, not the old 2 marks.
         var side = try piece.Bitfield.decode(gpa, blob, st.piece_size, 64);
         defer side.deinit(gpa);
         try std.testing.expectEqual(@as(u32, 0), side.filled());
     }
 
-    // The cacheFillIdentified shrink branch (an externally truncated file observed on
-    // the write path) carries the same contract.
+    // `cacheFillIdentified` external-shrink branch must persist its wipe too.
     {
         var zb: [160]u8 = undefined;
         var zz: [160]u8 = undefined;
@@ -5583,11 +4613,8 @@ test "cacheFillIdentified invalidates stale content when shrink allocation fails
 }
 
 test "cold get persists a stale-sidecar wipe so a restart cannot reload stale marks" {
-    // The live-entry shape is covered above (reconcile). After a
-    // restart there is no map hit: loadBits returns an empty field sized
-    // for the new length and used to leave the old sidecar on disk, so a
-    // crash plus a same-size restore decoded the pre-wipe marks over new
-    // bytes. The miss path must persist the same wipe the hit path does.
+    // Cold-start miss path (`loadBits` geometry mismatch) must persist the empty sidecar
+    // like `reconcile` so a crash + regrow cannot resurrect pre-wipe marks.
     const gpa = std.testing.allocator;
     var ob: [128]u8 = undefined;
     var cb: [128]u8 = undefined;
@@ -5619,8 +4646,7 @@ test "cold get persists a stale-sidecar wipe so a restart cannot reload stale ma
     {
         var st = Store.init(gpa, std.testing.io, origin_d, cache_d, 16);
         defer st.deinit();
-        // Restart: no live entry. The create-truncate shape stats a
-        // zero-length origin through get.
+        // Restart (miss path): create-truncate stats size 0 through `get`.
         const g = try st.get("cold.bin", 0, sys.monoSec(std.testing.io));
         defer st.releaseFile(g);
         try std.testing.expectEqual(@as(u64, 0), g.size);
@@ -5635,8 +4661,7 @@ test "cold get persists a stale-sidecar wipe so a restart cannot reload stale ma
     {
         var st = Store.init(gpa, std.testing.io, origin_d, cache_d, 16);
         defer st.deinit();
-        // File back at the old length: a leftover pre-wipe sidecar would
-        // decode as two filled pieces. The persisted wipe must still hold.
+        // File back at 64 bytes: persisted wipe must still decode empty.
         const h = try st.get("cold.bin", 64, sys.monoSec(std.testing.io));
         defer st.releaseFile(h);
         h.mu.lockUncancelable(std.testing.io);
@@ -5658,14 +4683,9 @@ test "copyIntoCache never shrinks bytes a concurrent fill already landed" {
     defer st.deinit();
     try std.testing.expectEqual(@as(i32, 0), st.ensureLayout());
 
-    // Two writers appending through mf_write/cacheFillIdentified concurrently. Writer 1
-    // grows the entry to its end (16) under file.mu; writer 2 then appends
-    // past it (end 40) and its copy lands fully; writer 1's copy lands last.
-    // Regression: copyIntoCache ran an absolute ftruncate(truncate_to) before
-    // its pwrite outside any lock, so writer 1's cut shrank the shared cache
-    // fd below writer 2's committed bytes while bit 1 stayed set -- reads
-    // served hole zeros as cached model data. pwrite extends the fd on its
-    // own, so the fill must never truncate.
+    // Concurrent appends: writer 1 grows to 16, writer 2 appends to 40 and copies,
+    // then writer 1 copies. `copyIntoCache` must never `ftruncate` `cache_fd` (pwrite
+    // extends on its own; an unlocked `ftruncate(16)` would hole writer 2's marked piece 1).
     var w1: [16]u8 = undefined;
     @memset(&w1, 0xAA);
     var w2: [24]u8 = undefined;
@@ -5710,9 +4730,8 @@ test "finishPiece does not mark a fill whose write generation raced" {
     const f = try st.get("gen.bin", 16, sys.monoSec(std.testing.io));
     defer st.releaseFile(f);
 
-    // completeFill samples writes, drops file.mu for the pwrite, then
-    // finishPiece marks. A truncate/distrust that bumps writes in that
-    // window used to publish the fill's pre-mutation bytes as current.
+    // A truncate/distrust bumping `writes` between `completeFill`'s check and
+    // `finishPiece` must drop the fill instead of publishing pre-mutation bytes.
     try std.testing.expect((try st.beginFill(f, 0, sys.monoSec(std.testing.io))) == .len);
     f.mu.lockUncancelable(std.testing.io);
     f.writes += 1;
@@ -5734,9 +4753,8 @@ test "size reconciliation does not wipe marks already matching the observed size
     defer st.deinit();
     try std.testing.expectEqual(@as(i32, 0), st.ensureLayout());
 
-    // Grow 16 -> 32 wipes; a fill at 32 must survive a second get(32).
-    // Without a locked re-check, two getters that both sampled a mismatch
-    // each swap in an empty field and the later swap drops the fill.
+    // Grow 16 -> 32 wipes; a fill at 32 must survive a second `get(32)`
+    // (locked re-check prevents two racing getters from wiping a fill between them).
     {
         const cold = try st.get("rc2.bin", 16, sys.monoSec(std.testing.io));
         st.releaseFile(cold);
@@ -5773,10 +4791,8 @@ test "size reconciliation does not cut a cache fd under an in-flight peer send" 
     try std.testing.expectEqual(@as(i32, 0), sys.fstat(f.cache_fd, &pre));
     try std.testing.expectEqual(@as(u64, 64), @as(u64, @intCast(pre.st_size)));
 
-    // serveData holds xfer across hydration plus sendfile. A concurrent
-    // get() that observes a smaller origin must wipe marks but must not
-    // ftruncate the descriptor sendfile is copying from -- that would
-    // ship hole zeros the fetching peer marks filled.
+    // Under `xfer` (`serveData`), a shrink `get()` wipes marks but must not `ftruncate`
+    // the fd mid-sendfile (would ship hole zeros).
     _ = f.xfer.fetchAdd(1, .monotonic);
     const f2 = try st.get("xferfd.bin", 32, sys.monoSec(std.testing.io));
     defer st.releaseFile(f2);
@@ -5791,10 +4807,8 @@ test "size reconciliation does not cut a cache fd under an in-flight peer send" 
 }
 
 test "cacheFillIdentified shrink drops an in-flight fill of a surviving piece" {
-    // beginFill samples writes, then completeFill pwrites without file.mu.
-    // A shrink that did not bump writes left that claim valid against the
-    // new (empty) field, so the filler marked pre-shrink bytes as current
-    // on a piece the post-shrink write did not cover.
+    // External shrink must bump `writes` so an in-flight `beginFill` claim cannot
+    // mark pre-shrink bytes on the new empty bitfield.
     const gpa = std.testing.allocator;
     var ob: [128]u8 = undefined;
     var cb: [128]u8 = undefined;
@@ -5847,8 +4861,7 @@ test "cacheFillIdentified shrink drops an in-flight fill of a surviving piece" {
             }
         }.run, .{ &st, f, stale[0..], &claimed });
 
-        // A refused yield is a busy spin; the filler below sets the flag
-        // before it can return, so the loop always ends.
+        // Spin until filler sets `claimed` (always terminates).
         while (!claimed.load(.acquire))
             std.Thread.yield() catch {};
         st.cacheFillIdentified("race.bin", 32, 16, &fresh, OriginId{}, sys.monoSec(std.testing.io));
@@ -5895,12 +4908,8 @@ test "completeFill does not overwrite a racing write-through" {
 }
 
 test "an in-flight read pins the bitfield buffer through every size change" {
-    // A FUSE reader holds xfer across its bit walk and pread without
-    // file.mu, indexing bits.bytes directly. Replacing that field under it
-    // (reconcile's swap, cacheFillIdentified's resize or shrink swap) frees
-    // the buffer mid-walk: a torn {ptr, len} pair, then reads of freed
-    // memory. Every size change must therefore take the in-place route while
-    // a transfer is claimed, and re-size only once none is.
+    // While a reader holds `xfer`, size/identity changes (`reconcile`, `cacheFillIdentified`)
+    // must wipe `bits` in place instead of swapping/freeing `bits.bytes`; resize once idle.
     const gpa = std.testing.allocator;
     var ob: [128]u8 = undefined;
     var cb: [128]u8 = undefined;
@@ -5934,8 +4943,7 @@ test "an in-flight read pins the bitfield buffer through every size change" {
     try std.testing.expectEqual(@as([*]u8, ptr), f.bits.bytes.ptr);
     try std.testing.expectEqual(piece.count(64, st.piece_size), f.bits.nbits);
 
-    // Shrink while claimed: marks cannot survive the new size, so the same
-    // buffer is cleared in place rather than swapped.
+    // Shrink under `xfer`: clear `bits` in place instead of swapping.
     st.cacheFillIdentified("xfer.bin", 32, 0, &data, OriginId{}, sys.monoSec(std.testing.io));
     f.mu.lockUncancelable(std.testing.io);
     try std.testing.expectEqual(@as(u64, 32), f.size);
@@ -5944,8 +4952,7 @@ test "an in-flight read pins the bitfield buffer through every size change" {
     try std.testing.expectEqual(@as([*]u8, ptr), f.bits.bytes.ptr);
     try std.testing.expectEqual(piece.count(64, st.piece_size), f.bits.nbits);
 
-    // The same rule covers reconcile, which allocates a fresh field for a
-    // size or identity change and frees the old one after the unlock.
+    // Same in-place rule for `reconcile` size/identity changes under `xfer`.
     const f2 = st.getIdentified("xfer.bin", 4096, OriginId{ .ino = 7, .mtime_sec = 1, .known = true }, sys.monoSec(std.testing.io)) catch |err| return err;
     defer st.releaseFile(f2);
     try std.testing.expectEqual(@as([*]u8, ptr), f.bits.bytes.ptr);
@@ -5953,9 +4960,7 @@ test "an in-flight read pins the bitfield buffer through every size change" {
     try std.testing.expectEqual(@as(u32, 0), f.bits.filled());
     st.endXfer(f);
 
-    // With no reader claimed, the next change swaps a correctly sized field
-    // in: marks stay tracked instead of refilling until the entry moves
-    // again.
+    // Once idle, the next `reconcile` swaps in a correctly sized bitfield.
     const f3 = st.getIdentified("xfer.bin", 8192, OriginId{ .ino = 7, .mtime_sec = 1, .known = true }, sys.monoSec(std.testing.io)) catch |err| return err;
     defer st.releaseFile(f3);
     f.mu.lockUncancelable(std.testing.io);
@@ -5965,11 +4970,8 @@ test "an in-flight read pins the bitfield buffer through every size change" {
 }
 
 test "a retried fill leaves bits, bytes, and sidecar identical to one run" {
-    // The fill path is the daemon's most retried operation: fetchFromCands
-    // walks candidate peers after a timeout or lost reply, and a crash
-    // between a fill and its sidecar save re-fills the same piece. This
-    // pins the idempotency those retries depend on: a second fill of the
-    // same piece must leave the cache exactly as one run did.
+    // Pin fill idempotency under retries (`fetchFromCands` / crash before sidecar save):
+    // repeating a fill must leave cache state identical to one run.
     const gpa = std.testing.allocator;
     var ob: [128]u8 = undefined;
     var cb: [128]u8 = undefined;
@@ -5993,14 +4995,11 @@ test "a retried fill leaves bits, bytes, and sidecar identical to one run" {
     try std.testing.expectEqual(@as(i32, 0), st.completeFill(f, 0, &data, hash, sys.monoSec(std.testing.io)));
     try std.testing.expect(st.hasPiece(f, 0, sys.monoSec(std.testing.io)));
 
-    // Run 2: the redelivered fetch. beginFill must report .filled instead
-    // of double-claiming, and a blind completeFill of the same bytes must
-    // be a no-op rather than re-writing or re-marking the piece.
+    // Run 2 (redelivered fetch): `beginFill` returns `.filled` and blind `completeFill` is a no-op.
     try std.testing.expect((try st.beginFill(f, 0, sys.monoSec(std.testing.io))) == .filled);
     try std.testing.expectEqual(@as(i32, 0), st.completeFill(f, 0, &data, hash, sys.monoSec(std.testing.io)));
 
-    // Identical state: the bit is still set, the bytes are unchanged, and
-    // the trusted hash recorded at the first fill still matches.
+    // State unchanged: bit, cached bytes, and trusted hash still match.
     try std.testing.expect(st.hasPiece(f, 0, sys.monoSec(std.testing.io)));
     var rd: [16]u8 = undefined;
     try std.testing.expectEqual(@as(isize, 16), st.readCache(f, &rd, 0, sys.monoSec(std.testing.io)));
@@ -6009,8 +5008,7 @@ test "a retried fill leaves bits, bytes, and sidecar identical to one run" {
     try std.testing.expect(rec != null);
     if (rec) |h| try std.testing.expectEqualSlices(u8, &hash, &h);
 
-    // The persisted sidecar is equally unaffected: a fresh entry (the
-    // crash-restart shape) reloads the same marks and bytes.
+    // Persisted sidecar unaffected: fresh reload keeps same marks and bytes.
     st.releaseFile(f);
     const f2 = try st.get("dupfill.bin", 16, sys.monoSec(std.testing.io));
     defer st.releaseFile(f2);
@@ -6086,11 +5084,8 @@ test "copyIntoCache unmarks overlapping pieces when the cache write fails" {
         try std.testing.expect(st.hasPiece(f, 0, sys.monoSec(std.testing.io)));
         try std.testing.expect(st.hasPiece(f, 1, sys.monoSec(std.testing.io)));
 
-        // Plant a read-only cache fd so the write-through pwrite fails while
-        // both pieces stay marked. A 8-byte overwrite at offset 12 overlaps
-        // both; leaving those bits set used to serve the 0xAA cache copy
-        // after origin already held 0xBB, and /have advertised the stale
-        // pieces to peers.
+        // Read-only `cache_fd` forces write-through pwrite failure across both marked
+        // pieces (8 bytes at off 12); both marks must clear so stale 0xAA is not served or advertised.
         try std.testing.expect(st.openCache(f) >= 0);
         var dbuf: [sys.c.PATH_MAX]u8 = undefined;
         const dp = try st.cacheDataPath(&dbuf, "fail.bin");
@@ -6107,8 +5102,7 @@ test "copyIntoCache unmarks overlapping pieces when the cache write fails" {
         try std.testing.expect(!st.hasPiece(f, 1, sys.monoSec(std.testing.io)));
     }
 
-    // The wipe reached the sidecar: a restart must not reload the pre-write
-    // marks over the bytes the refused pwrite never replaced.
+    // Wipe persisted to sidecar so restart cannot reload stale marks.
     {
         var st = Store.init(gpa, std.testing.io, origin_d, cache_d, 16);
         defer st.deinit();
@@ -6166,8 +5160,7 @@ test "sidecarPieceSize reads the cache meta header and ignores a missing sidecar
     try std.testing.expect(st.sidecarPieceSize("../x") == null);
 }
 
-/// The trailer carries the three numeric fields only (`known` is a property
-/// of the reader, not of the bytes), so the seed helper takes them directly.
+/// Builds a trailer seed from raw numeric fields (`known` is reader-side).
 fn oidSeed(sec: i64, nsec: i64, ino: u64) [OriginId.encoded_len]u8 {
     var b: [OriginId.encoded_len]u8 = @splat(0);
     const id: OriginId = .{ .mtime_sec = sec, .mtime_nsec = nsec, .ino = ino, .known = true };
@@ -6177,15 +5170,12 @@ fn oidSeed(sec: i64, nsec: i64, ino: u64) [OriginId.encoded_len]u8 {
 
 const seed_oid_zero = fuzzcorpus.entry(&oidSeed(0, 0, 0));
 const seed_oid_known = fuzzcorpus.entry(&oidSeed(1, 2, 3));
-// Seconds the kernel never produces, planted in a shared artifact: a
-// far-future stamp, and the pre-epoch negative one.
+// Non-kernel stamps: far-future and pre-epoch negative seconds.
 const seed_oid_future = fuzzcorpus.entry(&oidSeed(std.math.maxInt(i64), 0, 1));
 const seed_oid_past = fuzzcorpus.entry(&oidSeed(std.math.minInt(i64), std.math.minInt(i64), 1));
-// A negative nanosecond beside a positive second: the larger second must win
-// regardless of the sub-second field.
+// Negative nsec with positive sec: larger sec must win.
 const seed_oid_neg_nsec = fuzzcorpus.entry(&oidSeed(100, -1, 1));
-// Overflow past whole seconds in the nanosecond field: the stamp must read
-// as the carried instant, not alias the seconds below it.
+// Overflowing nsec must carry into sec rather than alias lower seconds.
 const seed_oid_over_nsec = fuzzcorpus.entry(&oidSeed(100, 2_000_000_005, 1));
 const seed_oid_nsec_only = fuzzcorpus.entry(&oidSeed(100, 999_999_999, 1));
 const seed_oid_ino_only = fuzzcorpus.entry(&oidSeed(100, 1, 7));
@@ -6209,9 +5199,7 @@ const fuzz_oid_corpus = [_][]const u8{
     &seed_oid_past_one,
 };
 
-/// Independent restatement of OriginId.contentChanged through std.math.order
-/// instead of the shipped `!=` / `>` ladder, so a corrupted branch in one
-/// cannot self-confirm against the other.
+/// Independent `std.math.order` restatement of `OriginId.contentChanged`.
 fn refContentChanged(recorded: OriginId, observed: OriginId) bool {
     if (!recorded.known or !observed.known) return false;
     if (recorded.ino != observed.ino) return true;
@@ -6242,9 +5230,7 @@ fn refNormalizedCtimeNsec(raw: *const [OriginId.encoded_len]u8) i64 {
     return nsec -| @divFloor(nsec, 1_000_000_000) *| 1_000_000_000;
 }
 
-/// True when `a`'s (mtime_sec, mtime_nsec) pair orders strictly before `b`'s.
-/// The pair is a lexicographic stamp: the second field only ever breaks a tie
-/// on the first.
+/// Lexicographic `(mtime_sec, mtime_nsec)` `<` check.
 fn refMtimeLess(a: OriginId, b: OriginId) bool {
     return switch (std.math.order(a.mtime_sec, b.mtime_sec)) {
         .lt => true,
@@ -6261,9 +5247,7 @@ fn refCtimeLess(a: OriginId, b: OriginId) bool {
     };
 }
 
-/// Independent restatement of `OriginId.read`'s floor-carry normalization:
-/// whole seconds move out of the raw nanosecond field into the second
-/// field, saturating at the i64 end instead of wrapping.
+/// Independent restatement of `OriginId.read`'s saturating floor-carry normalization.
 fn refNormalizedSec(raw: *const [OriginId.encoded_len]u8, off: usize) i64 {
     const sec = std.mem.readInt(i64, raw[off..][0..8], .little);
     const nsec = std.mem.readInt(i64, raw[off + 8 ..][0..8], .little);
@@ -6275,28 +5259,19 @@ fn refNormalizedNsec(raw: *const [OriginId.encoded_len]u8, off: usize) i64 {
     return nsec -| @divFloor(nsec, 1_000_000_000) *| 1_000_000_000;
 }
 
-/// True when `a`'s (mtime_sec, mtime_nsec) pair orders strictly after `b`'s.
-/// refMtimeLess asks the same question in the other direction.
+/// Lexicographic `(mtime_sec, mtime_nsec)` `>` check (inverse of `refMtimeLess`).
 fn refStampNewer(a: OriginId, b: OriginId) bool {
     return refMtimeLess(b, a) or refCtimeLess(b, a);
 }
 
-/// The identity trailer of a `meta/*.pieces` sidecar and of an `MFSM`
-/// manifest is shared storage that reaches trust decisions: `read` turns 40
-/// raw bytes off those artifacts into the stamp `eql`, `contentChanged`, and
-/// `newerThanMtime` compare against the origin's own stat. The manifest
-/// harness fuzzes those bytes but stops before they are interpreted, so
-/// nothing pins the decode, the write/read pair, or the ordering the three
-/// predicates promise. A stamp carrying a far-future or negative second
-/// makes the loader retry forever (one corrupt artifact permanently
-/// disabling trusted-hash loads) or accept a same-size rewrite's old
-/// digests as current. Drives the whole set over the raw bytes with an
-/// independent scalar restatement of the predicates.
+/// Fuzzes 40-byte `OriginId` trailer decoding (`read`/`write` round-trip, floor-carry
+/// normalization, and `eql`/`contentChanged`/`newerThanMtime` invariants against an
+/// independent scalar oracle) so hostile shared-storage stamps cannot wedge retries
+/// or accept stale manifests.
 fn fuzzOriginIdOne(_: void, smith: *std.testing.Smith) anyerror!void {
     var buf: [2 * OriginId.encoded_len]u8 = undefined;
     const bytes = buf[0..smith.slice(&buf)];
-    // A short slice zero-pads rather than reading uninitialized memory, so
-    // the all-zero identity and the truncated-blob shapes are reachable.
+    // Short slices zero-pad so all-zero and truncated-blob shapes are reachable.
     var raws: [2][OriginId.encoded_len]u8 = @splat(@splat(0));
     for (raws[0..2], 0..) |*raw, i| {
         const off = @min(i * OriginId.encoded_len, bytes.len);
@@ -6307,21 +5282,16 @@ fn fuzzOriginIdOne(_: void, smith: *std.testing.Smith) anyerror!void {
     const a = OriginId.read(&raws[0]);
     const b = OriginId.read(&raws[1]);
 
-    // read names a known identity for every 40-byte input, so every
-    // downstream comparison runs on a hostile stamp rather than short
-    // circuiting past the check.
+    // `read` always marks `known = true` so downstream predicates run on hostile stamps.
     for ([_]OriginId{ a, b }) |id| {
         try std.testing.expect(id.known);
-        // write/read is the identity on raw bytes: whatever the shared
-        // artifact carried, the publisher must stamp the same identity.
+        // `write`/`read` round-trips normalized raw bytes verbatim.
         var out: [OriginId.encoded_len]u8 = undefined;
         id.write(&out);
         try std.testing.expect(OriginId.eql(id, OriginId.read(&out)));
     }
-    // `read` floor-carries an out-of-range nanosecond field into the second
-    // field (saturating at the i64 ends), so the decoded stamp is the
-    // normalized twin of the raw bytes, not the raw pair. Kernel-written
-    // trailers are already normalized and decode unchanged.
+    // `read` floor-carries out-of-range `nsec` into `sec` (saturating at `i64` bounds);
+    // kernel stamps pass through unchanged.
     try std.testing.expectEqual(
         refNormalizedSec(&raws[0], 0),
         a.mtime_sec,
@@ -6359,10 +5329,7 @@ fn fuzzOriginIdOne(_: void, smith: *std.testing.Smith) anyerror!void {
         );
     }
 
-    // An identity is never a newer write than its own mtime: loadBits and
-    // the manifest load both ask that question about a stamp that may have
-    // come off shared storage, and a true answer there discards a manifest
-    // this node published itself.
+    // An identity is never newer than its own mtime/ctime (else self-published manifests reject).
     var st_a: c.struct_stat = std.mem.zeroes(c.struct_stat);
     st_a.st_mtim.tv_sec = a.mtime_sec;
     st_a.st_mtim.tv_nsec = a.mtime_nsec;
@@ -6371,10 +5338,7 @@ fn fuzzOriginIdOne(_: void, smith: *std.testing.Smith) anyerror!void {
     st_a.st_ino = @intCast(a.ino);
     try std.testing.expect(!a.newerThanMtime(st_a));
 
-    // A stamp compared against another stamp is a total order: distinct
-    // (sec, nsec) pairs claim exactly one direction, so a corrupted field
-    // cannot make both records look newer than each other and wedge the
-    // loader's retry on both.
+    // Distinct `(sec, nsec)` stamps are totally ordered so two records cannot both look newer.
     const st_b: c.struct_stat = blk: {
         var s: c.struct_stat = std.mem.zeroes(c.struct_stat);
         s.st_mtim.tv_sec = b.mtime_sec;
@@ -6389,16 +5353,13 @@ fn fuzzOriginIdOne(_: void, smith: *std.testing.Smith) anyerror!void {
     try std.testing.expectEqual(refStampNewer(a, b), a_newer_b);
     try std.testing.expectEqual(refStampNewer(b, a), b_newer_a);
     if (!OriginId.eql(a, b)) {
-        // `newerThanMtime` is a partial order over two stamps: a pair can
-        // be newer in one stamp and older in the other (a pinned-mtime
-        // rewrite), so only the no-change direction is pinned here -- when
-        // neither stamp of `a` is newer than `b`'s, `a` is not newer.
+        // `newerThanMtime` is a partial order over `(mtime, ctime)` (pinned-mtime rewrites
+        // can advance only ctime); pin the no-change direction when neither stamp is newer.
         if (!refStampNewer(a, b)) try std.testing.expect(!a_newer_b);
         if (!refStampNewer(b, a)) try std.testing.expect(!b_newer_a);
     }
 
-    // eql agrees with the ordering: the same object at the same stamp is
-    // neither changed nor strictly newer, in either direction.
+    // `eql` implies neither changed nor strictly newer in either direction.
     if (OriginId.eql(a, b)) {
         try std.testing.expect(!a_newer_b);
         try std.testing.expect(!b_newer_a);
@@ -6406,8 +5367,7 @@ fn fuzzOriginIdOne(_: void, smith: *std.testing.Smith) anyerror!void {
         try std.testing.expect(!OriginId.contentChanged(b, a));
     }
 
-    // An unknown identity opts out of every check, so a sidecar written
-    // before the trailer existed keeps loading.
+    // Unknown identity opts out of all checks (legacy trailer-less sidecars still load).
     const unknown = OriginId{};
     try std.testing.expect(!OriginId.eql(unknown, a));
     try std.testing.expect(!OriginId.eql(a, unknown));
@@ -6421,15 +5381,9 @@ test "fuzz origin identity trailer decodes, round-trips, and orders the way the 
 }
 
 test "OriginId read normalizes an out-of-range nanosecond field from shared storage" {
-    // A planted trailer can carry any i64 in the nanosecond field, but the
-    // kernel never produces one outside [0, 1e9): `contentChanged`, `eql`,
-    // and `newerThanMtime` order the (second, nanosecond) pair
-    // lexicographically, so (100, 2_000_000_005) read raw would sit below
-    // the kernel stamp (101, 0) and alias (102, 5) as a second-100 write —
-    // a same-size rewrite would pass as NFS lag, and a stale manifest
-    // naming that object would stay the trust reference for peer fills.
-    // Floor-carry whole seconds into `mtime_sec` on decode instead;
-    // kernel-written trailers are already normalized and pass through.
+    // Planted out-of-range `nsec` (e.g. `(100, 2_000_000_005)`) would alias below kernel
+    // stamp `(101, 0)` under lexicographic `(sec, nsec)` order; floor-carry on decode
+    // normalizes it to `(102, 5)` while kernel stamps pass through unchanged.
     var raw: [OriginId.encoded_len]u8 = undefined;
     const planted: OriginId = .{ .mtime_sec = 100, .mtime_nsec = 2_000_000_005, .ino = 7, .known = true };
     planted.write(&raw);
@@ -6450,8 +5404,7 @@ test "OriginId read normalizes an out-of-range nanosecond field from shared stor
     const kernel_neg: OriginId = .{ .mtime_sec = 99, .mtime_nsec = 999_999_999, .ino = 7, .known = true };
     try std.testing.expect(OriginId.eql(floored, kernel_neg));
 
-    // A carry past the i64 end saturates instead of wrapping the stamp
-    // into the opposite century.
+    // Carry past `i64` max saturates instead of wrapping.
     const planted_max: OriginId = .{ .mtime_sec = std.math.maxInt(i64), .mtime_nsec = 2_000_000_000, .ino = 7, .known = true };
     planted_max.write(&raw);
     const capped = OriginId.read(&raw);
@@ -6486,8 +5439,7 @@ test "store get file size update and pin" {
     try std.testing.expectEqual(@as(i32, 0), st.setPin("bar.bin", false));
     try std.testing.expect(!st.pinExists("bar.bin"));
 
-    // Both lookups hold a reference; dropping both frees the entry (any leak
-    // or double free is reported by the testing allocator).
+    // Dropping both refs frees the entry (testing allocator checks leaks/double-free).
     st.releaseFile(f1);
     st.releaseFile(f2);
 }
@@ -6533,11 +5485,8 @@ test "forget drops bits, fd, and disk artifacts for the path" {
     }
 
     st.forget("gone.bin");
-    // The entry is evicted from the map: a later get() builds a fresh one.
-    // The old pointer stays valid until its reference is dropped, and its
-    // bits were emptied so no stale state survives. The cache fd also stays
-    // valid until that release (closing it under live holders would let the
-    // descriptor number be reused mid-I/O); it dies with the entry.
+    // Evicted from map so `get()` builds fresh; old pointer, cleared bits, and open
+    // `cache_fd` stay valid until last `releaseFile` (avoids mid-I/O fd reuse).
     const f2 = try st.get("gone.bin", 64, sys.monoSec(std.testing.io));
     try std.testing.expect(f2 != f1);
     f1.mu.lockUncancelable(std.testing.io);
@@ -6566,15 +5515,12 @@ test "corrupt sidecar degrades to empty bitfield" {
     defer st.deinit();
     try std.testing.expectEqual(@as(i32, 0), st.ensureLayout());
 
-    // The torn sidecars below trip loadBits' reset warning by design; keep
-    // those expected lines off the runner's stderr like the punchPiece
-    // save-failure tests do. Restored on scope exit.
+    // Silence expected `loadBits` reset warnings during torn-sidecar checks.
     const prev_log_level = std.testing.log_level;
     std.testing.log_level = .err;
     defer std.testing.log_level = prev_log_level;
 
-    // Torn sidecar, as a crash mid-saveBits can leave behind: shorter than
-    // the header must not make every read of the file fail.
+    // Torn sidecar shorter than header must degrade to empty, not fail reads.
     var mb: [sys.c.PATH_MAX]u8 = undefined;
     const torn = try st.cacheMetaPath(&mb, "torn.bin");
     try std.testing.expectEqual(@as(i32, 0), sys.writeFile(torn, "MF"));
@@ -6609,19 +5555,14 @@ test "unreadable sidecar degrades to empty bitfield with a named warning" {
     defer st.deinit();
     try std.testing.expectEqual(@as(i32, 0), st.ensureLayout());
 
-    // A regular file parked where a meta subdirectory belongs makes every
-    // sidecar open under it fail ENOTDIR deterministically (even under
-    // root), the way an EACCES/EIO meta tree would. The entry must still
-    // build (empty), and loadBits must name the read failure -- regression:
-    // any unreadable sidecar reset the cache silently, so a failing meta fs
-    // looked exactly like an always-cold one.
+    // Regular file blocking `meta/` subdir triggers deterministic ENOTDIR (even as root);
+    // `loadBits` must log the error and build an empty entry rather than resetting silently.
     var zb: [192]u8 = undefined;
     var zz: [192]u8 = undefined;
     const blocker = try std.mem.print(&zb, "{s}/meta/blocker", .{cache_d});
     try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zz, blocker), "x"));
 
-    // Expected-path warning; keep it off the runner's stderr like sibling
-    // fault-injection tests do. Restored on scope exit.
+    // Silence expected warning for fault injection.
     const prev_log_level = std.testing.log_level;
     std.testing.log_level = .err;
     defer std.testing.log_level = prev_log_level;
@@ -6645,15 +5586,10 @@ test "forget evicts after release and reapIdle frees idle empty entries" {
     defer st.deinit();
     try std.testing.expectEqual(@as(i32, 0), st.ensureLayout());
 
-    // Virtual clock: every stamp below is a caller-supplied instant, so the
-    // reaper's idleness window is driven exactly -- an hour passes between
-    // entry creation and the reap tick with no sleep and no wall clock.
+    // Virtual monotonic clock drives `reapIdle` without sleeping.
     const t0: i64 = 1_000_000;
 
-    // forget evicts from the map immediately; the entry dies with the last
-    // release, not before (the reference must stay valid until then). The
-    // open cache fd is part of that validity: it closes with the entry, so
-    // holders never see their descriptor yanked and reused.
+    // `forget` evicts immediately; entry and open `cache_fd` survive until last `releaseFile`.
     const f1 = try st.get("cycle.bin", 64, t0);
     try std.testing.expectEqual(@as(usize, 1), st.files.count());
     try std.testing.expect(st.openCache(f1) >= 0);
@@ -6676,8 +5612,7 @@ test "forget evicts after release and reapIdle frees idle empty entries" {
     const f3 = try st.get("empty.bin", 64, t0);
     st.releaseFile(f3);
 
-    // ...and a pinned entry survives the reaper even when idle and empty:
-    // an operator's pin must hold across reaping, not just culling.
+    // Pinned idle empty entry must survive `reapIdle`.
     const f4 = try st.get("held.bin", 64, t0);
     try std.testing.expectEqual(@as(i32, 0), st.setPin("held.bin", true));
     st.releaseFile(f4);
@@ -6718,8 +5653,7 @@ test "reapIdle allocation failure leaves the idle set intact" {
     st.releaseFile(b);
     try std.testing.expectEqual(@as(usize, 2), st.files.count());
 
-    // Next allocation is the candidate list: abort rather than reap a
-    // HashMap-iteration prefix of the idle set.
+    // Fail candidate-list alloc: must abort instead of reaping a hash-order prefix.
     failing.fail_index = failing.alloc_index;
     st.reapIdle(t0 + 3600, 60);
     try std.testing.expectEqual(@as(usize, 2), st.files.count());
@@ -6744,8 +5678,7 @@ test "distrust drops sidecar and live marks but keeps data bytes and pins" {
     defer st.deinit();
     try std.testing.expectEqual(@as(i32, 0), st.ensureLayout());
 
-    // Cached piece with landed bytes plus an operator pin: distrust must
-    // drop the trust state (sidecar + marks) without destroying either.
+    // Cached piece + pin: `distrust` drops trust state (sidecar + marks) without deleting data or pin.
     const f = try st.get("d.bin", 32, sys.monoSec(std.testing.io));
     try std.testing.expect(st.openCache(f) >= 0);
     try std.testing.expectEqual(@as(isize, 32), sys.pwriteAll(f.cache_fd, "0123456789abcdef0123456789abcdef", 0));
@@ -6763,12 +5696,10 @@ test "distrust drops sidecar and live marks but keeps data bytes and pins" {
     var mb: [sys.c.PATH_MAX]u8 = undefined;
     var db: [sys.c.PATH_MAX]u8 = undefined;
     var stbuf: c.struct_stat = undefined;
-    // Sidecar unlinked: a later build (this run or post-restart) cannot
-    // load the pre-write bits back.
+    // Sidecar unlinked so reloads cannot resurrect pre-write bits.
     const mp = try st.cacheMetaPath(&mb, "d.bin");
     try std.testing.expect(sys.statPath(mp, &stbuf) != 0);
-    // Data file and pin stay: unmarked pieces refill over intact bytes,
-    // and the operator's pin outlives a failed stat.
+    // Data file and pin stay (unmarked pieces refill over intact bytes).
     const dp = try st.cacheDataPath(&db, "d.bin");
     try std.testing.expect(sys.statPath(dp, &stbuf) == 0);
     try std.testing.expect(st.pinExists("d.bin"));
@@ -6800,12 +5731,8 @@ test "distrust drops sidecar and live marks but keeps data bytes and pins" {
 }
 
 test "a finisher racing distrust never republishes the wiped marks" {
-    // Regression harness for distrust's lock window: the sidecar unlink and
-    // the live entry's mark wipe must sit in one file.mu section, the same
-    // contract forget's dead stamp gives late finishers. Old shape ran them
-    // apart, so a finishPiece saving in between wrote the pre-write marks
-    // back over the dropped sidecar -- any schedule below leaving bits 0 or
-    // 1 on disk trips the assertion.
+    // Regression harness: `distrust` must unlink sidecar and clear live marks atomically
+    // under `sidecar_mu -> file.mu` so a racing `finishPiece` cannot write bits 0/1 back to disk.
     const gpa = std.testing.allocator;
     var ob: [128]u8 = undefined;
     var cb: [128]u8 = undefined;
@@ -6826,8 +5753,7 @@ test "a finisher racing distrust never republishes the wiped marks" {
     const filler = try std.Thread.spawn(.{}, struct {
         fn run(s: *Store, file: *Store.Cached, halt: *std.atomic.Value(bool)) void {
             while (!halt.load(.acquire)) {
-                // Piece 3 is the concurrent filler's own fresh post-write
-                // hydration: re-marking it across a distrust is legitimate.
+                // Piece 3 is a fresh post-write hydration (re-marking across `distrust` is valid).
                 if ((s.beginFill(file, 3, sys.monoSec(std.testing.io)) catch return) == .len)
                     _ = s.finishPiece(file, 3, true, piece.len(file.size, 3, s.piece_size), null, sys.monoSec(std.testing.io));
             }
@@ -6840,8 +5766,7 @@ test "a finisher racing distrust never republishes the wiped marks" {
 
     var round: usize = 0;
     while (round < 50) : (round += 1) {
-        // Seed the exact state distrust erases: pre-write marks in memory
-        // and persisted.
+        // Seed pre-write marks in memory and on disk.
         f.mu.lockUncancelable(std.testing.io);
         f.bits.set(0);
         f.bits.set(1);
@@ -6854,12 +5779,8 @@ test "a finisher racing distrust never republishes the wiped marks" {
         const mp = try st.cacheMetaPath(&mb, "dt.bin");
         var blob_buf: [4096]u8 = undefined;
         if (sys.readFileBuf(&blob_buf, mp)) |blob| {
-            // The filler's own post-distrust save can be mid-flight when this
-            // read samples the file (open O_TRUNC landed, bytes not yet), so
-            // a torn or empty prefix is an expected observation, not a
-            // violation -- loadBits degrades exactly these to "cache as
-            // empty". Only a decodable snapshot asserts anything: its bits 0
-            // and 1 must stay clear.
+            // Torn/empty snapshots from a racing post-distrust save are expected (`loadBits`
+            // treats them as empty); any decodable snapshot must have bits 0 and 1 clear.
             const decoded = piece.Bitfield.decode(gpa, blob, st.piece_size, 64) catch continue;
             defer gpa.free(decoded.bytes);
             try std.testing.expect(!decoded.get(0));
@@ -6881,9 +5802,7 @@ test "punchPiece refuses while a peer transfer is inflight" {
     defer st.deinit();
     try std.testing.expectEqual(@as(i32, 0), st.ensureLayout());
 
-    // Virtual clock: instants are caller-supplied, so the whole race window
-    // below runs on exact timestamps -- an hour passes between samples with
-    // no sleep and no dependence on how fast this test executes.
+    // Virtual clock drives the recency race window deterministically without sleeping.
     const t0: i64 = 50_000;
 
     const f = try st.get("busy.bin", 64, t0);
@@ -6894,8 +5813,7 @@ test "punchPiece refuses while a peer transfer is inflight" {
 
     _ = f.xfer.fetchAdd(1, .monotonic);
     try std.testing.expect(!st.punchPiece(f, 0, t0 + 3600));
-    // Passive bit observation (hasPiece itself now counts as access and
-    // would refresh the recency window under test).
+    // Passive check (avoid `hasPiece`, which refreshes `last_access`).
     f.mu.lockUncancelable(std.testing.io);
     const piece0_cached = f.bits.get(0);
     f.mu.unlock(std.testing.io);
@@ -6926,17 +5844,14 @@ test "readCache holds xfer for the read and restores it" {
     try std.testing.expect((try st.beginFill(f, 0, sys.monoSec(std.testing.io))) == .len);
     try std.testing.expectEqual(@as(i32, 0), st.completeFill(f, 0, content, null, sys.monoSec(std.testing.io)));
 
-    // The warm-read path holds xfer across the pread (the same in-flight
-    // claim a peer send carries), so a concurrent punchPiece cannot cut the
-    // hole under the read; the count must be balanced once the read returns.
+    // Warm read holds `xfer` across `pread` (blocking `punchPiece`) and balances back to 0.
     try std.testing.expectEqual(@as(u32, 0), f.xfer.load(.monotonic));
     var dbuf: [content.len]u8 = undefined;
     try std.testing.expectEqual(@as(isize, content.len), st.readCache(f, &dbuf, 0, sys.monoSec(std.testing.io)));
     try std.testing.expectEqualSlices(u8, content, &dbuf);
     try std.testing.expectEqual(@as(u32, 0), f.xfer.load(.monotonic));
 
-    // With no read in flight the same idle piece still culls normally: the
-    // claim gates the punch window, it does not block culling.
+    // Once no read is in flight, the idle piece still culls normally.
     const idle = sys.monoSec(std.testing.io) + 3600;
     try std.testing.expect(st.punchPiece(f, 0, idle));
     try std.testing.expect(!st.hasPiece(f, 0, idle));
@@ -6965,9 +5880,8 @@ test "copyIntoCache does not pwrite under an in-flight transfer" {
     try std.testing.expect(st.copyIntoCache(f, 0, &first));
     try std.testing.expect(st.hasPiece(f, 0, sys.monoSec(std.testing.io)));
 
-    // Peer sendfile / FUSE read holds xfer across the cache fd. A
-    // write-through of different bytes must not pwrite under that copy:
-    // the in-flight reader would mark a mix of 0xAA and 0xBB filled.
+    // Under `xfer`, a write-through of different bytes must skip pwrite (avoiding mixed
+    // 0xAA/0xBB bytes in flight) and clear overlapping marks.
     st.beginXfer(f);
     try std.testing.expect(!st.copyIntoCache(f, 0, &next));
     try std.testing.expect(st.wroteLocally(f));
@@ -6977,8 +5891,7 @@ test "copyIntoCache does not pwrite under an in-flight transfer" {
     try std.testing.expectEqualSlices(u8, &first, &rd);
     st.endXfer(f);
 
-    // A retry of the bytes already in the cache is a no-op even while
-    // xfer is held: re-pwrite is skipped, marks stay, writes does not bump.
+    // Identical-bytes retry under `xfer` stays a no-op (skips pwrite, keeps marks/`writes`).
     const f2 = try st.get("retry.bin", 16, sys.monoSec(std.testing.io));
     defer st.releaseFile(f2);
     try std.testing.expect(st.copyIntoCache(f2, 0, &first));
@@ -7007,26 +5920,20 @@ test "fill completion and piece probes refresh the cull recency window" {
     defer st.deinit();
     try std.testing.expectEqual(@as(i32, 0), st.ensureLayout());
 
-    // Virtual clock: the fill below starts at t0 and lands an hour later,
-    // exactly the "fill slower than the cull window" shape that is
-    // impossible to stage against the real clock without sleeping.
+    // Virtual clock: fill starts at `t0` and finishes an hour later (> `recency_secs`).
     const t0: i64 = 100_000;
 
     const f = try st.get("slow.bin", 64, t0);
     defer st.releaseFile(f);
 
-    // A fill that outruns the cull window: the claim stamped last_access at
-    // its start, so on completion the entry reads as window-stale. Regression:
-    // punchPiece could hole the just-filled piece before the reader's
-    // readCache stamped, serving hole zeros behind a bit this read trusted.
+    // Fill completion must refresh `last_access` so slow fills (> `recency_secs`)
+    // cannot be punched before the caller reads them.
     try std.testing.expect((try st.beginFill(f, 0, t0)) == .len);
     try std.testing.expectEqual(@as(i32, 0), st.completeFill(f, 0, "0123456789abcdef", null, t0 + 3600));
     try std.testing.expect(!st.punchPiece(f, 0, t0 + 3600));
     try std.testing.expect(st.hasPiece(f, 0, t0 + 3600));
 
-    // Same guard on the probe itself: a warm read answers every bit check
-    // without filling anything, so hasPiece must carry the stamp that keeps
-    // a concurrent punch out of the check-to-readCache window.
+    // `hasPiece` must also stamp `last_access` to guard the warm-read check-to-`readCache` window.
     var probe_time = t0 + 3600;
     for ([_]u32{ 0, 1 }) |idx| {
         probe_time += Store.recency_secs;
@@ -7035,18 +5942,14 @@ test "fill completion and piece probes refresh the cull recency window" {
         try std.testing.expect(!st.punchPiece(f, 0, probe_time + Store.recency_secs - 1));
     }
 
-    // Once genuinely idle past the window, the same piece culls normally:
-    // the stamps close race windows, they do not block culling.
+    // Past `recency_secs`, the piece culls normally.
     const expired = probe_time + Store.recency_secs;
     try std.testing.expect(st.punchPiece(f, 0, expired));
     try std.testing.expect(!st.hasPiece(f, 0, expired));
 }
 
-// Re-execution is the normal consequence of retries and redeliveries, so
-// the fill path's dedup contract gets a twice-versus-once proof: a second
-// completeFill of the same piece must be absorbed by the claim (the second
-// beginFill answers .filled, no re-fetch) and leave bitfield, sidecar
-// bytes, and cached bytes identical to a store where the fill ran once.
+// Twice-vs-once idempotency proof for fills: second `beginFill` returns `.filled`
+// and leaves bits, sidecar, and cached bytes identical to a single fill.
 test "a piece filled twice ends in the same state as filled once" {
     const gpa = std.testing.allocator;
     var ob1: [128]u8 = undefined;
@@ -7079,8 +5982,7 @@ test "a piece filled twice ends in the same state as filled once" {
     try std.testing.expect((try once.beginFill(f1, 0, sys.monoSec(std.testing.io))) == .len);
     try std.testing.expectEqual(@as(i32, 0), once.completeFill(f1, 0, content, null, sys.monoSec(std.testing.io)));
 
-    // ...and twice. The second claim must answer .filled -- the dedup a
-    // retried fetch depends on: the piece is skipped, not re-fetched.
+    // Second claim must answer `.filled` (dedup for retried fetches).
     try std.testing.expect((try twice.beginFill(f2, 0, sys.monoSec(std.testing.io))) == .len);
     try std.testing.expectEqual(@as(i32, 0), twice.completeFill(f2, 0, content, null, sys.monoSec(std.testing.io)));
     try std.testing.expect((try twice.beginFill(f2, 0, sys.monoSec(std.testing.io))) == .filled);
@@ -7105,9 +6007,7 @@ test "a piece filled twice ends in the same state as filled once" {
     try std.testing.expectEqualStrings(&dbuf1, &dbuf2);
 }
 
-// Same twice-versus-once proof for the write-through marking path: a
-// repeated copyIntoCache re-marks the same pieces and converges on the
-// identical persisted state instead of double-counting or corrupting.
+// Twice-vs-once proof for `copyIntoCache`: repeated copy converges on identical persisted state.
 test "write-through copied twice marks the same pieces as one copy" {
     const gpa = std.testing.allocator;
     var ob1: [128]u8 = undefined;
@@ -7138,8 +6038,7 @@ test "write-through copied twice marks the same pieces as one copy" {
 
     try std.testing.expect(once.copyIntoCache(f1, 0, chunk));
 
-    // The retry lands the same bytes again: still true (marks reapplied),
-    // never a false negative that would send reads back to the origin.
+    // Retry of identical bytes returns true (marks kept, no fallback to origin).
     try std.testing.expect(twice.copyIntoCache(f2, 0, chunk));
     try std.testing.expect(twice.copyIntoCache(f2, 0, chunk));
 
@@ -7196,11 +6095,8 @@ test "write-through overwrite of a marked piece still lands the new bytes" {
     try std.testing.expectEqual(@as(isize, 16), st.readCache(f, &rd, 0, sys.monoSec(std.testing.io)));
     try std.testing.expectEqualSlices(u8, &next, &rd);
 
-    // The overwrite is a content change, not a retry: writes must bump so
-    // wroteLocally() keeps peer fills off the path (a fleet peer could
-    // still hold the pre-rewrite bytes), and the recorded digest must name
-    // the new bytes so verification and the manifest publish describe what
-    // the cache fd actually holds.
+    // Overwrite with different bytes is not a retry: must bump `writes` (forcing origin
+    // fills) and update the stored digest for verification/manifest publish.
     f.mu.lockUncancelable(std.testing.io);
     const w = f.writes;
     f.mu.unlock(std.testing.io);
@@ -7212,9 +6108,7 @@ test "write-through overwrite of a marked piece still lands the new bytes" {
     try std.testing.expectEqualSlices(u8, &want, &expect.?);
 }
 
-// A destructive job run twice in quick succession must change nothing the
-// first run did not: the second punch finds its own cleared mark and stops
-// before any hole cut, sidecar rewrite, or counter bump.
+// Second `punchPiece` on an already-punched piece must be a no-op (no punch, save, or stat bump).
 test "a punched piece punched again stays culled with nothing rewritten" {
     const gpa = std.testing.allocator;
     var ob: [128]u8 = undefined;
@@ -7228,8 +6122,7 @@ test "a punched piece punched again stays culled with nothing rewritten" {
     defer st.deinit();
     try std.testing.expectEqual(@as(i32, 0), st.ensureLayout());
 
-    // Virtual clock: the fill lands at t0 and the punch tick runs an hour
-    // later, with no wall-clock reads anywhere in between.
+    // Virtual clock: fill at `t0`, punch an hour later.
     const t0: i64 = 20_000;
 
     const f = try st.get("punch.bin", 64, t0);
@@ -7253,11 +6146,7 @@ test "a punched piece punched again stays culled with nothing rewritten" {
     try std.testing.expectEqual(@as(u32, 1), st.stats.pieces_culled.load(.monotonic));
 }
 
-// The pin marker is the guard punchPiece defers to, so a repeated pin or
-// unpin (operator double-runs the CLI, a script re-executes after a timeout)
-// must converge on the single-marker state instead of erroring or piling up
-// artifacts: pin twice leaves exactly one marker, unpin twice absorbs the
-// already-gone second unlink as success.
+// Repeated pin/unpin must converge idempotently (pin twice -> one marker; unpin twice -> 0).
 test "pin and unpin run twice converge on the one-marker state" {
     const gpa: std.mem.Allocator = std.testing.allocator;
     var ob: [128]u8 = undefined;
@@ -7284,21 +6173,15 @@ test "pin and unpin run twice converge on the one-marker state" {
     try std.testing.expectEqual(@as(u64, 0), @as(u64, @intCast(stat.st_size)));
     try std.testing.expect(st.pinExists("m.bin"));
 
-    // Unpin twice: the first removes it, the second is the normal
-    // already-gone case reported as success.
+    // Unpin twice: second ENOENT converges to 0.
     try std.testing.expectEqual(@as(i32, 0), st.setPin("m.bin", false));
     try std.testing.expect(sys.statPath(pp_z, &stat) != 0);
     try std.testing.expectEqual(@as(i32, 0), st.setPin("m.bin", false));
     try std.testing.expect(!st.pinExists("m.bin"));
 }
 
-// Re-execution of unlink is the FUSE retry after a lost reply (daemon
-// crash between origin unlink and the response, or a dropped FUSE
-// buffer). The origin name is already gone, so the second call is
-// success (ENOENT would fail the FUSE retry after the file had already
-// converged); cache identity must still drop, or a same-size recreate
-// serves the deleted file's bytes. Twice-versus-once: both end with
-// origin, data, meta, and pin gone.
+// FUSE retry idempotency for `unlinkOrigin`: ENOENT returns 0 and still drops
+// cache artifacts (prevents same-size recreate resurrecting stale bits); dirs keep EISDIR.
 test "unlinkOrigin twice matches once, and a retry after origin-only unlink still drops cache" {
     const gpa = std.testing.allocator;
     var ob1: [128]u8 = undefined;
@@ -7341,8 +6224,7 @@ test "unlinkOrigin twice matches once, and a retry after origin-only unlink stil
 
     try std.testing.expectEqual(@as(i32, 0), once.unlinkOrigin("gone.bin"));
     try std.testing.expectEqual(@as(i32, 0), twice.unlinkOrigin("gone.bin"));
-    // FUSE retry after a lost reply: the name is gone, the second call
-    // must not fail ENOENT.
+    // FUSE retry: name already gone must return 0, not ENOENT.
     try std.testing.expectEqual(@as(i32, 0), twice.unlinkOrigin("gone.bin"));
 
     var stbuf: c.struct_stat = undefined;
@@ -7359,8 +6241,7 @@ test "unlinkOrigin twice matches once, and a retry after origin-only unlink stil
     try std.testing.expect(!once.pinExists("gone.bin"));
     try std.testing.expect(!twice.pinExists("gone.bin"));
 
-    // Crash window: origin unlinked, forget never ran, retry must still
-    // drop the sidecar so a same-size recreate cannot resurrect bits.
+    // Crash window (origin unlinked, `forget` skipped): retry must still drop sidecar.
     var ob3: [128]u8 = undefined;
     var cb3: [128]u8 = undefined;
     const origin_3 = try sys.scratchDir(&ob3, "modelfs-o-ul-retry");
@@ -7388,16 +6269,13 @@ test "unlinkOrigin twice matches once, and a retry after origin-only unlink stil
     defer retry.releaseFile(f4);
     try std.testing.expectEqual(@as(u32, 0), f4.bits.filled());
 
-    // A directory at that name stays EISDIR: ENOENT-as-success is only the
-    // already-gone file case, not "unlink whatever is missing or wrong".
+    // Directory at target stays EISDIR (only already-gone ENOENT converges).
     try std.testing.expectEqual(@as(i32, 0), once.mkdirOrigin("subdir", 0o755));
     try std.testing.expectEqual(@as(i32, -c.EISDIR), once.unlinkOrigin("subdir"));
 }
 
-// Same retry contract for rename: an origin-only rename (first attempt
-// completed, reply lost) leaves both names' sidecars behind; the ENOENT
-// retry must still drop them, or a same-size recreate at either name
-// serves the pre-rename inode.
+// FUSE retry idempotency for `renameOrigin` (including `RENAME_EXCHANGE` replay
+// convergence and dropping both names' sidecars on ENOENT retry).
 test "renameOrigin EXCHANGE twice matches once, distinct second exchange still swaps" {
     const gpa = std.testing.allocator;
     var ob: [128]u8 = undefined;
@@ -7419,8 +6297,7 @@ test "renameOrigin EXCHANGE twice matches once, distinct second exchange still s
     try std.testing.expectEqual(@as(i32, 0), st.renameOrigin("a.bin", "b.bin", c.RENAME_EXCHANGE));
     try std.testing.expectEqualStrings("BBB", try sys.readFileBuf(&rb, try st.originPath(&oa, "a.bin")));
     try std.testing.expectEqualStrings("AAA", try sys.readFileBuf(&rb, try st.originPath(&obuf, "b.bin")));
-    // A distinct second exchange after either name was replaced (new
-    // inode at a.bin) is not the replay: it swaps for real.
+    // Replacing `a.bin` (new inode) makes the next exchange distinct, not a replay.
     try std.testing.expectEqual(@as(i32, 0), st.unlinkOrigin("a.bin"));
     try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try st.originPath(&oa, "a.bin"), "CCCC"));
     try std.testing.expectEqual(@as(i32, 0), st.renameOrigin("a.bin", "b.bin", c.RENAME_EXCHANGE));
@@ -7458,8 +6335,7 @@ test "renameOrigin on a retry after origin-only rename still drops cache" {
     var stbuf: c.struct_stat = undefined;
     try std.testing.expect(sys.statPath(try st.cacheMetaPath(&ma, "a.bin"), &stbuf) == 0);
 
-    // Retry after a completed origin rename converges to success, and
-    // still drops both sidecars (forget runs on every errno).
+    // ENOENT retry after completed origin rename returns 0 and still drops both sidecars.
     try std.testing.expectEqual(@as(i32, 0), st.renameOrigin("a.bin", "b.bin", 0));
     try std.testing.expect(sys.statPath(try st.cacheMetaPath(&ma, "a.bin"), &stbuf) != 0);
     var mb: [sys.c.PATH_MAX]u8 = undefined;
@@ -7471,8 +6347,7 @@ test "renameOrigin on a retry after origin-only rename still drops cache" {
     defer st.releaseFile(f2);
     try std.testing.expectEqual(@as(u32, 0), f2.bits.filled());
 
-    // Twice-versus-once on a fresh pair: rename then retry leave the same
-    // origin layout and empty cache as a single rename.
+    // Twice-vs-once: rename + retry matches single rename (origin layout and empty cache).
     try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try st.originPath(&oa, "c.bin"), content));
     const f3 = try st.get("c.bin", content.len, now);
     defer st.releaseFile(f3);
@@ -7483,11 +6358,8 @@ test "renameOrigin on a retry after origin-only rename still drops cache" {
     try std.testing.expectEqual(@as(i32, 0), st.renameOrigin("c.bin", "d.bin", 0));
     // A genuinely missing source with no destination stays ENOENT.
     try std.testing.expectEqual(@as(i32, -c.ENOENT), st.renameOrigin("missing.bin", "also-missing.bin", 0));
-    // RENAME_NOREPLACE stays a refusal when the source is gone and an
-    // unrelated file already occupies the destination: that file's
-    // existence is the collision, not proof an earlier rename landed.
-    // Reporting success here would tell the caller the move happened
-    // while both names keep what they had.
+    // `RENAME_NOREPLACE` with missing source and existing destination must NOT converge
+    // to 0 (existing destination is a collision, not proof a prior rename succeeded).
     try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try st.originPath(&oa, "kept.bin"), "KEEP"));
     try std.testing.expectEqual(@as(i32, -c.ENOENT), st.renameOrigin("missing.bin", "kept.bin", c.RENAME_NOREPLACE));
     try std.testing.expectEqual(@as(i32, 0), sys.lstatPath(try st.originPath(&oa, "kept.bin"), &stbuf));
@@ -7511,8 +6383,7 @@ test "mkdirOrigin twice matches once, and a file at that name stays EEXIST" {
     try std.testing.expectEqual(@as(i32, 0), st.ensureLayout());
 
     try std.testing.expectEqual(@as(i32, 0), st.mkdirOrigin("sub", 0o755));
-    // FUSE retry after a lost reply: the directory exists, the second call
-    // must not fail EEXIST.
+    // FUSE retry: existing dir returns 0, not EEXIST.
     try std.testing.expectEqual(@as(i32, 0), st.mkdirOrigin("sub", 0o755));
 
     var stbuf: c.struct_stat = undefined;
@@ -7539,8 +6410,7 @@ test "rmdirOrigin twice matches once, a file stays ENOTDIR, nonempty stays ENOTE
 
     try std.testing.expectEqual(@as(i32, 0), st.mkdirOrigin("sub", 0o755));
     try std.testing.expectEqual(@as(i32, 0), st.rmdirOrigin("sub"));
-    // FUSE retry after a lost reply: the directory is gone, the second call
-    // must not fail ENOENT.
+    // FUSE retry: missing dir returns 0, not ENOENT.
     try std.testing.expectEqual(@as(i32, 0), st.rmdirOrigin("sub"));
 
     var stbuf: c.struct_stat = undefined;
@@ -7571,8 +6441,7 @@ test "punchPiece refuses pinned and freshly accessed entries" {
     defer st.deinit();
     try std.testing.expectEqual(@as(i32, 0), st.ensureLayout());
 
-    // Virtual clock: the entry is created at t0 and every decision below
-    // samples its own exact instant.
+    // Virtual clock: entry born at `t0`; every check samples an exact instant.
     const t0: i64 = 30_000;
 
     const f = try st.get("gated.bin", 64, t0);
@@ -7587,12 +6456,7 @@ test "punchPiece refuses pinned and freshly accessed entries" {
     try std.testing.expect(st.hasPiece(f, 0, t0 + 3600));
     try std.testing.expectEqual(@as(i32, 0), st.setPin("gated.bin", false));
 
-    // A piece touched inside the recency window must not punch: a read,
-    // fill, or transfer may still be using those pages. The instant comes
-    // from the caller, so the exact boundary is pinned virtually -- still
-    // guarded one tick before the window closes, culled the moment it does,
-    // with no sleeping and no dependence on how fast this test runs (and no
-    // second-boundary straddle: every sample below is a fixed offset of t0).
+    // Exact virtual recency boundary: guarded 1 s before `recency_secs` closes, culled at the edge.
     const touched = t0 + 3600;
     _ = st.hasPiece(f, 0, touched);
     try std.testing.expect(!st.punchPiece(f, 0, touched + Store.recency_secs - 1));
@@ -7614,14 +6478,10 @@ test "cullOne punches the least recently used live entry first" {
     defer st.deinit();
     try std.testing.expectEqual(@as(i32, 0), st.ensureLayout());
 
-    // Two idle cached entries aged past the recency window relative to the
-    // caller-supplied instant: the victim must be picked by last_access
-    // alone, never by map iteration order. Virtual stamps pin the exact
-    // boundary with no sleeping.
+    // Virtual stamps pin LRU ordering (`last_access`, never map iteration order).
     const t0 = sys.monoSec(std.testing.io);
     {
-        // Creation stamps are caller-supplied instants: old.bin is born an
-        // hour before new.bin, no poking required.
+        // `old.bin` born an hour before `new.bin`.
         const old = try st.get("old.bin", 16, t0);
         const new = try st.get("new.bin", 16, t0 + 60);
         old.mu.lockUncancelable(std.testing.io);
@@ -7651,8 +6511,7 @@ test "cullOne punches the least recently used live entry first" {
         try std.testing.expect(new_kept);
     }
 
-    // The next round moves to the previously newer entry: LRU order drains
-    // candidates oldest-first instead of replaying the same victim.
+    // Next round drains the newer entry oldest-first.
     try std.testing.expect(st.cullOne(now));
     const new2 = st.lookupRef("new.bin").?;
     defer st.releaseFile(new2);
@@ -7675,13 +6534,10 @@ test "cullOne breaks equal-recency ties by rel bytes, not map order" {
     defer st.deinit();
     try std.testing.expectEqual(@as(i32, 0), st.ensureLayout());
 
-    // Identical stamps on every entry: the tie must resolve by rel bytes
-    // ("a.bin" before "b.bin"), so the victim is a function of durable state
-    // alone even though b.bin entered the map first.
+    // Identical stamps break ties by `rel` bytes ("a.bin" before "b.bin"), not insert order.
     const t0 = sys.monoSec(std.testing.io);
     for ([_][]const u8{ "b.bin", "a.bin" }) |rel| {
-        // Both entries born stamped t0: the tie is real, not an artifact of
-        // creation order or clock granularity.
+        // Both entries share exact stamp `t0`.
         const f = try st.get(rel, 16, t0);
         f.mu.lockUncancelable(std.testing.io);
         f.bits.set(0);
@@ -7719,8 +6575,7 @@ test "cullOne breaks equal-recency ties by rel bytes, not map order" {
     try std.testing.expect(!st.cullOne(now));
 }
 
-/// Writes a meta sidecar for rel naming exactly `filled` pieces as cached,
-/// the way finishPiece/saveBits would leave it.
+/// Writes a `meta/*.pieces` sidecar marking `filled` pieces as cached.
 fn writeFilledSidecar(st: *Store, rel: []const u8, size: u64, filled: []const u32) !void {
     var bits = try piece.Bitfield.init(std.testing.allocator, piece.count(size, st.piece_size));
     defer bits.deinit(std.testing.allocator);
@@ -7746,10 +6601,8 @@ test "punchDisk refuses a rel owned by a live entry" {
     defer st.deinit();
     try std.testing.expectEqual(@as(i32, 0), st.ensureLayout());
 
-    // Disk-only victim sampled by walkData, then hydrated into a live entry
-    // before the punch runs: the entry's bits say filled, so punching would
-    // serve hole zeros behind them. Regression: punchDisk never rechecked
-    // map membership between walkData's sample and the punch.
+    // Disk-only victim hydrated into a live entry before `punchDisk` runs must be
+    // skipped (rechecking map membership prevents punching behind live bits).
     const pattern = "0123456789abcdef";
     var db: [sys.c.PATH_MAX]u8 = undefined;
     const dp = try st.cacheDataPath(&db, "live.bin");
@@ -7787,13 +6640,10 @@ test "punchDisk punches an orphaned rel and publishes cleared bits" {
     const e0 = st.purgeEpochLocked("orph.bin");
     try std.testing.expect(st.punchDisk("orph.bin"));
     try std.testing.expectEqual(e0 + 1, st.purgeEpochLocked("orph.bin"));
-    // A successful punch must land in the counters status.json publishes:
-    // culling volume is otherwise invisible (the per-piece log line is gone).
+    // Successful disk punch increments `stats.pieces_culled`.
     try std.testing.expectEqual(@as(u64, 1), st.stats.pieces_culled.load(.monotonic));
 
-    // The sidecar rewrite precedes the epoch bump, so any builder sampling
-    // the new epoch reads post-punch bits: a fresh entry must not believe
-    // the punched piece is cached.
+    // Sidecar rewrite precedes epoch bump, so a fresh load sees post-punch bits.
     var mb: [sys.c.PATH_MAX]u8 = undefined;
     const mp = try st.cacheMetaPath(&mb, "orph.bin");
     const blob = try sys.readFileAlloc(gpa, mp, 4096);
@@ -7865,18 +6715,14 @@ test "punchDisk reclaims a data file no sidecar vouches for" {
     defer st.deinit();
     try std.testing.expectEqual(@as(i32, 0), st.ensureLayout());
 
-    // Orphan of the crash-before-first-save shape: allocated bytes on disk,
-    // no sidecar. walkData samples it (blocks > 0), but lastSet finds
-    // nothing to punch; regression: the disk scan bailed here forever, so
-    // such blocks were invisible to every cull round and could strand the
-    // watermark below bcull with victims that never free anything.
+    // Crash-before-first-save orphan (allocated data blocks, no sidecar): must be
+    // reclaimed via `punchDiskUnclaimed` rather than stranding watermarks forever.
     const pattern = "0123456789abcdef0123456789abcdef";
     var db: [sys.c.PATH_MAX]u8 = undefined;
     const dp = try st.cacheDataPath(&db, "orphan.bin");
     try std.testing.expectEqual(@as(i32, 0), sys.writeFile(dp, pattern));
 
-    // A rel with a live map entry is still refused, empty bits or not:
-    // the membership gate protects the unclaimed path like the marked one.
+    // Live map entry is still refused even with empty bits.
     const kept = try st.get("kept.bin", 16, sys.monoSec(std.testing.io));
     defer st.releaseFile(kept);
     var kb: [sys.c.PATH_MAX]u8 = undefined;
@@ -7889,8 +6735,7 @@ test "punchDisk reclaims a data file no sidecar vouches for" {
     try std.testing.expectEqual(e0 + 1, st.purgeEpochLocked("orphan.bin"));
     try std.testing.expectEqual(@as(u64, 1), st.stats.pieces_culled.load(.monotonic));
 
-    // The cleared field was published durably under the file's real
-    // geometry: a fresh entry must start empty instead of trusting anything.
+    // Cleared sidecar persisted durably under real geometry; fresh load starts empty.
     var mb: [sys.c.PATH_MAX]u8 = undefined;
     const mp = try st.cacheMetaPath(&mb, "orphan.bin");
     const blob = try sys.readFileAlloc(gpa, mp, 4096);
@@ -7899,8 +6744,7 @@ test "punchDisk reclaims a data file no sidecar vouches for" {
     defer decoded.deinit(gpa);
     try std.testing.expectEqual(@as(u32, 0), decoded.filled());
 
-    // KEEP_SIZE punch: the skeleton stays at its old length, now blockless,
-    // so later walkData samples skip it instead of repunching every round.
+    // `KEEP_SIZE` punch leaves zero-block skeleton so later `walkData` scans skip it.
     var sb: c.struct_stat = undefined;
     try std.testing.expect(sys.statPath(dp, &sb) == 0);
     try std.testing.expectEqual(@as(u64, pattern.len), @as(u64, @intCast(sb.st_size)));
@@ -7919,9 +6763,7 @@ test "punchDisk reclaims a data file whose sidecar names another geometry" {
     defer st.deinit();
     try std.testing.expectEqual(@as(i32, 0), st.ensureLayout());
 
-    // Stale-grid shape (e.g. --piece changed across restarts): decode resets
-    // on the ps/fs mismatch, so the marks are untrusted and the whole file
-    // must be reclaimable rather than stranded.
+    // Stale grid (`--piece` changed): `decode` resets marks, so file is reclaimable.
     const pattern = "0123456789abcdef";
     var db: [sys.c.PATH_MAX]u8 = undefined;
     const dp = try st.cacheDataPath(&db, "stale.bin");
@@ -7940,9 +6782,7 @@ test "punchDisk reclaims a data file whose sidecar names another geometry" {
 }
 
 test "readServed answers from origin once the entry is dead" {
-    // A forget that raced a hydration leaves the entry dead with pieces
-    // that were never hydrated; serving the surviving cache fd would hand
-    // back sparse-hole zeros. The dead gate routes the read to the origin.
+    // Dead entry (raced `forget`) must route reads to origin instead of sparse cache holes.
     const gpa = std.testing.allocator;
     var ob: [128]u8 = undefined;
     var cb: [128]u8 = undefined;
@@ -7955,8 +6795,7 @@ test "readServed answers from origin once the entry is dead" {
     defer st.deinit();
     try std.testing.expectEqual(@as(i32, 0), st.ensureLayout());
 
-    // Origin bytes deliberately differ from what the cache tier holds, so
-    // the test can tell which tier answered.
+    // Distinct origin vs cache bytes reveal which tier served the read.
     const origin_pattern = "origin-bytes!!!";
     const cache_pattern = "cacheD..bytes..";
     var zbuf: [192]u8 = undefined;
@@ -8001,18 +6840,14 @@ test "readServed falls back to origin when the cache tier cannot answer" {
     const f = try st.get("fb.bin", pattern.len, sys.monoSec(std.testing.io));
     defer st.releaseFile(f);
 
-    // Break the cache tier for this file: a directory planted at the data
-    // path refuses the cache fd open (EISDIR). A warm read must degrade to
-    // origin service -- regression: it surfaced the cache error as EIO,
-    // turning a dead cache mount into a total read outage for every file
-    // with cached pieces while the origin stayed perfectly healthy.
+    // Park a directory at the cache data path (EISDIR on open): warm reads must
+    // fall back to origin rather than failing with EIO while origin is healthy.
     var db: [sys.c.PATH_MAX]u8 = undefined;
     const dp = try st.cacheDataPath(&db, "fb.bin");
     try std.testing.expectEqual(@as(i32, 0), sys.mkdirAll(std.mem.span(dp), 0o755));
 
     var rb: [16]u8 = undefined;
-    // The expected fallback warn is below the raised threshold; restored on
-    // scope exit so unexpected warnings from later tests still surface.
+    // Suppress expected fallback warning for this scope.
     const prev_log_level = std.testing.log_level;
     std.testing.log_level = .err;
     defer std.testing.log_level = prev_log_level;
@@ -8020,8 +6855,7 @@ test "readServed falls back to origin when the cache tier cannot answer" {
     try std.testing.expectEqual(@as(isize, @intCast(pattern.len)), n);
     try std.testing.expectEqualStrings(pattern, rb[0..pattern.len]);
 
-    // The plain cache read still reports the failure itself: the fallback
-    // must not swallow the errno from callers that want it.
+    // Raw `readCache` still surfaces the cache errno directly.
     try std.testing.expect(st.readCache(f, &rb, 0, sys.monoSec(std.testing.io)) < 0);
 }
 
@@ -8034,9 +6868,7 @@ test "readServed takes origin for the tail past the u32 piece-index clamp" {
     const cache_d = try sys.scratchDir(&cb, "modelfs-c-untracked");
     defer sys.deleteTree(std.testing.io, cache_d);
 
-    // Piece size 1: count() clamps at maxInt(u32), so bytes at that offset
-    // have no bit. A sparse origin write there is cheap; the cache fd would
-    // pread hole zeros and used to return them as a successful warm read.
+    // Piece size 1 past `maxInt(u32)` (`count()` clamp): untracked tail must read origin, not cache holes.
     var st = Store.init(gpa, std.testing.io, origin_d, cache_d, 1);
     defer st.deinit();
     try std.testing.expectEqual(@as(i32, 0), st.ensureLayout());
@@ -8049,8 +6881,7 @@ test "readServed takes origin for the tail past the u32 piece-index clamp" {
     try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&fbuf, fp), ""));
     try std.testing.expectEqual(@as(isize, @intCast(pattern.len)), st.originPwrite("tail.bin", pattern, tail_off));
 
-    // Allocate a tiny bitfield (get at a small size) then raise file.size so
-    // the production rangeTracked check fires without a 512 MiB sidecar.
+    // Small bitfield + raised `file.size` triggers `rangeTracked` without a 512 MiB sidecar.
     const f = try st.get("tail.bin", 16, sys.monoSec(std.testing.io));
     defer st.releaseFile(f);
     f.mu.lockUncancelable(std.testing.io);
@@ -8081,8 +6912,7 @@ test "considerIdle keeps a bounded oldest-first sample" {
     }
     var cands: [Store.idle_sample_cap]Store.IdleCand = undefined;
     var count: usize = 0;
-    // Scrambled arrival: at = 100+i so f00 is oldest. The extra file is
-    // younger than the sample and must not occupy a slot.
+    // Scrambled arrival (`at = 100+i`, `f00` oldest); extra younger file must be excluded.
     i = files.len;
     while (i > 0) {
         i -= 1;
@@ -8131,9 +6961,7 @@ test "considerVictim keeps a bounded oldest-first sample" {
     Store.considerVictim(&victims, &count, "young.bin", 99, 0);
     try std.testing.expectEqual(@as(i64, 16), victims[count - 1].at);
 
-    // Equal mtimes fall back to rel length, then rel bytes: the sampled
-    // order must be a function of durable state alone, not of readdir
-    // arrival order. Both arrival permutations below must sample identically.
+    // Equal timestamps tie-break by `rel.len` then `rel` bytes (independent of readdir order).
     var tv: [Store.walk_sample_cap]Store.DiskVictim = undefined;
     var tcount: usize = 0;
     for ([_][]const u8{ "z.bin", "b.bin", "aa.bin" }) |name| {
@@ -8165,11 +6993,8 @@ test "walkData samples oldest-first disk-only files across subdirs" {
     defer st.deinit();
     try std.testing.expectEqual(@as(i32, 0), st.ensureLayout());
 
-    // Cached files at two nesting levels plus an old pinned file the scan
-    // must skip. Victim order is ctime (the only stamp a writer cannot pin
-    // backward with utimensat), so files are created oldest-first with a
-    // real gap between ctimes; stamping mtimes would order nothing: every
-    // touch sets ctime to the same instant.
+    // Two nesting levels + old pinned file (skipped); created oldest-first with real
+    // ctime gaps since victim order uses ctime (immune to backward mtime `utimensat`).
     var db: [256]u8 = undefined;
     const sub = try std.mem.print(&db, "{s}/data/gguf", .{cache_d});
     try std.testing.expectEqual(@as(i32, 0), sys.mkdirAll(sub, 0o755));
@@ -8215,13 +7040,8 @@ test "walkData keeps the oldest cap files when candidates exceed the sample" {
     defer st.deinit();
     try std.testing.expectEqual(@as(i32, 0), st.ensureLayout());
 
-    // More disk-only candidates than walk_sample_cap: the sample must hold
-    // exactly the oldest eight in ascending ctime order. The later (younger)
-    // files arrive after the sample is full and are rejected by the same
-    // victimOlder predicate considerVictim applies -- the early gate that
-    // skips their pin stat and map probe must not change what it would have
-    // sampled. Creation order is the ctime order (with a real gap, one
-    // write per tick): f00 is the oldest, fNN the youngest.
+    // More candidates than `walk_sample_cap`: must sample the exact oldest 8 by ctime
+    // (early `victimOlder` pruning before `store.mu`/`pinExists` must preserve sample).
     var zbuf: [sys.c.PATH_MAX]u8 = undefined;
     const n: usize = Store.walk_sample_cap + 4;
     for (0..n) |i| {
@@ -8258,13 +7078,8 @@ test "walkData never samples or descends planted symlinks" {
     defer st.deinit();
     try std.testing.expectEqual(@as(i32, 0), st.ensureLayout());
 
-    // Real cached files the walk must still sample, plus two planted
-    // symlinks in the same writable tree a local writer would use: one at
-    // a regular file, one at a directory OUTSIDE data/ holding another aged
-    // file. Both symlinks must be invisible to the scan: sampling the first
-    // would let punchDisk punch through a name resolving outside the tree,
-    // and descending the second would do the same via intermediate
-    // components.
+    // Real cached files plus planted file and dir symlinks escaping `data/`: both
+    // symlinks must be invisible to `walkData` so `punchDisk` never escapes the cache.
     const entries = [_][]const u8{ "real.bin", "hidden/target.bin", "../outside/escaped.bin" };
     var zbuf: [sys.c.PATH_MAX]u8 = undefined;
     for (entries) |e| {
@@ -8313,9 +7128,7 @@ test "walkData samples dot-prefixed cache files that relOk allows" {
     defer st.deinit();
     try std.testing.expectEqual(@as(i32, 0), st.ensureLayout());
 
-    // relOk admits a leading-dot component; skipping every `.*` readdir
-    // name (the `.` / `..` filter written as name[0]=='.') left those
-    // cache files invisible to disk culling after a restart.
+    // Leading-dot user names pass `relOk` and must remain visible to disk culling.
     try std.testing.expect(proto.relOk(".hidden.bin"));
     try std.testing.expect(proto.relOk("dir/.cache.bin"));
     const entries = [_][]const u8{ "plain.bin", ".hidden.bin", "dir/.cache.bin" };
@@ -8347,12 +7160,8 @@ test "walkData samples dot-prefixed cache files that relOk allows" {
 }
 
 test "get survives concurrent artifact invalidation between loadBits and insert" {
-    // Regression harness for the purge_epoch contract: a get() builder whose
-    // sidecar read raced a forget/reap-punch must retry instead of publishing
-    // bits loaded from the pre-mutation artifacts. The bumper thread forces
-    // epoch mismatches inside the unlocked build window; every mismatch walks
-    // the retry path (deinit + rebuild), so any double-free of the entry,
-    // its rel copy, or its bitfield trips the testing allocator.
+    // Stress `purge_epoch` retries during unlocked `get()` builds; testing allocator
+    // catches any double-free/leak across repeated deinit+rebuild cycles.
     const gpa = std.testing.allocator;
     var ob: [128]u8 = undefined;
     var cb: [128]u8 = undefined;
@@ -8377,9 +7186,7 @@ test "get survives concurrent artifact invalidation between loadBits and insert"
     var done = std.atomic.Value(bool).init(false);
     const bumper = try std.Thread.spawn(.{}, struct {
         fn run(s: *Store, stop: *std.atomic.Value(bool)) void {
-            // Bursts with sleeps between them: a tight spinner could starve
-            // every build window and livelock get()'s retry. The gaps let
-            // builders complete; the bursts land inside others.
+            // Bursts with gaps so some builds hit mismatches while others complete without livelock.
             while (!stop.load(.acquire)) {
                 s.mu.lockUncancelable(s.io);
                 for (&s.purge_epochs) |*e| e.* +%= 1;
@@ -8393,8 +7200,7 @@ test "get survives concurrent artifact invalidation between loadBits and insert"
         bumper.join();
     }
 
-    // Each round is a fresh slow-path build (forget removes the entry); the
-    // bumper keeps invalidating builds mid-flight, exercising the retry.
+    // Each round forces a fresh slow-path build via `forget` while bumper invalidates mid-flight.
     var i: usize = 0;
     while (i < 200) : (i += 1) {
         const f = try st.get("race.bin", 64, sys.monoSec(std.testing.io));
@@ -8406,8 +7212,7 @@ test "get survives concurrent artifact invalidation between loadBits and insert"
     try std.testing.expectEqual(@as(usize, 0), st.files.count());
 }
 
-/// Makes every sidecar rewrite fail until undone (read-only sidecar file),
-/// the way a full or failing cache filesystem would.
+/// Forces sidecar rewrites to fail via a read-only sidecar file until undone.
 const SidecarBroken = struct {
     path_z: [sys.c.PATH_MAX]u8,
 
@@ -8440,10 +7245,7 @@ test "punchPiece refuses to cut the hole unless the cleared bits persist" {
     for (&pattern, 0..) |*b, i| b.* = @truncate(i *% 37 + 5);
     const f = try st.get("p.bin", pattern.len, 40_000);
     defer st.releaseFile(f);
-    // Expected-path warnings from SidecarBroken below (saveBits names each
-    // failed persist); keep them off the runner's stderr like sibling
-    // fault-injection tests do. Restored on scope exit so later tests still
-    // surface unexpected warnings.
+    // Silence expected `SidecarBroken` warnings for this test scope.
     const prev_log_level = std.testing.log_level;
     std.testing.log_level = .err;
     defer std.testing.log_level = prev_log_level;
@@ -8455,11 +7257,8 @@ test "punchPiece refuses to cut the hole unless the cleared bits persist" {
     try std.testing.expect(st.saveBits(f, true));
     f.mu.unlock(std.testing.io);
 
-    // Regression: punching first and persisting second let a failed sidecar
-    // save leave a hole under a filled mark -- post-restart reads would
-    // serve hole zeros as cached bytes. The punch must be refused instead,
-    // leaving both bytes and mark intact. The punch instant sits an hour
-    // past the entry's creation stamp (virtual time: the candidate is idle).
+    // Write-ahead rule: if sidecar save fails, refuse punch and keep bytes + mark intact
+    // (virtual clock places punch 1 hour past creation).
     var broken = try SidecarBroken.apply(&st, "p.bin");
     defer broken.undo();
     try std.testing.expect(!st.punchPiece(f, 0, 40_000 + 3600));
@@ -8471,10 +7270,7 @@ test "punchPiece refuses to cut the hole unless the cleared bits persist" {
     try std.testing.expectEqual(@as(isize, 32), sys.preadAll(f.cache_fd, &back, 0));
     try std.testing.expectEqualSlices(u8, &pattern, &back);
 
-    // Once saves work again the same piece culls normally. Same virtual
-    // clock as the entry's 40_000 creation stamp: sys.monoSec(std.testing.io) here would
-    // compare seconds-since-boot against that stamp, so the punch would be
-    // refused as too recent on any host up for less than 11 hours.
+    // Once saves work, the piece culls normally (using same virtual clock base as `40_000`).
     broken.undo();
     try std.testing.expect(st.punchPiece(f, 0, 40_000 + 7200));
     try std.testing.expect(!st.hasPiece(f, 0, 40_000 + 7200));
@@ -8493,8 +7289,7 @@ test "disk cull refuses to cut the hole unless the cleared bits persist" {
     defer st.deinit();
     try std.testing.expectEqual(@as(i32, 0), st.ensureLayout());
 
-    // Orphaned artifacts from an earlier run, no live entry: data present,
-    // sidecar says piece 0 filled.
+    // Orphaned artifacts (no live entry): data present, sidecar marks piece 0 filled.
     const pattern = "0123456789abcdef";
     var db: [sys.c.PATH_MAX]u8 = undefined;
     const dp = try st.cacheDataPath(&db, "d.bin");
@@ -8550,9 +7345,7 @@ test "beginFill answers filled and raced without claiming or marking" {
     defer st.deinit();
     try std.testing.expectEqual(@as(i32, 0), st.ensureLayout());
 
-    // Already filled (including by a concurrent filler that finished while
-    // we waited): the second hydrator must see .filled and take no claim,
-    // so the first filler's finishPiece never finds a dangling entry.
+    // Already-filled piece: second `beginFill` returns `.filled` with no claim.
     const f = try st.get("claim.bin", 48, sys.monoSec(std.testing.io));
     defer st.releaseFile(f);
     f.mu.lockUncancelable(std.testing.io);
@@ -8564,20 +7357,14 @@ test "beginFill answers filled and raced without claiming or marking" {
     f.mu.unlock(std.testing.io);
     try std.testing.expect(no_dangling_claim);
 
-    // Raced: the piece starts past EOF, exactly the state a concurrent
-    // truncate leaves between claim and sample. The claim must come back
-    // dropped with nothing marked -- a hydrator treating this as data would
-    // mark hole zeros as a filled piece (the underflow hazard hydratePiece
-    // documents for an empty buf).
+    // Piece past EOF (raced truncate): `beginFill` returns `.raced` and drops claim unmarked.
     try std.testing.expect((try st.beginFill(f, 5, sys.monoSec(std.testing.io))) == .raced);
     f.mu.lockUncancelable(std.testing.io);
     const dropped_unmarked = !f.bits.get(5) and f.filling.count() == 0;
     f.mu.unlock(std.testing.io);
     try std.testing.expect(dropped_unmarked);
 
-    // The raced piece stays fillable once it is in range again: the drop
-    // must not poison later claims. Growing size and bitfield together under
-    // file.mu is the same move reconcile and truncate make.
+    // Piece becomes fillable again once size + bitfield grow together under `file.mu`.
     f.mu.lockUncancelable(std.testing.io);
     f.bits.deinit(gpa);
     f.bits = try piece.Bitfield.init(gpa, piece.count(112, st.piece_size));
@@ -8587,8 +7374,7 @@ test "beginFill answers filled and raced without claiming or marking" {
     try std.testing.expectEqual(@as(i32, 0), st.completeFill(f, 5, "0123456789abcdef", null, sys.monoSec(std.testing.io)));
     try std.testing.expect(st.hasPiece(f, 5, sys.monoSec(std.testing.io)));
 
-    // Dead entry (forget/purged): beginFill returns .raced rather than
-    // claiming a dead file.
+    // Dead entry (`forget`): `beginFill` returns `.raced`.
     st.forget("claim.bin");
     try std.testing.expect((try st.beginFill(f, 0, sys.monoSec(std.testing.io))) == .raced);
 }
@@ -8606,10 +7392,7 @@ test "sidecar save and cache open recreate a deleted parent directory" {
     defer st.deinit();
     try std.testing.expectEqual(@as(i32, 0), st.ensureLayout());
 
-    // Regression: saveBits and openCache ran an unconditional mkdirAll walk
-    // (one failed mkdir per component) before every write and open. The
-    // retry-on-ENOENT shape they replaced must still create the directory
-    // when it is genuinely missing.
+    // Lazy `mkdirAll` on ENOENT in `saveBits` and `openCache` must create missing parent dirs.
     const f = try st.get("deep/sub/x.bin", 64, sys.monoSec(std.testing.io));
     defer st.releaseFile(f);
     try std.testing.expect(st.openCache(f) >= 0);
@@ -8632,8 +7415,7 @@ test "sidecar save and cache open recreate a deleted parent directory" {
 
     try std.testing.expect(st.saveBits(f, false));
     try std.testing.expect(sys.statPath(mp, &stbuf) == 0);
-    // Drop the live fd the way reapIdle does, so the reopen below actually
-    // goes to disk instead of returning the cached descriptor.
+    // Close live fd (like `reapIdle`) so reopen exercises the disk open path.
     f.mu.lockUncancelable(std.testing.io);
     sys.close(f.cache_fd);
     f.cache_fd = -1;
@@ -8655,10 +7437,7 @@ test "openCache refuses a symlink planted at the data path" {
     defer st.deinit();
     try std.testing.expectEqual(@as(i32, 0), st.ensureLayout());
 
-    // O_NOFOLLOW contract on the data artifact: a local writer who can plant
-    // a symlink at a cache data path must not turn the daemon's open with
-    // O_RDWR|O_CREAT (and its ftruncate/pwrite) into writes to an arbitrary
-    // file. The open fails and the planted target keeps its bytes.
+    // `O_NOFOLLOW` on cache data: planted symlink must fail open and leave target untouched.
     var tb: [192]u8 = undefined;
     const target = try std.mem.print(&tb, "{s}/outside.txt", .{origin_d});
     var zb: [192]u8 = undefined;
@@ -8714,10 +7493,7 @@ test "openCache creates owner-only data files and tightens leftovers" {
     try std.testing.expectEqual(@as(i32, 0), sys.statPath(data_dir, &dst));
     try std.testing.expectEqual(@as(c.mode_t, 0o700), dst.st_mode & 0o777);
 
-    // The cache root itself is owner-only too: it holds status.json and
-    // the handover names, and a world-searchable root lets any local uid
-    // plant a symlink at those names. A leftover 0755 root (pre-0700
-    // daemon, or operator-created) is tightened the same way.
+    // Cache root (holding `status.json`, `update.req`/`update.ack`) is tightened from 0755 to 0700.
     {
         var rb: [sys.c.PATH_MAX]u8 = undefined;
         const rootp = sys.joinZ(&rb, cache_d, "") catch return error.TestUnexpectedResult;
@@ -8727,10 +7503,7 @@ test "openCache creates owner-only data files and tightens leftovers" {
         try std.testing.expectEqual(@as(c.mode_t, 0o700), dst.st_mode & 0o777);
     }
 
-    // Leftover 0755 `data/`/`meta/`/`pin/` (pre-0700 daemon) stay world-
-    // listable until ensureLayout fchmods them: mkdirAll treats EEXIST as
-    // success without touching mode. A co-tenant blocked by origin modes
-    // could otherwise `ls` which weights are cached or pinned.
+    // Leftover 0755 `data/`/`meta/`/`pin/` dirs are tightened to 0700 by `ensureLayout`.
     for ([_][]const u8{ "data", "meta", "pin" }) |sub| {
         const dir = try st.cacheSubPath(&db, sub, "");
         try std.testing.expectEqual(@as(i32, 0), c.chmod(dir, 0o755));
@@ -8752,8 +7525,7 @@ test "openCache creates owner-only data files and tightens leftovers" {
     try std.testing.expectEqual(@as(i32, 0), sys.statPath(path, &stbuf));
     try std.testing.expectEqual(@as(c.mode_t, 0o600), stbuf.st_mode & 0o777);
 
-    // A leftover world-readable data file is tightened on the next open,
-    // not left at the mode O_CREAT ignored because the name already existed.
+    // Leftover 0644 data file is tightened to 0600 on reopen (`O_CREAT` ignores mode on existing).
     f.mu.lockUncancelable(std.testing.io);
     sys.close(f.cache_fd);
     f.cache_fd = -1;
@@ -8763,10 +7535,7 @@ test "openCache creates owner-only data files and tightens leftovers" {
     try std.testing.expectEqual(@as(i32, 0), sys.statPath(path, &stbuf));
     try std.testing.expectEqual(@as(c.mode_t, 0o600), stbuf.st_mode & 0o777);
 
-    // Nested parents under data/meta/pin must be 0700 too: a 0755 `pin/gguf`
-    // or `meta/gguf` would list which nested weights are cached/pinned even
-    // when the files themselves are 0600. openCache already used 0700 for
-    // data/; pin and sidecar saves used to mkdirAll 0755.
+    // Nested parents under `data/`/`meta/`/`pin/` must also be 0700 (not 0755).
     const nested = try st.get("gguf/w.bin", 32, sys.monoSec(std.testing.io));
     defer st.releaseFile(nested);
     try std.testing.expect(st.openCache(nested) >= 0);
@@ -8780,8 +7549,7 @@ test "openCache creates owner-only data files and tightens leftovers" {
     const pin_fp = try st.cachePinPath(&db, "gguf/w.bin");
     try std.testing.expectEqual(@as(i32, 0), sys.statPath(pin_fp, &dst));
     try std.testing.expectEqual(@as(c.mode_t, 0o600), dst.st_mode & 0o777);
-    // Leftover 0644 pin marker (writeFileNoFollow used to create these)
-    // is tightened on the next pin, matching leftover data files.
+    // Leftover 0644 pin marker is tightened to 0600 on next pin.
     try std.testing.expectEqual(@as(i32, 0), c.chmod(pin_fp, 0o644));
     try std.testing.expectEqual(@as(i32, 0), st.setPin("gguf/w.bin", true));
     try std.testing.expectEqual(@as(i32, 0), sys.statPath(pin_fp, &dst));
@@ -8814,10 +7582,7 @@ test "loadBits refuses a symlink planted at the sidecar path" {
     defer st.deinit();
     try std.testing.expectEqual(@as(i32, 0), st.ensureLayout());
 
-    // A filled sidecar next to the artifact name: following a planted
-    // link would mark piece 0 filled over hole zeros. O_NOFOLLOW must
-    // treat the link as unreadable and start empty. Basename target so
-    // a following open would resolve (cwd-relative targets would not).
+    // Planted symlink to a filled sidecar (basename target): `O_NOFOLLOW` must refuse and start empty.
     var bits = try piece.Bitfield.init(gpa, piece.count(16, 16));
     defer bits.deinit(gpa);
     bits.set(0);
@@ -8853,12 +7618,8 @@ test "origin access refuses a symlink planted at the model path" {
     defer st.deinit();
     try std.testing.expectEqual(@as(i32, 0), st.ensureLayout());
 
-    // O_NOFOLLOW contract on the origin tier: the origin is shared storage a
-    // co-tenant can plant names in, so a symlink at a model path must never
-    // turn the daemon's stat/pread/pwrite/fsync/statfs into reads or writes
-    // of the link's client-local target. statOrigin reports S_IFLNK (every
-    // caller's S_IFREG gate then rejects fail-closed), and data/statfs/fsync
-    // answer ELOOP.
+    // Origin `O_NOFOLLOW`: planted symlink surfaces as `S_IFLNK` on `statOrigin` and fails
+    // ELOOP on pread/pwrite/fsync/statfs without touching the target.
     var tb: [192]u8 = undefined;
     const target = try std.mem.print(&tb, "{s}/secret.txt", .{origin_d});
     var zb: [192]u8 = undefined;
@@ -8906,11 +7667,7 @@ test "origin access refuses a FIFO planted at the model path" {
     defer st.deinit();
     try std.testing.expectEqual(@as(i32, 0), st.ensureLayout());
 
-    // A FIFO at a model name would hang open(2) without O_NONBLOCK and
-    // wedge a FUSE worker (or peer /data hydration) until a reader/writer
-    // appears. The flag is ignored on regular files; on a FIFO, O_RDONLY
-    // returns immediately and pread fails ESPIPE, O_WRONLY fails ENXIO
-    // when no reader is waiting.
+    // Origin `O_NONBLOCK`: FIFO fails immediately (ESPIPE on pread, ENXIO on writer-less pwrite) without hanging.
     var lb: [sys.c.PATH_MAX]u8 = undefined;
     const lp = try st.originPath(&lb, "fifo.gguf");
     try std.testing.expectEqual(@as(c_int, 0), c.mkfifo(lp, 0o600));
@@ -8918,8 +7675,7 @@ test "origin access refuses a FIFO planted at the model path" {
     var rbuf: [8]u8 = undefined;
     try std.testing.expectEqual(-c.ESPIPE, st.originPread("fifo.gguf", &rbuf, 0));
     try std.testing.expectEqual(-c.ENXIO, st.originPwrite("fifo.gguf", rbuf[0..5], 0));
-    // O_RDONLY|O_NONBLOCK of a FIFO returns immediately; fsync on a pipe
-    // is EINVAL, not a hang.
+    // `O_RDONLY|O_NONBLOCK` FIFO fsync fails EINVAL without hanging.
     try std.testing.expectEqual(-c.EINVAL, st.originFsync("fifo.gguf", false));
 }
 
@@ -8962,11 +7718,7 @@ test "late finisher on a forgotten entry does not resurrect the sidecar" {
     var mb: [sys.c.PATH_MAX]u8 = undefined;
     var stbuf: c.struct_stat = undefined;
 
-    // A fill claimed before a concurrent unlink: forget purges the artifacts
-    // while this reference is outstanding; the late finishPiece must drop
-    // the claim without saving. Regression: saving unconditionally recreated
-    // a sidecar naming filled pieces over a data file that no longer exists,
-    // and a same-size recreate would trust those bits and serve hole zeros.
+    // Fill claimed before `forget`: late `finishPiece` must drop claim without recreating a sidecar.
     const f = try st.get("late.bin", 64, sys.monoSec(std.testing.io));
     try std.testing.expect((try st.beginFill(f, 0, sys.monoSec(std.testing.io))) == .len);
     st.forget("late.bin");
@@ -8975,8 +7727,7 @@ test "late finisher on a forgotten entry does not resurrect the sidecar" {
     try std.testing.expect(sys.statPath(mp, &stbuf) != 0);
     st.releaseFile(f);
 
-    // Same contract for the write-through path: copyIntoCache on a dead
-    // entry reports failure instead of marking and saving bits.
+    // `copyIntoCache` on a dead entry must fail without marking or saving.
     const f2 = try st.get("late2.bin", 64, sys.monoSec(std.testing.io));
     defer st.releaseFile(f2);
     try std.testing.expect(st.openCache(f2) >= 0);
@@ -8985,9 +7736,7 @@ test "late finisher on a forgotten entry does not resurrect the sidecar" {
     try std.testing.expect(!st.copyIntoCache(f2, 0, "0123456789abcdef"));
     try std.testing.expect(sys.statPath(mp2, &stbuf) != 0);
 
-    // The dead stamp must be visible to any file.mu holder that follows the
-    // purge: finishPiece's skip runs under the same lock forget stamped in,
-    // so there is no window where the save slips through.
+    // `dead` stamp under `file.mu` serializes against `finishPiece` so no save slips through.
     const f3 = try st.get("late3.bin", 64, sys.monoSec(std.testing.io));
     defer st.releaseFile(f3);
     st.forget("late3.bin");
@@ -8998,12 +7747,7 @@ test "late finisher on a forgotten entry does not resurrect the sidecar" {
 }
 
 test "forget racing the last releaseFile cannot double-free" {
-    // Regression harness for the freed-flag contract: forget's refs==0 check
-    // and the last releaseFile's dead check can both fire on the same entry
-    // when a reference is dropped concurrently with the map removal. The
-    // testing allocator aborts on any double-free of the entry, its rel
-    // copy, or its bitfield. With the winner flag the race is benign; this
-    // loop pins that the concurrent path stays allocation-safe.
+    // Concurrency stress: `forget` racing `releaseFile` must never double-free (checked by testing allocator).
     const gpa = std.testing.allocator;
     var ob: [128]u8 = undefined;
     var cb: [128]u8 = undefined;
@@ -9022,8 +7766,7 @@ test "forget racing the last releaseFile cannot double-free" {
             var i: usize = 0;
             while (!stop.load(.acquire)) : (i += 1) {
                 s.forget("race.bin");
-                // A fixed bound so a wedged thread cannot hang the suite; the
-                // interleaving needs the forget to land inside a release.
+                // Bounded iteration cap so a wedged thread cannot hang the suite.
                 if (i > 100_000) break;
             }
         }
@@ -9039,8 +7782,7 @@ test "forget racing the last releaseFile cannot double-free" {
     done.store(true, .release);
     forgetter.join();
     joined = true;
-    // The allocator abort is the double-free check; the store must still
-    // serve the path once the race has stopped.
+    // Store remains usable after the race ends.
     const f = try st.get("race.bin", 64, sys.monoSec(std.testing.io));
     defer st.releaseFile(f);
     try std.testing.expectEqual(@as(u64, 64), f.size);
@@ -9061,8 +7803,7 @@ test "completeFill records the trusted digest; expectedHash and clearHashes obey
 
     const f = try st.get("h.bin", 16, sys.monoSec(std.testing.io));
     defer st.releaseFile(f);
-    // No manifest and no local admit: no trusted hash, so a peer fill of
-    // this piece would be refused upstream (expectedHash null -> origin).
+    // No manifest or local fill -> `expectedHash` returns null (forces origin fill).
     try std.testing.expect(st.expectedHash(f, 0, 0) == null);
     var h: [piece.digest_len]u8 = undefined;
     piece.digest("0123456789abcdef", &h);
@@ -9107,9 +7848,7 @@ test "copyIntoCache records fully covered piece digests and drops boundary ones"
     // Piece 0 was never written: no hash.
     try std.testing.expect(st.expectedHash(f, 0, 0) == null);
 
-    // A 20-byte write at 0 fully covers piece 0 and partially covers piece
-    // 1: piece 0's digest is recorded (from the buffer), piece 1's old
-    // digest must be dropped (its bytes are now a mix of old and new).
+    // 20-byte write at 0 covers piece 0 (records digest) and partially overlaps piece 1 (drops old digest).
     const w20 = "0123456789abcdefXXXX";
     try std.testing.expect(st.copyIntoCache(f, 0, w20));
     var h0: [piece.digest_len]u8 = undefined;
@@ -9278,8 +8017,7 @@ test "manifest publish then load: a fresh store verifies peer expectations from 
     try std.testing.expectEqual(@as(i32, 0), writer.completeFill(wf, 1, "ABCDEFGHIJKLMNOP", h1, sys.monoSec(std.testing.io)));
     writer.publishManifest(wf);
 
-    // A second store (a cold reader) with no local fills loads the manifest
-    // from origin and can verify peer fills immediately.
+    // Cold reader store loads the published origin manifest and gets trusted hashes.
     var reader = Store.init(gpa, std.testing.io, origin_d, cache_d, 16);
     defer reader.deinit();
     try std.testing.expectEqual(@as(i32, 0), reader.ensureLayout());
@@ -9291,8 +8029,7 @@ test "manifest publish then load: a fresh store verifies peer expectations from 
     try std.testing.expectEqualSlices(u8, &h1, &got1);
     try std.testing.expect(reader.expectedHash(rf, 2, 0) == null);
 
-    // A manifest for a different grid or size is ignored: the trust
-    // reference only applies to this file on this grid.
+    // Manifest with mismatched `piece_size` or `file_size` is ignored.
     var other = Store.init(gpa, std.testing.io, origin_d, cache_d, 32);
     defer other.deinit();
     const of = try other.get("m.bin", 32, sys.monoSec(std.testing.io));
@@ -9320,8 +8057,7 @@ test "reconcile drops every trusted hash with the old marks" {
     try std.testing.expectEqual(@as(u32, 16), (try st.beginFill(f, 0, sys.monoSec(std.testing.io))).len);
     try std.testing.expectEqual(@as(i32, 0), st.completeFill(f, 0, "0123456789abcdef", h, sys.monoSec(std.testing.io)));
     try std.testing.expect(st.expectedHash(f, 0, 0) != null);
-    // The same entry observed at a new size reconciles: bits and digests
-    // both reset, and the stale sidecar's claim is wiped.
+    // Size change reconciles: resets both bits and digests.
     const f2 = try st.get("r.bin", 32, sys.monoSec(std.testing.io));
     defer st.releaseFile(f2);
     try std.testing.expectEqual(f, f2);
@@ -9340,12 +8076,8 @@ test "a transient manifest absence is retried and picked up after publication" {
     const cache_d = try sys.scratchDir(&cb, "modelfs-c-manifest-retry");
     defer sys.deleteTree(std.testing.io, cache_d);
 
-    // Reader misses first (the writer has not published yet). The absence
-    // must be transient: an NFS negative cache can hide the manifest for a
-    // moment after the writer's close, and remembering it would disable
-    // peer fills for the whole entry lifetime. Virtual instants: the retry
-    // gate is a function of now_ms, so the miss, the still-too-soon lookup,
-    // and the due lookup run with no sleep.
+    // Missing manifest must retry after `manifest_retry_ms` (NFS negative cache / close
+    // lag), driven deterministically via virtual `now_ms`.
     var reader = Store.init(gpa, std.testing.io, origin_d, cache_d, 16);
     defer reader.deinit();
     try std.testing.expectEqual(@as(i32, 0), reader.ensureLayout());
@@ -9367,8 +8099,7 @@ test "a transient manifest absence is retried and picked up after publication" {
     try std.testing.expectEqual(@as(i32, 0), writer.completeFill(wf, 0, "0123456789abcdef", h0, sys.monoSec(std.testing.io)));
     writer.publishManifest(wf);
 
-    // Not yet due: the first miss stamped retry_at = t0 + 5. Exclusive of
-    // the boundary's predecessor, inclusive of the instant itself.
+    // Boundary check (`retry_at = t0 + 5`): exclusive before, inclusive at `t0 + 5`.
     try std.testing.expect(reader.expectedHash(rf, 0, t0) == null);
     try std.testing.expect(reader.expectedHash(rf, 0, t0 + 4) == null);
     const got = reader.expectedHash(rf, 0, t0 + 5).?;
@@ -9391,11 +8122,8 @@ test "a manifest load in flight singleflights the other hydrators" {
     defer st.releaseFile(f);
     const t0: i64 = 1000;
 
-    // No manifest exists, so every load misses. With the claim held (one
-    // hydrator is inside the origin read), a second caller must not start
-    // its own read of an artifact that reaches max_manifest_bytes: it
-    // falls through to the hash lookup and misses, which is the same
-    // answer a node with no manifest gets, and the piece origin-fills.
+    // With `manifest_loading` held (singleflight), a second caller falls through to null
+    // (origin fill) instead of starting a duplicate origin read.
     f.mu.lockUncancelable(std.testing.io);
     f.manifest_loading = true;
     f.mu.unlock(std.testing.io);
@@ -9404,8 +8132,7 @@ test "a manifest load in flight singleflights the other hydrators" {
     try std.testing.expect(f.manifest_loading);
     f.mu.unlock(std.testing.io);
 
-    // The claim is released once the in-flight load returns, so the entry
-    // is not wedged into permanent unverified peer fills.
+    // Once released, the next load runs and does not stay wedged.
     f.mu.lockUncancelable(std.testing.io);
     f.manifest_loading = false;
     f.mu.unlock(std.testing.io);
@@ -9421,11 +8148,9 @@ test "OriginId.contentChanged is newer mtime, newer ctime, or ino" {
     const newer_nsec = OriginId{ .mtime_sec = 10, .mtime_nsec = 6, .ctime_sec = 10, .ctime_nsec = 6, .ino = 1, .known = true };
     const older = OriginId{ .mtime_sec = 9, .ctime_sec = 9, .ino = 1, .known = true };
     const other_ino = OriginId{ .mtime_sec = 10, .mtime_nsec = 5, .ctime_sec = 10, .ctime_nsec = 5, .ino = 2, .known = true };
-    // Same mtime, newer ctime: a rewrite inside one mtime tick, or with
-    // mtime pinned by utimensat. mtime alone cannot see it.
+    // Same mtime, newer ctime (same-tick or `utimensat`-pinned rewrite).
     const ctime_only = OriginId{ .mtime_sec = 10, .mtime_nsec = 5, .ctime_sec = 10, .ctime_nsec = 6, .ino = 1, .known = true };
-    // Older mtime, newer ctime: the writer's clock stepped backward
-    // between writes. That is a rewrite, not NFS lag.
+    // Older mtime, newer ctime (clock stepped backward): rewrite, not NFS lag.
     const clock_stepped_back = OriginId{ .mtime_sec = 9, .ctime_sec = 11, .ino = 1, .known = true };
     const unknown = OriginId{};
     try std.testing.expect(OriginId.contentChanged(a, newer_sec));
@@ -9463,8 +8188,7 @@ test "OriginId.newerThanMtime is a strictly newer write than the sampled artifac
     var newer: c.struct_stat = undefined;
     newer.st_mtim = .{ .tv_sec = 10, .tv_nsec = 6 };
     newer.st_ctim = .{ .tv_sec = 10, .tv_nsec = 6 };
-    // Same mtime as the identity, earlier ctime: a pinned-mtime rewrite
-    // the sampled artifact predates.
+    // Same mtime, older ctime: artifact predates a pinned-mtime rewrite.
     var ctime_older: c.struct_stat = undefined;
     ctime_older.st_mtim = .{ .tv_sec = 10, .tv_nsec = 5 };
     ctime_older.st_ctim = .{ .tv_sec = 10, .tv_nsec = 4 };
@@ -9524,14 +8248,11 @@ test "OriginId ctime move detects a preserved-mtime rewrite; v1 falls back" {
     const lag = OriginId{ .mtime_sec = 90, .mtime_nsec = 0, .ino = 7, .ctime_sec = 100, .ctime_nsec = 0, .known = true, .ctime_known = true };
     try std.testing.expect(!OriginId.contentChanged(a, lag));
     try std.testing.expect(OriginId.strictlyOlderSameIno(a, lag));
-    // v1 identity (no ctime stamp) against a v2 one: mtime rules only, so a
-    // preserved-mtime rewrite is invisible -- the pre-ctime limitation,
-    // kept deliberately for mixed-version fleets.
+    // Mixed v1/v2 falls back to mtime-only rules (preserves mixed-version fleet compatibility).
     const v1 = OriginId{ .mtime_sec = 100, .mtime_nsec = 0, .ino = 7, .known = true };
     try std.testing.expect(!OriginId.contentChanged(v1, preserved));
     try std.testing.expect(!OriginId.contentChanged(a, v1));
-    // eql across versions compares mtime+ino, so a legacy manifest still
-    // matches a current entry (no retry loop against pre-upgrade writers).
+    // Cross-version `eql` compares `mtime + ino` so legacy manifests match current entries.
     try std.testing.expect(OriginId.eql(v1, a));
     try std.testing.expect(OriginId.eql(a, v1));
     // read/write round trip carries ctime; readSized splits v1 from v2.
@@ -9563,8 +8284,7 @@ test "preserved-mtime same-size rewrite wipes cache marks via ctime" {
 
     const t0: i64 = 1_000;
     const id1 = OriginId{ .mtime_sec = 100, .mtime_nsec = 0, .ino = 7, .ctime_sec = 100, .ctime_nsec = 0, .known = true, .ctime_known = true };
-    // Rewrite landed with the original mtime restored (cp -a): only the
-    // ctime stamp moved.
+    // Pinned-mtime rewrite (`cp -a`): only ctime advanced.
     const id2 = OriginId{ .mtime_sec = 100, .mtime_nsec = 0, .ino = 7, .ctime_sec = 101, .ctime_nsec = 0, .known = true, .ctime_known = true };
     const f = try st.getIdentified("ctime.bin", 16, id1, t0);
     var h: [piece.digest_len]u8 = undefined;
@@ -9797,18 +8517,13 @@ test "same-size rewrite does not load a stale origin manifest" {
     defer st.releaseFile(f2);
     try std.testing.expectEqual(f, f2);
     st.releaseFile(f);
-    // The origin still holds id1's manifest (same path, same size). Its
-    // hashes must not become the trust reference for id2: a peer that
-    // still has the old piece would then verify and land as the new file.
+    // Origin still has `id1`'s same-size manifest; must not verify peer fills for `id2`.
     try std.testing.expect(st.expectedHash(f2, 0, 0) == null);
 }
 
 test "same-size rewrite does not resurrect hashes from a stale manifest" {
-    // Writer publishes hashes for content A. A later same-size rewrite
-    // (newer mtime) wipes this node's map; the still-published manifest
-    // names A's digests and the same file_size, so a load that only
-    // checked size would reinstall them and a peer fill would admit A's
-    // bytes as the new object.
+    // After a same-size rewrite (newer mtime), the older still-published manifest for A
+    // must not reload A's digests as current.
     const gpa = std.testing.allocator;
     var ob: [128]u8 = undefined;
     var cb: [128]u8 = undefined;
@@ -9839,9 +8554,7 @@ test "same-size rewrite does not resurrect hashes from a stale manifest" {
     st.publishManifest(f);
     try std.testing.expectEqualSlices(u8, &h_old, &st.expectedHash(f, 0, 0).?);
 
-    // Identity strictly newer than the just-published manifest, matching a
-    // rewrite whose origin mtime moved after that publish. Virtual: the
-    // origin file is not rewritten, only the identity the entry observes.
+    // Virtual identity strictly newer than the manifest's mtime.
     const id2 = OriginId{
         .mtime_sec = id1.mtime_sec + 10,
         .mtime_nsec = id1.mtime_nsec,
@@ -9896,8 +8609,7 @@ test "forgotten entry refuses openCache and saveBits without touching recreated 
     try std.testing.expectEqual(@as(u32, 16), (try st.beginFill(new_f, 0, 1_000)).len);
     try std.testing.expectEqual(@as(i32, 0), st.completeFill(new_f, 0, "NEWDATA_NEWDATA!", null, 1_000));
 
-    // The forgotten entry must refuse both openCache and saveBits rather than
-    // opening/truncating cache/data/<rel> or overwriting cache/meta/<rel>.
+    // Forgotten entry refuses `openCache` and `saveBits`.
     try std.testing.expectEqual(@as(i32, -c.ENOENT), st.openCache(old_f));
     old_f.mu.lockUncancelable(std.testing.io);
     const saved = st.saveBits(old_f, false);
@@ -10027,11 +8739,7 @@ test "cullBatch punches nothing when the cache data path does not fit" {
     const cache_d = try sys.scratchDir(&cb, "modelfs-c-cull-long");
     defer sys.deleteTree(std.testing.io, cache_d);
 
-    // A cache root so long that cache+"/data" cannot fit PATH_MAX: both
-    // disk-cull entry points refuse (0/false) instead of dereferencing a
-    // truncated root, and the warn names the cache. The return values are
-    // the contract cullLoop sees; the journal line is pinned by the
-    // punchDiskBatch sibling warns, not captured here.
+    // Cache root past `PATH_MAX`: both disk-cull entry points refuse cleanly (0/false).
     var long_buf: [sys.c.PATH_MAX + 64]u8 = undefined;
     @memset(&long_buf, 'x');
     const long_cache = long_buf[0 .. sys.c.PATH_MAX - 2];
@@ -10172,10 +8880,8 @@ test "cullBatch paginates past more than idle_sample_cap pinned or empty entries
     defer st.deinit();
     try std.testing.expectEqual(@as(i32, 0), st.ensureLayout());
 
-    // Create 35 older idle entries (> idle_sample_cap = 32) that have 0 pieces
-    // cached (empty) or are pinned, followed by 1 newer unpinned entry with 2
-    // cached pieces. Without cursor pagination, cullMemBatch would inspect only
-    // the 32 oldest, punch 0, and leave the 36th entry uncullable.
+    // 35 older empty/pinned entries (> `idle_sample_cap = 32`) before 1 newer cullable
+    // entry: cursor pagination must advance past them and punch the 36th entry.
     var nbuf: [32]u8 = undefined;
     for (0..35) |i| {
         const name = try std.mem.print(&nbuf, "older-{d:0>3}.bin", .{i});
@@ -10241,13 +8947,11 @@ test "reapIdle Phase 2 preserves cache_fd when entry is still referenced" {
     const fd0 = st.openCache(f);
     try std.testing.expect(fd0 >= 0);
 
-    // Caller still holds a ref (refs == 2 -> Phase 1 skips; even if a second
-    // ref arrives between Phase 1 and Phase 2, Phase 2 checks refs == 2).
+    // Caller holds a ref (`refs == 2`): `reapIdle` skips closing fd or evicting.
     st.reapIdle(1_000, 100);
     try std.testing.expectEqual(fd0, f.cache_fd);
 
-    // Drop our ref so only Store.files owns f; mark piece 0 so reapIdle
-    // closes the idle fd without evicting the entry.
+    // Mark piece 0 and drop caller ref so `reapIdle` closes the idle fd without evicting.
     const page: [4096]u8 = @splat('R');
     try std.testing.expectEqual(@as(u32, 4096), (try st.beginFill(f, 0, 100)).len);
     try std.testing.expectEqual(@as(i32, 0), st.completeFill(f, 0, &page, null, 100));
@@ -10275,9 +8979,7 @@ test "completeFill shared content_mu permits concurrent beginXfer without blocki
     const f = try st.get("shared.bin", 32, 1_000);
     defer st.releaseFile(f);
 
-    // Shared content_mu (as held by completeFill) does not set content_active,
-    // so beginXfer stays on the lock-free fast path and another shared fill
-    // can run concurrently.
+    // Shared `content_mu` (`completeFill`) leaves `content_active = false`, keeping `beginXfer` lock-free.
     f.content_mu.lockSharedUncancelable(std.testing.io);
     defer f.content_mu.unlockShared(std.testing.io);
     try std.testing.expect(!f.content_active.load(.seq_cst));
@@ -10311,8 +9013,7 @@ test "distrust serializes on content_mu and copyIntoCacheLocked refuses stale wr
     try std.testing.expect(st.copyIntoCache(f, 0, &page));
     try std.testing.expect(st.bitSet(f, 0));
 
-    // Part A: distrust blocks while exclusive content_mu is held, then drops
-    // marks and sidecar once content_mu releases.
+    // Part A: `distrust` waits for exclusive `content_mu`, then clears marks and sidecar.
     st.lockContent(f);
     var done = std.atomic.Value(bool).init(false);
     const t = try std.Thread.spawn(.{}, struct {
@@ -10328,8 +9029,7 @@ test "distrust serializes on content_mu and copyIntoCacheLocked refuses stale wr
     try std.testing.expect(done.load(.acquire));
     try std.testing.expect(!st.bitSet(f, 0));
 
-    // Part B: if distrust's OOM fallback bumped writes during pwriteAll,
-    // copyIntoCacheLocked sees writes != pre_writes and refuses to mark/save.
+    // Part B: `distrust` OOM fallback bumping `writes` causes `copyIntoCacheLocked` to skip mark/save.
     st.lockContent(f);
     defer st.unlockContent(f);
     f.mu.lockUncancelable(std.testing.io);
@@ -10375,8 +9075,7 @@ test "finishPiece persists sidecar via sidecar_mu and coalesces saved_bits_gen" 
     defer side.deinit(gpa);
     try std.testing.expectEqual(@as(u32, 2), side.filled());
 
-    // Group-commit coalescing: once saved_bits_gen >= target_gen, persistSidecar
-    // returns immediately without touching disk.
+    // Group-commit coalescing: `saved_bits_gen >= target_gen` skips disk I/O.
     f.mu.lockUncancelable(std.testing.io);
     const saved = f.saved_bits_gen;
     try std.testing.expectEqual(f.bits_gen, saved);
@@ -10446,8 +9145,7 @@ test "sub-piece unmarked writes skip cache file creation and patch marked pieces
     defer st.deinit();
     try std.testing.expectEqual(@as(i32, 0), st.ensureLayout());
 
-    // Sequential 16-byte writes into a 64-byte piece grid: fullCover is empty
-    // and no piece is marked, so cache/data/sub.bin must not even be created.
+    // Sub-piece 16B writes into 64B pieces (empty `fullCover`, no marks) do not create `cache/data/sub.bin`.
     const chunk: [16]u8 = @splat('W');
     st.cacheFillIdentified("sub.bin", 16, 0, &chunk, OriginId{}, 1_000);
     st.cacheFillIdentified("sub.bin", 32, 16, &chunk, OriginId{}, 1_000);
@@ -10461,8 +9159,7 @@ test "sub-piece unmarked writes skip cache file creation and patch marked pieces
     var dst: c.struct_stat = undefined;
     try std.testing.expectEqual(@as(i32, -c.ENOENT), sys.lstatPath(dp, &dst));
 
-    // Once a full 64-byte piece is written, cache_fd opens and marks piece 0;
-    // a subsequent sub-piece patch inside marked piece 0 updates cached bytes.
+    // Full 64B piece opens `cache_fd` and marks piece 0; later sub-piece patch updates cached bytes.
     const full: [64]u8 = @splat('F');
     st.cacheFillIdentified("sub.bin", 64, 0, &full, OriginId{}, 1_000);
     try std.testing.expect(st.bitSet(f, 0));
@@ -10496,10 +9193,8 @@ test "reconcile re-checks origin_id under sidecar_mu and wipes on concurrent con
     try std.testing.expectEqual(@as(i32, 0), st.completeFill(f, 0, &page, null, 1_000));
     try std.testing.expect(st.bitSet(f, 0));
 
-    // Hold sidecar_mu so thread 1 (observing idB) pauses after dropping f.mu
-    // with need_adopt == true, then stamp idA on f before releasing sidecar_mu.
-    // Thread 1 must re-check under sidecar_mu -> f.mu, detect the conflict,
-    // and fall through to the wipe path instead of silently overwriting idA.
+    // Hold `sidecar_mu` so thread 1 (`idB`) pauses with `need_adopt == true`, then stamp
+    // `idA`; on resume thread 1 must re-check under `sidecar_mu -> f.mu` and wipe instead of clobbering `idA`.
     const id_a = OriginId{ .known = true, .ino = 100, .mtime_sec = 10, .mtime_nsec = 0 };
     const id_b = OriginId{ .known = true, .ino = 200, .mtime_sec = 20, .mtime_nsec = 0 };
 
@@ -10546,9 +9241,8 @@ test "readServedLocked clamps cache reads to shrunk entry size and falls back to
     const body: [32]u8 = @splat('Z');
     try std.testing.expect(st.copyIntoCache(f, 0, &body));
 
-    // Hold xfer so reconcile shrinks f.size in memory (32 -> 20) while
-    // truncateCacheFd leaves cache_fd at 32 bytes on disk, wipes f.bits, and
-    // raises invalPending() until active transfers drain.
+    // Under `xfer`, `reconcile` shrinks `f.size` (32 -> 20) while deferring `ftruncate`,
+    // wiping `f.bits`, and raising `invalPending()` until transfers drain.
     var buf: [16]u8 = undefined;
     var hit = true;
     {
@@ -10558,17 +9252,15 @@ test "readServedLocked clamps cache reads to shrunk entry size and falls back to
         try std.testing.expect(f.invalPending());
         try std.testing.expectEqual(Store.FillClaim.raced, try st.beginFill(f, 1, 1_000));
 
-        // Subcase A: piece 1 is unmarked -> readServedClaimed MUST fall back to
-        // origin (never serving stale/sparse bytes from cache_fd) and clamp to 4B.
+        // Subcase A: unmarked piece 1 -> `readServedClaimed` falls back to origin and clamps to 4B.
         try std.testing.expectEqual(@as(isize, 4), st.readServedClaimed(f, &buf, 16, 1_000, &hit));
         try std.testing.expect(!hit);
         try std.testing.expectEqualSlices(u8, "OOOO", buf[0..4]);
     }
     try std.testing.expect(!f.invalPending());
 
-    // Subcase B: once the pre-shrink xfer drains, cache_fd is still 32 bytes on
-    // disk (truncate_deferred == true). Re-fill piece 1 at 4 bytes and verify
-    // readServedClaimed clamps cache reads to 4 bytes ([16..20)) and 0 at EOF.
+    // Subcase B: after pre-shrink `xfer` drains (`truncate_deferred == true`, `cache_fd` still 32B),
+    // refill 4B piece 1 and verify `readServedClaimed` clamps to 4B ([16..20)) and 0 at EOF.
     st.beginXfer(f);
     defer st.endXfer(f);
     const tail: [4]u8 = @splat('C');
@@ -10605,8 +9297,7 @@ test "invalPending blocks completeFillMarked overwrite of cache_fd until active 
     const cfd = st.openCache(f);
     try std.testing.expect(cfd >= 0);
 
-    // Two concurrent readers hold xfer; an overwrite clears bit 0 and sets
-    // invalPending() without touching cache_fd.
+    // Two readers hold `xfer`; overwrite clears bit 0 and sets `invalPending()` without touching `cache_fd`.
     st.beginXfer(f);
     st.beginXfer(f);
     try std.testing.expect(!st.copyIntoCache(f, 0, &v2));
@@ -10618,8 +9309,7 @@ test "invalPending blocks completeFillMarked overwrite of cache_fd until active 
     try std.testing.expect(f.invalPending());
     try std.testing.expectEqual(Store.FillClaim.raced, try st.beginFill(f, 0, 1_000));
 
-    // Even a pre-claimed completeFillMarked must skip writePieceFd while
-    // invalPending() is set so cache_fd keeps V1 intact for the active reader.
+    // Pre-claimed `completeFillMarked` skips `writePieceFd` while `invalPending()` so V1 stays intact.
     f.mu.lockUncancelable(std.testing.io);
     try f.filling.put(gpa, 0, f.writes);
     f.mu.unlock(std.testing.io);
@@ -10654,8 +9344,7 @@ test "reconcile heals deferred bitfield resize and ftruncate after xfer ends" {
     defer st.deinit();
     try std.testing.expectEqual(@as(i32, 0), st.ensureLayout());
 
-    // Subcase A: deferred grow under xfer preserves piece 0 mark once healed,
-    // and finishPiece refuses to mark/persist out-of-range piece 1 until then.
+    // Subcase A: deferred grow under `xfer` preserves piece 0 once healed; piece 1 stays unmarkable until then.
     const fg = try st.get("grow-heal.bin", 16, 1_000);
     defer st.releaseFile(fg);
     const p0: [16]u8 = @splat('A');
@@ -10672,9 +9361,7 @@ test "reconcile heals deferred bitfield resize and ftruncate after xfer ends" {
     try std.testing.expectEqual(@as(u32, 1), fg.bits.nbits);
     st.unlockContentAndState(fg);
 
-    // Piece 1 fill while bits is still undersized must reject immediately as
-    // .raced (no fetch/hash/write) and skip in completeFillMarked without
-    // bumping bits_gen or reporting marked.
+    // Undersized `bits`: piece 1 `beginFill` returns `.raced` and `completeFillMarked` skips without bumping `bits_gen`.
     try std.testing.expectEqual(Store.FillClaim.raced, try st.beginFill(fg, 1, 1_000));
     try std.testing.expectEqual(Store.RangeReady.mismatch, st.pieceReady(fg, 1, 16));
     try std.testing.expectEqual(Store.RangeReady.mismatch, st.touchRangeMatches(fg, .{ .off = 16, .len = 16 }, 32, 1_000));
@@ -10686,8 +9373,7 @@ test "reconcile heals deferred bitfield resize and ftruncate after xfer ends" {
     fg.mu.unlock(std.testing.io);
     st.endXfer(fg);
 
-    // Next reconcile at same size (32) with xfer == 0 heals bits.nbits -> 2
-    // while keeping piece 0's mark intact; piece 1 now marks cleanly.
+    // Idle `reconcile(32)` heals `bits.nbits -> 2` preserving piece 0; piece 1 now marks cleanly.
     const fg2 = try st.get("grow-heal.bin", 32, 1_000);
     defer st.releaseFile(fg2);
     fg.mu.lockUncancelable(std.testing.io);
@@ -10702,8 +9388,7 @@ test "reconcile heals deferred bitfield resize and ftruncate after xfer ends" {
     try std.testing.expect(marked);
     try std.testing.expect(st.bitSet(fg, 1));
 
-    // Subcase B: same-piece-count shrink under xfer defers ftruncate; next
-    // reconcile at the shrunk size applies ftruncate once xfer == 0.
+    // Subcase B: same-piece-count shrink under `xfer` defers `ftruncate`; idle `reconcile` applies it.
     const fs = try st.get("shrink-heal.bin", 16, 1_000);
     defer st.releaseFile(fs);
     try std.testing.expect(st.copyIntoCache(fs, 0, &p0));
@@ -10778,9 +9463,8 @@ test "verifyExpect and healPieceIfGen reject stale write generations on same-siz
     try std.testing.expect(!st.healPieceIfGen(f, 0, w0, exp0.hash.heal_gen, 16));
     try std.testing.expect(st.bitSet(f, 0));
 
-    // ABA case: two verifiers sample (w1, hg1); first heals and a third
-    // refills at the SAME writes=w1; second verifier calling healPieceIfGen
-    // with stale hg1 must return false and preserve the valid refilled piece.
+    // ABA guard: two verifiers sample `(w1, hg1)`; first heals and piece refills at same
+    // `writes=w1`; second `healPieceIfGen(w1, hg1)` returns false, preserving the refill.
     const exp1 = st.verifyExpect(f, 0, 16, 1_000);
     try std.testing.expect(exp1 == .hash);
     try std.testing.expect(exp1.hash.writes > w0);
@@ -10826,8 +9510,7 @@ test "verifyExpect and expectedHash skip manifest loads on local hash hits and d
     var marked = false;
     try std.testing.expectEqual(@as(i32, 0), st.completeFillMarked(f, 0, &p0, h0, 1_000, &marked));
 
-    // Local hash hit on piece 0 and .not_ready on unmarked piece 1 must NOT
-    // trigger tryLoadManifest (manifest_size stays null, manifest_retry_at == 0).
+    // Local hash hit (piece 0) and `.not_ready` (piece 1) skip `tryLoadManifest`.
     try std.testing.expect(st.verifyExpect(f, 0, 16, 5_000) == .hash);
     try std.testing.expectEqual(Store.VerifyExpect.not_ready, st.verifyExpect(f, 1, 16, 5_000));
     try std.testing.expectEqualSlices(u8, &h0, &st.expectedHash(f, 0, 5_000).?);
@@ -10836,8 +9519,7 @@ test "verifyExpect and expectedHash skip manifest loads on local hash hits and d
     try std.testing.expectEqual(@as(i64, 0), f.manifest_retry_at);
     f.mu.unlock(std.testing.io);
 
-    // Stale tryLoadManifest outcomes (gen0 != file.writes OR size0 != file.size)
-    // on a missing manifest (.retry) must not clobber manifest_retry_at/manifest_size.
+    // Stale `tryLoadManifest` (`gen0 != writes` or `size0 != size`) must not clobber retry/size state.
     f.mu.lockUncancelable(std.testing.io);
     f.manifest_loading = true;
     const cur_gen = f.writes;
@@ -10858,9 +9540,7 @@ test "verifyExpect and expectedHash skip manifest loads on local hash hits and d
     try std.testing.expectEqual(@as(?u64, null), f.manifest_size);
     f.mu.unlock(std.testing.io);
 
-    // Publish a manifest holding a conflicting digest for piece 0 and h1 for
-    // piece 1; querying unhashed piece 1 loads piece 1 while keeping piece 0's
-    // local digest intact.
+    // Manifest with conflicting piece 0 + valid piece 1 loads piece 1 while preserving local piece 0 digest.
     var mdir: [sys.c.PATH_MAX]u8 = undefined;
     try std.testing.expectEqual(@as(i32, 0), sys.mkdirAll(std.mem.span(try st.manifestsDirPath(&mdir)), 0o755));
     var mpath: [sys.c.PATH_MAX]u8 = undefined;
@@ -10913,9 +9593,8 @@ test "manifest_gen advances on in-place finishPiece digest replacement" {
     const count_before = f.hashes.count();
     f.mu.unlock(std.testing.io);
 
-    // Replace piece 0's digest in place via finishPiece: writes, size, and
-    // hashes.count() stay unchanged, but manifest_gen MUST advance so an
-    // in-flight publishManifest cannot clear manifest_dirty.
+    // In-place digest swap via `finishPiece` keeps `writes`/`size`/`hashes.count()` equal
+    // but bumps `manifest_gen` so an in-flight `publishManifest` cannot clear `manifest_dirty`.
     try std.testing.expectEqual(@as(u32, 16), (try st.beginFill(f, 0, 1_000)).len);
     var marked = false;
     try std.testing.expectEqual(@as(i32, 0), st.completeFillMarked(f, 0, &page, new_h, 1_000, &marked));
@@ -10948,8 +9627,7 @@ test "two-epoch xfer clears invalPending under overlapping post-invalidation rea
     const v2: [16]u8 = @splat('B');
     try std.testing.expect(st.copyIntoCache(f, 0, &v1));
 
-    // Reader R1 claims active epoch 0; invalidation marks epoch 0 draining and
-    // switches active_epoch to 1.
+    // R1 claims epoch 0; invalidation marks epoch 0 draining and flips `active_epoch` to 1.
     const ep1 = st.beginXferEpoch(f);
     try std.testing.expect(!st.copyIntoCache(f, 0, &v2));
     try std.testing.expect(f.invalPending());
@@ -10959,8 +9637,7 @@ test "two-epoch xfer clears invalPending under overlapping post-invalidation rea
     try std.testing.expect(ep2 != ep1);
     try std.testing.expect(f.invalPending());
 
-    // R1 exits -> epoch 0 drains to 0 and clears invalPending IMMEDIATELY even
-    // though R2 is still holding epoch 1! R2 can now hydrate without starving.
+    // R1 exits -> epoch 0 drains to 0, clearing `invalPending` immediately while R2 holds epoch 1.
     st.endXferEpoch(f, ep1);
     try std.testing.expect(!f.invalPending());
     try std.testing.expect(f.xferBusy());
@@ -10991,8 +9668,7 @@ test "cull_empty negative cache skips empty entries in cullMemBatch and clears o
     try std.testing.expect(st.copyIntoCache(f, 0, &body));
     try std.testing.expect(!f.cull_empty.load(.acquire));
 
-    // Punching the last piece marks cull_empty = true so future cullMemBatch
-    // ticks skip this entry without touching file.mu or pinExists.
+    // Punching last piece sets `cull_empty = true` so future `cullMemBatch` skips it.
     try std.testing.expectEqual(@as(u32, 1), st.cullMemBatch(2_000, 4));
     try std.testing.expect(f.cull_empty.load(.acquire));
     try std.testing.expectEqual(@as(u32, 0), st.cullMemBatch(2_000, 4));
@@ -11021,8 +9697,7 @@ test "applyWriteThrough refuses zombie resurrection after unlink and forgets on 
 
     const payload: [16]u8 = @splat('W');
 
-    // Subcase A: live entry forgotten (unlink/rename) between snapshotWriteBase
-    // and applyWriteThrough must NOT resurrect a zombie entry in Store.files.
+    // Subcase A: forgotten live entry between `snapshotWriteBase` and `applyWriteThrough` inserts no zombie.
     {
         const f = try st.get("gone.bin", 16, 1_000);
         defer st.releaseFile(f);
@@ -11033,8 +9708,7 @@ test "applyWriteThrough refuses zombie resurrection after unlink and forgets on 
         try std.testing.expect(st.lookupRef("gone.bin") == null);
     }
 
-    // Subcase B: null pre-write entry raced by forget (purge_epoch bump) must
-    // NOT create a zombie entry.
+    // Subcase B: null pre-write entry raced by `forget` (`purge_epoch` bump) inserts no zombie.
     {
         const base = st.snapshotWriteBase("gone2.bin");
         st.forget("gone2.bin");
@@ -11042,9 +9716,7 @@ test "applyWriteThrough refuses zombie resurrection after unlink and forgets on 
         try std.testing.expect(st.lookupRef("gone2.bin") == null);
     }
 
-    // Subcase C: concurrent truncate/distrust advancing writes between
-    // snapshotWriteBase and applyWriteThrough detaches the live entry via
-    // detachAndDistrust while preserving operator pin markers.
+    // Subcase C: concurrent `writes` bump detaches via `detachAndDistrust` while preserving pins.
     {
         const f = try st.get("trunc.bin", 16, 1_000);
         defer st.releaseFile(f);
@@ -11057,9 +9729,7 @@ test "applyWriteThrough refuses zombie resurrection after unlink and forgets on 
         try std.testing.expect(st.pinExists("trunc.bin"));
     }
 
-    // Subcase D: unrelated path bumps purge_epoch while a reader inserts a
-    // live entry for cold rel -> applyWriteThrough (.raced_purge) must detach
-    // that live entry so it cannot serve stale pre-write bytes.
+    // Subcase D: `.raced_purge` with a newly inserted reader entry detaches that live entry.
     {
         const base = st.snapshotWriteBase("cold-race.bin");
         st.forget("unrelated.bin");
@@ -11071,8 +9741,7 @@ test "applyWriteThrough refuses zombie resurrection after unlink and forgets on 
         try std.testing.expect(st.lookupRef("cold-race.bin") == null);
     }
 
-    // Subcase E: bf becomes dead and a replacement live entry is inserted ->
-    // applyWriteThrough detaches the replacement entry instead of leaving stale bytes.
+    // Subcase E: `bf` dead with a replacement live entry -> `applyWriteThrough` detaches replacement.
     {
         const f1 = try st.get("repl.bin", 16, 1_000);
         defer st.releaseFile(f1);
@@ -11086,8 +9755,7 @@ test "applyWriteThrough refuses zombie resurrection after unlink and forgets on 
         try std.testing.expect(st.lookupRef("repl.bin") == null);
     }
 
-    // Subcase F: cross-node inode replacement (foreign_ino) or external growth
-    // past end (external_grow) detaches instead of adopting new ino over stale pieces.
+    // Subcase F: `foreign_ino` or `external_grow` detaches instead of adopting over stale pieces.
     {
         const id1 = OriginId{ .mtime_sec = 10, .mtime_nsec = 0, .ino = 100, .known = true };
         const id2 = OriginId{ .mtime_sec = 20, .mtime_nsec = 0, .ino = 200, .known = true };
@@ -11101,8 +9769,7 @@ test "applyWriteThrough refuses zombie resurrection after unlink and forgets on 
         try std.testing.expect(st.lookupRef("ino-swap.bin") == null);
     }
 
-    // Subcase G: detachAndDistrust unlinks BOTH data/ and meta/ (orphan-inode
-    // isolation) while keeping pin/ intact.
+    // Subcase G: `detachAndDistrust` unlinks both `data/` and `meta/` (orphan-inode isolation), keeping `pin/`.
     {
         const f = try st.get("iso.bin", 16, 1_000);
         defer st.releaseFile(f);
@@ -11122,9 +9789,8 @@ test "applyWriteThrough refuses zombie resurrection after unlink and forgets on 
         try std.testing.expect(st.pinExists("iso.bin"));
     }
 
-    // Subcase H: concurrent identical-content rewrite bumps write_seq even when
-    // copyIntoCacheLocked takes the identical-hash fast path (writes unchanged),
-    // so an out-of-order writer cannot overwrite cache with stale bytes.
+    // Subcase H: identical-content rewrite still bumps `write_seq` (even with `writes`
+    // unchanged on fast path) so an out-of-order stale writer detaches.
     {
         const id0 = OriginId{ .mtime_sec = 10, .mtime_nsec = 0, .ino = 300, .known = true };
         const id1 = OriginId{ .mtime_sec = 11, .mtime_nsec = 0, .ino = 300, .known = true };
@@ -11144,16 +9810,14 @@ test "applyWriteThrough refuses zombie resurrection after unlink and forgets on 
         const base_w1 = st.snapshotWriteBase("seq.bin");
         defer if (base_w1.file) |bf| st.releaseFile(bf);
 
-        // W1 applies identical bytes first: takes fast path (writes stays 0),
-        // but write_seq advances 0 -> 1.
+        // W1 hits identical-content fast path (`writes` stays 0, `write_seq`: 0 -> 1).
         st.applyWriteThrough(base_w1, "seq.bin", 16, 16, 0, &aaaa, id2, 1_000);
         f.mu.lockUncancelable(std.testing.io);
         try std.testing.expectEqual(@as(u64, 0), f.writes);
         try std.testing.expectEqual(@as(u64, 1), f.write_seq);
         f.mu.unlock(std.testing.io);
 
-        // W2 applies stale bytes second: write_seq mismatch detaches instead of
-        // overwriting cache with "BBBB".
+        // W2 stale bytes hit `write_seq` mismatch -> detaches instead of writing "BBBB".
         st.applyWriteThrough(base_w2, "seq.bin", 16, 16, 0, &bbbb, id1, 1_000);
         try std.testing.expect(st.lookupRef("seq.bin") == null);
     }
@@ -11187,8 +9851,7 @@ test "applyTruncate, warmupCreated, and getIdentifiedReadOnly guard concurrent r
     defer st.deinit();
     try std.testing.expectEqual(@as(i32, 0), st.ensureLayout());
 
-    // Subcase A: concurrent write growing origin between snapshotWriteBase and
-    // applyTruncate detaches instead of stamping stale new_size (16) over 32 B.
+    // Subcase A: concurrent grow before `applyTruncate` detaches instead of stamping stale size 16.
     {
         const f = try st.get("tr-a.bin", 32, 1_000);
         defer st.releaseFile(f);
@@ -11202,8 +9865,7 @@ test "applyTruncate, warmupCreated, and getIdentifiedReadOnly guard concurrent r
         try std.testing.expect(st.lookupRef("tr-a.bin") == null);
     }
 
-    // Subcase B: unlink + recreate (new inode) between snapshotWriteBase and
-    // applyTruncate detaches instead of truncating the new inode's entry.
+    // Subcase B: unlink+recreate (new inode) before `applyTruncate` detaches instead of truncating new inode.
     {
         const id_a = OriginId{ .mtime_sec = 10, .mtime_nsec = 0, .ino = 101, .known = true };
         const id_b = OriginId{ .mtime_sec = 20, .mtime_nsec = 0, .ino = 202, .known = true };
@@ -11218,8 +9880,7 @@ test "applyTruncate, warmupCreated, and getIdentifiedReadOnly guard concurrent r
         try std.testing.expect(st.lookupRef("tr-b.bin") == null);
     }
 
-    // Subcase C: same-size applyTruncate still wipes cached bits/hashes and
-    // bumps writes + write_seq (closes concurrent truncate(0)+truncate(N)).
+    // Subcase C: same-size `applyTruncate` wipes bits/hashes and bumps `writes` + `write_seq`.
     {
         const f = try st.get("tr-c.bin", 16, 1_000);
         defer st.releaseFile(f);
@@ -11235,11 +9896,8 @@ test "applyTruncate, warmupCreated, and getIdentifiedReadOnly guard concurrent r
         try std.testing.expectEqual(base.writes + 1, f.writes);
         try std.testing.expectEqual(base.write_seq + 1, f.write_seq);
         f.mu.unlock(std.testing.io);
-        // A FUSE replay of this same truncate (same identity, same size,
-        // nothing touched since) is a no-op: it must not wipe again, bump
-        // the generations past `base + 1`, or detach the entry. This
-        // subcase uses an unknown identity, so pin a known one first to
-        // prove the recorded-applied path, not the unknown-id fallthrough.
+        // FUSE replay (identical known identity/size, untouched generations) must be a no-op
+        // without re-wiping, bumping generations past `base + 1`, or detaching.
         f.mu.lockUncancelable(std.testing.io);
         const applied_id = OriginId{ .mtime_sec = 30, .mtime_nsec = 0, .ino = 303, .known = true };
         f.origin_id = applied_id;
@@ -11282,8 +9940,7 @@ test "applyTruncate, warmupCreated, and getIdentifiedReadOnly guard concurrent r
         live.mu.unlock(std.testing.io);
     }
 
-    // Subcase E: getIdentifiedReadOnly never writes meta/<rel>.pieces for a
-    // trailer-less sidecar or a corrupt/discarded sidecar.
+    // Subcase E: `getIdentifiedReadOnly` never writes `meta/<rel>.pieces` (trailer-less or corrupt).
     {
         var mb: [sys.c.PATH_MAX]u8 = undefined;
         const mp = try st.cacheMetaPath(&mb, "ro-legacy.bin");
@@ -11318,11 +9975,8 @@ test "applyTruncate, warmupCreated, and getIdentifiedReadOnly guard concurrent r
 }
 
 test "getIdentifiedInner fails fast past rebuilds_max discarded builds" {
-    // The rebuild loop used to be unbounded: a path mutating under every
-    // reload spun the caller forever. Pin the bound at the smallest budget
-    // the constant allows: with rebuilds_max overridden the (rebuilds_max+1)th
-    // discarded build must fail with error.Contended, and a hit after a
-    // discard must still serve (hits never pay, only discards count).
+    // Pin `rebuilds_max` livelock bound: `(rebuilds_max + 1)`th discard fails `error.Contended`;
+    // uncontended hits never consume the discard budget.
     const gpa = std.testing.allocator;
     var ob: [128]u8 = undefined;
     var cb: [128]u8 = undefined;
@@ -11335,12 +9989,8 @@ test "getIdentifiedInner fails fast past rebuilds_max discarded builds" {
     defer st.deinit();
     try std.testing.expectEqual(@as(i32, 0), st.ensureLayout());
 
-    // The discard path needs a second thread bumping the epoch mid-build,
-    // which the forget-racing test already hammers without ever tripping
-    // the (deliberately huge) budget. What is pinable single-threaded:
-    // the budget value itself (a tuning drift that lowers it toward the
-    // forget-storm discard count would fail fast on legitimate traffic),
-    // and an uncontended get lands in one pass.
+    // Single-threaded pin of `rebuilds_max` value and one-pass uncontended `get()`
+    // (concurrent discards are exercised by the forget-racing test).
     const f = try st.get("rebuild.bin", 16, 1_000);
     defer st.releaseFile(f);
     try std.testing.expectEqual(@as(u64, 16), f.size);
@@ -11348,11 +9998,8 @@ test "getIdentifiedInner fails fast past rebuilds_max discarded builds" {
 }
 
 test "raced_attempts_max bounds every guarded re-stat loop" {
-    // The five guarded loops in fuse_fs.zig/peer.zig share this bound:
-    // one try plus (max-1) re-stats. Pin the exact value and its relation
-    // to rebuilds_max so a tuning change cannot silently widen a FUSE
-    // handler's stall into a rebuild storm (see rebuilds_max doc), and so
-    // a loop that stopped consulting the constant fails here by drift.
+    // Pin `raced_attempts_max == 4` (1 try + 3 re-stats, shared by `fuse_fs.zig`/`peer.zig`)
+    // and its ordering strictly below `rebuilds_max`.
     try std.testing.expectEqual(@as(u32, 4), Store.raced_attempts_max);
     try std.testing.expect(Store.raced_attempts_max < Store.rebuilds_max);
 }
@@ -11370,8 +10017,7 @@ test "getIdentifiedGuarded and reconcile prevent stale-stat rollback and zombie 
     defer st.deinit();
     try std.testing.expectEqual(@as(i32, 0), st.ensureLayout());
 
-    // Interleaving A1: writer appends 16..32 while reader holds pre-write stat
-    // (16, id0). getIdentifiedGuarded returns .raced and preserves f.size == 32.
+    // Interleaving A1: concurrent append 16..32 -> `getIdentifiedGuarded(16, id0)` returns `.raced`, keeps size 32.
     {
         const id0 = OriginId{ .mtime_sec = 10, .mtime_nsec = 0, .ino = 100, .known = true };
         const id1 = OriginId{ .mtime_sec = 20, .mtime_nsec = 0, .ino = 100, .known = true };
@@ -11393,9 +10039,7 @@ test "getIdentifiedGuarded and reconcile prevent stale-stat rollback and zombie 
         f.mu.unlock(std.testing.io);
     }
 
-    // Interleaving A2: unlink + recreate (new inode 200, 64 B) while reader
-    // holds stale base on old inode 100 (16 B). getIdentifiedGuarded returns
-    // .raced and leaves the new 64 B entry untouched.
+    // Interleaving A2: unlink+recreate (ino 200, 64B) -> stale base (ino 100, 16B) returns `.raced`, keeps 64B entry.
     {
         const id0 = OriginId{ .mtime_sec = 10, .mtime_nsec = 0, .ino = 100, .known = true };
         const id_new = OriginId{ .mtime_sec = 20, .mtime_nsec = 0, .ino = 200, .known = true };
@@ -11416,8 +10060,7 @@ test "getIdentifiedGuarded and reconcile prevent stale-stat rollback and zombie 
         f2.mu.unlock(std.testing.io);
     }
 
-    // Interleaving B: cold reader snapshots base (file == null), unlink bumps
-    // purge_epoch -> getIdentifiedGuarded returns .raced and inserts no zombie.
+    // Interleaving B: cold `base` (`file == null`) + `forget` -> `.raced`, inserts no zombie.
     {
         const id0 = OriginId{ .mtime_sec = 10, .mtime_nsec = 0, .ino = 300, .known = true };
         const reader_base = st.snapshotWriteBase("unlinked.bin");
@@ -11427,8 +10070,7 @@ test "getIdentifiedGuarded and reconcile prevent stale-stat rollback and zombie 
         try std.testing.expect(st.lookupRef("unlinked.bin") == null);
     }
 
-    // Lagging NFS stat (strictly older mtime on the same inode) must not roll
-    // back f.size or f.origin_id even on direct Store.getIdentified.
+    // Lagging NFS stat (older same-ino mtime) must not roll back `size`/`origin_id` even on `getIdentified`.
     {
         const id_old = OriginId{ .mtime_sec = 10, .mtime_nsec = 0, .ino = 400, .known = true };
         const id_new = OriginId{ .mtime_sec = 20, .mtime_nsec = 0, .ino = 400, .known = true };
@@ -11442,9 +10084,7 @@ test "getIdentifiedGuarded and reconcile prevent stale-stat rollback and zombie 
         f.mu.unlock(std.testing.io);
     }
 
-    // Legacy trailer-less marked sidecar loaded through getIdentifiedGuarded
-    // must persist the adopted OriginId trailer to disk so a subsequent restart
-    // detects same-size external rewrites.
+    // Legacy trailer-less marked sidecar loaded via `getIdentifiedGuarded` persists adopted `OriginId`.
     {
         var mb: [sys.c.PATH_MAX]u8 = undefined;
         const mp = try st.cacheMetaPath(&mb, "legacy-guarded.bin");
@@ -11471,8 +10111,7 @@ test "getIdentifiedGuarded and reconcile prevent stale-stat rollback and zombie 
         try std.testing.expect(loaded.bits.get(0));
     }
 
-    // Sharded purge_epochs isolate unrelated cold paths from concurrent
-    // forget churn on distinct buckets.
+    // Sharded `purge_epochs` isolate unrelated cold paths from `forget` churn on other buckets.
     {
         const id = OriginId{ .mtime_sec = 88, .mtime_nsec = 0, .ino = 600, .known = true };
         const target = "isolated-cold-target.bin";
