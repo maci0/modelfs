@@ -557,6 +557,18 @@ pub const Store = struct {
         truncate_applied_write_seq: u64 = 0,
         truncate_applied_bits_gen: u64 = 0,
         truncate_applied: bool = false,
+        /// Last `applyWriteThrough` span (offset, end, size, identity, data digest,
+        /// resulting generations), guarded by `file.mu`. A FUSE write replay with
+        /// identical bytes/size/identity and unchanged `writes`/`bits_gen` is a
+        /// no-op, so twice matches once; intervening mutations move generations.
+        write_applied_end: u64 = 0,
+        write_applied_size: u64 = 0,
+        write_applied_id: OriginId = .{},
+        write_applied_digest: [piece.digest_len]u8 = @splat(0),
+        write_applied_writes: u64 = 0,
+        write_applied_bits_gen: u64 = 0,
+        write_applied_seq: u64 = 0,
+        write_applied: bool = false,
         /// Conservative negative-cache flag set by `punchPieces`/`punchPiece` when
         /// `bits.lastSet() == null` and `filling.count() == 0`; cleared under `file.mu`
         /// on any bit set (`finishPiece`, `copyIntoCacheLocked`). Lets `cullMemBatch`
@@ -2955,6 +2967,9 @@ pub const Store = struct {
                     bf.mu.lockUncancelable(self.io);
                     defer bf.mu.unlock(self.io);
                     const foreign_ino = origin_id.known and bf.origin_id.known and origin_id.ino != bf.origin_id.ino;
+                    // FUSE replay of the just-applied write: identical span/bytes/
+                    // identity with unchanged generations is already converged.
+                    if (writeReplayAppliedLocked(bf, end, sz, off, data, origin_id)) return;
                     const external_grow = sz > @max(bf.size, end);
                     // Dead entry, concurrent mutation (`writes`/`write_seq`), shrink, inode swap,
                     // or external growth past our write -> detach/distrust (preserving `pin/`).
@@ -2974,6 +2989,7 @@ pub const Store = struct {
                         bf.write_seq += 1;
                         if (!self.shouldCopyWriteLocked(bf, off, data.len)) {
                             _ = self.finishUncachedWriteLocked(bf, off, data.len);
+                            recordWriteAppliedLocked(bf, end, @max(sz, bf.size), data, origin_id);
                             return;
                         }
                         pre_writes = bf.writes;
@@ -2982,6 +2998,11 @@ pub const Store = struct {
                     }
                 }
                 if (do_copy) _ = self.copyIntoCacheLocked(bf, off, data, pre_cfd, pre_writes);
+                if (do_copy) {
+                    bf.mu.lockUncancelable(self.io);
+                    defer bf.mu.unlock(self.io);
+                    recordWriteAppliedLocked(bf, end, sz, data, origin_id);
+                }
             }
             if (need_detach) self.detachAndDistrust(rel);
             return;
@@ -3021,6 +3042,7 @@ pub const Store = struct {
                 file.mu.lockUncancelable(self.io);
                 defer file.mu.unlock(self.io);
                 const foreign_ino = origin_id.known and file.origin_id.known and origin_id.ino != file.origin_id.ino;
+                if (writeReplayAppliedLocked(file, end, target_size, off, data, origin_id)) return;
                 // Abort if another mutation landed between `getIdentifiedInner` and `lockContent`.
                 if (file.dead.load(.acquire) or
                     file.size != target_size or
@@ -3035,6 +3057,7 @@ pub const Store = struct {
                     file.write_seq += 1;
                     if (!self.shouldCopyWriteLocked(file, off, data.len)) {
                         _ = self.finishUncachedWriteLocked(file, off, data.len);
+                        recordWriteAppliedLocked(file, end, @max(target_size, file.size), data, origin_id);
                         return;
                     }
                     pre_writes = file.writes;
@@ -3043,6 +3066,11 @@ pub const Store = struct {
                 }
             }
             if (do_copy) _ = self.copyIntoCacheLocked(file, off, data, pre_cfd, pre_writes);
+            if (do_copy) {
+                file.mu.lockUncancelable(self.io);
+                defer file.mu.unlock(self.io);
+                recordWriteAppliedLocked(file, end, target_size, data, origin_id);
+            }
         }
         if (need_detach) self.detachAndDistrust(rel);
     }
@@ -3281,6 +3309,35 @@ pub const Store = struct {
         }
         if (file.bits.lastSet() != null) _ = self.saveBits(file, false);
         return true;
+    }
+
+    /// True when `file` (under `file.mu`) already reflects this exact write with
+    /// unchanged `writes`/`bits_gen` since recording, so a FUSE replay is a no-op.
+    fn writeReplayAppliedLocked(file: *Cached, end: u64, size: u64, off: u64, data: []const u8, origin_id: OriginId) bool {
+        if (!file.write_applied or file.dead.load(.acquire)) return false;
+        if (file.write_applied_end != end or file.write_applied_size != size or file.size != size) return false;
+        if (off + @as(u64, @intCast(data.len)) != end) return false;
+        if (file.writes != file.write_applied_writes or file.bits_gen != file.write_applied_bits_gen) return false;
+        if (origin_id.known) {
+            if (!origin_id.eql(file.write_applied_id)) return false;
+        } else if (file.write_applied_id.known) {
+            return false;
+        }
+        var d: [piece.digest_len]u8 = undefined;
+        piece.digest(data, &d);
+        return std.mem.eql(u8, &d, &file.write_applied_digest);
+    }
+
+    /// Stamps the just-applied span under `file.mu` for write-replay convergence.
+    fn recordWriteAppliedLocked(file: *Cached, end: u64, size: u64, data: []const u8, origin_id: OriginId) void {
+        file.write_applied = true;
+        file.write_applied_end = end;
+        file.write_applied_size = size;
+        file.write_applied_id = origin_id;
+        piece.digest(data, &file.write_applied_digest);
+        file.write_applied_writes = file.writes;
+        file.write_applied_bits_gen = file.bits_gen;
+        file.write_applied_seq = file.write_seq;
     }
 
     /// Records post-write `origin_id` under `file.mu` without wiping marks (ignores older same-ino lag).
@@ -6141,6 +6198,53 @@ test "fill completion and piece probes refresh the cull recency window" {
     const expired = probe_time + Store.recency_secs;
     try std.testing.expect(st.punchPiece(f, 0, expired));
     try std.testing.expect(!st.hasPiece(f, 0, expired));
+}
+
+// FUSE write replay: second apply of identical bytes must leave
+// generations and marks identical to one apply (cf. truncate/create replay guards).
+test "a write applied twice ends in the same state as applied once" {
+    const gpa = std.testing.allocator;
+    var ob1: [128]u8 = undefined;
+    var cb1: [128]u8 = undefined;
+    var ob2: [128]u8 = undefined;
+    var cb2: [128]u8 = undefined;
+    const origin_1 = try sys.scratchDir(&ob1, "modelfs-o-wr-once");
+    defer sys.deleteTree(std.testing.io, origin_1);
+    const cache_1 = try sys.scratchDir(&cb1, "modelfs-c-wr-once");
+    defer sys.deleteTree(std.testing.io, cache_1);
+    const origin_2 = try sys.scratchDir(&ob2, "modelfs-o-wr-twice");
+    defer sys.deleteTree(std.testing.io, origin_2);
+    const cache_2 = try sys.scratchDir(&cb2, "modelfs-c-wr-twice");
+    defer sys.deleteTree(std.testing.io, cache_2);
+    const payload: [16]u8 = @splat('K');
+    const oid = OriginId{ .mtime_sec = 10, .mtime_nsec = 0, .ino = 700, .known = true };
+    var once = Store.init(gpa, std.testing.io, origin_1, cache_1, 16);
+    defer once.deinit();
+    try std.testing.expectEqual(@as(i32, 0), once.ensureLayout());
+    const f1 = try once.getIdentified("wr.bin", 16, oid, 1_000);
+    defer once.releaseFile(f1);
+    const b1 = once.snapshotWriteBase("wr.bin");
+    defer if (b1.file) |bf| once.releaseFile(bf);
+    once.applyWriteThrough(b1, "wr.bin", 16, 16, 0, &payload, oid, 1_000);
+    var twice = Store.init(gpa, std.testing.io, origin_2, cache_2, 16);
+    defer twice.deinit();
+    try std.testing.expectEqual(@as(i32, 0), twice.ensureLayout());
+    const f2 = try twice.getIdentified("wr.bin", 16, oid, 1_000);
+    defer twice.releaseFile(f2);
+    inline for (0..2) |_| {
+        const b2 = twice.snapshotWriteBase("wr.bin");
+        defer if (b2.file) |bf| twice.releaseFile(bf);
+        twice.applyWriteThrough(b2, "wr.bin", 16, 16, 0, &payload, oid, 1_000);
+    }
+    f1.mu.lockUncancelable(std.testing.io);
+    const w1 = f1.writes;
+    const seq1 = f1.write_seq;
+    f1.mu.unlock(std.testing.io);
+    f2.mu.lockUncancelable(std.testing.io);
+    try std.testing.expectEqual(w1, f2.writes);
+    try std.testing.expectEqual(seq1, f2.write_seq);
+    f2.mu.unlock(std.testing.io);
+    try std.testing.expect(once.hasPiece(f1, 0, 1_000) == twice.hasPiece(f2, 0, 1_000));
 }
 
 // Twice-vs-once idempotency proof for fills: second `beginFill` returns `.filled`
