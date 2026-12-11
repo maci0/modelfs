@@ -138,7 +138,7 @@ const usage =
     \\Env: MODELFS_ORIGIN MODELFS_CACHE MODELFS_PSK MODELFS_PSK_VALUE
     \\MODELFS_ID (mount and config, like --id) MODELFS_LOG set the same values
     \\as their flags; an explicit flag wins. MODELFS_PSK_VALUE cannot be
-    \\combined with --psk or MODELFS_PSK on mount. Every MODELFS_* value
+    \\combined with --psk or MODELFS_PSK on mount or config. Every MODELFS_* value
     \\is trimmed of surrounding whitespace. An empty or whitespace-only
     \\value counts as unset (defaults apply), except a whitespace-only
     \\MODELFS_PSK_VALUE which is refused as empty. pull reads its Hugging

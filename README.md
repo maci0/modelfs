@@ -65,6 +65,7 @@ modelfs mount /models --origin /net/192.168.0.100/models
 modelfs status                                    # table on a terminal; the status document when piped
 modelfs peers --origin /net/192.168.0.100/models  # table on a terminal; one JSON object per lease when piped
 modelfs pin gguf/foo.gguf --origin /net/192.168.0.100/models   # keep a file out of the cull
+modelfs pins                                                  # list pins (cache only; no origin needed)
 modelfs unpin gguf/foo.gguf --origin /net/192.168.0.100/models
 modelfs verify gguf/foo.gguf --origin ...         # rehash cached pieces, clear mismatches
 modelfs dupes gguf/a.gguf gguf/b.gguf --origin .. # how much do two files share?
@@ -85,7 +86,7 @@ modelfs schema                                    # clispec 0.4 document; reads 
 | `--cache PATH` | `/var/cache/modelfs` | Local piece cache |
 | `--id NAME` | short hostname | Node id in lease |
 | `--listen [IP:]PORT` | `18080` | Peer port; IP is ignored, always binds all interfaces |
-| `--advertise IP[:PORT],...` | non-loopback IPv4 except `169.254.*`, `0.0.0.0`, `255.255.255.255` | Replaces auto-detected list (not additive) |
+| `--advertise IP[:PORT],...` | auto-detected: non-loopback IPv4 except `169.254.*`, `0.0.0.0`, `255.255.255.255` | Replaces auto-detected list (not additive); explicit loopback/link-local stays allowed, only `0.0.0.0`/`255.255.255.255` refused |
 | `--seed HOST[:PORT]` | none | Bootstrap peer while `.cluster` has no live lease (repeatable) |
 | `--piece SIZE` | `8M` | Piece size; positive multiple of cache filesystem block size |
 | `--direct-io` / `--kernel-cache` | `--direct-io` | Page cache off by default (UMA RAM shared with GPU); enabling permits `mmap` and can OOM |

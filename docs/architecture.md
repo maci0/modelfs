@@ -3,13 +3,13 @@
 | Field | Value |
 |---|---|
 | Status | Shipped-behavior reference; kept current against `src/` |
-| Date | 2026-09-13 (re-verified against `src/`) |
+| Date | 2026-12-11 (re-verified against `src/`) |
 
 Shipped in `modelfs` (Zig, libfuse3). Processes on a spark only open `/models/...`.
 
 ![Read path: local NVMe, then a cluster peer, then the NFS origin](figures/read-path.png)
 
-Source: [read-path.drawio](figures/read-path.drawio). One piece, one source; misses block the read until filled. `/have` bitmaps are cached 2 s per `(peer, path)`. On a miss, the daemon walks peers, picks a path by score, and Range-GETs the piece.
+Source: [read-path.drawio](figures/read-path.drawio). One piece, one source; misses block the read until filled. `/have` bitmaps are cached 2 s per `(path, file)` (see [The probe cache](#the-probe-cache)). On a miss, the daemon walks peers, picks a path by score, and Range-GETs the piece.
 
 If the local cache cannot land a fill (full or broken cache disk), `serveHydrated` (`src/fuse_fs.zig`) serves that read from the origin rather than returning `EIO` over a healthy origin; the piece stays unmarked so the next miss retries cache. Peer `/data` still answers 500 on local cache failure so the fetching peer tries its next path. Full-file background striping is not used (it OOMed UMA).
 
@@ -83,7 +83,7 @@ Dependency graph: `main` -> `fuse_fs` -> `peer` -> `store` -> (`piece`, `proto`,
 **Non-FUSE CLI commands** (`status`, `peers`, `pin`, `pins`, `unpin`, `verify`, `dupes`, `pull`, `update`, `schema`): import `store` and `discover` directly, except `schema` (prints clispec 0.4 JSON with no store/config/token).
 * `-o`/`--output` (`auto`: text on TTY else JSON; `text`; `json`) works before or after the command, including after `help`/`version` and in attached `-oFORMAT`/`-o=FORMAT` forms (`classifyMeta`/`peelOutput`/`parseArgs` in `src/main.zig` consume and validate it; last wins). `verify`, `config`, `update`, `mount`, `version`, and `schema` keep their fixed format regardless of `-o`.
 * Command identity is the closed `Command` enum (`parseCommand`/`parseArgs` in `src/main.zig`, exhaustive `switch` in `cli`); `version`/`help` stay only in suggestion/refusal lists (`all_commands`, `isKnownTopic`). Schema value sets are typed enums in `src/clispec.zig` (`Effects`/`OutputKind`/`Cardinality`/`StreamFormat`/`ErrorKind`/`ValueType`); `DiagKind` in `src/main.zig` aliases `ErrorKind` and `schema` derives `exit_code` from `ErrorKind.exitCode`, so diag wire names and the schema document share one closed set; enums serialize as `@tagName`, so wire strings are unchanged. A new command or kind fails compilation until dispatch/schema/diag arms exist.
-* `config` schema omits the mountpoint `dir` positional (refused by `config`). Schema declares `--psk` on all commands accepting it (`parseArgs` accepts unconditionally; only `mount` reads the secret).
+* `config` schema omits the mountpoint `dir` positional (refused by `config`). Schema declares `--psk` on all commands accepting it (`parseArgs` accepts unconditionally; only `mount` loads the secret via `loadPsk` in `src/main.zig`, while `config` reports its source without reading it).
 * Usage refusals (`diagUsage` in `src/main.zig`: missing value, invalid `--piece`/`--listen`/`--seed`/`--advertise`/`--log`/`--id`, bad watermarks, unknown `MODELFS_*`, wrong-command flag, bad `update --repo`, `mount` without `--origin`, `update --check` with `--reload`) exit 2; JSON mode writes last stderr line with `kind: "usage"`.
 * Scriptable failures (`peers`, `pin`, `unpin`, `verify`, `dupes`, `pull`, pre-serve `mount` startup, non-regular `verify` target, missing `dupes` manifest) use `diagFailed` (exit 1, JSON `kind: "failed"` on last stderr line). `dupes <paths>` collects per-path failures (`emitDupesFailures` in `src/main.zig`): prose per path in text mode, one joined object in JSON mode. `pull` uses `diagFailedHint` (`hint` field in JSON, inline in text); `hf.pull` logs no HTTP-status failure itself. `update` version-comparison lines are command results on stdout in every mode (`printOut`). `help` accepts at most one topic command (`classifyMeta`); a second topic exits 2. Daemon steady-state output stays on the journal logger.
 * Paths pass `relOk`/`relIsCluster` and use `Store` artifact helpers (`cacheMetaPath`, `sidecarPieceSize`, `manifestPath`, `manifestsDirPath`; `Store.cacheStatusPath` for `status`/`update` without initializing `Store`). `pin`, `verify`, and `dupes` inject process `std.Io` into `Store`; `dupes` uses `piece.manifestOverlapPrepared`; `update` reads `status.json` liveness; `pull` delegates to `hf.pull`.
@@ -157,7 +157,7 @@ Refreshed every 10 s with `until` = now + 30 s (Unix epoch seconds); expires at 
 
 Each tick sweeps leases > 300 s old and abandoned `<id>.json.tmp` files (never own lease), comparing against **own lease mtime on the origin** (NAS clock) as a full `(sec, nsec)` instant (`sweepCutoff`/`sweepDir` in `src/discover.zig`) so spark-vs-NAS clock skew cannot unlink live peers; if own lease cannot be statted, sweep skips the tick. Stale names are collected and unlinked in sorted filename order (`sweepLeases` in `src/discover.zig`) for deterministic crash behavior regardless of NFS readdir order.
 
-Origin root must be writable by uid 1000 so `.cluster` can be created. Advertised addresses are all non-loopback IPv4 except `169.254` (link-local), `0.0.0.0`, and `255.255.255.255`, sorted by ip then port (`addrTieLess`, `leaseAddrs` in `src/discover.zig`) so `getifaddrs` and `--advertise` order cannot alter the document.
+Origin root must be writable by uid 1000 so `.cluster` can be created. Auto-detected advertised addresses are all non-loopback IPv4 except `169.254` (link-local), `0.0.0.0`, and `255.255.255.255` (`shouldAdvertise` in `src/discover.zig`); explicit `--advertise` entries replace auto-detection and keep only the `isDialableHost` refusal of `0.0.0.0`/`255.255.255.255` (loopback and link-local stay allowed). Published addresses sort by ip then port (`addrTieLess`, `leaseAddrs` in `src/discover.zig`) so `getifaddrs` and `--advertise` order cannot alter the document.
 
 ---
 
@@ -213,7 +213,7 @@ Connection: close
 
 All requests require the bearer token, including `/ping` and non-GET (401 without token, 405 with token). Server listens `0.0.0.0` on each unique advertised port (default 18080). `Host` is required by HTTP/1.1 and ignored; bearer token is the only credential (no scopes/roles).
 
-At most 16 HTTP handlers run concurrently; excess connections close immediately without reply (fetching peer falls through to next candidate/origin; manual probe sees empty reply).
+At most 16 HTTP handlers run concurrently (`Server.max_inflight` claimed at accept in `acceptLoop` in `src/peer.zig`; admitted connections queue on the bounded worker pool in `dispatchConn`). Connections refused at accept close immediately without reply (fetching peer falls through to next candidate/origin; manual probe sees empty reply).
 
 Listen sockets, accepted connections, and files open `CLOEXEC` (`sys.socket`, `sys.accept`, `sys.open`) so the `auto_unmount` fusermount helper cannot inherit listen fds and keep ports bound after `Server.stop`.
 

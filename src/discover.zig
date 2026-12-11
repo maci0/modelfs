@@ -263,7 +263,7 @@ pub const Catalog = struct {
     refresh_failing: bool = false,
 
     /// Recent `/have` results keyed by `(rel, ip, port)` to avoid re-probing every peer
-    /// per piece. Caches 200 bitmaps and healthy 404 misses (empty bitmap), never dial failures.
+    /// per piece. Caches up to `have_cache_cap` bitmaps and healthy 404 misses (empty bitmap), never dial failures.
     const have_ttl_ms: i64 = 2000;
     const have_cache_cap: usize = 32;
     const probe_inflight_cap: usize = 32;
@@ -2279,7 +2279,7 @@ test "pushPath clamps an extreme lease mbps prior to the goodput ceiling" {
     defer cat.deinit();
     var list: std.ArrayList(Path) = .empty;
     defer list.deinit(gpa);
-    // u32-max Mbit/s unclamped is 4294967295 * 1e6 / 8 = 5.37e14 B/s, above
+    // U32-max Mbit/s unclamped is 4294967295 * 1e6 / 8 = 5.37e14 B/s, above
     // every `rangeBps` sample (capped at 1e12), so the fake prior would win
     // `pickBest` forever. Clamped to the 1e12 ceiling instead.
     cat.pushPath(&list, arena, "peer", .{ .ip = "10.0.0.1", .port = 18080, .mbps = std.math.maxInt(u32) }, false);

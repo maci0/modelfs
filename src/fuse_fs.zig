@@ -1114,7 +1114,7 @@ fn hydratePiece(st: *State, file: *store_mod.Store.Cached, idx: u32, scratch: []
             .filled, .raced => return 0,
             .len => |n| n,
         };
-        // beginFill's .len arm already dropped a zero-length (past-EOF) claim
+        // The `.len` arm of `beginFill` already dropped a zero-length (past-EOF) claim
         // as .raced, and piece.len never exceeds the piece grid. Release the
         // claim in ReleaseFast (asserts off) if either invariant breaks, so
         // `scratch[0..piece_len]` cannot panic or strand the fill claim.
@@ -2892,7 +2892,7 @@ var usr2_inflight: std.atomic.Value(u32) = .init(0);
 /// Async-signal-safe SIGUSR2 handover trigger. Ignores signal if no `FUSE_INIT` was
 /// captured or `update.req` is absent (no alloc/lock/log).
 fn onUsr2(_: c_int) callconv(.c) void {
-    // seq_cst Dekker pair with removeHandoverSignal: either this increment is
+    // Seq_cst Dekker pair with removeHandoverSignal: either this increment is
     // visible before removeHandoverSignal checks usr2_inflight, or this load
     // observes the null live_state store before teardown destroys State/session.
     _ = usr2_inflight.fetchAdd(1, .seq_cst);

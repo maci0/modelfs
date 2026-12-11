@@ -199,12 +199,12 @@ const cache_arg = Arg{
     .description = "Local piece cache. MODELFS_CACHE sets the same value; the flag wins.",
 };
 /// Declared on every command to match parseArgs in main.zig (e2e suites pass it
-/// to pin/peers); only mount reads it and config reports it.
+/// to pin/peers); only mount loads the secret and config reports its source.
 const psk_arg = Arg{
     .name = "--psk",
     .type = .path,
     .default = "/etc/modelfs.psk",
-    .description = "PSK file path, accepted on every command; only mount reads the secret. MODELFS_PSK sets the same value; the flag wins.",
+    .description = "PSK file path, accepted on every command; only mount loads the secret and config reports its source. MODELFS_PSK sets the same value; the flag wins.",
 };
 
 const status_fields = [_]Field{

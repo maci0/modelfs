@@ -339,7 +339,7 @@ pub const ManifestEntry = struct {
 /// v1 origin-identity trailer: LE `mtime_sec: i64, mtime_nsec: i64, ino: u64` (`store.OriginId.readV1`).
 pub const manifest_identity_len: usize = 24;
 
-/// v2 origin-identity trailer: v1 + LE `ctime_sec/ctime_nsec` (catches same-size
+/// V2 origin-identity trailer: v1 + LE `ctime_sec/ctime_nsec` (catches same-size
 /// rewrites with preserved mtime, e.g. `cp -a`/`rsync -t`). Publishers write v2;
 /// decoders accept both v1 and v2 for mixed-version fleets.
 pub const manifest_identity_len_v2: usize = 40;
