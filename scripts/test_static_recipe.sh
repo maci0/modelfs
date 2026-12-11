@@ -176,4 +176,25 @@ timings_error_count="$(grep -cE '^[[:space:]]+if-no-files-found: error' "${ROOT_
 [[ "${timings_error_count}" -eq 2 ]] \
     || fail "ci.yml must carry exactly two gate-timings uploads with if-no-files-found: error (found ${timings_error_count}); a dropped or ignore-spelled upload loses the silent-skip guard"
 
+# ── Hermetic build pins (checkout-zig explicit version, tree-local caches, SDE) ──
+checkout_zig="${ROOT_DIR}/.github/actions/checkout-zig/action.yml"
+grep -Fq 'id: zig' "${checkout_zig}" \
+    || fail "checkout-zig does not read the Zig pin (steps.zig); empty-version fallback to latest would float the toolchain"
+grep -Fq 'minimum_zig_version' "${checkout_zig}" \
+    || fail "checkout-zig does not name minimum_zig_version in build.zig.zon"
+# shellcheck disable=SC2016 # literal YAML text, not an expansion here
+grep -Fq 'version: ${{ steps.zig.outputs.version }}' "${checkout_zig}" \
+    || fail "checkout-zig does not pass the explicit Zig version to setup-zig"
+# shellcheck disable=SC2016 # literal lib.sh text, not an expansion here
+grep -Fq 'ZIG_GLOBAL_CACHE_DIR="${ROOT_DIR}/.zig-global-cache"' "${ROOT_DIR}/scripts/lib.sh" \
+    || fail "lib.sh pin_zig_caches does not pin ZIG_GLOBAL_CACHE_DIR under the tree"
+# shellcheck disable=SC2016 # literal lib.sh text, not an expansion here
+grep -Fq 'ZIG_LOCAL_CACHE_DIR="${ROOT_DIR}/.zig-cache"' "${ROOT_DIR}/scripts/lib.sh" \
+    || fail "lib.sh pin_zig_caches does not pin ZIG_LOCAL_CACHE_DIR under the tree"
+for recipe in build_static.sh cross_aarch64.sh; do
+    # shellcheck disable=SC2016 # literal recipe text, not an expansion here
+    grep -Fq 'SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-1704067200}"' "${ROOT_DIR}/scripts/${recipe}" \
+        || fail "${recipe} does not pin SOURCE_DATE_EPOCH; Zig 0.17 embeds a wall-clock timestamp"
+done
+
 echo "=== static test recipe pinned ok ==="

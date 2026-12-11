@@ -37,6 +37,9 @@
 ### Removed - 2026-12-11
 - **Deleted dead `uriSchemeIs` (`src/httpfetch.zig`) and pass-through `writeStateFd` (`src/handover.zig`, callers use `sys.memfdSealed` in `src/sys.zig`).** `uriSchemeIs` had no production caller (redirect downgrade check compares schemes inline in `fetchNoRedirectLeak`); `writeStateFd` only forwarded to `memfdSealed`. No runtime, wire, or on-disk changes.
 
+### Build - 2026-12-11
+- **Explicit Zig toolchain pin in CI, tree-local Zig caches, and `SOURCE_DATE_EPOCH` on shipped recipes (`.github/actions/checkout-zig/action.yml`, `pin_zig_caches`/`require_zig` in `scripts/lib.sh`, `scripts/build_static.sh`, `scripts/cross_aarch64.sh`).** `checkout-zig` now reads `minimum_zig_version` from `build.zig.zon` and passes it explicitly to `setup-zig` instead of relying on its empty-version `.zon` read (which falls back to `latest` on failure). `require_zig` pins `ZIG_LOCAL_CACHE_DIR`/`ZIG_GLOBAL_CACHE_DIR` under the tree so shipped builds never read or write `~/.cache/zig`. `build_static.sh` and `cross_aarch64.sh` export `SOURCE_DATE_EPOCH` (default `1704067200`, overridable) because Zig 0.17 embeds a wall-clock build timestamp otherwise. No runtime or wire changes.
+
 ## [0.29.0] - 2026-12-09
 
 ### Documentation - 2026-12-09

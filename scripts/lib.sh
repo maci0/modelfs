@@ -68,6 +68,7 @@ zon_version() {
 }
 
 # Spark deploy ABI shared by cross_aarch64.sh and repro_check.sh so build and repro stay identical.
+# The .2.39 glibc floor is the spark fleet's minimum; build.zig refuses other targets.
 CROSS_TARGET="aarch64-linux-gnu.2.39"
 
 # Extracted arm64 libfuse3 paths (FUSE_INC, FUSE_LIB); call scripts/extract_fuse3_arm64.sh first.
@@ -122,8 +123,18 @@ ZIG_TARBALL_SHA256="3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9
 # shellcheck disable=SC2034 # read by scripts/sbom.py
 ZIG_AARCH64_TARBALL_SHA256="a1546d5646eb184437918d6635ca6b762a0e889eac09cef720ee7a1ed3fe7795"
 
+# Pin Zig caches to this tree so shipped builds never read or write the ambient
+# ~/.cache/zig (repro_check.sh isolates per leg; shipped recipes use one
+# tree-local cache). Exported for every `zig build` caller via require_zig.
+# Variables, not literals, so a sourced copy in a copied tree stays tree-local.
+pin_zig_caches() {
+    export ZIG_LOCAL_CACHE_DIR="${ROOT_DIR}/.zig-cache"
+    export ZIG_GLOBAL_CACHE_DIR="${ROOT_DIR}/.zig-global-cache"
+}
+
 # Preflight for scripts running `zig build`; enforces exact minimum_zig_version match.
 require_zig() {
+    pin_zig_caches
     local min_zig zig_ver
     min_zig="$(sed -n 's/^[[:space:]]*\.minimum_zig_version *= *"\([^"]*\)".*/\1/p' "${ROOT_DIR}/build.zig.zon")"
     if [[ -z "${min_zig}" ]]; then

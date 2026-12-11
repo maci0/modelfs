@@ -13,5 +13,19 @@ runs:
         # Fetch v* tags so scripts/check.sh changelog/tag parity runs instead of skipping
         # in every CI checkout (default shallow clone carries no tags).
         fetch-tags: true
-    # Empty version reads minimum_zig_version from build.zig.zon (single pin; per-job cache).
+    # Read minimum_zig_version from build.zig.zon here and pass it explicitly:
+    # setup-zig's empty version falls back to latest when the .zon read fails,
+    # and only require_zig would catch that drift, after the toolchain is in.
+    - name: Read Zig version pin
+      id: zig
+      run: |
+        version="$(sed -n 's/^[[:space:]]*\.minimum_zig_version *= *"\([^"]*\)".*/\1/p' build.zig.zon)"
+        if [[ -z "${version}" || "${version}" == *$'\n'* ]]; then
+          echo "cannot read minimum_zig_version from build.zig.zon" >&2
+          exit 1
+        fi
+        echo "version=${version}" >> "${GITHUB_OUTPUT}"
+      shell: bash
     - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
+      with:
+        version: ${{ steps.zig.outputs.version }}

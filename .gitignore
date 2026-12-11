@@ -1,6 +1,7 @@
 # Zig
 zig-out/
 .zig-cache/
+.zig-global-cache/
 
 # Python
 __pycache__/

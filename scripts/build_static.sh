@@ -73,6 +73,10 @@ fail() {
 
 require_zig
 require_gnu_od
+# Zig 0.17 embeds a wall-clock build timestamp unless SOURCE_DATE_EPOCH is set
+# (verified by building twice with different epochs); pin it so shipped
+# binaries are reproducible and equal to repro_check.sh's SDE leg.
+export SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-1704067200}"
 
 build_static_flags "${target}"
 flags=("${STATIC_BUILD_FLAGS[@]}")

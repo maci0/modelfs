@@ -141,7 +141,7 @@ Release steps (keep in sync):
    zig build -Doptimize=fast && ./zig-out/bin/modelfs version
    ```
 
-**Reproducibility:** non-Debug builds strip debug info containing absolute paths, producing byte-identical output across directory, host, locale, and timezone. Enforced by CI's `reproducibility` job and locally via:
+**Reproducibility:** non-Debug builds strip debug info containing absolute paths, and shipped recipes (`scripts/build_static.sh`, `scripts/cross_aarch64.sh`) pin `SOURCE_DATE_EPOCH` (default `1704067200`, overridable) so Zig 0.17's embedded build timestamp stays fixed — set it explicitly for byte-identical rebuilds of bare `zig build`. `require_zig` (`scripts/lib.sh`) pins Zig caches under the tree (`ZIG_LOCAL_CACHE_DIR`/`ZIG_GLOBAL_CACHE_DIR`), never `~/.cache/zig`. Enforced by CI's `reproducibility` job and locally via:
 
 ```bash
 ./scripts/repro_check.sh    # builds twice (path/TZ/locale varied), diffs the bytes
