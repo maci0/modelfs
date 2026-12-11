@@ -1481,9 +1481,8 @@ fn truncateWithClose(path: [*c]const u8, size: fuse.off_t, _: ?*fuse.fuse_file_i
         return rc;
     }
     const origin_tr = sys.ftruncate(fd, new_size);
-    // If `ftruncate` succeeded, ignore close errors so callers do not blindly retry and re-wipe cache.
-    const cr: c_int = if (origin_tr == 0) 0 else closeWrite(fd);
     if (origin_tr != 0) {
+        _ = closeWrite(fd);
         st.store.noteOriginIo(rel, origin_tr, "truncate");
         return origin_tr;
     }
@@ -1496,8 +1495,16 @@ fn truncateWithClose(path: [*c]const u8, size: fuse.off_t, _: ?*fuse.fuse_file_i
     const osize: ?u64 = if (regular) sys.sizeFromStat(ost.st_size) else null;
     const oid = if (regular) store_mod.OriginId.fromStat(ost) else store_mod.OriginId{};
     const tr_rc = st.store.applyTruncate(base, rel, new_size, osize, oid);
-    if (tr_rc != 0) return tr_rc;
-    return cr;
+    // Always close on the success-of-ftruncate path (was leaked when applyTruncate
+    // failed). A close error after a landed truncate stays suppressed: returning
+    // it would make callers blindly retry and re-wipe cache (see test below);
+    // the cache errno (if any) is the actionable one.
+    const cr: c_int = @call(.auto, closeWrite, .{fd});
+    if (tr_rc != 0) {
+        if (cr != 0) std.log.warn("truncate close failed for {s} (errno {d}); returning cache errno {d}", .{ rel, -cr, -tr_rc });
+        return tr_rc;
+    }
+    return 0;
 }
 
 fn mf_unlink(path: [*c]const u8) callconv(.c) c_int {
@@ -2887,15 +2894,22 @@ fn onUsr2(_: c_int) callconv(.c) void {
 }
 
 fn installHandoverSignal(st: *State, se: *fuse.fuse_session) void {
+    // Install handler before publishing live_* so a failed sigaction cannot
+    // leave a dangling handler pointer to freed State.
+    if (sys.setSignalHandler(c.SIGUSR2, onUsr2, c.SA_RESTART) != 0) {
+        std.log.err("handover: SIGUSR2 handler install failed (errno {d}); 'modelfs update' cannot replace this image", .{sys.errno()});
+        return;
+    }
     live_state.store(st, .release);
     live_session.store(se, .release);
-    _ = sys.setSignalHandler(c.SIGUSR2, onUsr2, c.SA_RESTART);
 }
 
 /// Restores SIGUSR2 to `SIG_DFL` (using `null` since musl `SIG_DFL` fails translate-c),
 /// clears `live_*` with `seq_cst`, and spins until `usr2_inflight == 0`. Idempotent.
 fn removeHandoverSignal() void {
-    _ = sys.setSignalHandler(c.SIGUSR2, null, 0);
+    if (sys.setSignalHandler(c.SIGUSR2, null, 0) != 0) {
+        std.log.warn("handover: SIGUSR2 restore to SIG_DFL failed (errno {d})", .{sys.errno()});
+    }
     live_state.store(null, .seq_cst);
     live_session.store(null, .seq_cst);
     while (usr2_inflight.load(.seq_cst) != 0) std.atomic.spinLoopHint();

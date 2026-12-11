@@ -347,7 +347,7 @@ sequenceDiagram
     W-->>K: n
 ```
 
-`originPwrite`, FUSE create/truncate, and lease/status/sidecar `writeFile*` treat failed `close` after write as failure (delayed NFS write errors).
+`originPwrite`, FUSE create, and lease/status/sidecar `writeFile*` treat failed `close` after write as failure (delayed NFS write errors). FUSE `truncateWithClose` (`src/fuse_fs.zig`) always closes its origin fd; a close error after the truncate landed stays suppressed (retry would re-wipe cache), but the fd no longer leaks when `applyTruncate` fails.
 
 `fsync`/`fdatasync` (`Store.originFsync` in `src/store.zig`) open the origin name and issue `COMMIT` (preventing unwired FUSE `ENOSYS` -> kernel `no_fsync`).
 
@@ -564,7 +564,7 @@ Key counters:
 | `fsync_ok` / `fsync_err` | FUSE origin fsync/fdatasync outcomes (separate from writes); errors include `ENOENT`; infrastructure errors feed `origin_down` via `Store.noteOriginIo` (`src/store.zig`) |
 | `probe_err` | `/have` probe failures other than healthy 404 (dead peer, PSK drift, malformed reply); signals NFS-only degradation |
 | `httpok` / `serve_mib` | Accepted `/have` 200 and `/data` 206 headers and advertised `Content-Length` bytes (not proof of full body delivery) |
-| `http_send_err` | `/have`/`/data` sends interrupted during header/body (once per transfer: deadline expiry, post-header cache-read/alloc failure). Same name in `status.json`; match `dropping peer transfer`/`dropping connection` warnings. Distinct from 5xx; may overlap `httpok` |
+| `http_send_err` | `/have`/`/data` sends interrupted during header/body (once per transfer: deadline expiry, post-header cache-read/alloc failure), plus plain `reply`/`replyStatus` sends (`reply` in `src/peer.zig`). Same name in `status.json`; match `dropping peer transfer`/`dropping connection` warnings. Distinct from 5xx; may overlap `httpok` |
 | `http_completed` | Completed timed `/have`+`/data` handlers regardless of status/outcome; paired with `http_nanos` in `status.json` and `http_us` denominator |
 | `httpbad` | Connections dropped for incomplete/unroutable heads plus HTTP 400 replies (`http_malformed` in `status.json`) |
 | `httpdrop` | Connections closed at `Server.max_inflight` saturation |

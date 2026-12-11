@@ -561,7 +561,7 @@ fn handleConn(self: *Server, fd: c_int, peer: c.struct_sockaddr_in) void {
             std.log.warn("peer http: rejected unauthorized request from {s}", .{peerAddrText(peer, &abuf)});
         }
         // RFC 9110 §15.5.2: 401 must include WWW-Authenticate challenge.
-        reply(fd, "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        reply(self, fd, "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
         return;
     }
     if (!std.mem.eql(u8, method, "GET")) {
@@ -572,7 +572,7 @@ fn handleConn(self: *Server, fd: c_int, peer: c.struct_sockaddr_in) void {
             std.log.warn("peer http: rejected unsupported {s} from {s}", .{ proto.displayName(method), peerAddrText(peer, &abuf) });
         }
         // RFC 9110 §15.5.5: 405 must include Allow header.
-        reply(fd, "HTTP/1.1 405 Method Not Allowed\r\nAllow: GET\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        reply(self, fd, "HTTP/1.1 405 Method Not Allowed\r\nAllow: GET\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
         return;
     }
     const version = it.next() orelse "";
@@ -597,7 +597,7 @@ fn handleConn(self: *Server, fd: c_int, peer: c.struct_sockaddr_in) void {
     const path = proto.pathOnly(target);
     if (std.mem.eql(u8, path, "/ping")) {
         // Liveness probe; untimed so health polls do not inflate `http_nanos`/`http_ok`.
-        reply(fd, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+        reply(self, fd, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
         return;
     }
     // Route before query validation so unknown paths always answer 404.
@@ -1132,7 +1132,7 @@ fn serveData(self: *Server, fd: c_int, rel: []const u8, rg: proto.Range) void {
                     replyStatus(self, fd, "416 Range Not Satisfiable");
                     return;
                 };
-                reply(fd, r);
+                reply(self, fd, r);
                 return;
             }
             // RFC 9110: clamp end past EOF to `size - 1`.
@@ -1189,8 +1189,11 @@ fn serveData(self: *Server, fd: c_int, rel: []const u8, rg: proto.Range) void {
     streamRange(self, fd, file, .{ .off = rg.start, .len = want }, size, scratch.cfd, bodyDeadlineFor(self.io, want));
 }
 
-fn reply(fd: c_int, s: []const u8) void {
-    _ = sys.writeAll(fd, s);
+fn reply(self: *Server, fd: c_int, s: []const u8) void {
+    if (sys.writeAll(fd, s) < 0) {
+        _ = self.store.stats.http_send_err.fetchAdd(1, .monotonic);
+        std.log.warn("peer http: reply send failed (errno {d}); dropping connection", .{-sys.negErrno()});
+    }
 }
 
 /// Empty-body error reply; 5xx bumps `http_5xx`, 400 bumps `http_malformed`.
@@ -1201,7 +1204,7 @@ fn replyStatus(self: *Server, fd: c_int, status: []const u8) void {
         _ = self.store.stats.http_malformed.fetchAdd(1, .monotonic);
     var buf: [96]u8 = undefined;
     const res = std.mem.print(&buf, "HTTP/1.1 {s}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", .{status}) catch return;
-    reply(fd, res);
+    reply(self, fd, res);
 }
 
 /// Maps origin stat errno: ENOENT/ENOTDIR -> 404, ENAMETOOLONG -> 400 (client
@@ -2235,6 +2238,16 @@ test "streamRange honors the response body budget in both directions" {
         serveData(&srv.server, -1, "budget.bin", .{ .start = 0, .end = 31 });
         try std.testing.expectEqual(@as(u64, 3), srv.store.stats.http_send_err.load(.monotonic));
         try std.testing.expectEqual(@as(u64, 0), srv.store.stats.http_5xx.load(.monotonic));
+    }
+    // Plain `reply`/`replyStatus` sends on a bad fd count `http_send_err` too.
+    {
+        const prev_log_level = std.testing.log_level;
+        std.testing.log_level = .err;
+        defer std.testing.log_level = prev_log_level;
+        reply(&srv.server, -1, "HTTP/1.1 200 OK\r\n\r\n");
+        try std.testing.expectEqual(@as(u64, 4), srv.store.stats.http_send_err.load(.monotonic));
+        replyStatus(&srv.server, -1, "404 Not Found");
+        try std.testing.expectEqual(@as(u64, 5), srv.store.stats.http_send_err.load(.monotonic));
     }
 }
 
