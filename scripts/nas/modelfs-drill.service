@@ -13,9 +13,9 @@ Type=oneshot
 TimeoutStartSec=12h
 UMask=0077
 # No full sandbox: zfs clone/destroy need CAP_SYS_ADMIN, so NoNewPrivileges=yes
-# and ProtectSystem= would fail closed. PrivateTmp=yes is safe because scratch
-# uses MF_DRILL_SCRATCH under /var/tmp (untouched by PrivateTmp).
-PrivateTmp=yes
+# and ProtectSystem= would fail closed. No PrivateTmp=: it namespaces /var/tmp
+# too, hiding the host scratch dir (and any MF_DRILL_KEEP clone inspection
+# path under it) and deleting its files when the unit stops.
 Environment=MF_DRILL_SCRATCH=/var/tmp/modelfs-drill
 Environment=MF_DRILL_LOG=/var/log/modelfs-drill.log
 Environment=MF_DRILL_DATASET=tank/ai

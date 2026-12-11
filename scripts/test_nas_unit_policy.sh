@@ -144,6 +144,16 @@ for unit in syncoid-models modelfs-drill modelfs-snap-age modelfs-drill-log mode
     [[ -n "${uline}" ]] || fail "${unit}.service names no TimeoutStartSec bound"
     [[ "${uline}" != *infinity* ]] || fail "${unit}.service TimeoutStartSec=infinity lets a wedged run hang without OnFailure="
 done
+# modelfs-drill must not set PrivateTmp=: systemd namespaces /var/tmp as well
+# as /tmp, which would hide MF_DRILL_SCRATCH=/var/tmp/modelfs-drill from the
+# host (and delete its files at unit stop), breaking the drill lock/scratch.
+drill_unit="${SCRIPTS_DIR}/nas/modelfs-drill.service"
+if grep -qE '^PrivateTmp=(yes|true|disconnected)' "${drill_unit}"; then
+    fail "modelfs-drill.service sets PrivateTmp=, which namespaces /var/tmp and hides MF_DRILL_SCRATCH"
+fi
+grep -qF 'Environment=MF_DRILL_SCRATCH=/var/tmp/modelfs-drill' "${drill_unit}" \
+    || fail "modelfs-drill.service no longer pins MF_DRILL_SCRATCH=/var/tmp/modelfs-drill"
+
 # The old two-unit loop stays as the generous-bounds pin for the long runs.
 for unit in syncoid-models modelfs-drill; do
     uline="$(grep -E '^TimeoutStartSec=' "${SCRIPTS_DIR}/nas/${unit}.service" || true)"
