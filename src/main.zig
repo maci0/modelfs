@@ -106,7 +106,8 @@ const usage =
     \\                        table on a terminal and JSON when stdout is not
     \\                        a terminal. An explicit value wins, including
     \\                        -o text on a pipe. Place it before the command
-    \\                        or after it; the last one wins.
+    \\                        or after it; the last one wins. -o also accepts
+    \\                        the attached forms -oFORMAT and -o=FORMAT.
     \\
     \\status and peers print a table on a terminal and JSON when piped:
     \\status is one document, peers is one JSON object per lease. -o text
@@ -128,7 +129,8 @@ const usage =
     \\accepts -h/--help and -V/--version. "--" ends flag parsing: later
     \\arguments are taken literally (paths starting with '-'). Long options
     \\accept --name VALUE or --name=VALUE. Usage errors exit 2 with one
-    \\named line on stderr; an unknown command names the closest one.
+    \\named line on stderr; an unknown command or help topic names the
+    \\closest one.
     \\In JSON mode that line is {{"error":{{"kind","message","hint"}}}} and it
     \\is the last line on stderr. Other failures exit 1 (kind failed).
     \\Help, version, and command results print on stdout.
@@ -206,7 +208,16 @@ fn cli(
         .version => return if (printOut(io, gpa, "modelfs {s}\n", .{build_options.version})) 0 else 1,
         .bad => {
             if (isHelpTok(peeled.args[0])) {
-                diagUsage("help takes at most one command (see 'modelfs help')\n", .{});
+                if (metaUnknownTopic(peeled.args)) |topic| {
+                    const shown = proto.displayName(topic);
+                    if (closestCommand(topic)) |near| {
+                        diagUsage("unknown help topic \"{s}\" (did you mean {s}? see 'modelfs help')\n", .{ shown, near });
+                    } else {
+                        diagUsage("unknown help topic \"{s}\" (see 'modelfs help')\n", .{shown});
+                    }
+                } else {
+                    diagUsage("help takes at most one command (see 'modelfs help')\n", .{});
+                }
             } else {
                 diagUsage("version takes no arguments (see 'modelfs help')\n", .{});
             }
@@ -355,6 +366,8 @@ fn peelOutput(args: []const []const u8) !struct { output: clispec.Output, args: 
             advance = 2;
         } else if (std.mem.startsWith(u8, a, "-o=")) {
             raw = a["-o=".len..];
+        } else if (std.mem.startsWith(u8, a, "-o") and a.len > 2) {
+            raw = a[2..];
         } else {
             const split = splitFlag(a);
             if (!std.mem.eql(u8, split.name, "--output")) break;
@@ -732,6 +745,10 @@ fn classifyMeta(args: []const []const u8) enum { none, help, version, bad, bad_o
             i += 1;
             continue;
         }
+        if (std.mem.startsWith(u8, a, "-o") and a.len > 2 and !std.mem.startsWith(u8, a, "-o=")) {
+            if (clispec.parseOutput(a[2..]) == null) return .bad_output;
+            continue;
+        }
         const split = splitFlag(a);
         if (std.mem.eql(u8, split.name, "--output") or std.mem.startsWith(u8, a, "-o=")) {
             const raw = split.value orelse a["-o=".len..];
@@ -741,6 +758,40 @@ fn classifyMeta(args: []const []const u8) enum { none, help, version, bad, bad_o
         return .bad;
     }
     return if (help) .help else .version;
+}
+
+/// First non-meta token classifyMeta refuses as a help topic, or null when a
+/// known topic was already seen (the refusal is then a second topic).
+fn metaUnknownTopic(args: []const []const u8) ?[]const u8 {
+    var topic_seen = false;
+    var i: usize = 1;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        if (isHelpTok(a) or isVersionTok(a)) continue;
+        if (std.mem.eql(u8, a, "-o") or std.mem.eql(u8, a, "--output")) {
+            i += 1;
+            continue;
+        }
+        if (std.mem.startsWith(u8, a, "-o") and a.len > 2) continue;
+        const split = splitFlag(a);
+        if (std.mem.eql(u8, split.name, "--output")) continue;
+        if (knownCommand(a)) {
+            if (topic_seen) return null;
+            topic_seen = true;
+            continue;
+        }
+        return a;
+    }
+    return null;
+}
+
+/// Flag name a boolean meta token refuses a value for (`--help=foo`, `-h=foo`), or null.
+fn metaValueFlag(a: []const u8) ?[]const u8 {
+    const split = splitFlag(a);
+    if (split.value != null and (std.mem.eql(u8, split.name, "--help") or std.mem.eql(u8, split.name, "--version"))) return split.name;
+    if (std.mem.startsWith(u8, a, "-h=")) return "-h";
+    if (std.mem.startsWith(u8, a, "-V=")) return "-V";
+    return null;
 }
 
 /// Returns the rejected value or missing-value flag token for `.bad_output`.
@@ -753,6 +804,9 @@ fn metaBadOutput(args: []const []const u8) []const u8 {
             if (clispec.parseOutput(args[i + 1]) == null) return args[i + 1];
             i += 1;
             continue;
+        }
+        if (std.mem.startsWith(u8, a, "-o") and a.len > 2 and !std.mem.startsWith(u8, a, "-o=")) {
+            if (clispec.parseOutput(a[2..]) == null) return a[2..];
         }
         const split = splitFlag(a);
         if (std.mem.eql(u8, split.name, "--output") or std.mem.startsWith(u8, a, "-o=")) {
@@ -1044,6 +1098,10 @@ fn reportUnknownCommand(cmd: []const u8) void {
     // Gate via displayName to prevent newline/terminal-escape/bidi spoofing.
     const shown = proto.displayName(cmd);
     if (cmd.len > 1 and cmd[0] == '-') {
+        if (metaValueFlag(cmd)) |flag| {
+            diagUsage("{s} does not take a value (see 'modelfs help')\n", .{flag});
+            return;
+        }
         diagUsage("unknown flag {s} (see 'modelfs help')\n", .{shown});
         return;
     }
@@ -1127,6 +1185,16 @@ fn parseArgs(gpa: std.mem.Allocator, environ: *const std.process.Environ.Map, ar
             opts.output_set = true;
             clispec.setErrorMode(opts.output);
             continue;
+        }
+        if (std.mem.startsWith(u8, a, "-o") and a.len > 2) {
+            opts.output = try outputModeOrDiag(a[2..]);
+            opts.output_set = true;
+            clispec.setErrorMode(opts.output);
+            continue;
+        }
+        if (std.mem.startsWith(u8, a, "-h=") or std.mem.startsWith(u8, a, "-V=")) {
+            diagUsage("{s} does not take a value (see 'modelfs help')\n", .{a[0..2]});
+            return error.UnexpectedValue;
         }
         const split = splitFlag(a);
         const flag = split.name;
@@ -6218,6 +6286,63 @@ test "classifyMeta consumes a trailing output global and names a bad one" {
     try std.testing.expectEqual(.bad, classifyMeta(&.{ "version", "-o", "json", "junk" }));
     try std.testing.expectEqualStrings("bogus", metaBadOutput(&.{ "version", "-o", "bogus" }));
     try std.testing.expectEqualStrings("-o", metaBadOutput(&.{ "version", "-o" }));
+    // Attached `-oFORMAT` is the same global in every position.
+    try std.testing.expectEqual(.version, classifyMeta(&.{ "version", "-ojson" }));
+    try std.testing.expectEqual(.help, classifyMeta(&.{ "help", "-otext" }));
+    try std.testing.expectEqual(.bad_output, classifyMeta(&.{ "version", "-obogus" }));
+    try std.testing.expectEqualStrings("bogus", metaBadOutput(&.{ "version", "-obogus" }));
+}
+
+test "cli help names an unknown topic and meta flags refuse values" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var env = std.process.Environ.Map.init(gpa);
+    defer env.deinit();
+    clispec.tty_override = null;
+    defer clispec.tty_override = null;
+    try std.testing.expectEqualStrings("statu", metaUnknownTopic(&.{ "help", "statu" }).?);
+    try std.testing.expectEqual(@as(?[]const u8, null), metaUnknownTopic(&.{ "help", "status", "peers" }));
+    const cases = [_]struct { args: []const []const u8, want: []const u8 }{
+        .{ .args = &.{ "help", "bogus" }, .want = "unknown help topic \"bogus\"" },
+        .{ .args = &.{ "help", "statu" }, .want = "did you mean status?" },
+        .{ .args = &.{ "help", "--bogus" }, .want = "unknown help topic \"--bogus\"" },
+        .{ .args = &.{ "help", "status", "peers" }, .want = "help takes at most one command" },
+        .{ .args = &.{"--help=foo"}, .want = "--help does not take a value" },
+        .{ .args = &.{"--version=foo"}, .want = "--version does not take a value" },
+        .{ .args = &.{"-h=foo"}, .want = "-h does not take a value" },
+        .{ .args = &.{ "status", "-V=foo" }, .want = "-V does not take a value" },
+    };
+    for (cases) |case| {
+        var err: std.ArrayList(u8) = .empty;
+        defer err.deinit(gpa);
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(gpa);
+        captured_stderr = &err;
+        captured_stdout = &out;
+        defer captured_stderr = null;
+        defer captured_stdout = null;
+        try std.testing.expectEqual(@as(u8, 2), try cli(io, gpa, &env, case.args, null));
+        try std.testing.expectEqual(@as(usize, 0), out.items.len);
+        try std.testing.expect(std.mem.find(u8, err.items, case.want) != null);
+    }
+}
+
+test "parseArgs accepts attached -oFORMAT output" {
+    const gpa = std.testing.allocator;
+    var environ = std.process.Environ.Map.init(gpa);
+    defer environ.deinit();
+    {
+        const parsed = try parseArgs(gpa, &environ, &.{ "status", "-ojson" });
+        defer freeParsed(parsed, gpa);
+        try std.testing.expectEqual(clispec.Output.json, parsed.opts.output);
+        try std.testing.expect(parsed.opts.output_set);
+    }
+    {
+        const parsed = try parseArgs(gpa, &environ, &.{ "status", "-otext", "--cache", "/c" });
+        defer freeParsed(parsed, gpa);
+        try std.testing.expectEqual(clispec.Output.text, parsed.opts.output);
+    }
+    try std.testing.expectError(error.BadOutput, parseArgs(gpa, &environ, &.{ "status", "-obogus" }));
 }
 
 test "usage lists exclusive dupes forms and interpolates the default port" {
