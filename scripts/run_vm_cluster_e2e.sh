@@ -63,6 +63,11 @@ declare -A VM_IP=(
     ["${C2_VM}"]="${C2_IP}"
     ["${C3_VM}"]="${C3_IP}"
 )
+# Single source for guest apt snapshot: installer default (empty override = live archive, never for guests).
+# shellcheck disable=SC2016 # literal installer text, not an expansion here
+GUEST_SNAPSHOT_DATE="$(sed -n 's/^APT_SNAPSHOT_DATE="\${MF_APT_SNAPSHOT_DATE-\([^"]*\)}".*/\1/p' "${ROOT_DIR}/scripts/install_libfuse3_dev.sh")"
+[[ -n "${GUEST_SNAPSHOT_DATE}" ]] || fail "cannot read APT_SNAPSHOT_DATE default from scripts/install_libfuse3_dev.sh"
+
 FILE_SIZE_MB=64
 PIECE_SIZE_MB=4
 TOTAL_PIECES=$((FILE_SIZE_MB / PIECE_SIZE_MB))
@@ -167,12 +172,12 @@ make_vm() {
         echo "ssh_authorized_keys:"
         echo "  - ${PUBKEY}"
         # Pin apt snapshot via write_files (runs before cloud-init's package phase, unlike runcmd)
-        # on every guest; matches install_libfuse3_dev.sh's CI date.
+        # on every guest; stamp derives from install_libfuse3_dev.sh's default (single source).
         echo "write_files:"
         echo "  - path: /etc/apt/apt.conf.d/99-modelfs-snapshot"
         echo "    permissions: '0644'"
         echo "    content: |"
-        echo "      Acquire::SnapshotDate \"20260101T000000Z\";"
+        echo "      Acquire::SnapshotDate \"${GUEST_SNAPSHOT_DATE}\";"
         echo "package_update: true"
         echo "packages:"
         for p in ${packages}; do echo "  - ${p}"; done
@@ -249,9 +254,16 @@ for vm in "${VMS[@]}"; do
 done
 
 # Wait for cloud-init package installs and NFS export setup to finish.
+# --wait exits 0 even when cloud-init ends in error, so also require status done.
 for vm in "${VMS[@]}"; do
     if ! timeout 300 ssh "${ssh_opts[@]}" "ubuntu@${VM_IP[$vm]}" "cloud-init status --wait >/dev/null 2>&1"; then
         echo "Error: cloud-init did not finish on ${vm}" >&2
+        exit 1
+    fi
+    ci_status="$(ssh "${ssh_opts[@]}" "ubuntu@${VM_IP[$vm]}" "cloud-init status --format json" 2>/dev/null)" \
+        || fail "cannot read cloud-init status on ${vm}"
+    if [[ "${ci_status}" != *'"status": "done"'* ]]; then
+        echo "Error: cloud-init on ${vm} ended without status done: ${ci_status}" >&2
         exit 1
     fi
 done

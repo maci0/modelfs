@@ -55,14 +55,19 @@ grep -Fq 'write_files:' "${vm_harness}" \
 # shellcheck disable=SC2016 # literal harness text, not an expansion here
 grep -Fq '99-modelfs-snapshot' "${vm_harness}" \
     || fail "run_vm_cluster_e2e.sh write_files does not write the apt snapshot conf"
-# VM harness snapshot stamp must match installer default and not appear in runcmd.
-vm_snapshot="$(grep -F 'Acquire::SnapshotDate' "${vm_harness}" | sed -n 's/.*Acquire::SnapshotDate \\"\([^"]*\)\\".*/\1/p' | head -n 1)"
-# shellcheck disable=SC2016 # the sed pattern names a literal ${...} in the installer line, not an expansion here
-installer_snapshot="$(sed -n 's/^APT_SNAPSHOT_DATE="\${MF_APT_SNAPSHOT_DATE-\([^"]*\)}".*/\1/p' "${ROOT_DIR}/scripts/install_libfuse3_dev.sh")"
-[[ -n "${vm_snapshot}" && -n "${installer_snapshot}" ]] \
-    || fail "cannot read apt snapshot stamps from run_vm_cluster_e2e.sh / install_libfuse3_dev.sh"
-[[ "${vm_snapshot}" == "${installer_snapshot}" ]] \
-    || fail "run_vm_cluster_e2e.sh pins apt snapshot ${vm_snapshot} != installer ${installer_snapshot}"
+# VM harness derives guest snapshot stamp from installer default (single source) and not in runcmd.
+# shellcheck disable=SC2016 # literal harness text, not an expansion here
+grep -Fq 'Acquire::SnapshotDate \"${GUEST_SNAPSHOT_DATE}\";' "${vm_harness}" \
+    || fail "run_vm_cluster_e2e.sh does not pin the apt snapshot via GUEST_SNAPSHOT_DATE"
+# shellcheck disable=SC2016 # literal harness text, not an expansion here
+grep -Fq 'APT_SNAPSHOT_DATE="\${MF_APT_SNAPSHOT_DATE-' "${vm_harness}" \
+    || fail "run_vm_cluster_e2e.sh does not derive GUEST_SNAPSHOT_DATE from scripts/install_libfuse3_dev.sh"
+# shellcheck disable=SC2016 # literal installer text, not an expansion here
+guest_snapshot="$(sed -n 's/^APT_SNAPSHOT_DATE="\${MF_APT_SNAPSHOT_DATE-\([^"]*\)}".*/\1/p' "${vm_harness}" | head -n 1)"
+# shellcheck disable=SC2016 # literal installer text, not an expansion here
+[[ -n "${guest_snapshot}" ]] || guest_snapshot="$(sed -n 's/^APT_SNAPSHOT_DATE="\${MF_APT_SNAPSHOT_DATE-\([^"]*\)}".*/\1/p' "${ROOT_DIR}/scripts/install_libfuse3_dev.sh")"
+[[ -n "${guest_snapshot}" ]] \
+    || fail "cannot read guest apt snapshot stamp derived by run_vm_cluster_e2e.sh"
 runcmd_block="$(sed -n '/^runcmd:/,/^RUNC$/p' "${vm_harness}")"
 if grep -Fq 'Acquire::SnapshotDate' <<<"${runcmd_block}"; then
     fail "run_vm_cluster_e2e.sh writes the apt snapshot conf from runcmd, after packages install"
