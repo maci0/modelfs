@@ -238,6 +238,87 @@ second_line="$(sed -n '2p' "${timing_file}")"
     || fail "gate_fail did not record the second step as failed (got: ${second_line})"
 rm -rf "${case_tree}"
 
+# Preflight (venv/python/toolchain pins before the first named suite) must be a timed
+# step: without gate_step "gate preflight" its failure leaves an empty timings file
+# (GATE_STEP_NAME empty so gate_fail records nothing) that CI uploads as clean.
+grep -Fq 'gate_step "gate preflight"' "${SCRIPTS_DIR}/check.sh" \
+    || fail "check.sh does not time gate preflight; a preflight failure would leave an empty gate-timings.txt"
+preflight_line="$(grep -n 'gate_step "gate preflight"' "${SCRIPTS_DIR}/check.sh" | cut -d: -f1)"
+venv_line="$(grep -n 'venv_bin=' "${SCRIPTS_DIR}/check.sh" | head -1 | cut -d: -f1)"
+[[ -n "${preflight_line}" && -n "${venv_line}" && "${preflight_line}" -lt "${venv_line}" ]] \
+    || fail "gate_step \"gate preflight\" (line ${preflight_line:-?}) must precede the venv preflight (line ${venv_line:-?})"
+# Negative elapsed (mono_now_s fallback 0 at step start) clamps to 0, never records negative.
+clamp_tree="$(mktemp -d "${SCRATCH_DIR}/scripts-help-clamp.XXXXXX")"
+clamp_file="${clamp_tree}/gate-timings.txt"
+printf '%s\n' "${timing_block}" >"${clamp_tree}/timing.sh"
+: >"${clamp_file}"
+GATE_TIMINGS_FILE="${clamp_file}" bash -c '
+    set -euo pipefail
+    source "$2"
+    GATE_STEP_START=9999999999
+    GATE_STEP_NAME="backwards step"
+    GATE_STEPS_OK=0
+    source "$1"
+    gate_step "next step"
+    gate_fail
+' _ "${clamp_tree}/timing.sh" "${SCRIPTS_DIR}/lib.sh" >/dev/null 2>&1 \
+    || fail "the gate timing clamp case failed"
+clamp_first="$(sed -n '1p' "${clamp_file}")"
+[[ "${clamp_first}" == "backwards step"$'\t'"0"$'\t'"ok" ]] \
+    || fail "gate_step recorded a negative/clamped-wrong elapsed (got: ${clamp_first})"
+clamp_second="$(sed -n '2p' "${clamp_file}")"
+[[ "${clamp_second}" == "next step"$'\t'"0"$'\t'"failed" ]] \
+    || fail "gate_fail recorded a negative/clamped-wrong elapsed (got: ${clamp_second})"
+rm -rf "${clamp_tree}"
+
+# ci.sh must name a failing job with its elapsed seconds (EXIT trap ci_failed); under
+# set -e the per-job timing string otherwise vanishes with the exit, and a job dying
+# before its banner would leave no record. Extract its block verbatim like check.sh's.
+grep -Fq 'trap ci_failed EXIT' "${SCRIPTS_DIR}/ci.sh" \
+    || fail "ci.sh has no EXIT trap; a failing CI job would exit with no job timing"
+ci_block="$(sed -n '/^ci_done()/,/^trap ci_failed EXIT$/p' "${SCRIPTS_DIR}/ci.sh")"
+[[ -n "${ci_block}" ]] || fail "ci.sh has no ci_done/ci_failed block to extract"
+ci_tree="$(mktemp -d "${SCRATCH_DIR}/scripts-help-ci-fail.XXXXXX")"
+printf '%s\n' "${ci_block}" >"${ci_tree}/ci-timing.sh"
+ci_fail_rc=0
+ci_fail_out="$(
+    bash -c '
+        set -euo pipefail
+        source "$2"
+        CI_JOBS_PASSED=1
+        CI_JOBS_SKIPPED=""
+        CI_JOBS_TIMED=" check=2s"
+        CI_JOB_START="$(mono_now_s)"
+        CI_CURRENT_JOB=""
+        source "$1"
+        CI_CURRENT_JOB="cross-aarch64"
+        sleep 1
+        exit 3
+    ' _ "${ci_tree}/ci-timing.sh" "${SCRIPTS_DIR}/lib.sh" 2>&1
+)" || ci_fail_rc=$?
+[[ "${ci_fail_rc}" -eq 3 ]] || fail "ci_failed case exited ${ci_fail_rc}, want 3 (trap must not mask the failure)"
+[[ "${ci_fail_out}" == *"CI job failed: cross-aarch64 (1s)"* ]] \
+    || fail "ci_failed did not name the job and elapsed seconds: ${ci_fail_out}"
+[[ "${ci_fail_out}" == *"completed: check=2s passed:1"* ]] \
+    || fail "ci_failed omitted completed/passed jobs: ${ci_fail_out}"
+# Success path: ci_done clears CI_CURRENT_JOB so the trap stays silent (no false failure line).
+ci_ok_out="$(
+    bash -c '
+        set -euo pipefail
+        source "$2"
+        CI_JOBS_PASSED=0
+        CI_JOBS_SKIPPED=""
+        CI_JOBS_TIMED=""
+        CI_JOB_START="$(mono_now_s)"
+        CI_CURRENT_JOB=""
+        source "$1"
+        CI_CURRENT_JOB="check"
+        ci_done
+    ' _ "${ci_tree}/ci-timing.sh" "${SCRIPTS_DIR}/lib.sh" 2>&1
+)" || fail "ci_done case failed: ${ci_ok_out}"
+[[ -z "${ci_ok_out}" ]] || fail "ci_failed spoke on the success path: ${ci_ok_out}"
+rm -rf "${ci_tree}"
+
 # Gate/CI durations must use monotonic mono_now_s, not wall-clock bash SECONDS (comments
 # excluded), so backward NTP jumps cannot produce negative durations.
 seconds_elapsed="$(grep -nE '\$\{SECONDS\}|\$\(\(SECONDS|SECONDS[[:space:]]*-' "${SCRIPTS_DIR}/check.sh" "${SCRIPTS_DIR}/ci.sh" | grep -vE ':[0-9]+:[[:space:]]*#' || true)"

@@ -64,7 +64,10 @@ fail() {
 # Per-step timings in .scratch/gate-timings.txt (`STEP<TAB>SECONDS<TAB>ok|failed`).
 # Uses monotonic whole seconds (mono_now_s / CLOCK_BOOTTIME via /proc/uptime) instead of
 # wall-clock SECONDS to avoid NTP step skew. Pass summary flushes the final step; EXIT
-# trap records any failing step. Sub-checks a checkout cannot run call gate_skipped,
+# trap records any failing step, preflight included (first gate_step precedes it, so a
+# preflight failure leaves a failed row, not an empty file CI uploads as a clean artifact).
+# Elapsed clamps at 0 (mono_now_s falls back to 0 on an unreadable /proc/uptime).
+# Sub-checks a checkout cannot run call gate_skipped,
 # which announces the skip and carries it to the pass summary (never silent).
 GATE_TIMINGS_FILE="${SCRATCH_DIR}/gate-timings.txt"
 GATE_STEP_START="$(mono_now_s)"
@@ -77,6 +80,9 @@ gate_skipped() {
 }
 gate_step() {
     local elapsed=$(( $(mono_now_s) - GATE_STEP_START ))
+    if (( elapsed < 0 )); then
+        elapsed=0
+    fi
     if [[ -n "${GATE_STEP_NAME}" ]]; then
         printf '%s\t%s\tok\n' "${GATE_STEP_NAME}" "${elapsed}" >>"${GATE_TIMINGS_FILE}"
         GATE_STEPS_OK=$((GATE_STEPS_OK + 1))
@@ -87,6 +93,9 @@ gate_step() {
 }
 gate_fail() {
     local elapsed=$(( $(mono_now_s) - GATE_STEP_START ))
+    if (( elapsed < 0 )); then
+        elapsed=0
+    fi
     [[ -n "${GATE_STEP_NAME}" ]] || return 0
     printf '%s\t%s\tfailed\n' "${GATE_STEP_NAME}" "${elapsed}" >>"${GATE_TIMINGS_FILE}"
     echo "=== step failed: ${GATE_STEP_NAME} (${elapsed}s); timings in ${GATE_TIMINGS_FILE} ===" >&2
@@ -94,6 +103,8 @@ gate_fail() {
 trap gate_fail EXIT
 mkdir -p "${SCRATCH_DIR}"
 : >"${GATE_TIMINGS_FILE}"
+
+gate_step "gate preflight"
 
 # Require python3/ruff/ty from pinned .venv/bin, not PATH (an empty .venv/bin
 # would otherwise fall through to OS tools that disagree with uv.lock).
@@ -717,7 +728,11 @@ zig build test -Doptimize=safe -Dsanitize-c=full || fail "sanitize-c test failed
 
 # Flush final step timing and clear GATE_STEP_NAME so EXIT trap does not log failure.
 # shellcheck disable=SC2312 # mono_now_s falls back to 0 on an unreadable /proc/uptime (see lib.sh)
-printf '%s\t%s\tok\n' "${GATE_STEP_NAME}" "$(( $(mono_now_s) - GATE_STEP_START ))" >>"${GATE_TIMINGS_FILE}"
+final_elapsed=$(( $(mono_now_s) - GATE_STEP_START ))
+if (( final_elapsed < 0 )); then
+    final_elapsed=0
+fi
+printf '%s\t%s\tok\n' "${GATE_STEP_NAME}" "${final_elapsed}" >>"${GATE_TIMINGS_FILE}"
 GATE_STEPS_OK=$((GATE_STEPS_OK + 1))
 GATE_STEP_NAME=""
 echo "=== All static analysis checks passed ==="

@@ -20,18 +20,41 @@ See CONTRIBUTING.md and `zig build --help` for the rest of the contributor
 commands. Daily loop is ./scripts/check.sh; this is the pre-push full gate.
 EOF
 
-require_zig
-
 CI_JOBS_PASSED=0
 CI_JOBS_SKIPPED=""
 CI_JOBS_TIMED=""
 CI_JOB_START="$(mono_now_s)"
+CI_CURRENT_JOB=""
 ci_done() {
     local elapsed=$(( $(mono_now_s) - CI_JOB_START ))
+    if (( elapsed < 0 )); then
+        elapsed=0
+    fi
     CI_JOB_START="$(mono_now_s)"
     CI_JOBS_TIMED="${CI_JOBS_TIMED} ${CI_CURRENT_JOB}=${elapsed}s"
     CI_JOBS_PASSED=$((CI_JOBS_PASSED + 1))
+    CI_CURRENT_JOB=""
 }
+# On failure name the job and its elapsed seconds plus completed/skipped jobs; under
+# set -e the failing job otherwise exits with no timing line at all (elapsed clamps
+# at 0 for mono_now_s's unreadable-/proc/uptime fallback, as in check.sh gate_step).
+ci_failed() {
+    local rc=$?
+    if [[ "${rc}" -eq 0 ]]; then
+        return 0
+    fi
+    if [[ -z "${CI_CURRENT_JOB:-}" ]]; then
+        return 0
+    fi
+    local elapsed=$(( $(mono_now_s) - CI_JOB_START ))
+    if (( elapsed < 0 )); then
+        elapsed=0
+    fi
+    echo "=== CI job failed: ${CI_CURRENT_JOB} (${elapsed}s); completed:${CI_JOBS_TIMED:- none} passed:${CI_JOBS_PASSED} skipped:${CI_JOBS_SKIPPED:- none} ===" >&2
+}
+trap ci_failed EXIT
+
+require_zig
 
 CI_CURRENT_JOB=check
 echo "=== CI job: check ==="
