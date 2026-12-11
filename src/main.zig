@@ -238,96 +238,96 @@ fn cli(
     if (!opts.output_set) opts.output = peeled.output;
     clispec.setErrorMode(opts.output);
     // Enforce exact positional counts per command; never silently drop extras.
-    if (std.mem.eql(u8, parsed.cmd, "mount")) {
-        if (parsed.rest.len != 1) {
-            diagUsage("mount takes exactly one directory argument (see 'modelfs help')\n", .{});
-            return 2;
-        }
-        const real = init orelse {
-            diagFailed("modelfs: mount is only available from a running process\n", .{});
-            return 1;
-        };
-        return cmdMount(real.*, opts, parsed.rest[0]);
-    }
-    if (std.mem.eql(u8, parsed.cmd, "status")) {
-        if (parsed.rest.len != 0) {
-            diagUsage("status takes no arguments (see 'modelfs help')\n", .{});
-            return 2;
-        }
-        return cmdStatus(io, gpa, opts);
-    }
-    if (std.mem.eql(u8, parsed.cmd, "peers")) {
-        if (parsed.rest.len != 0) {
-            diagUsage("peers takes no arguments (see 'modelfs help')\n", .{});
-            return 2;
-        }
-        return cmdPeers(io, gpa, opts);
-    }
-    if (std.mem.eql(u8, parsed.cmd, "pin") or std.mem.eql(u8, parsed.cmd, "unpin")) {
-        if (parsed.rest.len != 1) {
-            diagUsage("{s} takes exactly one path relative to the mount (see 'modelfs help')\n", .{parsed.cmd});
-            return 2;
-        }
-        return cmdPin(io, gpa, opts, parsed.rest[0], std.mem.eql(u8, parsed.cmd, "pin"));
-    }
-    if (std.mem.eql(u8, parsed.cmd, "pins")) {
-        if (parsed.rest.len != 0) {
-            diagUsage("pins takes no arguments (see 'modelfs help')\n", .{});
-            return 2;
-        }
-        return cmdPins(io, gpa, opts);
-    }
-    if (std.mem.eql(u8, parsed.cmd, "verify")) {
-        if (parsed.rest.len != 1) {
-            diagUsage("verify takes exactly one path relative to the mount (see 'modelfs help')\n", .{});
-            return 2;
-        }
-        return cmdVerify(io, gpa, opts, parsed.rest[0]);
-    }
-    if (std.mem.eql(u8, parsed.cmd, "dupes")) {
-        if (opts.all) {
-            if (parsed.rest.len != 0) {
-                diagUsage("dupes --all takes no paths (see 'modelfs help')\n", .{});
+    switch (parsed.cmd) {
+        .mount => {
+            if (parsed.rest.len != 1) {
+                diagUsage("mount takes exactly one directory argument (see 'modelfs help')\n", .{});
                 return 2;
             }
-            return cmdDupesAll(io, gpa, opts);
-        }
-        if (parsed.rest.len == 0) {
-            diagUsage("dupes takes at least one path relative to the mount (see 'modelfs help')\n", .{});
-            return 2;
-        }
-        return cmdDupes(io, gpa, opts, parsed.rest);
+            const real = init orelse {
+                diagFailed("modelfs: mount is only available from a running process\n", .{});
+                return 1;
+            };
+            return cmdMount(real.*, opts, parsed.rest[0]);
+        },
+        .status => {
+            if (parsed.rest.len != 0) {
+                diagUsage("status takes no arguments (see 'modelfs help')\n", .{});
+                return 2;
+            }
+            return cmdStatus(io, gpa, opts);
+        },
+        .peers => {
+            if (parsed.rest.len != 0) {
+                diagUsage("peers takes no arguments (see 'modelfs help')\n", .{});
+                return 2;
+            }
+            return cmdPeers(io, gpa, opts);
+        },
+        .pin, .unpin => {
+            if (parsed.rest.len != 1) {
+                diagUsage("{s} takes exactly one path relative to the mount (see 'modelfs help')\n", .{parsed.cmd.name()});
+                return 2;
+            }
+            return cmdPin(io, gpa, opts, parsed.rest[0], parsed.cmd == .pin);
+        },
+        .pins => {
+            if (parsed.rest.len != 0) {
+                diagUsage("pins takes no arguments (see 'modelfs help')\n", .{});
+                return 2;
+            }
+            return cmdPins(io, gpa, opts);
+        },
+        .verify => {
+            if (parsed.rest.len != 1) {
+                diagUsage("verify takes exactly one path relative to the mount (see 'modelfs help')\n", .{});
+                return 2;
+            }
+            return cmdVerify(io, gpa, opts, parsed.rest[0]);
+        },
+        .dupes => {
+            if (opts.all) {
+                if (parsed.rest.len != 0) {
+                    diagUsage("dupes --all takes no paths (see 'modelfs help')\n", .{});
+                    return 2;
+                }
+                return cmdDupesAll(io, gpa, opts);
+            }
+            if (parsed.rest.len == 0) {
+                diagUsage("dupes takes at least one path relative to the mount (see 'modelfs help')\n", .{});
+                return 2;
+            }
+            return cmdDupes(io, gpa, opts, parsed.rest);
+        },
+        .pull => {
+            if (parsed.rest.len != 1) {
+                diagUsage("pull takes exactly one owner/repo (see 'modelfs help')\n", .{});
+                return 2;
+            }
+            return cmdPull(io, gpa, environ, opts, parsed.rest[0]);
+        },
+        .update => {
+            if (parsed.rest.len != 0) {
+                diagUsage("update takes no arguments (see 'modelfs help')\n", .{});
+                return 2;
+            }
+            return cmdUpdate(io, gpa, environ, opts);
+        },
+        .config => {
+            if (parsed.rest.len != 0) {
+                diagUsage("config takes no arguments (see 'modelfs help')\n", .{});
+                return 2;
+            }
+            return cmdConfig(io, gpa, opts);
+        },
+        .schema => {
+            if (parsed.rest.len > 1) {
+                diagUsage("schema takes at most one command path (see 'modelfs help')\n", .{});
+                return 2;
+            }
+            return cmdSchema(io, gpa, if (parsed.rest.len == 1) parsed.rest[0] else null);
+        },
     }
-    if (std.mem.eql(u8, parsed.cmd, "pull")) {
-        if (parsed.rest.len != 1) {
-            diagUsage("pull takes exactly one owner/repo (see 'modelfs help')\n", .{});
-            return 2;
-        }
-        return cmdPull(io, gpa, environ, opts, parsed.rest[0]);
-    }
-    if (std.mem.eql(u8, parsed.cmd, "update")) {
-        if (parsed.rest.len != 0) {
-            diagUsage("update takes no arguments (see 'modelfs help')\n", .{});
-            return 2;
-        }
-        return cmdUpdate(io, gpa, environ, opts);
-    }
-    if (std.mem.eql(u8, parsed.cmd, "config")) {
-        if (parsed.rest.len != 0) {
-            diagUsage("config takes no arguments (see 'modelfs help')\n", .{});
-            return 2;
-        }
-        return cmdConfig(io, gpa, opts);
-    }
-    if (std.mem.eql(u8, parsed.cmd, "schema")) {
-        if (parsed.rest.len > 1) {
-            diagUsage("schema takes at most one command path (see 'modelfs help')\n", .{});
-            return 2;
-        }
-        return cmdSchema(io, gpa, if (parsed.rest.len == 1) parsed.rest[0] else null);
-    }
-    // Unreachable unless knownCommand and this dispatch drift apart.
-    unreachable;
 }
 
 fn outputModeOrDiag(raw: []const u8) !clispec.Output {
@@ -384,9 +384,26 @@ fn writeOut(io: std.Io, bytes: []const u8) bool {
 var captured_stdout: ?*std.ArrayList(u8) = null;
 var captured_stderr: ?*std.ArrayList(u8) = null;
 
+/// Writes one operator line to stderr (512B stack buffer, unformatted fallback
+/// if longer; routed to `captured_stderr` in tests, ignoring append failure).
+fn printErr(comptime fmt: []const u8, args: anytype) void {
+    diagKind(.failed, "", fmt, args);
+}
+
+/// Error kind: single closed set shared with the `modelfs schema` document
+/// (`errors` in `src/clispec.zig`). Exit codes stay at the `cli` dispatch
+/// / command returns; this type only fixes which wire name is emitted.
+const DiagKind = enum {
+    usage,
+    failed,
+
+    pub fn name(self: DiagKind) []const u8 {
+        return @tagName(self);
+    }
+};
 /// Emits a text line or single JSON error object (last stderr line) to stderr,
 /// or to `captured_stderr` under test.
-fn diagKind(kind: []const u8, hint: []const u8, comptime fmt: []const u8, args: anytype) void {
+fn diagKind(kind: DiagKind, hint: []const u8, comptime fmt: []const u8, args: anytype) void {
     var buf: [512]u8 = undefined;
     const line = std.mem.print(&buf, fmt, args) catch {
         if (clispec.errors_as_json) {
@@ -406,16 +423,16 @@ fn diagKind(kind: []const u8, hint: []const u8, comptime fmt: []const u8, args: 
 }
 
 fn diagUsage(comptime fmt: []const u8, args: anytype) void {
-    diagKind("usage", "see 'modelfs help'", fmt, args);
+    diagKind(.usage, "see 'modelfs help'", fmt, args);
 }
 
 fn diagFailed(comptime fmt: []const u8, args: anytype) void {
-    diagKind("failed", "", fmt, args);
+    diagKind(.failed, "", fmt, args);
 }
 
 /// Failure diagnostic carrying a separate `hint` field in JSON mode (text mode folds it in).
 fn diagFailedHint(hint: []const u8, comptime fmt: []const u8, args: anytype) void {
-    diagKind("failed", hint, fmt, args);
+    diagKind(.failed, hint, fmt, args);
 }
 
 /// True when `message` is valid UTF-8 for std.json (Stringify copies invalid
@@ -434,8 +451,8 @@ fn emitStderr(bytes: []const u8) void {
     std.debug.print("{s}", .{bytes});
 }
 
-fn writeErrorJson(kind: []const u8, message: []const u8, hint: []const u8) void {
-    if (!jsonMessageClean(message) or !jsonMessageClean(kind) or !jsonMessageClean(hint)) return emitStderr(error_json_fallback);
+fn writeErrorJson(kind: DiagKind, message: []const u8, hint: []const u8) void {
+    if (!jsonMessageClean(message) or !jsonMessageClean(hint)) return emitStderr(error_json_fallback);
     const Body = struct {
         kind: []const u8,
         message: []const u8,
@@ -448,7 +465,7 @@ fn writeErrorJson(kind: []const u8, message: []const u8, hint: []const u8) void 
         .writer = &w,
         .options = .{ .emit_null_optional_fields = false },
     };
-    sty.write(.{ .@"error" = Body{ .kind = kind, .message = message, .hint = hint_opt } }) catch {
+    sty.write(.{ .@"error" = Body{ .kind = kind.name(), .message = message, .hint = hint_opt } }) catch {
         emitStderr(error_json_fallback);
         return;
     };
@@ -703,7 +720,7 @@ fn classifyMeta(args: []const []const u8) enum { none, help, version, bad, bad_o
             continue;
         }
         // Allow one `help <known-cmd>` topic; a second topic or unknown word is `.bad`.
-        if (first_help and !topic_seen and knownCommand(a)) {
+        if (first_help and !topic_seen and isKnownTopic(a)) {
             topic_seen = true;
             continue;
         }
@@ -857,14 +874,14 @@ fn resolveOriginDir(io: std.Io, gpa: std.mem.Allocator, origin: []const u8) ![]u
 }
 
 /// Refuses a single-command flag outside `want` (never accept-and-ignore).
-fn rejectOutsideCommand(cmd: []const u8, want: []const u8, flag: []const u8) !void {
-    if (!std.mem.eql(u8, cmd, want)) {
-        diagUsage("{s} only applies to modelfs {s}\n", .{ flag, want });
+fn rejectOutsideCommand(cmd: Command, want: Command, flag: []const u8) !void {
+    if (cmd != want) {
+        diagUsage("{s} only applies to modelfs {s}\n", .{ flag, want.name() });
         return error.FlagOutsideCommand;
     }
 }
 
-fn rejectOutsideMount(cmd: []const u8, flag: []const u8) !void {
+fn rejectOutsideMount(cmd: Command, flag: []const u8) !void {
     if (!mountScope(cmd)) {
         diagUsage("{s} only applies to modelfs mount\n", .{flag});
         return error.FlagOutsideMount;
@@ -872,8 +889,15 @@ fn rejectOutsideMount(cmd: []const u8, flag: []const u8) !void {
 }
 
 /// True for `mount` and `config` (which resolves and reports mount knobs); mount-only flags fail elsewhere.
-fn mountScope(cmd: []const u8) bool {
-    return std.mem.eql(u8, cmd, "mount") or std.mem.eql(u8, cmd, "config");
+fn mountScope(cmd: Command) bool {
+    return cmd == .mount or cmd == .config;
+}
+
+/// True when `raw` names any topic `help <cmd>` may take (dispatched commands
+/// plus bare `version`/`help`), matching `all_commands`.
+fn isKnownTopic(raw: []const u8) bool {
+    if (parseCommand(raw) != null) return true;
+    return std.mem.eql(u8, raw, "version") or std.mem.eql(u8, raw, "help");
 }
 
 /// Formats `--id`/`MODELFS_ID` refusal through `proto.displayName` (blocks terminal/log injection); generic fallback on overflow.
@@ -895,21 +919,46 @@ fn parsePercent(flag: []const u8, raw: []const u8) !u32 {
     return pct;
 }
 
-/// Dispatched commands plus bare `version`/`help`, in refusal-list order (single source for knownCommand and commandList).
-const all_commands = [_][]const u8{
-    "mount", "status", "peers",  "pin",    "pins",   "unpin",   "verify",
-    "dupes", "pull",   "update", "config", "schema", "version", "help",
+/// Commands dispatched after parseArgs: the single closed set the compiler
+/// checks. `version`/`help` stay only in `all_commands` (suggestions/refusal
+/// lists); parseArgs must never produce them.
+const Command = enum {
+    mount,
+    status,
+    peers,
+    pin,
+    pins,
+    unpin,
+    verify,
+    dupes,
+    pull,
+    update,
+    config,
+    schema,
+
+    pub fn name(self: Command) []const u8 {
+        return @tagName(self);
+    }
 };
 
-const dispatched_commands = all_commands[0 .. all_commands.len - 2];
-
-/// True for commands dispatched after parseArgs (excludes pre-dispatched help/version).
-fn knownCommand(cmd: []const u8) bool {
-    for (dispatched_commands) |known| {
-        if (std.mem.eql(u8, cmd, known)) return true;
+fn parseCommand(raw: []const u8) ?Command {
+    inline for (std.enums.values(Command)) |cmd| {
+        if (std.mem.eql(u8, raw, @tagName(cmd))) return cmd;
     }
-    return false;
+    return null;
 }
+
+/// Dispatched commands plus bare `version`/`help`, in refusal-list order.
+/// Derived from `Command` so the suggestion/refusal lists cannot drift
+/// from the dispatched set; `version`/`help` append in dispatch order.
+const all_commands = blk: {
+    const dispatched = std.enums.values(Command);
+    var names: [dispatched.len + 2][]const u8 = undefined;
+    for (dispatched, 0..) |cmd, i| names[i] = @tagName(cmd);
+    names[dispatched.len] = "version";
+    names[dispatched.len + 1] = "help";
+    break :blk names;
+};
 
 /// Comptime comma-separated `all_commands` string for missing/unknown-command messages.
 fn commandList() []const u8 {
@@ -1004,17 +1053,16 @@ fn reportUnknownCommand(cmd: []const u8) void {
     }
 }
 
-fn parseArgs(gpa: std.mem.Allocator, environ: *const std.process.Environ.Map, args: []const []const u8) !struct { cmd: []const u8, opts: Opts, rest: []const []const u8 } {
+fn parseArgs(gpa: std.mem.Allocator, environ: *const std.process.Environ.Map, args: []const []const u8) !struct { cmd: Command, opts: Opts, rest: []const []const u8 } {
     if (args.len == 0) return error.Help;
-    const cmd = args[0];
     // Validate command before flag scanning so `typo -h` fails instead of printing help with exit 0.
-    if (!knownCommand(cmd)) {
-        reportUnknownCommand(cmd);
+    const cmd = parseCommand(args[0]) orelse {
+        reportUnknownCommand(args[0]);
         return error.UnknownCommand;
-    }
+    };
     var opts = Opts{};
     // `schema` reads no ambient env (explicit flags still validate).
-    const read_env = !std.mem.eql(u8, cmd, "schema");
+    const read_env = cmd != .schema;
     // Reject unknown MODELFS_* vars as typos instead of silently dropping them.
     if (read_env) try checkKnownEnv(environ);
     // Apply all env_knobs from the threaded environ map; track explicit PSK file
@@ -1108,25 +1156,25 @@ fn parseArgs(gpa: std.mem.Allocator, environ: *const std.process.Environ.Map, ar
             opts.from_flag.cache = true;
         } else if (std.mem.eql(u8, flag, "--all")) {
             // dupes-only: never accept-and-ignore on other commands.
-            try rejectOutsideCommand(cmd, "dupes", flag);
+            try rejectOutsideCommand(cmd, .dupes, flag);
             try rejectInlineValue(flag, inline_val);
             opts.all = true;
         } else if (std.mem.eql(u8, flag, "--revision")) {
-            try rejectOutsideCommand(cmd, "pull", flag);
+            try rejectOutsideCommand(cmd, .pull, flag);
             opts.revision = try takeValue(args, flag, &i, inline_val);
         } else if (std.mem.eql(u8, flag, "--dest")) {
-            try rejectOutsideCommand(cmd, "pull", flag);
+            try rejectOutsideCommand(cmd, .pull, flag);
             opts.dest = try takeValue(args, flag, &i, inline_val);
         } else if (std.mem.eql(u8, flag, "--check")) {
-            try rejectOutsideCommand(cmd, "update", flag);
+            try rejectOutsideCommand(cmd, .update, flag);
             try rejectInlineValue(flag, inline_val);
             opts.update_check = true;
         } else if (std.mem.eql(u8, flag, "--reload")) {
-            try rejectOutsideCommand(cmd, "update", flag);
+            try rejectOutsideCommand(cmd, .update, flag);
             try rejectInlineValue(flag, inline_val);
             opts.update_reload = true;
         } else if (std.mem.eql(u8, flag, "--repo")) {
-            try rejectOutsideCommand(cmd, "update", flag);
+            try rejectOutsideCommand(cmd, .update, flag);
             opts.update_repo = try takeValue(args, flag, &i, inline_val);
         } else if (std.mem.eql(u8, flag, "--id")) {
             try rejectOutsideMount(cmd, flag);
@@ -1290,7 +1338,7 @@ fn parseArgs(gpa: std.mem.Allocator, environ: *const std.process.Environ.Map, ar
         return error.ConflictingPsk;
     }
     // Refuse empty mountpoint positional at parse time.
-    if (std.mem.eql(u8, cmd, "mount")) {
+    if (cmd == .mount) {
         for (rest.items) |r| {
             if (r.len == 0) {
                 diagUsage("mount takes exactly one directory argument (see 'modelfs help')\n", .{});
@@ -2710,19 +2758,19 @@ fn mountRel(path: []const u8) []const u8 {
 }
 
 /// Validates `rel` for CLI commands (pin/verify/dupes) before any I/O; emits usage error and returns true if refused.
-fn refuseCliRel(cmd: []const u8, rel: []const u8) bool {
+fn refuseCliRel(cmd: Command, rel: []const u8) bool {
     // Usage error (callers exit 2): nothing attempted.
     if (!proto.relOk(rel)) {
         // Distinguish empty (e.g. stripped `/models/`) from traversal outside root.
         if (rel.len == 0)
-            diagUsage("{s}: empty path (need a path relative to the mount, not /models itself)\n", .{cmd})
+            diagUsage("{s}: empty path (need a path relative to the mount, not /models itself)\n", .{cmd.name()})
         else
-            diagUsage("{s}: refusing path outside the mount root\n", .{cmd});
+            diagUsage("{s}: refusing path outside the mount root\n", .{cmd.name()});
         return true;
     }
     // Hide `.cluster` control plane (matches FUSE and peer HTTP).
     if (proto.relIsCluster(rel)) {
-        diagUsage("{s}: refusing cluster control path\n", .{cmd});
+        diagUsage("{s}: refusing cluster control path\n", .{cmd.name()});
         return true;
     }
     return false;
@@ -2737,7 +2785,7 @@ fn cmdPin(io: std.Io, gpa: std.mem.Allocator, opts: Opts, path: []const u8, on: 
     }
     const rel = mountRel(path);
     // Gate before ensureLayout so a refused path cannot create cache dirs.
-    if (refuseCliRel(if (on) "pin" else "unpin", rel)) return 2;
+    if (refuseCliRel(if (on) .pin else .unpin, rel)) return 2;
     // Use injected process Io for recency/mutex clocks.
     var store = store_mod.Store.init(gpa, io, opts.origin.?, opts.cache, opts.piece);
     defer store.deinit();
@@ -2848,7 +2896,7 @@ fn cmdVerify(io: std.Io, gpa: std.mem.Allocator, opts: Opts, path: []const u8) !
         return 2;
     }
     const rel = mountRel(path);
-    if (refuseCliRel("verify", rel)) return 2;
+    if (refuseCliRel(.verify, rel)) return 2;
     // Use injected Io for expectedHash retry and recency clocks.
     var store = store_mod.Store.init(gpa, io, origin, cache, opts.piece);
     defer store.deinit();
@@ -4986,7 +5034,7 @@ fn cmdDupes(io: std.Io, gpa: std.mem.Allocator, opts: Opts, paths: []const []con
     defer gpa.free(origin);
     // Validate all paths before any origin I/O.
     for (paths) |path| {
-        if (refuseCliRel("dupes", mountRel(path))) return 2;
+        if (refuseCliRel(.dupes, mountRel(path))) return 2;
     }
     var store = store_mod.Store.init(gpa, io, origin, opts.cache, opts.piece);
     defer store.deinit();
@@ -5134,7 +5182,7 @@ fn emitDupesFailures(gpa: std.mem.Allocator, lines: []const []const u8) void {
         if (i != 0) joined.appendSlice(gpa, "; ") catch break;
         joined.appendSlice(gpa, l) catch break;
     }
-    diagKind("failed", "", "{s}\n", .{joined.items});
+    diagKind(.failed, "", "{s}\n", .{joined.items});
 }
 
 test "cmdDupes counts shifted digests independently of repeated aligned pieces" {
@@ -5442,7 +5490,7 @@ test "parseArgs mount flags" {
     defer environ.deinit();
     const parsed = try parseArgs(gpa, &environ, &args);
     defer freeParsed(parsed, gpa);
-    try std.testing.expectEqualStrings("mount", parsed.cmd);
+    try std.testing.expectEqual(Command.mount, parsed.cmd);
     try std.testing.expectEqualStrings("/mnt/models", parsed.rest[0]);
     try std.testing.expectEqualStrings("/srv/origin", parsed.opts.origin.?);
     try std.testing.expectEqualStrings("/etc/modelfs.psk", parsed.opts.psk_file);
@@ -5698,7 +5746,7 @@ test "parseArgs reads no environment for schema" {
     try environ.put("MODELFS_BOGUSXYZ", "1");
     const parsed = try parseArgs(gpa, &environ, &.{"schema"});
     defer freeParsed(parsed, gpa);
-    try std.testing.expectEqualStrings("schema", parsed.cmd);
+    try std.testing.expectEqual(Command.schema, parsed.cmd);
     try std.testing.expectEqual(std.log.Level.info, parsed.opts.log_level);
     try std.testing.expectError(error.BadLogLevel, parseArgs(gpa, &environ, &.{ "schema", "--log", "verbose" }));
 }
@@ -5775,7 +5823,9 @@ test "parseArgs refuses unknown commands before flag scanning" {
     const gpa = std.testing.allocator;
     var environ = std.process.Environ.Map.init(gpa);
     defer environ.deinit();
-    try std.testing.expect(knownCommand("update"));
+    try std.testing.expectEqual(Command.update, parseCommand("update").?);
+    try std.testing.expectEqual(@as(?Command, null), parseCommand("version"));
+    try std.testing.expectEqual(@as(?Command, null), parseCommand("help"));
     try std.testing.expectError(error.UnknownCommand, parseArgs(gpa, &environ, &.{"frobnicate"}));
     // Regression: trailing -h must not turn an unknown command into exit-0 help.
     try std.testing.expectError(error.UnknownCommand, parseArgs(gpa, &environ, &.{ "frobnicate", "-h", "--origin", "/o" }));
@@ -5842,11 +5892,11 @@ test "parseArgs accepts update and honors --cache" {
     const gpa = std.testing.allocator;
     var environ = std.process.Environ.Map.init(gpa);
     defer environ.deinit();
-    try std.testing.expect(knownCommand("update"));
+    try std.testing.expectEqual(Command.update, parseCommand("update").?);
     {
         const parsed = try parseArgs(gpa, &environ, &.{"update"});
         defer freeParsed(parsed, gpa);
-        try std.testing.expectEqualStrings("update", parsed.cmd);
+        try std.testing.expectEqual(Command.update, parsed.cmd);
         try std.testing.expectEqualStrings("/var/cache/modelfs", parsed.opts.cache);
         try std.testing.expectEqual(@as(usize, 0), parsed.rest.len);
     }
@@ -6032,11 +6082,11 @@ test "parseArgs scopes the pull flags to pull and defaults the revision" {
     const gpa = std.testing.allocator;
     var environ = std.process.Environ.Map.init(gpa);
     defer environ.deinit();
-    try std.testing.expect(knownCommand("pull"));
+    try std.testing.expectEqual(Command.pull, parseCommand("pull").?);
     {
         const parsed = try parseArgs(gpa, &environ, &.{ "pull", "owner/repo", "--origin", "/o" });
         defer freeParsed(parsed, gpa);
-        try std.testing.expectEqualStrings("pull", parsed.cmd);
+        try std.testing.expectEqual(Command.pull, parsed.cmd);
         try std.testing.expectEqualStrings("/o", parsed.opts.origin.?);
         try std.testing.expectEqualStrings(hf.default_revision, parsed.opts.revision);
         try std.testing.expectEqual(@as(?[]const u8, null), parsed.opts.dest);
@@ -7030,11 +7080,11 @@ test "json error encoding refuses invalid UTF-8 argv bytes" {
     captured_stderr = &err;
     defer captured_stderr = null;
     // Invalid UTF-8 argv byte (0xff) must trigger the fixed JSON error fallback.
-    writeErrorJson("usage", "unknown command \"bad\xff\"", "see 'modelfs help'");
+    writeErrorJson(.usage, "unknown command \"bad\xff\"", "see 'modelfs help'");
     try std.testing.expectEqualStrings("{\"error\":{\"kind\":\"failed\",\"message\":\"failed to encode error\"}}\n", err.items);
     err.clearRetainingCapacity();
     // Valid UTF-8 (including astral) still encodes as the named message.
-    writeErrorJson("usage", "unknown command \"caf\u{e9}\u{1f600}\"", "");
+    writeErrorJson(.usage, "unknown command \"caf\u{e9}\u{1f600}\"", "");
     const parsed = try std.json.parseFromSlice(std.json.Value, gpa, std.mem.trimEnd(u8, err.items, "\n"), .{});
     defer parsed.deinit();
     try std.testing.expectEqualStrings("usage", parsed.value.object.get("error").?.object.get("kind").?.string);
@@ -7042,7 +7092,7 @@ test "json error encoding refuses invalid UTF-8 argv bytes" {
     // Invalid UTF-8 in hint alone must also fall back: otherwise std.json
     // emits the hint as a byte array ([...]) instead of a string.
     err.clearRetainingCapacity();
-    writeErrorJson("usage", "unknown command \"x\"", "see \xff help");
+    writeErrorJson(.usage, "unknown command \"x\"", "see \xff help");
     try std.testing.expectEqualStrings("{\"error\":{\"kind\":\"failed\",\"message\":\"failed to encode error\"}}\n", err.items);
 }
 
