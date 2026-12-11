@@ -90,6 +90,20 @@
       "version": "3.12.16"
     },
     {
+      "licenses": [
+        {
+          "license": {
+            "id": "GPL-3.0-only"
+          }
+        }
+      ],
+      "name": "shellcheck",
+      "purl": "pkg:generic/shellcheck",
+      "scope": "excluded",
+      "type": "application",
+      "version": ">=0.11.0,<0.12.0"
+    },
+    {
       "hashes": [
         {
           "alg": "SHA-1",

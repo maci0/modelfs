@@ -775,7 +775,7 @@ fn metaUnknownTopic(args: []const []const u8) ?[]const u8 {
         if (std.mem.startsWith(u8, a, "-o") and a.len > 2) continue;
         const split = splitFlag(a);
         if (std.mem.eql(u8, split.name, "--output")) continue;
-        if (knownCommand(a)) {
+        if (isKnownTopic(a)) {
             if (topic_seen) return null;
             topic_seen = true;
             continue;

@@ -5,7 +5,7 @@ Reads pyproject.toml (dev group), uv.lock, .deps/fuse3-arm64/SHA256SUMS,
 vendored libfuse3 SHA256SUMS, SHA-pinned `uses:` in .github/{workflows,actions},
 ZIG_TARBALL_SHA256/ZIG_AARCH64_TARBALL_SHA256 (scripts/lib.sh), apt snapshot pin
 (scripts/install_libfuse3_dev.sh), uv pin (.github/actions/setup-gate-tooling),
-.python-version, and build.zig.zon.
+.python-version, ShellCheck range (scripts/check.sh), and build.zig.zon.
 """
 
 from __future__ import annotations
@@ -67,6 +67,19 @@ _SETUP_UV_ACTION_REL = ".github/actions/setup-gate-tooling/action.yml"
 _UV_VERSION = re.compile(r'^\s+version: "([0-9]+\.[0-9]+\.[0-9]+)"$', re.MULTILINE)
 _PYTHON_VERSION_REL = ".python-version"
 _PYTHON_VERSION = re.compile(r"^([0-9]+\.[0-9]+\.[0-9]+)$")
+# Gate ShellCheck floor/ceiling in scripts/check.sh (version_ge window).
+_CHECK_REL = "scripts/check.sh"
+_SHELLCHECK_FLOOR = re.compile(
+    r'^version_ge "\$\{shellcheck_have\}" "([0-9]+\.[0-9]+\.[0-9]+)" \\$',
+    re.MULTILINE,
+)
+_SHELLCHECK_CEILING = re.compile(
+    r'^if version_ge "\$\{shellcheck_have\}" "([0-9]+\.[0-9]+\.[0-9]+)"; then$',
+    re.MULTILINE,
+)
+# Sole allowed uv.lock registry (dependency-confusion guard; uv defaults to PyPI,
+# no index override exists in pyproject.toml).
+_LOCK_REGISTRY = "https://pypi.org/simple"
 # Provenance docs hashed into arm64 libfuse3-dev so URL/grant edits fail --check.
 _ARM64_DEB_DIR = ".deps/fuse3-arm64"
 _ARM64_README_FILES = ("NOTICE", "copyright", "README.md")
@@ -98,6 +111,7 @@ _SPDX: dict[str, str] = {
     "uv": "MIT",
     "python": "PSF-2.0",
     "libfuse3-dev (apt noble, snapshot)": "GPL-2.0-only AND LGPL-2.1-or-later",
+    "shellcheck": "GPL-3.0-only",
 }
 
 
@@ -211,6 +225,19 @@ def python_version(root: Path) -> str:
     return _group1(match, f"{_PYTHON_VERSION_REL} must pin an exact patch (X.Y.Z), got {text!r}")
 
 
+def shellcheck_range(root: Path) -> tuple[str, str]:
+    """(floor, ceiling-exclusive) ShellCheck window from scripts/check.sh version_ge calls."""
+    text = (root / _CHECK_REL).read_text(encoding="utf-8")
+    floor_m = _SHELLCHECK_FLOOR.search(text)
+    ceil_m = _SHELLCHECK_CEILING.search(text)
+    if floor_m is None or ceil_m is None:
+        sys.exit(f"no ShellCheck version window in {_CHECK_REL}")
+    return (
+        _group1(floor_m, f"no ShellCheck floor in {_CHECK_REL}"),
+        _group1(ceil_m, f"no ShellCheck ceiling in {_CHECK_REL}"),
+    )
+
+
 def _pep503(name: str) -> str:
     return _PEP503_PUNCT.sub("-", name).lower()
 
@@ -254,6 +281,8 @@ def parse_lock(text: str) -> list[LockedPackage]:
         source = _table(pkg.get("source"), f"{name} source in {_LOCK_REL}")
         if set(source) != {"registry"}:
             sys.exit(f"{name} in {_LOCK_REL} is not from a package registry")
+        if source.get("registry") != _LOCK_REGISTRY:
+            sys.exit(f"{name} in {_LOCK_REL} is not from {_LOCK_REGISTRY}")
         locked = LockedPackage(name=name, version=version)
         artifacts = _array(pkg.get("wheels", []), f"{name} wheels in {_LOCK_REL}")
         if "sdist" in pkg:
@@ -608,6 +637,7 @@ def build_bom(root: Path) -> dict[str, object]:
     )
     uv_ver = uv_version(root)
     py_version = python_version(root)
+    sc_floor, sc_ceiling = shellcheck_range(root)
     applications: list[dict[str, object]] = [
         {
             "type": "application",
@@ -637,6 +667,14 @@ def build_bom(root: Path) -> dict[str, object]:
             "version": py_version,
             "purl": f"pkg:generic/python@{py_version}",
             "licenses": licenses_cdx("python", required=True),
+            "scope": "excluded",
+        },
+        {
+            "type": "application",
+            "name": "shellcheck",
+            "version": f">={sc_floor},<{sc_ceiling}",
+            "purl": "pkg:generic/shellcheck",
+            "licenses": licenses_cdx("shellcheck", required=True),
             "scope": "excluded",
         },
     ]
@@ -707,6 +745,14 @@ def _self_test_lock() -> None:
             _lock_entry("foo", "1.0", f'wheels = [{{ url = "w", hash = "sha512:{"d" * 128}" }}]')
         ),
         "unrecognized hash",
+    )
+    _must_exit(
+        lambda: parse_lock(
+            '[[package]]\nname = "foo"\nversion = "1"\n'
+            'source = { registry = "https://evil.example/simple" }\n'
+            f'wheels = [{{ url = "w", hash = "sha256:{"a" * _SHA256_HEX_LEN}" }}]\n'
+        ),
+        "not from https://pypi.org/simple",
     )
     _must_exit(lambda: parse_lock("[[package]\n"), _LOCK_REL)
 
@@ -935,6 +981,9 @@ def _self_test_spdx() -> None:
     checkout = licenses_cdx("actions/checkout", required=True)
     if checkout != [{"license": {"id": "MIT"}}]:
         sys.exit(f"self-test failed: actions/checkout SPDX {checkout}")
+    sc_spdx = licenses_cdx("shellcheck", required=True)
+    if sc_spdx != [{"license": {"id": "GPL-3.0-only"}}]:
+        sys.exit(f"self-test failed: shellcheck SPDX {sc_spdx}")
     if licenses_cdx("nobody/not-an-action", required=False) != []:
         sys.exit("self-test failed: unknown action SPDX should be omitted")
     _must_exit(lambda: licenses_cdx("not-a-real-package", required=True), "has no SPDX entry")
@@ -1028,6 +1077,8 @@ def _self_test_toolchain_pins(root: Path) -> None:
         sys.exit(f"self-test failed: uv_version {uv_version(root)!r}")
     if python_version(root) != "3.12.16":
         sys.exit(f"self-test failed: python_version {python_version(root)!r}")
+    if shellcheck_range(root) != ("0.11.0", "0.12.0"):
+        sys.exit(f"self-test failed: shellcheck_range {shellcheck_range(root)!r}")
     scratch = root / ".scratch"
     scratch.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=scratch) as tmp:
@@ -1053,6 +1104,25 @@ def _self_test_toolchain_pins(root: Path) -> None:
         for bad in ("3.12\n", "3.12.x\n", "\n", "3.12.16\n3.13.0\n"):
             pin.write_text(bad, encoding="utf-8")
             _must_exit(lambda: python_version(fake), "must pin an exact patch")
+        check_text = fake / _CHECK_REL
+        check_text.parent.mkdir(parents=True, exist_ok=True)
+        check_text.write_text(
+            'version_ge "${shellcheck_have}" "0.11.0" \\\n'
+            'if version_ge "${shellcheck_have}" "0.12.0"; then\n',
+            encoding="utf-8",
+        )
+        if shellcheck_range(fake) != ("0.11.0", "0.12.0"):
+            sys.exit("self-test failed: shellcheck_range parse")
+        for bad in (
+            'version_ge "${shellcheck_have}" "0.11.0" \\\n',
+            'if version_ge "${shellcheck_have}" "0.12.0"; then\n',
+            (
+                'version_ge "${shellcheck_have}" ">=0.11.0" \\\n'
+                'if version_ge "${shellcheck_have}" "0.12.0"; then\n'
+            ),
+        ):
+            check_text.write_text(bad, encoding="utf-8")
+            _must_exit(lambda: shellcheck_range(fake), "ShellCheck")
 
 
 def _self_test_bom_toolchain_pins(root: Path, by_name: dict[str, dict[str, object]]) -> None:
@@ -1066,6 +1136,12 @@ def _self_test_bom_toolchain_pins(root: Path, by_name: dict[str, dict[str, objec
         sys.exit("self-test failed: BOM missing python from .python-version")
     if "licenses" not in py:
         sys.exit("self-test failed: python component has no licenses")
+    sc, sc_ceil = shellcheck_range(root)
+    sc_comp = by_name.get("shellcheck")
+    if sc_comp is None or sc_comp.get("version") != f">={sc},<{sc_ceil}":
+        sys.exit("self-test failed: BOM missing shellcheck window from check.sh")
+    if "licenses" not in sc_comp:
+        sys.exit("self-test failed: shellcheck component has no licenses")
 
 
 def _self_test_bom_pins(root: Path, wanted: set[str]) -> None:

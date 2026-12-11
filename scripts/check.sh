@@ -174,7 +174,11 @@ fi
 shellcheck_have="$(shellcheck --version | sed -n 's/^version:[[:space:]]*//p')"
 # shellcheck disable=SC2310 # version_ge is a pure awk compare; it never relies on set -e
 version_ge "${shellcheck_have}" "0.11.0" \
-    || fail "shellcheck is ${shellcheck_have:-unknown}, want >= 0.11.0; Ubuntu 24.04 apt ships only 0.9.0 -- install a newer binary ahead of it (see CONTRIBUTING.md setup)"
+    || fail "shellcheck is ${shellcheck_have:-unknown}, want >=0.11.0,<0.12.0; Ubuntu 24.04 apt ships only 0.9.0 -- install a newer binary ahead of it (see CONTRIBUTING.md setup)"
+# shellcheck disable=SC2310 # version_ge is a pure awk compare; ceiling fails closed on unvetted major drift
+if version_ge "${shellcheck_have}" "0.12.0"; then
+    fail "shellcheck is ${shellcheck_have:-unknown}, want >=0.11.0,<0.12.0; Ubuntu 24.04 apt ships only 0.9.0 -- install a newer binary ahead of it (see CONTRIBUTING.md setup)"
+fi
 # Shellcheck silently ignores unknown enable= names in .shellcheckrc. Verify
 # every enabled optional check exists in `shellcheck --list-optional` so an
 # older/divergent install fails closed even at the right version.
@@ -190,7 +194,18 @@ while IFS= read -r opt; do
     grep -qxF -- "${opt}" <<<"${optional_checks}" || unknown_optional="${unknown_optional} ${opt}"
 done <<<"${enabled_optional}"
 [[ -z "${unknown_optional}" ]] \
-    || fail "shellcheck on PATH (${shellcheck_have}) does not define the optional checks${unknown_optional} enabled in .shellcheckrc; install ShellCheck 0.11.0 or newer ahead of any distro copy (see CONTRIBUTING.md setup)"
+    || fail "shellcheck on PATH (${shellcheck_have}) does not define the optional checks${unknown_optional} enabled in .shellcheckrc; install ShellCheck >=0.11.0,<0.12.0 ahead of any distro copy, e.g. a newer binary ahead of the Ubuntu 24.04 apt 0.9.0 (see CONTRIBUTING.md setup)"
+
+# Local uv floor must still bound the CI pin: pyproject [tool.uv] floor vs
+# setup-gate-tooling exact version (sbom.py inventories the CI pin; drift --
+# e.g. floor raised past CI -- fails here instead of silently diverging).
+uv_req_floor="$(sed -n 's/^[[:space:]]*required-version[[:space:]]*=[[:space:]]*">=\([0-9.]*\)".*/\1/p' "${ROOT_DIR}/pyproject.toml" | head -n 1)"
+[[ -n "${uv_req_floor}" ]] || fail "cannot read [tool.uv] required-version floor from pyproject.toml"
+uv_ci="$(sed -n 's/^[[:space:]]*version:[[:space:]]*"\([0-9.]*\)".*/\1/p' "${ROOT_DIR}/.github/actions/setup-gate-tooling/action.yml")"
+[[ -n "${uv_ci}" && "${uv_ci}" != *$'\n'* ]] || fail "cannot read uv version from .github/actions/setup-gate-tooling/action.yml"
+# shellcheck disable=SC2310 # version_ge is a pure awk compare; it never relies on set -e
+version_ge "${uv_ci}" "${uv_req_floor}" \
+    || fail "setup-gate-tooling uv ${uv_ci} is below pyproject [tool.uv] floor; align CI pin and floor (see CONTRIBUTING.md)"
 
 # Pin venv ruff/ty versions against uv.lock (ruff checks required-version itself,
 # but ty has no equivalent).

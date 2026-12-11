@@ -10,11 +10,11 @@ Every tool below is pinned in a file CI also reads:
 |---|---|---|
 | Zig | exact `0.17.1` | `minimum_zig_version` in [build.zig.zon](build.zig.zon) (`setup-zig` reads it; build rejects others) |
 | Python | exact `3.12.16` | [.python-version](.python-version) (`setup-uv` reads it; `check.sh` pins venv patch) |
-| uv | `>= 0.12.13` | `[tool.uv] required-version` in [pyproject.toml](pyproject.toml); CI installs `0.12.13` via `setup-uv`'s `version` input |
+| uv | `>=0.12.13` | `[tool.uv] required-version` in [pyproject.toml](pyproject.toml); CI installs `0.12.13` via `setup-uv`'s `version` input |
 | ruff, ty | exact | `[dependency-groups] dev` in [pyproject.toml](pyproject.toml), hash-locked in [uv.lock](uv.lock) |
-| shellcheck | `>= 0.11.0` | `check.sh` (`version_ge` floor); [.shellcheckrc](.shellcheckrc) `enable=` names verified against `shellcheck --list-optional` |
+| shellcheck | `>=0.11.0,<0.12.0` | `check.sh` (`version_ge` window); [.shellcheckrc](.shellcheckrc) `enable=` names verified against `shellcheck --list-optional` |
 
-`shellcheck` is a distro package on CI runners (currently 0.11.0). `check.sh` requires `>= 0.11.0` and verifies every `.shellcheckrc` `enable=` name against `shellcheck --list-optional`, so an older `shellcheck` that silently ignores unknown optional names (notably `check-set-e-suppressed`) fails closed. Ubuntu 24.04 apt ships only 0.9.0, which the gate refuses by name; install a newer binary instead (https://github.com/koalaman/shellcheck/releases, https://www.shellcheck.net/wiki/Install) onto `PATH` ahead of the apt copy, e.g. into `~/.local/bin`.
+`shellcheck` is a distro package on CI runners (currently 0.11.0). `check.sh` requires `>=0.11.0,<0.12.0` and verifies every `.shellcheckrc` `enable=` name against `shellcheck --list-optional`, so an older `shellcheck` that silently ignores unknown optional names (notably `check-set-e-suppressed`) fails closed. Ubuntu 24.04 apt ships only 0.9.0, which the gate refuses by name; install a newer binary instead (https://github.com/koalaman/shellcheck/releases, https://www.shellcheck.net/wiki/Install) onto `PATH` ahead of the apt copy, e.g. into `~/.local/bin`.
 
 Install host prerequisites before the first gate run — the gate needs **GNU coreutils on a glibc host** (CI runs `ubuntu-24.04`; the static musl binaries are outputs, not build hosts — BusyBox/musl-userland builds fail on `od -j`/`-t u8`, GNU `tar`, `dd status=none`, and ELF checks, named by `require_gnu_od`/`require_gnu_tar`/`require_gnu_dd`/`require_gnu_tools` in `scripts/lib.sh`; Debian/Ubuntu names):
 * `shellcheck` (`>= 0.11.0`; Ubuntu 24.04 apt's 0.9.0 is refused by name — install a newer binary per the table note above), `coreutils` (`timeout`, `sha256sum`, `dd`, `cmp`, `od`; `check.sh` names any missing and probes GNU `od` capabilities via `require_gnu_od`), and `uv` (install per https://docs.astral.sh/uv/getting-started/installation/ onto `PATH`).
