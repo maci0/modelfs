@@ -335,7 +335,7 @@ sequenceDiagram
     participant O as NFS origin
     participant C as this node's cache
     K->>W: write(buf, off)
-    W->>O: originPwriteStat (pwrite + fstat on write fd)
+    W->>O: originPwriteStat (one intermediates walk + open; pwrite + fstat on write fd)
     O-->>W: n bytes landed + size/identity sample
     alt observed size == write end
         W->>C: cacheFillIdentified (marks preserved, short tail dropped)
@@ -346,7 +346,7 @@ sequenceDiagram
     W-->>K: n
 ```
 
-`originPwrite`, FUSE create, and lease/status/sidecar `writeFile*` treat failed `close` after write as failure (delayed NFS write errors). FUSE `truncateWithClose` (`src/fuse_fs.zig`) always closes its origin fd; a close error after the truncate landed stays suppressed (retry would re-wipe cache), but the fd no longer leaks when `applyTruncate` fails.
+`originPwrite`/`originPwriteStat`, FUSE create, and lease/status/sidecar `writeFile*` treat failed `close` after write as failure (delayed NFS write errors); `originPwriteStat` also failures its `fstat`/`closeWrite` and `distrust`s, and serves `mf_write` with one intermediates walk + open instead of `originPwrite` plus a by-path `statOrigin` re-walk. FUSE `truncateWithClose` (`src/fuse_fs.zig`) always closes its origin fd; a close error after the truncate landed stays suppressed (retry would re-wipe cache), but the fd no longer leaks when `applyTruncate` fails.
 
 `fsync`/`fdatasync` (`Store.originFsync` in `src/store.zig`) open the origin name and issue `COMMIT` (preventing unwired FUSE `ENOSYS` -> kernel `no_fsync`).
 

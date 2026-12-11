@@ -2613,8 +2613,17 @@ pub const Store = struct {
 
     /// Like `originPwrite`, also `fstat`s the write fd before close so callers
     /// (FUSE `mf_write`) avoid a second path lookup (`statOrigin` retry loop)
-    /// and its TOCTOU window. `stat_out` valid only when return >= 0.
+    /// and its TOCTOU window: one intermediates walk + open serves both.
+    /// `stat_out` valid only when return >= 0. Failed `closeWrite` after a
+    /// landed write reports its errno (delayed NFS errors), mirroring
+    /// `originPwriteWithIo`; on any failure the entry is `distrust`ed.
     pub fn originPwriteStat(self: *Store, rel: []const u8, buf: []const u8, off: u64, stat_out: *c.struct_stat) isize {
+        const irc = self.originIntermediatesOk(rel);
+        if (irc != 0) {
+            self.noteOriginIo(rel, irc, "write");
+            self.distrust(rel);
+            return irc;
+        }
         var path: [c.PATH_MAX]u8 = undefined;
         const p = self.originPath(&path, rel) catch return -c.ENAMETOOLONG;
         // `O_NOFOLLOW` blocks planted-symlink redirects; `O_NONBLOCK` fails reader-less
@@ -4200,6 +4209,35 @@ test "originPread and originPwrite raise and clear origin_io_down" {
     st.origin_io_down.store(true, .monotonic);
     try std.testing.expectEqual(@as(isize, 5), st.originPwrite("real.bin", rbuf[0..5], 0));
     try std.testing.expect(!st.origin_io_down.load(.monotonic));
+}
+
+test "originPwriteStat writes and fstats the same open fd" {
+    // Write-through sample comes from the `O_NOFOLLOW` fd just written, not a
+    // by-path re-stat: one intermediates walk + open per write.
+    const gpa = std.testing.allocator;
+    var ob: [128]u8 = undefined;
+    var cb: [128]u8 = undefined;
+    const origin_d = try sys.scratchDir(&ob, "modelfs-o-pwstat");
+    defer sys.deleteTree(std.testing.io, origin_d);
+    const cache_d = try sys.scratchDir(&cb, "modelfs-c-pwstat");
+    defer sys.deleteTree(std.testing.io, cache_d);
+    var st = Store.init(gpa, std.testing.io, origin_d, cache_d, 16);
+    defer st.deinit();
+    try std.testing.expectEqual(@as(i32, 0), st.ensureLayout());
+
+    var tb: [192]u8 = undefined;
+    var zb: [192]u8 = undefined;
+    const real_z = try sys.toZ(&zb, try std.mem.print(&tb, "{s}/real.bin", .{origin_d}));
+    try std.testing.expectEqual(@as(i32, 0), sys.writeFile(real_z, "model"));
+
+    var ost: c.struct_stat = undefined;
+    try std.testing.expectEqual(@as(isize, 5), st.originPwriteStat("real.bin", "hello", 0, &ost));
+    try std.testing.expectEqual(@as(i64, 5), ost.st_size);
+    var rb: [8]u8 = undefined;
+    try std.testing.expectEqual(@as(isize, 5), st.originPread("real.bin", rb[0..5], 0));
+    try std.testing.expectEqualStrings("hello", rb[0..5]);
+
+    try std.testing.expectEqual(-c.ENOENT, st.originPwriteStat("gone.bin", "hello", 0, &ost));
 }
 
 test "failed origin writes invalidate live and persisted cache trust" {

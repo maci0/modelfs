@@ -64,6 +64,7 @@
 - **SBOM generator drops unused `typing-extensions` SPDX entry and fails on stale `_SPDX` entries (`scripts/sbom.py`).** Entry named a package absent from `uv.lock` and never emitted; self-test now rejects any `_SPDX` key no BOM component uses, so a future lock package cannot inherit a guessed license. No new/removed packages; `sbom.cdx.json` unchanged.
 
 ### Performance - 2026-12-11
+- **FUSE write stats the open origin fd once, not a by-path re-stat (`originPwriteStat` in `src/store.zig`, `mf_write` in `src/fuse_fs.zig`).** `mf_write` paid two `originIntermediatesOk` walks (an `lstat` per directory segment) plus open/close twice per write — one in `originPwrite`, again in the follow-up `statOrigin` size/identity sample. `originPwriteStat` serves pwrite and sample from one walk/open (`fstat` on the same `O_NOFOLLOW` fd, like `truncateWithClose`); delayed NFS write errors still surface at `closeWrite`. No behavior, wire, or on-disk changes.
 - **`modelfs pull` hashes LFS bytes inline during download; FUSE `truncate` stats the open fd (`fetchOne` in `src/hf.zig`, `truncateWithClose` in `src/fuse_fs.zig`).** `fetchOne` now wraps the file writer in `std.Io.Writer.Hashed` so SHA-256 verification costs no second full read of the landed file from origin storage. `truncateWithClose` reads size/identity via `sys.fstat(fd)` on the `O_NOFOLLOW` fd it just truncated instead of a second `lstat` by path, removing a redundant origin lookup and a swap-window. No behavior, wire, or on-disk changes.
 
 ### Refactored - 2026-12-11

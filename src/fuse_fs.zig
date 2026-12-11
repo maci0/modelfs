@@ -1425,10 +1425,13 @@ fn mf_write(path: [*c]const u8, buf: [*c]const u8, size: usize, off: fuse.off_t,
     _ = st.store.stats.bytes_written.fetchAdd(@intCast(n), .monotonic);
     const end = uoff + @as(u64, @intCast(n));
 
-    // `ost` is an `fstat` on the fd we just wrote (`originPwriteStat`), so
-    // `osize`/`oid` need no second `statOrigin` path lookup (and no retry /
-    // TOCTOU window between pwrite and stat). A non-regular result (planted
-    // symlink/FIFO raced in) still distrusts via `osize == null` below.
+    // `ost` is an `fstat` on the fd we just wrote (`originPwriteStat`): one
+    // intermediates walk + open serves pwrite and the size/identity sample
+    // (like `truncateWithClose`), so `osize`/`oid` need no second `statOrigin`
+    // path lookup (no re-walk/re-stat, retry, or TOCTOU window between pwrite
+    // and stat). Failed `closeWrite` inside `originPwriteStat` already
+    // surfaced delayed NFS errors and `distrust`ed. A non-regular result
+    // (planted symlink/FIFO raced in) still distrusts via `osize == null` below.
     const regular = (ost.st_mode & c.S_IFMT) == c.S_IFREG;
     const osize: ?u64 = if (regular) sys.sizeFromStat(ost.st_size) else null;
     const oid = if (regular) store_mod.OriginId.fromStat(ost) else store_mod.OriginId{};
