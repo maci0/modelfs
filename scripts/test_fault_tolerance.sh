@@ -16,6 +16,18 @@ EOF
 
 echo "=== Fault tolerance tests ==="
 
+PEER_HOST="${MF_TEST_HOST:-127.0.0.1}"
+PEER_PORT="${MF_TEST_PORT:-19081}"
+if [[ ! "${PEER_PORT}" =~ ^[0-9]+$ ]]; then
+    echo "MF_TEST_PORT must be a whole number of ports, got '${PEER_PORT}'" >&2
+    exit 1
+fi
+PEER_PORT=$((10#${PEER_PORT}))
+if (( PEER_PORT < 1 || PEER_PORT > 65535 )); then
+    echo "MF_TEST_PORT must be 1..65535, got ${PEER_PORT}" >&2
+    exit 1
+fi
+
 cd "${ROOT_DIR}"
 require_zig
 require_python
@@ -37,8 +49,6 @@ chmod 600 "${PSK_FILE}"
 echo "=== Test 1: Invalid PSK Auth Rejection ==="
 # Needs a live peer (e.g. run_cluster_e2e_9nodes.sh); skips loudly if unreachable.
 # Use MF_* (not MODELFS_*, which the daemon rejects when unknown).
-PEER_HOST="${MF_TEST_HOST:-127.0.0.1}"
-PEER_PORT="${MF_TEST_PORT:-19081}"
 AUTH_OUT="$(python3 "${SCRIPTS_DIR}/peer_auth_probe.py" "${PEER_HOST}" "${PEER_PORT}")" || {
     echo "Error: PSK auth probe failed" >&2
     exit 1

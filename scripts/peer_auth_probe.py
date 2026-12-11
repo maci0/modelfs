@@ -12,6 +12,14 @@ import peer_ping
 
 HTTP_UNAUTHORIZED = 401
 ARGC = 3  # prog + HOST PORT
+MAX_PORT = 65535
+
+
+def _parse_port(port_s: str) -> int | None:
+    if not port_s.isdigit():
+        return None
+    port = int(port_s)
+    return port if 1 <= port <= MAX_PORT else None
 
 
 def main(argv: list[str]) -> int:
@@ -22,7 +30,15 @@ def main(argv: list[str]) -> int:
             file=sys.stdout if help_only else sys.stderr,
         )
         return 0 if help_only else 2
-    host, port = argv[1], argv[2]
+    host, port_s = argv[1], argv[2]
+    port = _parse_port(port_s)
+    if port is None:
+        print(f"Error: port must be 1..{MAX_PORT}, got {port_s!r}", file=sys.stderr)
+        return 2
+    return _probe(host, port)
+
+
+def _probe(host: str, port: int) -> int:
     url = f"http://{host}:{port}/ping"
     headers = {"Authorization": "Bearer WRONG_TOKEN"}
     req = urllib.request.Request(url, headers=headers)
@@ -31,11 +47,11 @@ def main(argv: list[str]) -> int:
         with peer_ping.open_http(req, timeout=30):
             pass
     except urllib.error.HTTPError as e:
-        if e.code != HTTP_UNAUTHORIZED:
-            print(f"Error: Expected 401, got {e.code}", file=sys.stderr)
-            return 1
-        print("✓ rejected invalid PSK with HTTP 401")
-        return 0
+        if e.code == HTTP_UNAUTHORIZED:
+            print("✓ rejected invalid PSK with HTTP 401")
+            return 0
+        print(f"Error: Expected 401, got {e.code}", file=sys.stderr)
+        return 1
     except urllib.error.URLError as e:
         # Narrow URLError.reason (typed Any / optional) to object with fallback to e.
         reason: object = getattr(e, "reason", e)

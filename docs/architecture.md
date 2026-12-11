@@ -485,7 +485,7 @@ Flags are listed in [../README.md](../README.md); rules below govern resolution.
 
 `MODELFS_ORIGIN`, `MODELFS_CACHE`, `MODELFS_PSK`, and `MODELFS_ID` (mount and `config`, matching `--id`) mirror their flags. `MODELFS_PSK_VALUE` carries an inline secret (no flag). `MODELFS_LOG` and `--log` set log ceiling (`err`, `warn`, `info` default, `debug`) on every command. Explicit flags win.
 
-All `MODELFS_*` values trim surrounding whitespace (`envValue` in `src/main.zig`) with empty/whitespace treated as unset, except whitespace-only `MODELFS_PSK_VALUE` is refused as empty rather than falling back to the PSK file (`loadPsk`). `MODELFS_PSK_VALUE` cannot be combined with `--psk` or `MODELFS_PSK` on `mount` or `config`. Flag paths are not trimmed; empty/whitespace-only `--origin`/`--cache`/`--psk` are refused (`refuseEmpty` in `src/main.zig`).
+All `MODELFS_*` values trim surrounding whitespace (`envValue` in `src/main.zig`) with empty/whitespace treated as unset, except whitespace-only `MODELFS_PSK_VALUE` is refused as empty rather than falling back to the PSK file (`loadPsk`). `MODELFS_PSK_VALUE` cannot be combined with `--psk` or `MODELFS_PSK` on `mount` or `config`. Flag paths are not trimmed; empty/whitespace-only `--origin`/`--cache`/`--psk` are refused (`refuseEmpty` in `src/main.zig`). Harness knobs (`MF_TEST_PORT`, `MF_HOTRELOAD_PORT` in `scripts/test_fault_tolerance.sh` / `scripts/test_hot_reload.sh`, `SOURCE_DATE_EPOCH` in `scripts/package_release.sh`) are validated as whole numbers in range at startup and refuse with the knob named.
 
 ### Required values
 

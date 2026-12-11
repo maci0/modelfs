@@ -112,6 +112,17 @@ expect_release_tag "0.20.0-is-not-the-tag" 1
 expect_release_tag "v${zon_pin}-rc1" 1
 expect_release_tag "release-${zon_pin}" 1
 
+# Port knobs fail fast with the knob named, before any daemon or probe starts.
+bad_out="$(MF_HOTRELOAD_PORT=abc timeout 10 "${SCRIPTS_DIR}/test_hot_reload.sh" 2>&1)" && bad_rc=0 || bad_rc=$?
+[[ "${bad_rc}" -eq 1 && "${bad_out}" == *"MF_HOTRELOAD_PORT must be"* ]] \
+    || fail "test_hot_reload.sh accepted MF_HOTRELOAD_PORT=abc (rc ${bad_rc}): ${bad_out}"
+bad_out="$(MF_TEST_PORT=abc timeout 10 "${SCRIPTS_DIR}/test_fault_tolerance.sh" 2>&1)" && bad_rc=0 || bad_rc=$?
+[[ "${bad_rc}" -eq 1 && "${bad_out}" == *"MF_TEST_PORT must be"* ]] \
+    || fail "test_fault_tolerance.sh accepted MF_TEST_PORT=abc (rc ${bad_rc}): ${bad_out}"
+probe_out="$(python3 "${SCRIPTS_DIR}/peer_auth_probe.py" 127.0.0.1 abc 2>&1)" && probe_rc=0 || probe_rc=$?
+[[ "${probe_rc}" -eq 2 ]] || fail "peer_auth_probe.py with a non-numeric port exited ${probe_rc}, want 2: ${probe_out}"
+[[ "${probe_out}" == *"1..65535"* ]] || fail "peer_auth_probe.py omitted the port range: ${probe_out}"
+
 # Verify release_notes.sh extracts only the requested CHANGELOG.md version section.
 notes_body="$("${SCRIPTS_DIR}/release_notes.sh" "${zon_pin}")"
 [[ "${notes_body}" == *"- "* ]] || fail "release_notes.sh ${zon_pin} printed no entry: ${notes_body}"

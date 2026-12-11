@@ -396,7 +396,7 @@ fn commands() [command_total]Command {
         },
         .{
             .name = "update",
-            .description = "Replace this binary with a newer GitHub release, or reload the running daemon. A retry can download and replace again and cannot be made safe. --check only reads the release page.",
+            .description = "Replace this binary with a newer GitHub release, or reload the running daemon. A retry can download and replace again and cannot be made safe. --check only reads the release page. The optional token is GITHUB_TOKEN in the environment (never a flag); unset means an anonymous request.",
             .effects = "non_idempotent",
             .output_kind = "opaque",
             .media_type = "text/plain",
@@ -552,6 +552,7 @@ test "schema document is clispec 0.4 and names output, errors, and effects" {
     try std.testing.expectEqualStrings("stream", commandNamed(parsed.value, "dupes").?.get("output_kind").?.string);
     try std.testing.expect(std.mem.find(u8, commandNamed(parsed.value, "mount").?.get("description").?.string, "cannot be made safe") != null);
     try std.testing.expect(std.mem.find(u8, commandNamed(parsed.value, "update").?.get("description").?.string, "cannot be made safe") != null);
+    try std.testing.expect(std.mem.find(u8, commandNamed(parsed.value, "update").?.get("description").?.string, "GITHUB_TOKEN") != null);
 
     // Schema mount defaults must match daemon defaults (Opts in main.zig, Water in cull.zig, piece.default_size).
     var mount_defaults: std.StringHashMap([]const u8) = .init(gpa);

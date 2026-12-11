@@ -95,6 +95,14 @@ cmp -s "${tarball}" "${ALT}/modelfs-licenses.tar.gz" \
 cmp -s "${DIST}/SHA256SUMS" "${ALT}/SHA256SUMS" \
     || fail "SHA256SUMS changed with TZ, LC_ALL, or umask"
 
+# A malformed SOURCE_DATE_EPOCH must fail before tar silently substitutes its own date.
+epoch_rc=0
+SOURCE_DATE_EPOCH=abc "${SCRIPTS_DIR}/package_release.sh" --dist "${DIST}" \
+    >"${SCRATCH_DIR}/package-release-test/run-epoch.log" 2>&1 || epoch_rc=$?
+[[ "${epoch_rc}" -eq 1 ]] || fail "package_release.sh accepted SOURCE_DATE_EPOCH=abc (rc ${epoch_rc})"
+grep -q "SOURCE_DATE_EPOCH must be" "${SCRATCH_DIR}/package-release-test/run-epoch.log" \
+    || fail "package_release.sh hid the rejected SOURCE_DATE_EPOCH; see run-epoch.log"
+
 # A genuinely missing artifact must still fail (exit 1).
 mv "${DIST}/modelfs-aarch64-linux-gnu" "${SCRATCH_DIR}/package-release-test/held"
 rc=0

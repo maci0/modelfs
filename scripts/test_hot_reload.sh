@@ -22,6 +22,15 @@ EOF
 cd "${ROOT_DIR}"
 
 PORT="${MF_HOTRELOAD_PORT:-19556}"
+if [[ ! "${PORT}" =~ ^[0-9]+$ ]]; then
+    echo "MF_HOTRELOAD_PORT must be a whole number of ports, got '${PORT}'" >&2
+    exit 1
+fi
+PORT=$((10#${PORT}))
+if (( PORT < 1 || PORT > 65535 )); then
+    echo "MF_HOTRELOAD_PORT must be 1..65535, got ${PORT}" >&2
+    exit 1
+fi
 # mktemp -d is 0700 so the per-run PSK under ${W} is never recreated in a
 # world-traversable leftover dir from a prior run (unlike a fixed path).
 W="$(mktemp -d "${SCRATCH_DIR}/hot-reload-XXXXXX")"

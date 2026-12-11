@@ -47,6 +47,9 @@ require_gnu_tools
 
 DIST="$2"
 [[ -d "${DIST}" ]] || fail "--dist ${DIST} is not a directory"
+if [[ -n "${SOURCE_DATE_EPOCH:-}" && ! "${SOURCE_DATE_EPOCH}" =~ ^[0-9]+$ ]]; then
+    fail "SOURCE_DATE_EPOCH must be a whole number of seconds, got '${SOURCE_DATE_EPOCH}'"
+fi
 
 # rel- prefixes avoid upload name collisions; flatten to release names (renaming sparks'
 # single "modelfs" file).
