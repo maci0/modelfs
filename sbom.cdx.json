@@ -2,6 +2,44 @@
   "bomFormat": "CycloneDX",
   "components": [
     {
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "name": "curl (VM guest, apt noble snapshot)",
+      "properties": [
+        {
+          "name": "ubuntu:snapshot-date",
+          "value": "20260101T000000Z"
+        }
+      ],
+      "purl": "pkg:deb/ubuntu/curl@8.5.0-2ubuntu10.10?arch=amd64",
+      "scope": "excluded",
+      "type": "library",
+      "version": "8.5.0-2ubuntu10.10"
+    },
+    {
+      "licenses": [
+        {
+          "expression": "GPL-2.0-only AND LGPL-2.1-or-later"
+        }
+      ],
+      "name": "fuse3 (VM guest, apt noble snapshot)",
+      "properties": [
+        {
+          "name": "ubuntu:snapshot-date",
+          "value": "20260101T000000Z"
+        }
+      ],
+      "purl": "pkg:deb/ubuntu/fuse3@3.14.0-5build1?arch=amd64",
+      "scope": "excluded",
+      "type": "library",
+      "version": "3.14.0-5build1"
+    },
+    {
       "hashes": [
         {
           "alg": "SHA-256",
@@ -18,6 +56,26 @@
       "name": "libfuse3-3",
       "purl": "pkg:deb/ubuntu/libfuse3-3@3.14.0-5build1",
       "scope": "required",
+      "type": "library",
+      "version": "3.14.0-5build1"
+    },
+    {
+      "licenses": [
+        {
+          "license": {
+            "id": "LGPL-2.1-or-later"
+          }
+        }
+      ],
+      "name": "libfuse3-3 (VM guest, apt noble snapshot)",
+      "properties": [
+        {
+          "name": "ubuntu:snapshot-date",
+          "value": "20260101T000000Z"
+        }
+      ],
+      "purl": "pkg:deb/ubuntu/libfuse3-3@3.14.0-5build1?arch=amd64",
+      "scope": "excluded",
       "type": "library",
       "version": "3.14.0-5build1"
     },
@@ -74,6 +132,118 @@
       "scope": "excluded",
       "type": "library",
       "version": "3.14.0-5build1"
+    },
+    {
+      "licenses": [
+        {
+          "expression": "GPL-2.0-only AND LGPL-2.1-or-later"
+        }
+      ],
+      "name": "libfuse3-dev (VM guest, apt noble snapshot)",
+      "properties": [
+        {
+          "name": "ubuntu:snapshot-date",
+          "value": "20260101T000000Z"
+        }
+      ],
+      "purl": "pkg:deb/ubuntu/libfuse3-dev@3.14.0-5build1?arch=amd64",
+      "scope": "excluded",
+      "type": "library",
+      "version": "3.14.0-5build1"
+    },
+    {
+      "licenses": [
+        {
+          "license": {
+            "id": "GPL-2.0-only"
+          }
+        }
+      ],
+      "name": "nfs-common (VM guest, apt noble snapshot)",
+      "properties": [
+        {
+          "name": "ubuntu:snapshot-date",
+          "value": "20260101T000000Z"
+        }
+      ],
+      "purl": "pkg:deb/ubuntu/nfs-common@1:4.6.4-2ubuntu2.1?arch=amd64",
+      "scope": "excluded",
+      "type": "library",
+      "version": "1:4.6.4-2ubuntu2.1"
+    },
+    {
+      "licenses": [
+        {
+          "license": {
+            "id": "GPL-2.0-only"
+          }
+        }
+      ],
+      "name": "nfs-kernel-server (VM guest, apt noble snapshot)",
+      "properties": [
+        {
+          "name": "ubuntu:snapshot-date",
+          "value": "20260101T000000Z"
+        }
+      ],
+      "purl": "pkg:deb/ubuntu/nfs-kernel-server@1:4.6.4-2ubuntu2.1?arch=amd64",
+      "scope": "excluded",
+      "type": "library",
+      "version": "1:4.6.4-2ubuntu2.1"
+    },
+    {
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "d0fe84bb5f80853425fa6be28e2c106f30104c3cfe8611933f2e65c9b63f0e30"
+        },
+        {
+          "alg": "SHA-256",
+          "content": "4955bb7a200fa65693b042152913d0cb21b4189ba643caad49745214ef10ee73"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "id": "GPL-2.0-only"
+          }
+        }
+      ],
+      "name": "ubuntu-noble-cloudimg-amd64 (VM harness)",
+      "properties": [
+        {
+          "name": "ubuntu:snapshot-date",
+          "value": "20260101T000000Z"
+        },
+        {
+          "name": "externalReferences:url",
+          "value": "https://cloud-images.ubuntu.com/releases/24.04/release-20260826/ubuntu-24.04-server-cloudimg-amd64.img"
+        }
+      ],
+      "purl": "pkg:deb/ubuntu/ubuntu-noble-cloudimg-amd64@ubuntu-24.04-server-cloudimg-amd64.img?arch=amd64",
+      "scope": "excluded",
+      "type": "library",
+      "version": "ubuntu-24.04-server-cloudimg-amd64.img"
+    },
+    {
+      "licenses": [
+        {
+          "license": {
+            "id": "GPL-2.0-or-later"
+          }
+        }
+      ],
+      "name": "xz-utils (VM guest, apt noble snapshot)",
+      "properties": [
+        {
+          "name": "ubuntu:snapshot-date",
+          "value": "20260101T000000Z"
+        }
+      ],
+      "purl": "pkg:deb/ubuntu/xz-utils@5.4.5-0ubuntu4.1?arch=amd64",
+      "scope": "excluded",
+      "type": "library",
+      "version": "5.4.5-0ubuntu4.1"
     },
     {
       "licenses": [

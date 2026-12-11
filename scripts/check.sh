@@ -196,6 +196,11 @@ done <<<"${enabled_optional}"
 [[ -z "${unknown_optional}" ]] \
     || fail "shellcheck on PATH (${shellcheck_have}) does not define the optional checks${unknown_optional} enabled in .shellcheckrc; install ShellCheck >=0.11.0,<0.12.0 ahead of any distro copy, e.g. a newer binary ahead of the Ubuntu 24.04 apt 0.9.0 (see CONTRIBUTING.md setup)"
 
+# README Requirements must name the gated ShellCheck window, not a stale floor
+# that admits versions check.sh refuses (0.10 sat below the 0.11.0+ optional-checks floor).
+grep -Fq 'shellcheck >=0.11.0,<0.12.0' "${ROOT_DIR}/README.md" \
+    || fail "README.md Requirements must name shellcheck >=0.11.0,<0.12.0 (the gated window in check.sh)"
+
 # Local uv floor must still bound the CI pin: pyproject [tool.uv] floor vs
 # setup-gate-tooling exact version (sbom.py inventories the CI pin; drift --
 # e.g. floor raised past CI -- fails here instead of silently diverging).

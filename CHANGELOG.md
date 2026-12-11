@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- **ShellCheck floor and VM-harness SBOM inventory (`scripts/sbom.py`, `scripts/check.sh`).** README Requirements now name `shellcheck >=0.11.0,<0.12.0` (was stale `>= 0.10`, below the gated floor); `check.sh` gates that spelling. SBOM now inventories the VM harness cloud image and pinned guest apt packages (`make_vm`, `nfs-kernel-server`/`fuse3`/`nfs-common`/`curl`/`xz-utils`/`libfuse3-*`) as excluded components.
+
 ### Upgrade from 0.29.0 - 2026-12-11
 - **Breaking: `modelfs update` version-comparison lines move to stdout in text mode (`cmdUpdate` in `src/main.zig`).** Were stderr (`std.debug.print`); JSON mode unchanged. Scripts capturing stderr for the `already at vX`/`new release vX` lines must capture stdout instead.
 - **Breaking: `modelfs dupes <paths>` JSON errors collapse to one object (`emitDupesFailures` in `src/main.zig`).** JSON mode now emits one joined `{"error":...}` (`; `-joined) as the last stderr line instead of one object per missing/corrupt manifest. Text mode emits one prose line per path. Exit codes unchanged (0 ok, 1 failed).

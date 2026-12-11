@@ -5,7 +5,8 @@ Reads pyproject.toml (dev group), uv.lock, .deps/fuse3-arm64/SHA256SUMS,
 vendored libfuse3 SHA256SUMS, SHA-pinned `uses:` in .github/{workflows,actions},
 ZIG_TARBALL_SHA256/ZIG_AARCH64_TARBALL_SHA256 (scripts/lib.sh), apt snapshot pin
 (scripts/install_libfuse3_dev.sh), uv pin (.github/actions/setup-gate-tooling),
-.python-version, ShellCheck range (scripts/check.sh), and build.zig.zon.
+.python-version, ShellCheck range (scripts/check.sh), VM harness cloud image and
+guest apt pins (scripts/run_vm_cluster_e2e.sh), and build.zig.zon.
 """
 
 from __future__ import annotations
@@ -67,7 +68,17 @@ _SETUP_UV_ACTION_REL = ".github/actions/setup-gate-tooling/action.yml"
 _UV_VERSION = re.compile(r'^\s+version: "([0-9]+\.[0-9]+\.[0-9]+)"$', re.MULTILINE)
 _PYTHON_VERSION_REL = ".python-version"
 _PYTHON_VERSION = re.compile(r"^([0-9]+\.[0-9]+\.[0-9]+)$")
-# Gate ShellCheck floor/ceiling in scripts/check.sh (version_ge window).
+# VM harness (run_vm_cluster_e2e.sh) pinned cloud image + guest apt packages:
+# downloaded inputs the SBOM never inventoried (image SHA-256 verified every
+# run; guest packages pinned =VERSION at the apt snapshot).
+_VM_REL = "scripts/run_vm_cluster_e2e.sh"
+_VM_IMG_URL = re.compile(r'^IMG_URL="([^"]+)"$', re.MULTILINE)
+_VM_IMG_SHA256 = re.compile(r'^EXPECTED_SHA256="([0-9a-f]{64})"$', re.MULTILINE)
+_VM_MAKE_VM = re.compile(r'^make_vm ".*', re.MULTILINE)
+_VM_GUEST_PKG = re.compile(r'([a-z0-9][a-z0-9.+-]*)=([^\s"]+)')
+_VM_IMAGE_NAME = "ubuntu-noble-cloudimg-amd64 (VM harness)"
+_VM_GUEST_PREFIX = " (VM guest, apt noble snapshot)"
+# Gate ShellCheck floor/ceiling (scripts/check.sh, version_ge window).
 _CHECK_REL = "scripts/check.sh"
 _SHELLCHECK_FLOOR = re.compile(
     r'^version_ge "\$\{shellcheck_have\}" "([0-9]+\.[0-9]+\.[0-9]+)" \\$',
@@ -112,6 +123,14 @@ _SPDX: dict[str, str] = {
     "python": "PSF-2.0",
     "libfuse3-dev (apt noble, snapshot)": "GPL-2.0-only AND LGPL-2.1-or-later",
     "shellcheck": "GPL-3.0-only",
+    _VM_IMAGE_NAME: "GPL-2.0-only",
+    "nfs-kernel-server (VM guest, apt noble snapshot)": "GPL-2.0-only",
+    "nfs-common (VM guest, apt noble snapshot)": "GPL-2.0-only",
+    "fuse3 (VM guest, apt noble snapshot)": "GPL-2.0-only AND LGPL-2.1-or-later",
+    "libfuse3-dev (VM guest, apt noble snapshot)": "GPL-2.0-only AND LGPL-2.1-or-later",
+    "libfuse3-3 (VM guest, apt noble snapshot)": "LGPL-2.1-or-later",
+    "curl (VM guest, apt noble snapshot)": "MIT",
+    "xz-utils (VM guest, apt noble snapshot)": "GPL-2.0-or-later",
 }
 
 
@@ -223,6 +242,26 @@ def python_version(root: Path) -> str:
     if match is None:
         sys.exit(f"{_PYTHON_VERSION_REL} must pin an exact patch (X.Y.Z), got {text!r}")
     return _group1(match, f"{_PYTHON_VERSION_REL} must pin an exact patch (X.Y.Z), got {text!r}")
+
+
+def vm_inputs(root: Path) -> tuple[str, str, dict[str, str]]:
+    """(image URL, image SHA-256, {guest pkg: version}) from scripts/run_vm_cluster_e2e.sh."""
+    text = (root / _VM_REL).read_text(encoding="utf-8")
+    url_m = _VM_IMG_URL.search(text)
+    sha_m = _VM_IMG_SHA256.search(text)
+    if url_m is None or sha_m is None:
+        sys.exit(f"no pinned cloud-image URL/SHA-256 in {_VM_REL}")
+    url = _group1(url_m, f"no pinned cloud-image URL in {_VM_REL}")
+    image_sha = _group1(sha_m, f"no pinned cloud-image SHA-256 in {_VM_REL}")
+    guests: dict[str, str] = {}
+    for line in _VM_MAKE_VM.findall(text):
+        for pkg, ver in _VM_GUEST_PKG.findall(line):
+            if pkg in guests and guests[pkg] != ver:
+                sys.exit(f"conflicting {_VM_REL} guest pins for {pkg}: {guests[pkg]} vs {ver}")
+            guests[pkg] = ver
+    if not guests:
+        sys.exit(f"no pinned guest apt packages (make_vm lines) in {_VM_REL}")
+    return url, image_sha, guests
 
 
 def shellcheck_range(root: Path) -> tuple[str, str]:
@@ -584,6 +623,49 @@ def _deb_components(
     return out
 
 
+def _vm_components(root: Path) -> list[dict[str, object]]:
+    """VM-harness cloud image + guest apt pins (scope excluded: harness-only inputs).
+
+    Image component hashes the harness script (pins live there); per-package
+    guest components are hash-free like the apt-snapshot component above.
+    """
+    url, image_sha, guests = vm_inputs(root)
+    snapshot = apt_snapshot_date(root)
+    harness = (root / _VM_REL).read_bytes()
+    image_version = url.rsplit("/", 1)[-1]
+    image_component: dict[str, object] = {
+        "type": "library",
+        "name": _VM_IMAGE_NAME,
+        "version": image_version,
+        "purl": f"pkg:deb/ubuntu/ubuntu-noble-cloudimg-amd64@{image_version}?arch=amd64",
+        "hashes": hashes_cdx(
+            [image_sha, hashlib.sha256(harness).hexdigest()],
+        ),
+        "licenses": licenses_cdx(_VM_IMAGE_NAME, required=True),
+        "properties": [
+            {"name": "ubuntu:snapshot-date", "value": snapshot},
+            {"name": "externalReferences:url", "value": url},
+        ],
+        "scope": "excluded",
+    }
+    out: list[dict[str, object]] = [image_component]
+    for pkg in sorted(guests):
+        ver = guests[pkg]
+        component_name = f"{pkg}{_VM_GUEST_PREFIX}"
+        out.append(
+            {
+                "type": "library",
+                "name": component_name,
+                "version": ver,
+                "purl": f"pkg:deb/ubuntu/{pkg}@{ver}?arch=amd64",
+                "licenses": licenses_cdx(component_name, required=True),
+                "properties": [{"name": "ubuntu:snapshot-date", "value": snapshot}],
+                "scope": "excluded",
+            }
+        )
+    return out
+
+
 def build_bom(root: Path) -> dict[str, object]:
     zon_text = (root / "build.zig.zon").read_text(encoding="utf-8")
     version = zon_string(zon_text, "version")
@@ -611,6 +693,7 @@ def build_bom(root: Path) -> dict[str, object]:
             }
         )
     components.extend(_deb_components(root, deb_dir, debs))
+    components.extend(_vm_components(root))
     components.extend(
         {
             "type": "library",
@@ -1071,6 +1154,53 @@ def _self_test_bom_apt_pins(root: Path, by_name: dict[str, dict[str, object]]) -
         sys.exit("self-test failed: libfuse3-dev deb missing README/NOTICE digests")
 
 
+def _self_test_vm_inputs(root: Path) -> None:
+    url, image_sha, _guests = vm_inputs(root)
+    if not url.endswith(".img") or len(image_sha) != _SHA256_HEX_LEN:
+        sys.exit(f"self-test failed: vm_inputs {url!r}")
+    scratch = root / ".scratch"
+    scratch.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=scratch) as tmp:
+        fake = Path(tmp)
+        target = fake / _VM_REL
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(
+            'IMG_URL="https://example.invalid/noble-cloudimg-amd64.img"\n'
+            'EXPECTED_SHA256="' + "a" * 64 + '"\n'
+            'make_vm "${NFS_VM}" "${NFS_IP}" "52:54:00:4d:46:50" "curl=8.5.0-2"\n',
+            encoding="utf-8",
+        )
+        got_url, got_sha, got_guests = vm_inputs(fake)
+        if got_guests != {"curl": "8.5.0-2"} or got_sha != "a" * 64 or not got_url.endswith(".img"):
+            sys.exit("self-test failed: vm_inputs parse")
+        target.write_text(
+            'IMG_URL="https://example.invalid/x.img"\n'
+            'EXPECTED_SHA256="' + "a" * 64 + '"\n'
+            'make_vm "${NFS_VM}" "${NFS_IP}" "52:54:00:4d:46:50" "curl=1"\n'
+            'make_vm "${C1_VM}" "${C1_IP}" "52:54:00:4d:46:51" "curl=2"\n',
+            encoding="utf-8",
+        )
+        _must_exit(lambda: vm_inputs(fake), "conflicting")
+        target.write_text('IMG_URL="https://example.invalid/x.img"\n', encoding="utf-8")
+        _must_exit(lambda: vm_inputs(fake), "no pinned cloud-image")
+
+
+def _self_test_bom_vm_pins(root: Path, by_name: dict[str, dict[str, object]]) -> None:
+    url, image_sha, guests = vm_inputs(root)
+    image = by_name.get(_VM_IMAGE_NAME)
+    if image is None or image.get("version") != url.rsplit("/", 1)[-1]:
+        sys.exit("self-test failed: BOM missing VM cloud image")
+    want_hashes = hashes_cdx([image_sha, hashlib.sha256((root / _VM_REL).read_bytes()).hexdigest()])
+    if image.get("hashes") != want_hashes:
+        sys.exit("self-test failed: VM image hashes are not IMG_URL/SHA-256 + harness digest")
+    if image.get("scope") != "excluded":
+        sys.exit("self-test failed: VM image must be an excluded component")
+    for pkg, ver in guests.items():
+        comp = by_name.get(f"{pkg}{_VM_GUEST_PREFIX}")
+        if comp is None or comp.get("version") != ver:
+            sys.exit(f"self-test failed: BOM missing VM guest pin {pkg}=={ver}")
+
+
 def _self_test_toolchain_pins(root: Path) -> None:
     # Real tree: both pins parse and are exact patches.
     if uv_version(root) != "0.12.13":
@@ -1159,6 +1289,7 @@ def _self_test_bom_pins(root: Path, wanted: set[str]) -> None:
     if zig.get("hashes") != hashes_cdx([tarball, zig_aarch64_tarball_sha256(root)]):
         sys.exit("self-test failed: zig component does not carry ZIG_TARBALL_SHA256")
     _self_test_bom_apt_pins(root, by_name)
+    _self_test_bom_vm_pins(root, by_name)
     _self_test_bom_toolchain_pins(root, by_name)
     vendored = by_name.get(_VENDORED_NAME)
     versions = {src.version for src in vendored_sources(root)}
@@ -1203,6 +1334,7 @@ def _self_test_repo(root: Path) -> None:
 
 
 def self_test(root: Path) -> None:
+    _self_test_vm_inputs(root)
     _self_test_lock()
     _self_test_bounds()
     _self_test_zon()
