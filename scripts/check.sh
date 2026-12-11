@@ -64,11 +64,17 @@ fail() {
 # Per-step timings in .scratch/gate-timings.txt (`STEP<TAB>SECONDS<TAB>ok|failed`).
 # Uses monotonic whole seconds (mono_now_s / CLOCK_BOOTTIME via /proc/uptime) instead of
 # wall-clock SECONDS to avoid NTP step skew. Pass summary flushes the final step; EXIT
-# trap records any failing step.
+# trap records any failing step. Sub-checks a checkout cannot run call gate_skipped,
+# which announces the skip and carries it to the pass summary (never silent).
 GATE_TIMINGS_FILE="${SCRATCH_DIR}/gate-timings.txt"
 GATE_STEP_START="$(mono_now_s)"
 GATE_STEP_NAME=""
 GATE_STEPS_OK=0
+GATE_SKIPPED=""
+gate_skipped() {
+    GATE_SKIPPED="${GATE_SKIPPED} $1"
+    echo "SKIP: $1 -- $2"
+}
 gate_step() {
     local elapsed=$(( $(mono_now_s) - GATE_STEP_START ))
     if [[ -n "${GATE_STEP_NAME}" ]]; then
@@ -335,7 +341,8 @@ done
 
 # Verify every CHANGELOG.md heading >= zon_ver has a matching v* git tag, unless
 # its section explicitly records `No \`vX.Y.Z\` tag` (e.g. commit-only 0.22.0 and
-# 0.25.0). Skips with a note in tagless checkouts (tarballs, shallow clones).
+# 0.25.0). Tagless checkouts (tarballs, shallow clones) skip via gate_skipped,
+# announced in the pass summary; CI fetches tags (checkout-zig) so it runs there.
 if git -C "${ROOT_DIR}" rev-parse --git-dir >/dev/null 2>&1; then
     known_tags="$(git -C "${ROOT_DIR}" tag -l 'v*')"
     if [[ -n "${known_tags}" ]]; then
@@ -358,8 +365,10 @@ if git -C "${ROOT_DIR}" rev-parse --git-dir >/dev/null 2>&1; then
             fail "CHANGELOG.md heading [${ver}] has no v${ver} tag; tag the release, correct the heading, or record under [${ver}] that no tag exists"
         done
     else
-        echo "note: no v* tags in this checkout; skipping changelog/tag parity"
+        gate_skipped "changelog/tag parity" "no v* tags in this checkout (tarball or shallow clone); heading/tag parity not checked"
     fi
+else
+    gate_skipped "changelog/tag parity" "not a git checkout; heading/tag parity not checked"
 fi
 
 # Every src/*.zig must be imported by src/root.zig so `zig build test` runs its
@@ -703,3 +712,6 @@ GATE_STEPS_OK=$((GATE_STEPS_OK + 1))
 GATE_STEP_NAME=""
 echo "=== All static analysis checks passed ==="
 echo "gate: ${GATE_STEPS_OK} steps passed; timings in ${GATE_TIMINGS_FILE}"
+if [[ -n "${GATE_SKIPPED}" ]]; then
+    echo "SKIPPED (not passed):${GATE_SKIPPED} -- a green gate here is not a green full gate"
+fi

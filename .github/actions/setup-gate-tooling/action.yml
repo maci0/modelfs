@@ -24,8 +24,11 @@ runs:
       shell: bash
 
     # Install hash-pinned tooling from uv.lock into explicit .venv (check.sh checks
-    # ROOT_DIR/.venv/bin) with pinned uv version. Cache key tracks uv.lock and .python-version
-    # (omits pyproject.toml so lint-config edits do not bust the venv cache).
+    # ROOT_DIR/.venv/bin) with pinned uv version. Cache key tracks uv.lock, .python-version,
+    # and pyproject.toml, whose [dependency-groups] pins the ruff/ty versions uv.lock
+    # resolves: omitting it restores a venv built for different pins (uv sync --frozen
+    # then re-resolves, but the restore bought nothing). Lint-config edits bust one
+    # restore; key completeness beats that.
     - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
       with:
         version: "0.12.13"
@@ -35,6 +38,7 @@ runs:
         cache-dependency-glob: |
           uv.lock
           .python-version
+          pyproject.toml
 
     - name: Install pinned Python tooling
       # check.sh invokes ruff/ty by name from the activated venv.

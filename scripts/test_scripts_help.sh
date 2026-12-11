@@ -165,6 +165,34 @@ expect_fuse_helper() {
 expect_fuse_helper fusermount
 expect_fuse_helper fusermount3
 
+# A check a checkout cannot run must announce itself (gate_skipped) and be carried
+# to the pass summary; a silent skip would let a green gate hide an unrun sub-check.
+grep -Fq 'gate_skipped "changelog/tag parity" "no v* tags in this checkout' "${SCRIPTS_DIR}/check.sh" \
+    || fail "check.sh tagless skip does not call gate_skipped; it would announce nothing"
+grep -Fq 'gate_skipped "changelog/tag parity" "not a git checkout' "${SCRIPTS_DIR}/check.sh" \
+    || fail "check.sh non-git skip does not call gate_skipped; it would announce nothing"
+# shellcheck disable=SC2016 # literal summary text, not an expansion here
+grep -Fq 'SKIPPED (not passed):${GATE_SKIPPED}' "${SCRIPTS_DIR}/check.sh" \
+    || fail "check.sh pass summary does not carry GATE_SKIPPED; a skipped sub-check reads as passed"
+grep -Fq 'fetch-tags: true' "${ROOT_DIR}/.github/actions/checkout-zig/action.yml" \
+    || fail "checkout-zig does not fetch tags; CI checkouts skip changelog/tag parity under a green summary"
+grep -Fq '          pyproject.toml' "${ROOT_DIR}/.github/actions/setup-gate-tooling/action.yml" \
+    || fail "setup-gate-tooling venv cache key omits pyproject.toml; a ruff/ty pin bump restores a stale venv"
+# gate_skipped records into GATE_SKIPPED and echoes SKIP: (extracted like the timing block).
+# shellcheck disable=SC2312 # extraction failure surfaces via skip_out/rc above
+skip_out="$(
+    GATE_SKIPPED="" bash -c '
+        set -euo pipefail
+        source "$1"
+        gate_skipped "demo sub-check" "reason here"
+        printf "recorded:%s\n" "${GATE_SKIPPED}"
+    ' _ <(sed -n '/^gate_skipped()/,/^}/p' "${SCRIPTS_DIR}/check.sh") 2>&1
+)" || fail "gate_skipped extraction failed: ${skip_out}"
+[[ "${skip_out}" == *"SKIP: demo sub-check -- reason here"* ]] \
+    || fail "gate_skipped did not announce the skip: ${skip_out}"
+[[ "${skip_out}" == *"recorded: demo sub-check"* ]] \
+    || fail "gate_skipped did not record the skip for the summary: ${skip_out}"
+
 # Lift check.sh's gate_step/gate_fail timing block verbatim to verify monotonic elapsed
 # seconds and per-step ok/failed recording in .scratch/gate-timings.txt.
 timing_block="$(sed -n '/^gate_step()/,/^trap gate_fail EXIT$/p' "${SCRIPTS_DIR}/check.sh")"

@@ -10,5 +10,8 @@ runs:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         persist-credentials: false
+        # Fetch v* tags so scripts/check.sh changelog/tag parity runs instead of skipping
+        # in every CI checkout (default shallow clone carries no tags).
+        fetch-tags: true
     # Empty version reads minimum_zig_version from build.zig.zon (single pin; per-job cache).
     - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2

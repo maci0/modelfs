@@ -23,6 +23,9 @@
 ### Tests - 2026-12-11
 - **Bounded thread-sync spins and tightened loose assertions (`handleConn`/`noteCompleted` in `src/peer.zig`, `statusAgeSecs` in `src/main.zig`, `hostname`/`validId` in `src/discover.zig`, `kernelReleaseOk` in `src/sys.zig`, `parseHostPort` in `src/proto.zig`, `completeFill` race test in `src/store.zig`).** Peer/store tests that spun unboundedly on thread flags now poll with a deadline and fail instead of hanging the suite; `/have` and `/data` tests poll `http_completed` before asserting `http_nanos > 0`, closing a race with the deferred charge in `noteCompleted`; the `boot_s` age test pins the 5s gap instead of the 120s staleness bound; `hostname` must pass `validId`; `kernelReleaseOk` pins numeric compare at 10.x/4.0/2.x; `parseHostPort` pins empty/space ports and the 65535 boundary. No runtime changes.
 
+### CI - 2026-12-11
+- **Gate skips announce themselves; CI fetches tags; venv cache keys on `pyproject.toml` (`gate_skipped`/`GATE_SKIPPED` in `scripts/check.sh`, `fetch-tags` in `.github/actions/checkout-zig/action.yml`, `cache-dependency-glob` in `.github/actions/setup-gate-tooling/action.yml`, pinned by `scripts/test_scripts_help.sh`).** Changelog/tag parity in tagless checkouts now prints `SKIP:` at once and a `SKIPPED (not passed):` line in the pass summary, instead of a mid-gate note under an unqualified pass; CI's shallow checkout fetched no tags, so parity now runs there instead of skipping everywhere. The venv cache key adds `pyproject.toml` (its `[dependency-groups]` pins the ruff/ty versions `uv.lock` resolves), so a pin bump no longer restores a stale venv. No runtime changes.
+
 ## [0.29.0] - 2026-12-09
 
 ### Documentation - 2026-12-09
