@@ -7,6 +7,7 @@ regenerate the tracked docs/benchmarks.md and docs/figures/.
 """
 
 import argparse
+import math
 import os
 import platform
 import secrets
@@ -412,9 +413,38 @@ def _measure_sendfile_config(
         _cleanup_sweep_mount(sweep, p, mount_dir, cache_dir)
 
 
+def _pass_rate_mibs(mib: float, sec: float) -> float:
+    # Non-finite or non-positive elapsed times are unmeasurable passes, not
+    # rates: a 0/negative duration would pin the 0.1 ms floor and report a
+    # fictitious >=10000x rate, and NaN would poison min/max silently.
+    if not _finite_positive(sec):
+        return 0.0
+    return mib / max(sec, 0.0001)
+
+
+def _finite_positive(sec: float) -> bool:
+    return math.isfinite(sec) and sec > 0
+
+
 def _rate_range_mibs(mib: float, passes: list[float]) -> tuple[float, float]:
-    rates = [mib / max(sec, 0.0001) for sec in passes]
+    if not passes:
+        return (0.0, 0.0)
+    rates = [_pass_rate_mibs(mib, sec) for sec in passes]
     return round(min(rates), 2), round(max(rates), 2)
+
+
+def _mean_best_rate_mibs(mib: float, sec_sum: float, n_sweeps: int) -> float:
+    """Rate from the mean of per-sweep best times (`sec_sum / n_sweeps`).
+
+    The divisor is the actual sweep count: hardcoding 2 (the current
+    ascending+descending pair) silently misreports any other count.
+    """
+    if n_sweeps <= 0:
+        return 0.0
+    mean_sec = sec_sum / n_sweeps
+    if not _finite_positive(mean_sec):
+        return 0.0
+    return round(mib / max(mean_sec, 0.0001), 2)
 
 
 def run_throughput_vs_piece_size_benchmark(
@@ -449,9 +479,11 @@ def run_throughput_vs_piece_size_benchmark(
         # Ascending + descending sweeps cancel linear thermal/SLC drift; average
         # best-of-3 times and keep all 6 passes for spread.
         n_cfg = len(_PIECE_CONFIGS)
+        sweep_orders = (list(range(n_cfg)), list(reversed(range(n_cfg))))
+        n_sweeps = len(sweep_orders)
         elapsed_sum = [0.0] * n_cfg
         all_passes: list[list[float]] = [[] for _ in range(n_cfg)]
-        for order in (list(range(n_cfg)), list(reversed(range(n_cfg)))):
+        for order in sweep_orders:
             for idx in order:
                 label = _PIECE_CONFIGS[idx][0]
                 passes = _measure_sendfile_config(sweep, idx, label, test_file)
@@ -461,8 +493,8 @@ def run_throughput_vs_piece_size_benchmark(
         throughputs_mibs: list[float] = []
         throughputs_range: list[tuple[float, float]] = []
         for idx, (label, _) in enumerate(_PIECE_CONFIGS):
-            mean_sec = 0.5 * elapsed_sum[idx]
-            mibs = round(sweep.file_mib / max(mean_sec, 0.0001), 2)
+            mean_sec = elapsed_sum[idx] / n_sweeps
+            mibs = _mean_best_rate_mibs(sweep.file_mib, elapsed_sum[idx], n_sweeps)
             lo_r, hi_r = _rate_range_mibs(sweep.file_mib, all_passes[idx])
             throughputs_mibs.append(mibs)
             throughputs_range.append((lo_r, hi_r))
@@ -630,8 +662,9 @@ def _summarize_sweep_rates(
     mib: float,
     sec_sums: list[float],
     all_passes: list[list[float]],
+    n_sweeps: int = 2,
 ) -> tuple[list[float], list[tuple[float, float]]]:
-    rates = [round(mib / max(0.5 * s, 0.0001), 2) for s in sec_sums]
+    rates = [_mean_best_rate_mibs(mib, s, n_sweeps) for s in sec_sums]
     ranges = [_rate_range_mibs(mib, passes) for passes in all_passes]
     return rates, ranges
 
@@ -671,7 +704,9 @@ def run_engine_io_vs_piece_size_benchmark(bin_path: str) -> _EngineSweepResult:
         http_all: list[list[float]] = [[] for _ in range(n_cfg)]
 
         # Ascending + descending sweeps cancel linear thermal/SLC drift; retain all 6 passes.
-        for order in (list(range(n_cfg)), list(reversed(range(n_cfg)))):
+        sweep_orders = (list(range(n_cfg)), list(reversed(range(n_cfg))))
+        n_sweeps = len(sweep_orders)
+        for order in sweep_orders:
             for idx in order:
                 r_passes, w_passes, h_passes = _measure_engine_config(
                     sweep, idx, _PIECE_CONFIGS[idx]
@@ -684,9 +719,13 @@ def run_engine_io_vs_piece_size_benchmark(bin_path: str) -> _EngineSweepResult:
                 http_all[idx].extend(h_passes)
 
         span_mib = sweep.span_bytes / (1024.0 * 1024.0)
-        read_mbps, read_range = _summarize_sweep_rates(sweep.file_mib, read_sec_sum, read_all)
-        write_mbps, write_range = _summarize_sweep_rates(sweep.file_mib, write_sec_sum, write_all)
-        http_mbps, http_range = _summarize_sweep_rates(span_mib, http_sec_sum, http_all)
+        read_mbps, read_range = _summarize_sweep_rates(
+            sweep.file_mib, read_sec_sum, read_all, n_sweeps
+        )
+        write_mbps, write_range = _summarize_sweep_rates(
+            sweep.file_mib, write_sec_sum, write_all, n_sweeps
+        )
+        http_mbps, http_range = _summarize_sweep_rates(span_mib, http_sec_sum, http_all, n_sweeps)
         for idx, label in enumerate(labels):
             rr, wr, hr = read_range[idx], write_range[idx], http_range[idx]
             print(
@@ -1310,5 +1349,37 @@ def main() -> None:
     print("=== Benchmarks complete ===")
 
 
+def _self_test() -> None:
+    """Pin sweep-mean divisor and non-finite/zero-duration handling."""
+    mib = 256.0
+    zero = 0.0
+    # Mean of per-sweep best times divides by the actual sweep count:
+    # 3 sweeps summing to 3.0 s -> mean 1.0 s -> 256 MiB/s (not 0.5 divisor).
+    cases = [
+        (_mean_best_rate_mibs(mib, 3.0, 3), mib),
+        (_mean_best_rate_mibs(mib, 2.0, 2), mib),
+        (_mean_best_rate_mibs(mib, 3.0, 0), zero),
+        (_mean_best_rate_mibs(mib, float("nan"), 2), zero),
+        (_mean_best_rate_mibs(mib, -1.0, 2), zero),
+        # Empty / non-finite / non-positive passes never crash or invent rates.
+        (_rate_range_mibs(mib, [])[0], zero),
+        (_rate_range_mibs(mib, [])[1], zero),
+        (_rate_range_mibs(mib, [float("nan")])[0], zero),
+        (_rate_range_mibs(mib, [0.0])[0], zero),
+        (_rate_range_mibs(mib, [-1.0])[0], zero),
+        (_rate_range_mibs(mib, [float("inf")])[0], zero),
+        (_rate_range_mibs(mib, [1.0, 2.0])[0], mib / 2),
+        (_rate_range_mibs(mib, [1.0, 2.0])[1], mib),
+    ]
+    rates, ranges = _summarize_sweep_rates(mib, [3.0], [[1.0]], n_sweeps=3)
+    cases.append((rates[0], mib))
+    cases.append((ranges[0][0], mib))
+    cases.append((ranges[0][1], mib))
+    for got, want in cases:
+        if not math.isclose(got, want, rel_tol=0, abs_tol=1e-9):
+            sys.exit(f"self-test failed: got {got}, want {want}")
+
+
 if __name__ == "__main__":
+    _self_test()
     main()

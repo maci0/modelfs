@@ -674,10 +674,14 @@ pub const Catalog = struct {
             hops = @min(hops, hopsBetween(lip, ip));
         }
         // Unprobed paths (`mbps == 0`) use a 100 MB/s prior instead of 0.
+        // Clamp lease-declared priors to the measured-goodput ceiling
+        // (`peer.max_sample_bps` = 1 TB/s): an unclamped `mbps` of u32 max
+        // (4294967295 Mbit/s -> 5.37e14 B/s) would outrank every real
+        // measurement forever, since `rangeBps` never samples above 1e12.
         const prior_bps = if (addr.mbps == 0)
             1e8
         else
-            @as(f64, addr.mbps) * 1_000_000.0 / 8.0;
+            @min(@as(f64, addr.mbps) * 1_000_000.0 / 8.0, 1e12);
         list.append(self.gpa, .{
             .peer_id = id,
             .ip = ip,
@@ -2217,6 +2221,29 @@ test "refresh skips self and expired leases" {
 
     try std.testing.expectEqual(@as(u32, 1), cat.inflight("10.0.0.1", 18080, 1));
     try std.testing.expectEqual(@as(u32, 0), cat.inflight("10.0.0.1", 18080, -1));
+}
+
+test "pushPath clamps an extreme lease mbps prior to the goodput ceiling" {
+    const gpa = std.testing.allocator;
+    var arena_inst = std.heap.ArenaAllocator.init(gpa);
+    defer arena_inst.deinit();
+    const arena = arena_inst.allocator();
+    const addrs = [_]proto.LeaseAddr{};
+    const local_ips = [_][]const u8{"192.168.100.77"};
+    var cat = Catalog.init(gpa, std.testing.io, "/unused", "me", &addrs, &local_ips, &.{});
+    defer cat.deinit();
+    var list: std.ArrayList(Path) = .empty;
+    defer list.deinit(gpa);
+    // u32-max Mbit/s unclamped is 4294967295 * 1e6 / 8 = 5.37e14 B/s, above
+    // every `rangeBps` sample (capped at 1e12), so the fake prior would win
+    // `pickBest` forever. Clamped to the 1e12 ceiling instead.
+    cat.pushPath(&list, arena, "peer", .{ .ip = "10.0.0.1", .port = 18080, .mbps = std.math.maxInt(u32) });
+    try std.testing.expectEqual(@as(usize, 1), list.items.len);
+    try std.testing.expectEqual(@as(f64, 1e12), list.items[0].ewma_bps);
+    // Ordinary priors pass through unclamped (200000 Mbit/s -> 25 GB/s).
+    cat.pushPath(&list, arena, "peer", .{ .ip = "10.0.0.2", .port = 18080, .mbps = 200_000 });
+    try std.testing.expectEqual(@as(usize, 2), list.items.len);
+    try std.testing.expectEqual(@as(f64, 25_000_000_000.0), list.items[1].ewma_bps);
 }
 
 test "refresh expires a published lease at its deadline" {

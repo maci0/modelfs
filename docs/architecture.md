@@ -167,7 +167,7 @@ A path is `(peer id, ip, port)`:
 score = ewma_goodput_bps / (1 + hops) / (1 + inflight)
 ```
 
-* **goodput**: EWMA of Range replies (bytes / monotonic elapsed time, B/s; immune to NTP steps). Prior until first piece fetch (not `/have`) is 100 MB/s, or nonzero lease `mbps` converted to B/s. `rangeBps` returns 0 for non-positive, non-finite, or `> 1 TB/s` (a 1 ns tick on an 8 MiB piece is ~8.4e15 B/s); `Catalog.updateGoodput` drops non-positive/non-finite samples; `pathScore` floors non-finite EWMA (`+inf`/NaN) to 1 B/s; EWMA writers (`updateGoodput`, `finishFetch`) reset a non-finite prior to the new sample instead of blending.
+* **goodput**: EWMA of Range replies (bytes / monotonic elapsed time, B/s; immune to NTP steps). Prior until first piece fetch (not `/have`) is 100 MB/s, or nonzero lease `mbps` converted to B/s and clamped to the 1 TB/s `rangeBps` ceiling (an extreme declared `mbps` cannot outrank every measurement). `rangeBps` returns 0 for non-positive, non-finite, or `> 1 TB/s` (a 1 ns tick on an 8 MiB piece is ~8.4e15 B/s); `Catalog.updateGoodput` drops non-positive/non-finite samples; `pathScore` floors non-finite EWMA (`+inf`/NaN) to 1 B/s; EWMA writers (`updateGoodput`, `finishFetch`) reset a non-finite prior to the new sample instead of blending.
 * **hops**: 0 if same IPv4 `/24` as a local address, else 1.
 * **inflight**: pieces currently assigned to that path.
 
