@@ -131,13 +131,27 @@ def project_root() -> Path:
     sys.exit(f"cannot find build.zig.zon above {here}")
 
 
+def _group1(match: re.Match[str], where: str) -> str:
+    """Group 1 of a named-pattern match, narrowed to str (ty infers str | Any)."""
+    value = match.group(1)
+    if not isinstance(value, str):
+        sys.exit(where)
+    return value
+
+
+def _group2(match: re.Match[str], where: str) -> str:
+    """Group 2 of a named-pattern match, narrowed to str (ty infers str | Any)."""
+    value = match.group(2)
+    if not isinstance(value, str):
+        sys.exit(where)
+    return value
+
+
 def zon_string(text: str, field: str) -> str:
     """Quoted string field in build.zig.zon, matched as a whole identifier."""
     for match in _ZON_STRING.finditer(text):
-        # Narrow Match.group(1) from str | Any so equality is bool.
-        name: str = match.group(1)
-        if name == field:
-            return match.group(2)
+        if _group1(match, f"no .{field} in build.zig.zon") == field:
+            return _group2(match, f"no .{field} in build.zig.zon")
     sys.exit(f"no .{field} in build.zig.zon")
 
 
@@ -147,9 +161,7 @@ def zig_tarball_sha256(root: Path) -> str:
     match = _ZIG_TARBALL.search(text)
     if match is None:
         sys.exit(f"no ZIG_TARBALL_SHA256 in {_LIB_REL}")
-    # Narrow Match.group(1) from str | Any.
-    digest: str = match.group(1)
-    return digest
+    return _group1(match, f"no ZIG_TARBALL_SHA256 in {_LIB_REL}")
 
 
 def zig_aarch64_tarball_sha256(root: Path) -> str:
@@ -158,8 +170,7 @@ def zig_aarch64_tarball_sha256(root: Path) -> str:
     match = _ZIG_AARCH64_TARBALL.search(text)
     if match is None:
         sys.exit(f"no ZIG_AARCH64_TARBALL_SHA256 in {_LIB_REL}")
-    digest: str = match.group(1)
-    return digest
+    return _group1(match, f"no ZIG_AARCH64_TARBALL_SHA256 in {_LIB_REL}")
 
 
 def fuse_dev_version(root: Path) -> str:
@@ -168,8 +179,7 @@ def fuse_dev_version(root: Path) -> str:
     match = _FUSE_DEV_VERSION.search(text)
     if match is None:
         sys.exit(f"no FUSE_DEV_VERSION in {_APT_INSTALLER_REL}")
-    version: str = match.group(1)
-    return version
+    return _group1(match, f"no FUSE_DEV_VERSION in {_APT_INSTALLER_REL}")
 
 
 def apt_snapshot_date(root: Path) -> str:
@@ -178,17 +188,19 @@ def apt_snapshot_date(root: Path) -> str:
     match = _APT_SNAPSHOT.search(text)
     if match is None:
         sys.exit(f"no pinned APT_SNAPSHOT_DATE default in {_APT_INSTALLER_REL}")
-    digest: str = match.group(1)
-    return digest
+    return _group1(match, f"no pinned APT_SNAPSHOT_DATE default in {_APT_INSTALLER_REL}")
 
 
 def uv_version(root: Path) -> str:
     """Single exact uv `version` pin from .github/actions/setup-gate-tooling/action.yml."""
     text = (root / _SETUP_UV_ACTION_REL).read_text(encoding="utf-8")
-    found: list[str] = _UV_VERSION.findall(text)
+    found = _UV_VERSION.findall(text)
     if len(found) != 1:
         sys.exit(f"expected one pinned uv version in {_SETUP_UV_ACTION_REL}, found {found}")
-    return found[0]
+    value = found[0]
+    if not isinstance(value, str):
+        sys.exit(f"expected one pinned uv version in {_SETUP_UV_ACTION_REL}, found {found}")
+    return value
 
 
 def python_version(root: Path) -> str:
@@ -197,8 +209,7 @@ def python_version(root: Path) -> str:
     match = _PYTHON_VERSION.fullmatch(text)
     if match is None:
         sys.exit(f"{_PYTHON_VERSION_REL} must pin an exact patch (X.Y.Z), got {text!r}")
-    version: str = match.group(1)
-    return version
+    return _group1(match, f"{_PYTHON_VERSION_REL} must pin an exact patch (X.Y.Z), got {text!r}")
 
 
 def _pep503(name: str) -> str:
@@ -207,10 +218,12 @@ def _pep503(name: str) -> str:
 
 def _toml(text: str, source: str) -> dict[str, object]:
     try:
-        doc: dict[str, object] = tomllib.loads(text)
+        loaded = tomllib.loads(text)
     except tomllib.TOMLDecodeError as exc:
         sys.exit(f"{source}: {exc}")
-    return doc
+    if not isinstance(loaded, dict):
+        sys.exit(source)
+    return cast("dict[str, object]", loaded)
 
 
 def _table(value: object, where: str) -> dict[str, object]:
@@ -448,9 +461,15 @@ def github_purl(name: str, digest: str) -> str:
 
 
 def hashes_cdx(digests: list[str]) -> list[dict[str, str]]:
-    # Deduplicate digests preserving order; annotate value type as None for ty.
-    unique: dict[str, None] = dict.fromkeys(digests)
-    return [{"alg": "SHA-256", "content": digest} for digest in unique]
+    # Deduplicate digests preserving order.
+    seen: set[str] = set()
+    out: list[dict[str, str]] = []
+    for digest in digests:
+        if digest in seen:
+            continue
+        seen.add(digest)
+        out.append({"alg": "SHA-256", "content": digest})
+    return out
 
 
 def commit_hashes(digest: str) -> list[dict[str, str]]:
@@ -931,10 +950,11 @@ def _bom_by_name(bom: dict[str, object]) -> dict[str, dict[str, object]]:
     for raw in raw_components:
         if not isinstance(raw, dict):
             sys.exit("self-test failed: BOM component is not an object")
-        name = raw.get("name")
+        component = cast("dict[str, object]", raw)
+        name = component.get("name")
         if not isinstance(name, str):
             sys.exit("self-test failed: BOM component missing name")
-        by_name[name] = raw
+        by_name[name] = component
     return by_name
 
 

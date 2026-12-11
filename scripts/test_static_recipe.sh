@@ -127,7 +127,7 @@ ci_shell="$(awk -f "${ROOT_DIR}/scripts/ci_run_steps.awk" \
     || fail "ci_run_steps.awk truncated the static test step; the gate would lint a different command than CI runs"
 printf '%s\n' "${ci_shell}" | shellcheck \
     --external-sources --source-path="${ROOT_DIR}" \
-    -s bash -e SC2154,SC2312 - >/dev/null \
+    -s bash -e SC2154 - >/dev/null \
     || fail "shellcheck reported violations in the extracted CI run steps"
 
 # Require weekly scheduled CI run so pin/snapshot drift surfaces before release time.

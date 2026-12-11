@@ -56,3 +56,17 @@ docstring-code-format = true
 
 [tool.ty.environment]
 python-version = "3.12"
+# Linux-only tree (matches former mypy platform pin; check.sh pins 3.12.16).
+python-platform = "linux"
+
+[tool.ty.analysis]
+# Unspecialized generics narrow to Top[...] in isinstance/match, so Any
+# cannot leak through isinstance narrowing (sbom.py passes).
+strict-generic-narrowing = true
+
+[tool.ty.rules]
+# All rules at error: default warn/ignore rules (blanket-ignore-comment,
+# possibly-*, missing-type-argument, unsound-*, division-by-zero,
+# redundant-condition-strict, truthiness-test-of-none-union, disjoint-cast)
+# must not silently pass. Tree passes --error all (verified).
+all = "error"

@@ -115,7 +115,8 @@ jobs:
           ./scripts/release_notes.sh "${zon}" > dist/release-notes.md
           cd dist
           # The packaged host-arch binary must be the one the tag named.
-          test "$(./modelfs-x86_64-linux-musl version)" = "modelfs ${zon}"
+          got="$(./modelfs-x86_64-linux-musl version)"
+          test "${got}" = "modelfs ${zon}"
           ./modelfs-x86_64-linux-musl help >/dev/null
           # Reconcile an unpublished draft left by an interrupted run, but refuse to overwrite
           # an already-published release.

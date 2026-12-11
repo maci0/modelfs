@@ -135,6 +135,14 @@ ruff_need="${py_need//./}"
 if [[ "${ruff_target}" != "${ruff_need}" ]]; then
     fail "pyproject.toml ruff target-version is py${ruff_target}, want py${ruff_need} from .python-version"
 fi
+# Pin ty strictness: all rules at error + strict-generic-narrowing +
+# linux platform, so a config edit cannot silently downgrade to defaults.
+grep -Fq 'all = "error"' "${ROOT_DIR}/pyproject.toml" \
+    || fail "pyproject.toml [tool.ty.rules] must set all = \"error\" (see pyproject.toml ty strictness)"
+grep -Fq 'strict-generic-narrowing = true' "${ROOT_DIR}/pyproject.toml" \
+    || fail "pyproject.toml [tool.ty.analysis] must set strict-generic-narrowing = true"
+grep -Fq 'python-platform = "linux"' "${ROOT_DIR}/pyproject.toml" \
+    || fail "pyproject.toml [tool.ty.environment] must set python-platform = \"linux\""
 
 # Report all missing tools up front (sources documented in CONTRIBUTING.md).
 missing=""
@@ -433,8 +441,8 @@ shellcheck "${sh_files[@]}" || fail "shellcheck reported violations"
 
 # Extract every CI `run:` step via scripts/ci_run_steps.awk and lint as bash,
 # asserting extracted count == declared `run:` keys so extractor drift fails.
-# SC2154/SC2312 excluded here only: YAML `env:`/`with:` vars are external to the
-# shell body, and release checks intentionally run `test "$(modelfs version)" = ...`.
+# SC2154 excluded here only: YAML `env:`/`with:` vars (TAG, GITHUB_OUTPUT,
+# STATIC_TEST_FLAGS set by lib.sh function) are external to the shell body.
 gate_step "shellcheck (CI run steps)"
 ci_shell_files=(.github/workflows/*.yml .github/actions/*/action.yml)
 [[ "${#ci_shell_files[@]}" -gt 0 ]] || fail "no CI workflow or composite action files found"
@@ -444,7 +452,7 @@ ci_shell="$(awk -f "${SCRIPTS_DIR}/ci_run_steps.awk" "${ci_shell_files[@]}")"
 ci_steps="$(awk '/^# modelfs-ci-run-step$/ { n++ } END { print n + 0 }' <<<"${ci_shell}")"
 [[ "${ci_steps}" -eq "${ci_runs}" ]] \
     || fail "extracted ${ci_steps} CI run steps but the workflows declare ${ci_runs} (scripts/ci_run_steps.awk stopped matching)"
-printf '%s\n' "${ci_shell}" | shellcheck -s bash -e SC2154,SC2312 - \
+printf '%s\n' "${ci_shell}" | shellcheck -s bash -e SC2154 - \
     || fail "shellcheck reported violations in the CI run steps"
 
 # Harness invariants not caught by linters: no /tmp payloads, lib.sh sourcing,
