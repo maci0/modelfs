@@ -1,7 +1,7 @@
 # Optional checks enabled by scripts/check.sh (so local `shellcheck scripts/**/*.sh`
 # matches the gate). ShellCheck silently ignores unknown names, so check.sh verifies
 # every `enable=` name against `shellcheck --list-optional` (fail-closed; implicitly
-# requires ShellCheck 0.10+ via check-set-e-suppressed, see CONTRIBUTING.md).
+# requires ShellCheck 0.11.0+ via check-set-e-suppressed, see CONTRIBUTING.md).
 #
 # Defect-oriented checks only: exhaustive case defaults, direct comparisons,
 # non-nullary tests, portable command lookup, quoted variables, unsuppressed set -e,

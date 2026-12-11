@@ -12,9 +12,9 @@ Every tool below is pinned in a file CI also reads:
 | Python | exact `3.12.16` | [.python-version](.python-version) (`setup-uv` reads it; `check.sh` pins venv patch) |
 | uv | `>= 0.12.13` | `[tool.uv] required-version` in [pyproject.toml](pyproject.toml); CI installs `0.12.13` via `setup-uv`'s `version` input |
 | ruff, ty | exact | `[dependency-groups] dev` in [pyproject.toml](pyproject.toml), hash-locked in [uv.lock](uv.lock) |
-| shellcheck | `>= 0.10` | [.shellcheckrc](.shellcheckrc) `enable=` names; `check.sh` verifies every name against `shellcheck --list-optional` and fails naming PATH version on any unknown |
+| shellcheck | `>= 0.11.0` | `check.sh` (`version_ge` floor); [.shellcheckrc](.shellcheckrc) `enable=` names verified against `shellcheck --list-optional` |
 
-`shellcheck` is unpinned because it is a distro package (CI uses the runner image copy). An older `shellcheck` silently ignores unknown optional names in `.shellcheckrc` (notably `check-set-e-suppressed`, requiring `>= 0.10`), so the name check prevents a weaker local gate.
+`shellcheck` is a distro package (CI uses the runner image copy, currently 0.11.0). `check.sh` requires `>= 0.11.0` and verifies every `.shellcheckrc` `enable=` name against `shellcheck --list-optional`, so an older `shellcheck` that silently ignores unknown optional names (notably `check-set-e-suppressed`) fails closed.
 
 Install host prerequisites before the first gate run — the gate needs **GNU coreutils on a glibc host** (CI runs `ubuntu-24.04`; the static musl binaries are outputs, not build hosts — BusyBox/musl-userland builds fail on `od -j`/`-t u8`, GNU `tar`, `dd status=none`, and ELF checks, named by `require_gnu_od`/`require_gnu_tar`/`require_gnu_dd`/`require_gnu_tools` in `scripts/lib.sh`; Debian/Ubuntu names):
 * `shellcheck`, `coreutils` (`timeout`, `sha256sum`, `dd`, `cmp`, `od`; `check.sh` names any missing and probes GNU `od` capabilities via `require_gnu_od`), and `uv` (install per https://docs.astral.sh/uv/getting-started/installation/ onto `PATH`).

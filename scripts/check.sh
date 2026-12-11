@@ -160,9 +160,13 @@ if [[ -n "${missing}" ]]; then
     fail "required tools not found on PATH:${missing} -- see CONTRIBUTING.md (setup section)"
 fi
 
-# System shellcheck cannot be version-pinned and silently ignores unknown
-# enable= names in .shellcheckrc. Verify every enabled optional check exists in
-# `shellcheck --list-optional` so older installations fail closed.
+shellcheck_have="$(shellcheck --version | sed -n 's/^version:[[:space:]]*//p')"
+# shellcheck disable=SC2310 # version_ge is a pure awk compare; it never relies on set -e
+version_ge "${shellcheck_have}" "0.11.0" \
+    || fail "shellcheck is ${shellcheck_have:-unknown}, want >= 0.11.0 (see CONTRIBUTING.md)"
+# Shellcheck silently ignores unknown enable= names in .shellcheckrc. Verify
+# every enabled optional check exists in `shellcheck --list-optional` so an
+# older/divergent install fails closed even at the right version.
 optional_checks="$(shellcheck --list-optional | sed -n 's/^name:[ \t]*//p')" \
     || fail "shellcheck --list-optional failed; install a newer shellcheck (see CONTRIBUTING.md)"
 [[ -n "${optional_checks}" ]] \
@@ -175,7 +179,7 @@ while IFS= read -r opt; do
     grep -qxF -- "${opt}" <<<"${optional_checks}" || unknown_optional="${unknown_optional} ${opt}"
 done <<<"${enabled_optional}"
 [[ -z "${unknown_optional}" ]] \
-    || fail "shellcheck on PATH ($(shellcheck --version | sed -n 's/^version:[[:space:]]*//p' || true)) does not define the optional checks${unknown_optional} enabled in .shellcheckrc; install ShellCheck 0.10 or newer (see CONTRIBUTING.md)"
+    || fail "shellcheck on PATH (${shellcheck_have}) does not define the optional checks${unknown_optional} enabled in .shellcheckrc; install ShellCheck 0.11.0 or newer (see CONTRIBUTING.md)"
 
 # Pin venv ruff/ty versions against uv.lock (ruff checks required-version itself,
 # but ty has no equivalent).
