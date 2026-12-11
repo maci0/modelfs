@@ -664,15 +664,18 @@ pub const Catalog = struct {
         self.arena.deinit();
     }
 
-    /// Appends a validated dialable IPv4 `Path` (`parseV4`, `port != 0`, `isDialableHost`),
-    /// duping `id`/`ip` into `arena` (skips invalid entries or OOM). Prevents non-quads,
-    /// log-escape payloads, and port-0 entries from occupying probe/dial slots.
+    /// Appends a validated dialable IPv4 `Path` (`parseV4`, `port != 0`, plus
+    /// `isLeaseDialableHost` for lease-learned addrs or `isDialableHost` when
+    /// `operator_seed`), duping `id`/`ip` into `arena` (skips invalid entries or
+    /// OOM). Prevents non-quads, log-escape payloads, and port-0 entries from
+    /// occupying probe/dial slots.
     fn pushPath(
         self: *Catalog,
         list: *std.ArrayList(Path),
         arena: std.mem.Allocator,
         peer_id: []const u8,
         addr: proto.LeaseAddr,
+        operator_seed: bool,
     ) void {
         var quad: [4]u8 = undefined;
         if (!sys.parseV4(addr.ip, &quad)) return;
@@ -680,7 +683,9 @@ pub const Catalog = struct {
         // Lease IPs are origin-plantable (R10): refuse link-local/metadata,
         // multicast, reserved, CGNAT, and documentation ranges before any
         // dial with the cluster PSK. Operator seeds keep `isDialableHost`.
-        if (!sys.isLeaseDialableHost(&quad)) return;
+        if (operator_seed) {
+            if (!sys.isDialableHost(&quad)) return;
+        } else if (!sys.isLeaseDialableHost(&quad)) return;
         const id = arena.dupe(u8, peer_id) catch return;
         const ip = arena.dupe(u8, addr.ip) catch return;
         var hops: u32 = 1;
@@ -813,7 +818,7 @@ pub const Catalog = struct {
                 // Reject non-ASCII/control/homoglyph JSON ids (e.g. `\u200b`, `caf\u00e9`).
                 if (!validId(lease.id)) return;
                 for (lease.addrs) |a| {
-                    acc.cat.pushPath(acc.paths, acc.arena, lease.id, a);
+                    acc.cat.pushPath(acc.paths, acc.arena, lease.id, a, false);
                 }
             }
         };
@@ -866,9 +871,11 @@ pub const Catalog = struct {
         }
 
         // Bootstrap with `--seed` addresses (keyed by ip) until a live lease appears.
+        // Operator seeds keep `isDialableHost` in `pushPath` (explicit config may name
+        // loopback/link-local); lease-learned dials use `isLeaseDialableHost`.
         if (new_paths.items.len == 0) {
             for (self.seeds) |s| {
-                self.pushPath(&new_paths, new_arena.allocator(), s.ip, s);
+                self.pushPath(&new_paths, new_arena.allocator(), s.ip, s, true);
             }
         }
 
@@ -1155,7 +1162,7 @@ pub const Catalog = struct {
         defer list.deinit(gpa);
         var arena = std.heap.ArenaAllocator.init(gpa);
         defer arena.deinit();
-        cat.pushPath(&list, arena.allocator(), "evil", .{ .ip = "10.0.0.9", .port = 18080, .mbps = std.math.maxInt(u32) });
+        cat.pushPath(&list, arena.allocator(), "evil", .{ .ip = "10.0.0.9", .port = 18080, .mbps = std.math.maxInt(u32) }, false);
         try std.testing.expectEqual(@as(usize, 1), list.items.len);
         try std.testing.expectEqual(max_ewma_bps, list.items[0].ewma_bps);
 
@@ -2275,11 +2282,11 @@ test "pushPath clamps an extreme lease mbps prior to the goodput ceiling" {
     // u32-max Mbit/s unclamped is 4294967295 * 1e6 / 8 = 5.37e14 B/s, above
     // every `rangeBps` sample (capped at 1e12), so the fake prior would win
     // `pickBest` forever. Clamped to the 1e12 ceiling instead.
-    cat.pushPath(&list, arena, "peer", .{ .ip = "10.0.0.1", .port = 18080, .mbps = std.math.maxInt(u32) });
+    cat.pushPath(&list, arena, "peer", .{ .ip = "10.0.0.1", .port = 18080, .mbps = std.math.maxInt(u32) }, false);
     try std.testing.expectEqual(@as(usize, 1), list.items.len);
     try std.testing.expectEqual(@as(f64, 1e12), list.items[0].ewma_bps);
     // Ordinary priors pass through unclamped (200000 Mbit/s -> 25 GB/s).
-    cat.pushPath(&list, arena, "peer", .{ .ip = "10.0.0.2", .port = 18080, .mbps = 200_000 });
+    cat.pushPath(&list, arena, "peer", .{ .ip = "10.0.0.2", .port = 18080, .mbps = 200_000 }, false);
     try std.testing.expectEqual(@as(usize, 2), list.items.len);
     try std.testing.expectEqual(@as(f64, 25_000_000_000.0), list.items[1].ewma_bps);
 }
@@ -2662,6 +2669,26 @@ test "refresh uses seeds only while cluster is empty" {
     defer Catalog.freeSnapshot(gpa, snap2);
     try std.testing.expectEqual(@as(usize, 1), snap2.len);
     try std.testing.expectEqualStrings("spark9", snap2[0].peer_id);
+}
+
+test "refresh bootstraps loopback and link-local seeds while cluster is empty" {
+    // Operator seeds keep `isDialableHost` (explicit config), unlike lease-learned
+    // dials which refuse link-local/metadata via `isLeaseDialableHost` in `pushPath`.
+    const gpa = std.testing.allocator;
+    var ob: [128]u8 = undefined;
+    const origin_d = try sys.scratchDir(&ob, "modelfs-disc-seedll");
+    defer sys.deleteTree(std.testing.io, origin_d);
+    const seeds = [_]proto.LeaseAddr{
+        .{ .ip = "127.0.0.1", .port = 19099, .mbps = 0 },
+        .{ .ip = "169.254.1.1", .port = 19100, .mbps = 0 },
+    };
+    const addrs = [_]proto.LeaseAddr{};
+    var cat = Catalog.init(gpa, std.testing.io, origin_d, "me", &addrs, &.{}, &seeds);
+    defer cat.deinit();
+    cat.refresh(sys.nowSec(std.testing.io));
+    const snap = try cat.snapshot(gpa);
+    defer Catalog.freeSnapshot(gpa, snap);
+    try std.testing.expectEqual(@as(usize, 2), snap.len);
 }
 
 test "refresh carries learned goodput and inflight across ticks" {
