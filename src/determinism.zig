@@ -226,8 +226,8 @@ test "cluster-namespace predicate lives in proto, not discover" {
     try std.testing.expect(std.mem.find(u8, sys_src, "pub fn isDialableHost(") != null);
     try std.testing.expect(std.mem.find(u8, discover_src, "pub fn parseV4(") == null);
     try std.testing.expect(std.mem.find(u8, discover_src, "pub fn isDialableHost(") == null);
-    // `isDialablePeerIp` lives in `sys.zig` (not `main.zig`'s former `undialablePeerIp`);
-    // `leaseAddrs` lives in `discover.zig` (not `main.zig`).
+    // `isDialablePeerIp` lives in `sys.zig`; `leaseAddrs` lives in `discover.zig`.
+    // Neither lives in `main.zig`.
     const main_src = @embedFile("main.zig");
     try std.testing.expect(std.mem.find(u8, sys_src, "pub fn isDialablePeerIp(") != null);
     try std.testing.expect(std.mem.find(u8, main_src, "fn undialablePeerIp(") == null);

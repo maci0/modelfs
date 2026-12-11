@@ -226,7 +226,7 @@ modelfs status                     # pid + peers live again
 head -c 16M /models/gguf/some-model.gguf > /dev/null   # smoke-read a real file from the mount
 ```
 
-Checksum a sampled file against ground truth (HF etag or site manifest) before declaring done. Pool-loss RTO is `recv_s` in `/var/log/modelfs-pool-restore.log`, not the monthly drill's CoW `clone_s` (update section 5 once measured).
+Checksum a sampled file against ground truth (HF etag or site manifest) before declaring done. Pool-loss RTO is `recv_s` in `/var/log/modelfs-pool-restore.log`, not the monthly drill's CoW `clone_s`.
 
 ### D. Site loss
 

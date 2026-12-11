@@ -1402,7 +1402,7 @@ fn finishBodyAlloc(gpa: std.mem.Allocator, io: std.Io, fd: c_int, head_buf: []co
     const head = head_buf[0..head_len];
     const status_end = std.mem.find(u8, head, "\r\n") orelse return error.BadHttp;
     const status_line = head[0..status_end];
-    // Null parse matches the old double-httpStatusIs miss path: HttpStatus.
+    // Null parse is a malformed status line: HttpStatus.
     const status = proto.httpStatusCode(status_line) orelse return error.HttpStatus;
     if (status != 200 and status != 206) return error.HttpStatus;
 
@@ -3487,7 +3487,7 @@ test "serveData fills every piece of a multi-piece range" {
     try std.testing.expectEqualSlices(u8, &pattern, body);
 }
 
-test "serveData serves ranges beyond the old 64MiB transfer cap" {
+test "serveData serves ranges beyond 64MiB" {
     const gpa = std.testing.allocator;
     var ob: [128]u8 = undefined;
     var cb: [128]u8 = undefined;
@@ -3496,7 +3496,7 @@ test "serveData serves ranges beyond the old 64MiB transfer cap" {
     const cache_d = try sys.scratchDir(&cb, "modelfs-srv-c-big");
     defer sys.deleteTree(std.testing.io, cache_d);
 
-    // Sparse 70 MiB file (5x16 MiB pieces): regression for old 64 MiB range cap.
+    // Sparse 70 MiB file (5x16 MiB pieces): range past 64 MiB, so a flat 64 MiB cap would truncate it.
     var fbuf: [192]u8 = undefined;
     var fz: [192]u8 = undefined;
     const fp = try std.mem.print(&fbuf, "{s}/big.bin", .{origin_d});

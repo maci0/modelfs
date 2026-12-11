@@ -63,7 +63,7 @@ Flat `src/*.zig`, acyclic downward dependencies; new code belongs in the module 
 | `peer.zig` | Peer HTTP server and fetch client |
 | `fuse_fs.zig` | FUSE handlers, daemon `State` (`init`/`spawnWorkers`/`deinit`/`run`/`attach`), discovery/cull loops, process-image handover |
 | `handover.zig` | Sealed-memfd knobs+PSK codec and `update` request/ack for `modelfs update` |
-| `httpfetch.zig` | Timed HTTP fetch (`fetchWithTimeout`) shared by `hf` and `update`; imports no project module |
+| `httpfetch.zig` | Timed HTTP fetch (`fetchWithTimeout`) shared by `hf` and `update`; imports only `std` |
 | `hf.zig` | Hugging Face pulls: id/ref validation, listing/download endpoints, download loop for `modelfs pull` |
 | `clispec.zig` | CLI output-mode and `modelfs schema` clispec 0.4 document (no config, token, or network) |
 | `update.zig` | Self-update from GitHub Releases: release check, asset selection, `SHA256SUMS` verification, binary replacement |
@@ -72,7 +72,7 @@ Flat `src/*.zig`, acyclic downward dependencies; new code belongs in the module 
 | `elf_check.zig` | Build-time ELF hardening verifier invoked by `checkHardenedElf` in `build.zig` (PIE, full RELRO, `BIND_NOW`, RW stack, no `RPATH`/`RUNPATH`) |
 | `root.zig` | Test aggregator for `zig build test` |
 
-Dependency graph: `main` -> `fuse_fs` -> `peer` -> `store` -> (`piece`, `proto`, `cull`, `sys`) -> `c`. `discover` is a sibling of `store`: both reference `.cluster` through `proto` (no mutual import; lease sweep appends `proto`'s manifest leaf). `proto` reads `piece`'s bitfield codec; `store` uses both. `handover`, `hf`, and `update` sit beside `fuse_fs`/`main` (none speaks FUSE); `hf` and `update` are the only external-network callers (HTTPS via `std.http.Client`, CLI only, timed through `fetchWithTimeout` in `src/httpfetch.zig`).
+Dependency graph: `main` -> `fuse_fs` -> `peer` -> `store` -> (`piece`, `proto`, `cull`, `sys`) -> `c`. `peer` and `fuse_fs` also import `discover`; `fuse_fs` imports `store` directly. `discover` and `store` do not import each other: both reference `.cluster` through `proto` (lease sweep appends `proto`'s manifest leaf). `proto` reads `piece`'s bitfield codec; `store` uses both. `handover`, `hf`, and `update` sit beside `fuse_fs`/`main` (none speaks FUSE); `hf` and `update` are the only external-network callers (HTTPS via `fetchWithTimeout` in `src/httpfetch.zig`, CLI only; `cmdPull` in `src/main.zig` constructs the `std.http.Client` for `hf.pull`, `update.fetchUrl` constructs its own).
 
 **Nondeterminism doors** (injected parameters, never globals): `sys.zig` wraps `std.Io.Clock` through injected `std.Io` (`nowSec` for cross-host leases, `monoSec`/`monoMs`/`monoNs` for elapsed time, `bootSec` for suspend-spanning stamps, `sleepMs` for waits); `fuse_fs.zig` background loops sample once per round. The handover token (sole security-sensitive random value) uses `io.randomSecure` (test-seedable, kernel CSPRNG in production). `determinism.zig` fails tests if any uninjected entrance appears.
 

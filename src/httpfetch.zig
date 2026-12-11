@@ -1,5 +1,5 @@
-//! Timed HTTP fetch leaf shared by `modelfs pull` (`src/hf.zig`) and `modelfs update`
-//! (`src/update.zig`); imports no project modules.
+//! Timed HTTP fetch shared by `modelfs pull` (`src/hf.zig`) and `modelfs update`
+//! (`src/update.zig`); imports only `std`.
 const std = @import("std");
 
 /// Runs one HTTP fetch raced against `timeout` on the injected `io` clock; cancels

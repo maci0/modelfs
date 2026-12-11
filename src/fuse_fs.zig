@@ -2615,7 +2615,7 @@ pub fn run(st: *State) c_int {
 }
 
 /// Serves a FUSE connection inherited across exec: no mount, no INIT
-/// negotiation, just the fd the previous image was serving.
+/// negotiation; `fuse_fd` is the fd the previous image was serving.
 pub fn attach(st: *State, fuse_fd: c_int) c_int {
     return serve(st, fuse_fd);
 }

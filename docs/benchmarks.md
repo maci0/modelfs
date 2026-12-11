@@ -50,7 +50,7 @@ Throughput rises as fixed per-request overhead amortizes over larger 1-piece tra
 
 ## 3. Engine I/O vs piece size
 
-Fixed 256 MiB file (measures grid granularity, not file size): warm FUSE read after one hydrating pass, and FUSE write-through starting from a fresh name per pass; best of 2 passes (3 for Section 4):
+Fixed 256 MiB file (measures grid granularity, not file size): warm FUSE read after one hydrating pass, and FUSE write-through starting from a fresh name per pass; best of 2 passes (3 for section 4):
 
 | Piece | Warm FUSE read | Write-through |
 |---|---|---|
@@ -88,7 +88,7 @@ Warm reads hit 7011--10784 MiB/s (bounded by host page cache and memory bandwidt
 | 128M | 1546 MiB/s |
 | 256M | 833 MiB/s |
 
-Above 64 MiB (`128M`, `256M`), `verifyRange` BLAKE3-hashes the entire covered piece before streaming the 64 MiB span, causing the drop (`2956 -> 1546 -> 833 MiB/s`). Together with Section 2, 8 MiB balances metadata/hashing overhead, cold-miss stall latency, and range-verification amplification.
+Above 64 MiB (`128M`, `256M`), `verifyRange` BLAKE3-hashes the entire covered piece before streaming the 64 MiB span, causing the drop (`2956 -> 1546 -> 833 MiB/s`). Together with section 2, 8 MiB balances metadata/hashing overhead, cold-miss stall latency, and range-verification amplification.
 
 ![HTTP span vs piece size](figures/fig5_http_span_vs_piece_size.svg)
 
