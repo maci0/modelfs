@@ -311,8 +311,9 @@ if ! ssh "${ssh_opts[@]}" "ubuntu@${NFS_IP}" "${zig_cmd}"; then
     exit 1
 fi
 # Pin the same SOURCE_DATE_EPOCH require_zig gives host builds (host-side
-# validation rejects a malformed value before SSH); the guest runs no
-# require_zig, so the literal travels in build_cmd.
+# validation rejects a malformed value before SSH; the guest runs no
+# require_zig, so the validated value travels in build_cmd. Default is
+# SOURCE_DATE_EPOCH=1704067200 when unset.
 pin_source_date_epoch
 build_cmd="cd /home/ubuntu/src && LC_ALL=C TZ=UTC SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH} PATH=/home/ubuntu/zig:\$PATH zig build -Doptimize=fast"
 # shellcheck disable=SC2029 # command is built client-side by design (pinned digest/flags expand here)

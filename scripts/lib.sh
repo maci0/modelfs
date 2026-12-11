@@ -134,6 +134,18 @@ ZIG_TARBALL_SHA256="3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9
 # shellcheck disable=SC2034 # read by scripts/sbom.py
 ZIG_AARCH64_TARBALL_SHA256="a1546d5646eb184437918d6635ca6b762a0e889eac09cef720ee7a1ed3fe7795"
 
+# Pin SOURCE_DATE_EPOCH for shipped `zig build` recipes (default 1704067200,
+# overridable but validated): Zig 0.17 ignores a malformed value and falls back
+# to wall clock, so `abc` would ship a non-reproducible binary silently.
+# package_release.sh applies the same whole-number refusal to tar --mtime.
+pin_source_date_epoch() {
+    if [[ -n "${SOURCE_DATE_EPOCH:-}" && ! "${SOURCE_DATE_EPOCH}" =~ ^[0-9]+$ ]]; then
+        echo "cannot run: SOURCE_DATE_EPOCH must be a whole number of seconds, got '${SOURCE_DATE_EPOCH}'" >&2
+        exit 1
+    fi
+    export SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-1704067200}"
+}
+
 # Pin Zig caches to this tree so shipped builds never read or write the ambient
 # ~/.cache/zig (repro_check.sh isolates per leg; shipped recipes use one
 # tree-local cache). Exported for every `zig build` caller via require_zig.

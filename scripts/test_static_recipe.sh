@@ -250,10 +250,17 @@ for recipe in build_static.sh cross_aarch64.sh; do
         || fail "${recipe} does not call require_epoch; Zig 0.17 embeds a wall-clock timestamp"
     grep -Fq 'require_zig' "${ROOT_DIR}/scripts/${recipe}" \
         || fail "${recipe} does not call require_zig (which pins SOURCE_DATE_EPOCH); its build would embed wall-clock time"
+    grep -Fq 'pin_source_date_epoch' "${ROOT_DIR}/scripts/${recipe}" \
+        || fail "${recipe} does not pin SOURCE_DATE_EPOCH; Zig 0.17 embeds a wall-clock timestamp"
 done
 # shellcheck disable=SC2016 # literal lib.sh text, not an expansion here
 grep -Fq 'SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-1704067200}"' "${ROOT_DIR}/scripts/lib.sh" \
-    || fail "lib.sh require_epoch does not pin SOURCE_DATE_EPOCH to 1704067200"
+    || fail "lib.sh require_epoch/pin_source_date_epoch does not pin SOURCE_DATE_EPOCH to 1704067200"
+# pin_source_date_epoch must refuse a malformed ambient value (Zig ignores it and
+# would embed wall clock) instead of exporting it verbatim.
+# shellcheck disable=SC2016 # literal lib.sh text, not an expansion here
+grep -Fq 'SOURCE_DATE_EPOCH must be a whole number of seconds' "${ROOT_DIR}/scripts/lib.sh" \
+    || fail "lib.sh pin_source_date_epoch does not validate SOURCE_DATE_EPOCH"
 # A malformed SOURCE_DATE_EPOCH must fail before building, not be silently
 # dropped by zig into a non-reproducible wall-clock build.
 if SOURCE_DATE_EPOCH=abc "${SCRIPTS_DIR}/build_static.sh" x86_64-linux-musl --prefix "${SCRATCH_DIR}/sde-bad" 2>"${SCRATCH_DIR}/sde-bad.log"; then
@@ -265,5 +272,19 @@ grep -Fq 'pin_source_date_epoch' "${ROOT_DIR}/scripts/run_vm_cluster_e2e.sh" \
     || fail "run_vm_cluster_e2e.sh does not call pin_source_date_epoch; its in-VM build would embed wall-clock time"
 grep -Fq 'pin_source_date_epoch' "${ROOT_DIR}/.github/workflows/release.yml" \
     || fail "release.yml publish job does not pin SOURCE_DATE_EPOCH; license tarball mtime would float"
+# shellcheck disable=SC2016 # literal lib.sh text, not an expansion here
+grep -Fq 'SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-1704067200}"' "${ROOT_DIR}/scripts/lib.sh" \
+    || fail "lib.sh pin_source_date_epoch does not default SOURCE_DATE_EPOCH to 1704067200"
+# repro leg 1 must pin an explicit epoch distinct from leg 2 (an ambient value
+# on either side would make the byte-compare vacuous if Zig ever honors SDE).
+# shellcheck disable=SC2016 # literal repro text, not an expansion here
+grep -Fq 'SOURCE_DATE_EPOCH=0 zig build' "${ROOT_DIR}/scripts/repro_check.sh" \
+    || fail "repro_check.sh build 1 does not pin SOURCE_DATE_EPOCH=0; ambient epoch leaks into the compare"
+grep -Fq 'SOURCE_DATE_EPOCH=1234567890 zig build' "${ROOT_DIR}/scripts/repro_check.sh" \
+    || fail "repro_check.sh build 2 does not pin SOURCE_DATE_EPOCH=1234567890"
+# VM guest build must pin the same default epoch through ssh (no lib.sh there).
+# shellcheck disable=SC2016 # literal harness text, not an expansion here
+grep -Fq 'SOURCE_DATE_EPOCH=1704067200' "${ROOT_DIR}/scripts/run_vm_cluster_e2e.sh" \
+    || fail "run_vm_cluster_e2e.sh guest zig build does not pin SOURCE_DATE_EPOCH"
 
 echo "=== static test recipe pinned ok ==="

@@ -97,9 +97,11 @@ run_repro() {
     fi
     build_args+=("$@")
 
-    echo "=== [${label}] Build 1: short path, default TZ/locale ==="
-    build_one "${BUILD_A}" "${label}" -- zig build "${build_args[@]}"
-    echo "=== [${label}] Build 2: long path, TZ=Asia/Tokyo, LC_ALL=C.UTF-8, fixed SOURCE_DATE_EPOCH ==="
+    # Build 1 pins SOURCE_DATE_EPOCH=0 explicitly: stripped ReleaseFast bytes are
+    # SDE-insensitive today, so an ambient SDE on leg 2 alone proved nothing.
+    echo "=== [${label}] Build 1: short path, SOURCE_DATE_EPOCH=0 ==="
+    build_one "${BUILD_A}" "${label}" -- env SOURCE_DATE_EPOCH=0 zig build "${build_args[@]}"
+    echo "=== [${label}] Build 2: long path, TZ=Asia/Tokyo, LC_ALL=C.UTF-8, SOURCE_DATE_EPOCH=1234567890 ==="
     build_one "${BUILD_B}" "${label}" -- env TZ=Asia/Tokyo LC_ALL=C.UTF-8 SOURCE_DATE_EPOCH=1234567890 zig build "${build_args[@]}"
 
     local bin_a="${BUILD_A}/zig-out/bin/modelfs" bin_b="${BUILD_B}/zig-out/bin/modelfs"
