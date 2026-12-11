@@ -1921,8 +1921,9 @@ test "status text table withholds control bytes in keys and values" {
     try std.testing.expect(std.mem.find(u8, out.items, "stats.ok") != null);
 }
 
-const update_wait_ms: u32 = 30_000;
-const update_poll_ms: u32 = 50;
+/// `var` so tests can shrink the ack wait; production values are the handshake budget.
+var update_wait_ms: u32 = 30_000;
+var update_poll_ms: u32 = 50;
 
 /// Dupes the handover token for `fuse_fs.State.update_token`; returns null on OOM so caller logs why no ack will be written.
 fn adoptUpdateToken(st: *fuse_fs.State, token: []const u8) ?[]const u8 {
@@ -1980,12 +1981,11 @@ fn cmdReload(io: std.Io, gpa: std.mem.Allocator, opts: Opts) !u8 {
     };
     const req = handover.encodeReq(gpa, bin, &tok) catch return 1;
     defer gpa.free(req);
-    var pbuf: [c.PATH_MAX]u8 = undefined;
-    const req_path = sys.joinZ(&pbuf, opts.cache, handover.req_file) catch {
-        diagFailed("modelfs: cache path too long to name {s}/{s}\n", .{ opts.cache, handover.req_file });
-        return 1;
-    };
     // Atomic rename avoids concurrent `modelfs update` truncating update.req mid-read.
+    // update.req is removed only by its consumers (`execHandover`, startup adopt):
+    // on kill failure or ack timeout the daemon may still be mid-handover and
+    // needs it, and every SIGUSR2 is preceded by a fresh publish here, so a
+    // leftover req cannot replay a stale update.
     publishReqStaged(opts.cache, req) catch |err| {
         switch (err) {
             error.StageNameTooLong => diagFailed("modelfs: cache path too long to stage {s}/{s}\n", .{ opts.cache, handover.req_file }),
@@ -1996,7 +1996,6 @@ fn cmdReload(io: std.Io, gpa: std.mem.Allocator, opts: Opts) !u8 {
     };
     std.posix.kill(@intCast(pid), .USR2) catch {
         diagFailed("modelfs: cannot signal pid {d} to replace its image\n", .{pid});
-        _ = sys.unlink(req_path);
         return 1;
     };
 
@@ -2027,8 +2026,8 @@ fn cmdReload(io: std.Io, gpa: std.mem.Allocator, opts: Opts) !u8 {
         sys.sleepMs(io, update_poll_ms);
     }
     diagFailed("modelfs: update timed out waiting for pid {d} to replace its image\n", .{pid});
-    // Clean up req/ack on timeout so a later SIGUSR2 cannot replay a stale update.
-    _ = sys.unlink(req_path);
+    // Leave update.req for the daemon to consume (see publish above); only the
+    // stale ack is discarded, and the next attempt matches on its fresh token.
     _ = sys.unlink(ack_path);
     return 1;
 }
@@ -3781,6 +3780,51 @@ test "cmdUpdate retires missing stale dead and requests handover for live" {
     defer gpa.free(req_blob);
     try std.testing.expect(std.mem.find(u8, req_blob, "\"bin\"") != null);
     try std.testing.expect(std.mem.find(u8, req_blob, "\"token\"") != null);
+}
+
+test "cmdUpdate timeout leaves update.req for the daemon and drops only the ack" {
+    const gpa = std.testing.allocator;
+    var cb: [128]u8 = undefined;
+    const cache_d = try sys.scratchDir(&cb, "modelfs-update-timeout");
+    defer sys.deleteTree(std.testing.io, cache_d);
+
+    // Live but never-acking daemon: a shell that ignores SIGUSR2 and loops.
+    var child = try std.process.spawn(std.testing.io, .{
+        .argv = &.{ "sh", "-c", "trap '' USR2; while true; do sleep 3600; done" },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    });
+    defer child.kill(std.testing.io);
+    const child_pid: i32 = child.id.?;
+
+    var sbuf: [512]u8 = undefined;
+    const mono_s: i64 = @intCast(@divTrunc(sys.monoNs(std.testing.io), std.time.ns_per_s));
+    const status = try std.fmt.bufPrint(&sbuf, "{{\"id\":\"me\",\"pid\":{d},\"now_s\":{d},\"mono_s\":{d},\"uptime_s\":1,\"peers\":0,\"piece\":16,\"inflight\":0,\"stats\":{{}}}}\n", .{ child_pid, sys.nowSec(std.testing.io), mono_s });
+    var sp: [288]u8 = undefined;
+    var ap: [288]u8 = undefined;
+    var zbuf: [c.PATH_MAX]u8 = undefined;
+    const status_path = try std.mem.print(&sp, "{s}/status.json", .{cache_d});
+    try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zbuf, status_path), status));
+
+    // A stale ack from an earlier attempt must be discarded on timeout.
+    const ack_path = try std.mem.print(&ap, "{s}/{s}", .{ cache_d, handover.ack_file });
+    try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zbuf, ack_path), "{\"token\":\"stale\"}\n"));
+
+    const saved_wait, const saved_poll = .{ update_wait_ms, update_poll_ms };
+    update_wait_ms = 150;
+    update_poll_ms = 10;
+    defer update_wait_ms, update_poll_ms = .{ saved_wait, saved_poll };
+
+    try std.testing.expectEqual(@as(u8, 1), try cmdUpdate(std.testing.io, gpa, null, .{ .cache = cache_d }));
+
+    // The daemon may still consume update.req after we stop waiting; a retry
+    // republishes atomically before signalling, so no stale replay is possible.
+    var rp: [192]u8 = undefined;
+    const req_path = try std.mem.print(&rp, "{s}/{s}", .{ cache_d, handover.req_file });
+    var stbuf: c.struct_stat = undefined;
+    try std.testing.expectEqual(@as(i32, 0), sys.statPath(try sys.toZ(&zbuf, req_path), &stbuf));
+    try std.testing.expect(sys.statPath(try sys.toZ(&zbuf, ack_path), &stbuf) != 0);
 }
 
 test "publishReqStaged leaves no staging file on a failed publish and republishes cleanly" {
