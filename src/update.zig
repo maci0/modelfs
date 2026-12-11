@@ -320,10 +320,15 @@ pub fn fetchUrl(
     gpa: std.mem.Allocator,
     url: []const u8,
     bearer: ?[]const u8,
+    environ: ?*const std.process.Environ.Map,
     max_bytes: usize,
 ) ![]u8 {
     var client: std.http.Client = .{ .allocator = gpa, .io = io };
     defer client.deinit();
+    if (environ) |env| httpfetch.seedCaBundleFromEnv(io, gpa, &client, env, .{ .nanoseconds = @as(i96, sys.nowSec(io)) * std.time.ns_per_s }) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return error.CaBundleUnreadable,
+    };
 
     var auth_store: [1]std.http.Header = undefined;
     const auth: []const std.http.Header = if (bearer) |b| blk: {

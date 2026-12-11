@@ -12,6 +12,7 @@ const cull = @import("cull.zig");
 const fuzzcorpus = @import("fuzzcorpus.zig");
 const handover = @import("handover.zig");
 const hf = @import("hf.zig");
+const httpfetch = @import("httpfetch.zig");
 const update_mod = @import("update.zig");
 const clispec = @import("clispec.zig");
 const c = @import("c.zig").c;
@@ -2089,6 +2090,7 @@ fn updateFetchHint(err: anyerror) []const u8 {
         error.HttpStatus => "the GitHub API answered an error status",
         error.BodyTooLarge => "the answer was past the read cap",
         error.FetchTimeout => "GitHub did not answer in time; retry or check the network",
+        error.CaBundleUnreadable => "SSL_CERT_FILE points at an unreadable CA bundle; check the path",
         else => "could not reach GitHub",
     };
 }
@@ -2100,6 +2102,7 @@ fn pullFetchHint(err: anyerror) ?[]const u8 {
         error.ListingDenied, error.DownloadDenied => "Hugging Face refused the request; check HF_TOKEN",
         error.ListingRateLimited, error.DownloadRateLimited => "Hugging Face rate-limited this host; retry later",
         error.ListingTimeout, error.DownloadTimeout => "Hugging Face did not answer in time; retry or check the network",
+        error.CaBundleUnreadable => "SSL_CERT_FILE points at an unreadable CA bundle; check the path",
         else => null,
     };
 }
@@ -2142,7 +2145,7 @@ fn cmdUpdate(io: std.Io, gpa: std.mem.Allocator, environ: ?*const std.process.En
         break :blk b;
     };
 
-    const rel_json = update_mod.fetchUrl(io, gpa, api, bearer, update_mod.max_json_bytes) catch |err| {
+    const rel_json = update_mod.fetchUrl(io, gpa, api, bearer, environ, update_mod.max_json_bytes) catch |err| {
         diagFailed("error: {s} ({s})\n", .{ updateFetchHint(err), repo });
         return 1;
     };
@@ -2211,13 +2214,13 @@ fn cmdUpdate(io: std.Io, gpa: std.mem.Allocator, environ: ?*const std.process.En
         return 1;
     }
 
-    const sums_bytes = update_mod.fetchUrl(io, gpa, s_url, bearer, update_mod.max_sums_bytes) catch |err| {
+    const sums_bytes = update_mod.fetchUrl(io, gpa, s_url, bearer, environ, update_mod.max_sums_bytes) catch |err| {
         diagFailed("error: could not download the checksum sidecar: {s}; the binary was not replaced\n", .{updateFetchHint(err)});
         return 1;
     };
     defer gpa.free(sums_bytes);
 
-    const asset_bytes = update_mod.fetchUrl(io, gpa, a_url, bearer, update_mod.max_asset_bytes) catch |err| {
+    const asset_bytes = update_mod.fetchUrl(io, gpa, a_url, bearer, environ, update_mod.max_asset_bytes) catch |err| {
         diagFailed("error: could not download {s}: {s}; the binary was not replaced\n", .{ target_asset, updateFetchHint(err) });
         return 1;
     };
@@ -2397,6 +2400,13 @@ fn cmdPull(io: std.Io, gpa: std.mem.Allocator, environ: *const std.process.Envir
 
     var client: std.http.Client = .{ .allocator = gpa, .io = io };
     defer client.deinit();
+    httpfetch.seedCaBundleFromEnv(io, gpa, &client, environ, .{ .nanoseconds = @as(i96, sys.nowSec(io)) * std.time.ns_per_s }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            printErr("modelfs: SSL_CERT_FILE points at an unreadable CA bundle; check the path\n", .{});
+            return 1;
+        },
+    };
     var report: hf.Report = .{};
     hf.pull(gpa, io, &client, origin, dest, repo, opts.revision, token, &report) catch |err| {
         // Emit one diagnostic line: separate `hint` field in JSON mode, inline in text mode.

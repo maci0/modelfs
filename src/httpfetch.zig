@@ -2,6 +2,21 @@
 //! (`src/update.zig`); imports only `std`.
 const std = @import("std");
 
+/// Seed `client`'s CA bundle from `SSL_CERT_FILE` (absolute path) so HTTPS
+/// trust follows the conventional override on every claimed distro (Debian,
+/// RHEL, Alpine), including bare-metal hosts whose system store `std`'s
+/// hardcoded search list misses. No-op when unset/empty/relative (ignored
+/// per the OpenSSL convention). A set-but-unreadable file is a hard error:
+/// silently falling back to the system store would mask a mispointed path.
+pub fn seedCaBundleFromEnv(io: std.Io, gpa: std.mem.Allocator, client: *std.http.Client, environ: *const std.process.Environ.Map, now: std.Io.Timestamp) !void {
+    const path = environ.get("SSL_CERT_FILE") orelse return;
+    if (path.len == 0 or path[0] != '/') return;
+    try client.ca_bundle_lock.lock(io);
+    defer client.ca_bundle_lock.unlock(io);
+    try client.ca_bundle.addCertsFromFilePathAbsolute(gpa, io, now, path);
+    client.now = now;
+}
+
 /// Runs one HTTP fetch raced against `timeout` on the injected `io` clock; cancels
 /// the loser and waits for unwind. Returns the fetch result/error if fetch wins, or
 /// `error.Timeout` if the sleep wins. Caller owns `client` for the full call.
@@ -277,4 +292,32 @@ test "a redirect hop is followed without the privileged header" {
     try std.testing.expect(probe.first_had_token);
     try std.testing.expect(!probe.second_had_token);
     try std.testing.expect(probe.second_body_seen);
+}
+
+test "seedCaBundleFromEnv honors SSL_CERT_FILE and ignores unset/relative values" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var client: std.http.Client = .{ .allocator = gpa, .io = io };
+    defer client.deinit();
+    var env = std.process.Environ.Map.init(gpa);
+    defer env.deinit();
+    // Unset, empty, and relative values are no-ops (OpenSSL convention).
+    try seedCaBundleFromEnv(io, gpa, &client, &env, .{ .nanoseconds = 1735689600 * std.time.ns_per_s });
+    try env.put("SSL_CERT_FILE", "");
+    try seedCaBundleFromEnv(io, gpa, &client, &env, .{ .nanoseconds = 1735689600 * std.time.ns_per_s });
+    try env.put("SSL_CERT_FILE", "relative/ca.pem");
+    try seedCaBundleFromEnv(io, gpa, &client, &env, .{ .nanoseconds = 1735689600 * std.time.ns_per_s });
+    try std.testing.expect(client.ca_bundle.map.count() == 0);
+    try std.testing.expect(client.now == null);
+    // Set-but-missing absolute path is a hard error, never a silent fallback.
+    try env.put("SSL_CERT_FILE", "/nonexistent/modelfs-test-ca.pem");
+    try std.testing.expectError(error.FileNotFound, seedCaBundleFromEnv(io, gpa, &client, &env, .{ .nanoseconds = 1735689600 * std.time.ns_per_s }));
+    // A real system bundle loads certs and pins `now` so std never rescans.
+    try env.put("SSL_CERT_FILE", "/etc/ssl/certs/ca-certificates.crt");
+    seedCaBundleFromEnv(io, gpa, &client, &env, .{ .nanoseconds = 1735689600 * std.time.ns_per_s }) catch |err| {
+        if (err == error.FileNotFound) return;
+        return err;
+    };
+    try std.testing.expect(client.ca_bundle.map.count() > 0);
+    try std.testing.expect(client.now != null);
 }

@@ -1000,6 +1000,31 @@ fn numericIpv4Host(s: []const u8) bool {
     return true;
 }
 
+/// True for hex `inet_aton` spellings (`0x7f.0.0.1`, `0x7f000001`):
+/// glibc `getaddrinfo` resolves them, musl rejects them, so `--seed` hosts
+/// would resolve on a spark (glibc) but not the static musl binary. Every
+/// dot-label must be hex-ish for rejection, keeping digit-led hostnames
+/// (`1cafe.example`) on the DNS path.
+fn exoticNumericHost(s: []const u8) bool {
+    if (s.len == 0 or s[0] < '0' or s[0] > '9') return false;
+    var label_start: usize = 0;
+    var labels: usize = 0;
+    var i: usize = 0;
+    while (i <= s.len) : (i += 1) {
+        if (i == s.len or s[i] == '.') {
+            const label = s[label_start..i];
+            if (label.len == 0) return false;
+            for (label) |ch| {
+                const hex = (ch >= '0' and ch <= '9') or (ch >= 'a' and ch <= 'f') or (ch >= 'A' and ch <= 'F') or ch == 'x' or ch == 'X';
+                if (!hex) return false;
+            }
+            labels += 1;
+            label_start = i + 1;
+        }
+    }
+    return labels > 0;
+}
+
 /// Resolves a hostname or dotted quad to an IPv4 dotted quad in `out_ip`, or null.
 /// Numeric quads use `inet_pton` (no DNS); hostnames use `getaddrinfo(AF_INET)` without `AI_ADDRCONFIG`.
 pub fn resolveIpv4(host: []const u8, out_ip: []u8) ?[]const u8 {
@@ -1009,8 +1034,8 @@ pub fn resolveIpv4(host: []const u8, out_ip: []u8) ?[]const u8 {
     if (c.inet_pton(c.AF_INET, h, &addr) == 1) {
         return dottedQuad(out_ip, addr.s_addr);
     }
-    // Reject invalid numeric strings (e.g. leading zeros, 256) instead of falling through to `getaddrinfo`.
-    if (numericIpv4Host(host)) return null;
+    // Reject invalid numeric strings (e.g. leading zeros, 256, hex forms) instead of falling through to `getaddrinfo`.
+    if (numericIpv4Host(host) or exoticNumericHost(host)) return null;
 
     var hints: c.struct_addrinfo = std.mem.zeroes(c.struct_addrinfo);
     hints.ai_family = c.AF_INET;
@@ -1660,6 +1685,9 @@ test "resolveIpv4 passes numeric quads and resolves localhost" {
     // Invalid numeric forms fail instead of falling through to `getaddrinfo`.
     try std.testing.expect(resolveIpv4("192.168.000.001", &out) == null);
     try std.testing.expect(resolveIpv4("127.0.0.256", &out) == null);
+    // Hex inet_aton spellings resolve under glibc but not musl; reject identically.
+    try std.testing.expect(resolveIpv4("0x7f.0.0.1", &out) == null);
+    try std.testing.expect(resolveIpv4("0x7f000001", &out) == null);
     // Hostname lookup via `/etc/hosts` (no network required).
     const resolved = resolveIpv4("localhost", &out).?;
     try std.testing.expectEqualStrings("127.0.0.1", resolved);

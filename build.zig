@@ -128,8 +128,12 @@ fn linkFuse(b: *std.Build, m: *std.Build.Module, fuse_lib: ?[]const u8) void {
 
 /// Vendored libfuse3 Linux source list for `-Dfuse-static` (matches upstream
 /// `lib/meson.build`: `mount.c`, no `mount_bsd.c`, no iconv/`HAVE_ICONV`), with
-/// upstream meson macros. `FUSERMOUNT_DIR=/usr/bin` is `mount.c`'s first exec guess
-/// before `PATH` fallback (valid on Debian/Ubuntu, Arch, Alpine).
+/// upstream meson macros. `FUSERMOUNT_DIR=/bin` is `mount.c`'s first exec guess
+/// before its `PATH` fallback. `/bin` holds `fusermount3` on every claimed
+/// distro (Debian/Ubuntu, Fedora/RHEL, Arch, Alpine all symlink or merge
+/// `/bin` -> `/usr/bin`); `/usr/bin` alone missed Fedora's `/usr/bin/fusermount3`
+/// only by the `PATH` fallback covering it, while `/bin` first is strictly
+/// closer to upstream meson defaults.
 const fuse_static_root = ".deps/libfuse3-3.16.2";
 const fuse_static_sources = [_][]const u8{
     "buffer.c",     "compat.c",         "cuse_lowlevel.c", "fuse.c",
@@ -144,7 +148,7 @@ const fuse_static_source_paths: [fuse_static_sources.len][]const u8 = blk: {
 };
 const fuse_static_cflags = [_][]const u8{
     "-DFUSE_USE_VERSION=312",
-    "-DFUSERMOUNT_DIR=\"/usr/bin\"",
+    "-DFUSERMOUNT_DIR=\"/bin\"",
     "-D_GNU_SOURCE",
     "-D_REENTRANT",
     "-D_FILE_OFFSET_BITS=64",

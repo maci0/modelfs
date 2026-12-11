@@ -439,6 +439,10 @@ pub const manifests_dir: []const u8 = cluster_dir ++ "/" ++ manifests_dir_leaf;
 fn segOk(seg: []const u8) bool {
     if (seg.len == 0) return false;
     if (seg[0] == '.' and (seg.len == 1 or (seg.len == 2 and seg[1] == '.'))) return false;
+    // Trailing dot/space: stripped by Windows and some tools, aliasing distinct
+    // model names onto one file. Refuse at the boundary (Linux-only claim, but
+    // origin trees are also handled by off-Linux tooling).
+    if (seg[seg.len - 1] == '.' or seg[seg.len - 1] == ' ') return false;
     return true;
 }
 
@@ -545,6 +549,12 @@ test "relOk rejects traversal and absolute paths" {
     try std.testing.expect(!relOk("a//b"));
     try std.testing.expect(!relOk("a/"));
     try std.testing.expect(!relOk("gguf/"));
+    // Trailing dot/space segments: stripped off-Linux, aliasing cache keys.
+    try std.testing.expect(!relOk("a.bin."));
+    try std.testing.expect(!relOk("dir /a.bin"));
+    try std.testing.expect(!relOk("a.bin "));
+    try std.testing.expect(relOk("a .bin"));
+    try std.testing.expect(relOk(".hidden.bin"));
     // NUL would truncate the path at the syscall boundary
     try std.testing.expect(!relOk("a\x00b"));
     // CR/LF/ESC/TAB/DEL: prevent log-line forgery and terminal escapes.
@@ -692,6 +702,7 @@ fn refRelOk(rel: []const u8) bool {
         const seg = rel[seg_start..i];
         if (seg.len == 0) return false;
         if (seg[0] == '.' and (seg.len == 1 or (seg.len == 2 and seg[1] == '.'))) return false;
+        if (seg[seg.len - 1] == '.' or seg[seg.len - 1] == ' ') return false;
         seg_start = i + 1;
     }
     return true;
