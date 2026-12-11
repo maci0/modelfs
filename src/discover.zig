@@ -7,6 +7,18 @@ const sys = @import("sys.zig");
 const fuzzcorpus = @import("fuzzcorpus.zig");
 const c = sys.c;
 
+/// Goodput ceiling (1 TB/s) matching `rangeBps` in `src/peer.zig`: samples
+/// above it are clock-resolution artifacts, and a lease `mbps` prior above it
+/// (planted `4294967295` -> ~5.4e14 B/s) would outrank every real fabric path.
+pub const max_ewma_bps: f64 = 1e12;
+
+/// Clamps a finite sample/prior to `max_ewma_bps`; non-finite `<= 1` passes
+/// through so `pathScore` flooring and EWMA reset rules still apply.
+fn clampEwma(bps: f64) f64 {
+    if (std.math.isFinite(bps) and bps > max_ewma_bps) return max_ewma_bps;
+    return bps;
+}
+
 pub const Path = struct {
     peer_id: []const u8,
     ip: []const u8,
@@ -676,14 +688,14 @@ pub const Catalog = struct {
             hops = @min(hops, hopsBetween(lip, ip));
         }
         // Unprobed paths (`mbps == 0`) use a 100 MB/s prior instead of 0.
-        // Clamp lease-declared priors to the measured-goodput ceiling
-        // (`peer.max_sample_bps` = 1 TB/s): an unclamped `mbps` of u32 max
-        // (4294967295 Mbit/s -> 5.37e14 B/s) would outrank every real
-        // measurement forever, since `rangeBps` never samples above 1e12.
-        const prior_bps = if (addr.mbps == 0)
+        // Clamp the lease-declared prior to the measured-goodput ceiling
+        // (`max_ewma_bps` = 1 TB/s): `mbps` is untrusted lease JSON, and
+        // `u32` max converts to ~5.4e14 B/s, above any measurable goodput,
+        // so it would outrank every real measurement forever.
+        const prior_bps = clampEwma(if (addr.mbps == 0)
             1e8
         else
-            @min(@as(f64, addr.mbps) * 1_000_000.0 / 8.0, 1e12);
+            @as(f64, addr.mbps) * 1_000_000.0 / 8.0);
         list.append(self.gpa, .{
             .peer_id = id,
             .ip = ip,
@@ -1073,9 +1085,10 @@ pub const Catalog = struct {
         try std.testing.checkAllAllocationFailures(gpa, Runner.run, .{&cat});
     }
 
-    pub fn updateGoodput(self: *Catalog, ip: []const u8, port: u16, bps: f64) void {
+    pub fn updateGoodput(self: *Catalog, ip: []const u8, port: u16, raw_bps: f64) void {
         // Ignore non-positive (sub-resolution `rangeBps` == 0) or non-finite samples.
-        if (!std.math.isFinite(bps) or bps <= 0) return;
+        if (!std.math.isFinite(raw_bps) or raw_bps <= 0) return;
+        const bps = clampEwma(raw_bps);
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
         const p = self.pathByAddr(ip, port) orelse return;
@@ -1132,14 +1145,37 @@ pub const Catalog = struct {
         try std.testing.expectEqual(@as(u32, 0), cat.paths.items[0].inflight.load(.monotonic));
     }
 
+    test "lease mbps prior and goodput samples clamp to the rangeBps ceiling" {
+        // Planted lease `mbps = u32` max converts to ~5.4e14 B/s; unclamped it
+        // outranks every measured fabric path and decays only 30% per fetch.
+        const gpa = std.testing.allocator;
+        var cat = Catalog.init(gpa, std.testing.io, "/unused", "me", &.{}, &.{}, &.{});
+        defer cat.deinit();
+        var list: std.ArrayList(Path) = .empty;
+        defer list.deinit(gpa);
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        cat.pushPath(&list, arena.allocator(), "evil", .{ .ip = "10.0.0.9", .port = 18080, .mbps = std.math.maxInt(u32) });
+        try std.testing.expectEqual(@as(usize, 1), list.items.len);
+        try std.testing.expectEqual(max_ewma_bps, list.items[0].ewma_bps);
+
+        try cat.paths.append(gpa, .{ .peer_id = "a", .ip = "10.0.0.1", .port = 1, .ewma_bps = 1e8, .hops = 0 });
+        cat.updateGoodput("10.0.0.1", 1, 5e15);
+        // 0.3 times the clamped ceiling plus 0.7 times the prior.
+        try std.testing.expectEqual(@as(f64, 300_070_000_000.0), cat.paths.items[0].ewma_bps);
+        cat.finishFetch("10.0.0.1", 1, 5e15);
+        try std.testing.expect(cat.paths.items[0].ewma_bps <= max_ewma_bps);
+    }
+
     /// Atomically (under one `mu` lock) decrements `inflight` by 1 and blends finite
     /// positive `bps` into `ewma_bps`.
-    pub fn finishFetch(self: *Catalog, ip: []const u8, port: u16, bps: f64) void {
+    pub fn finishFetch(self: *Catalog, ip: []const u8, port: u16, raw_bps: f64) void {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
         const p = self.pathByAddr(ip, port) orelse return;
         const old = p.inflight.load(.monotonic);
         p.inflight.store(old -| 1, .monotonic);
+        const bps = clampEwma(raw_bps);
         if (std.math.isFinite(bps) and bps > 0) {
             // Reset non-finite or <=1 priors (same rule as `updateGoodput`).
             if (!(std.math.isFinite(p.ewma_bps) and p.ewma_bps > 1)) {

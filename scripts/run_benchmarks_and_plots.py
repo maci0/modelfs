@@ -427,9 +427,12 @@ def _finite_positive(sec: float) -> bool:
 
 
 def _rate_range_mibs(mib: float, passes: list[float]) -> tuple[float, float]:
-    if not passes:
+    # Drop non-finite / non-positive passes (`_pass_rate_mibs` would floor a
+    # ~0 s pass to an invented rate); if none remain the rate is unknown (0),
+    # matching `rangeBps` in src/peer.zig.
+    rates = [_pass_rate_mibs(mib, sec) for sec in passes if _finite_positive(sec)]
+    if not rates:
         return (0.0, 0.0)
-    rates = [_pass_rate_mibs(mib, sec) for sec in passes]
     return round(min(rates), 2), round(max(rates), 2)
 
 

@@ -289,14 +289,24 @@ pub const OriginId = struct {
         return buf[0 .. body.len + encoded_len];
     }
 
-    /// Floor-carries out-of-range `nsec` (`0 <= nsec < 1_000_000_000`) into `sec`
-    /// with saturation at `i64` bounds so planted shared-storage trailers cannot
-    /// alias stamps under lexicographic `(sec, nsec)` order. Kernel stamps pass
-    /// through unchanged.
+    /// Floor-carries out-of-range `nsec` into `sec` so planted shared-storage
+    /// trailers cannot alias stamps under lexicographic `(sec, nsec)` order.
+    /// A carry past an `i64` bound pins to that bound's nearest representable
+    /// stamp (`(max, 999_999_999)` / `(min, 0)`) instead of saturating `sec`
+    /// alone, which collapsed distinct instants onto one stamp. Kernel stamps
+    /// (`0 <= nsec < 1e9`) pass through unchanged.
     fn normalizeStamp(sec: i64, nsec: i64) struct { sec: i64, nsec: i64 } {
         const carry = @divFloor(nsec, 1_000_000_000);
         const rem = nsec -| carry *| 1_000_000_000;
-        return .{ .sec = sec +| carry, .nsec = rem };
+        // Overflow means the true instant lies past every representable stamp;
+        // pin to the nearest extreme so distinct overflowed instants stay
+        // ordered after (before) all in-range stamps instead of collapsing
+        // onto `(bound, rem)` beside exact bound stamps.
+        const shifted = std.math.add(i64, sec, carry) catch {
+            if (carry > 0) return .{ .sec = std.math.maxInt(i64), .nsec = 999_999_999 };
+            return .{ .sec = std.math.minInt(i64), .nsec = 0 };
+        };
+        return .{ .sec = shifted, .nsec = rem };
     }
 
     /// Decodes a v2 (40-byte) trailer: mtime, ino, ctime.
@@ -5298,16 +5308,27 @@ fn refEql(a: OriginId, b: OriginId) bool {
     return true;
 }
 
+fn refNormalizeStamp(sec: i64, nsec: i64) struct { sec: i64, nsec: i64 } {
+    const carry = @divFloor(nsec, 1_000_000_000);
+    const rem = nsec -| carry *| 1_000_000_000;
+    const shifted = std.math.add(i64, sec, carry) catch {
+        if (carry > 0) return .{ .sec = std.math.maxInt(i64), .nsec = 999_999_999 };
+        return .{ .sec = std.math.minInt(i64), .nsec = 0 };
+    };
+    return .{ .sec = shifted, .nsec = rem };
+}
+
 /// Independent restatement of the ctime-pair normalization in `read`.
 fn refNormalizedCtimeSec(raw: *const [OriginId.encoded_len]u8) i64 {
     const sec = std.mem.readInt(i64, raw[24..32], .little);
     const nsec = std.mem.readInt(i64, raw[32..40], .little);
-    return sec +| @divFloor(nsec, 1_000_000_000);
+    return refNormalizeStamp(sec, nsec).sec;
 }
 
 fn refNormalizedCtimeNsec(raw: *const [OriginId.encoded_len]u8) i64 {
     const nsec = std.mem.readInt(i64, raw[32..40], .little);
-    return nsec -| @divFloor(nsec, 1_000_000_000) *| 1_000_000_000;
+    const sec = std.mem.readInt(i64, raw[24..32], .little);
+    return refNormalizeStamp(sec, nsec).nsec;
 }
 
 /// Lexicographic `(mtime_sec, mtime_nsec)` `<` check.
@@ -5327,16 +5348,17 @@ fn refCtimeLess(a: OriginId, b: OriginId) bool {
     };
 }
 
-/// Independent restatement of `OriginId.read`'s saturating floor-carry normalization.
+/// Independent restatement of `OriginId.read`'s floor-carry normalization.
 fn refNormalizedSec(raw: *const [OriginId.encoded_len]u8, off: usize) i64 {
     const sec = std.mem.readInt(i64, raw[off..][0..8], .little);
     const nsec = std.mem.readInt(i64, raw[off + 8 ..][0..8], .little);
-    return sec +| @divFloor(nsec, 1_000_000_000);
+    return refNormalizeStamp(sec, nsec).sec;
 }
 
 fn refNormalizedNsec(raw: *const [OriginId.encoded_len]u8, off: usize) i64 {
+    const sec = std.mem.readInt(i64, raw[off..][0..8], .little);
     const nsec = std.mem.readInt(i64, raw[off + 8 ..][0..8], .little);
-    return nsec -| @divFloor(nsec, 1_000_000_000) *| 1_000_000_000;
+    return refNormalizeStamp(sec, nsec).nsec;
 }
 
 /// Lexicographic `(mtime_sec, mtime_nsec)` `>` check (inverse of `refMtimeLess`).
@@ -5484,12 +5506,32 @@ test "OriginId read normalizes an out-of-range nanosecond field from shared stor
     const kernel_neg: OriginId = .{ .mtime_sec = 99, .mtime_nsec = 999_999_999, .ino = 7, .known = true };
     try std.testing.expect(OriginId.eql(floored, kernel_neg));
 
-    // Carry past `i64` max saturates instead of wrapping.
+    // Carry past `i64` max pins to `(max, 999_999_999)`, not `(max, 0)`: the
+    // latter aliases the exact bound stamp, so a planted 2 s overflow read as
+    // unchanged content. `(max, 1s)` stays distinct from `(max, 0)` and from
+    // `(max, 5)` (which normalizes in-range, no overflow).
     const planted_max: OriginId = .{ .mtime_sec = std.math.maxInt(i64), .mtime_nsec = 2_000_000_000, .ino = 7, .known = true };
     planted_max.write(&raw);
     const capped = OriginId.read(&raw);
     try std.testing.expectEqual(std.math.maxInt(i64), capped.mtime_sec);
-    try std.testing.expectEqual(@as(i64, 0), capped.mtime_nsec);
+    try std.testing.expectEqual(@as(i64, 999_999_999), capped.mtime_nsec);
+    const at_max: OriginId = .{ .mtime_sec = std.math.maxInt(i64), .mtime_nsec = 0, .ino = 7, .known = true };
+    try std.testing.expect(OriginId.contentChanged(at_max, capped));
+    try std.testing.expect(!OriginId.contentChanged(capped, at_max));
+    const planted_max1: OriginId = .{ .mtime_sec = std.math.maxInt(i64), .mtime_nsec = 1_000_000_000, .ino = 7, .known = true };
+    planted_max1.write(&raw);
+    const capped1 = OriginId.read(&raw);
+    try std.testing.expectEqual(capped.mtime_sec, capped1.mtime_sec);
+    try std.testing.expectEqual(capped.mtime_nsec, capped1.mtime_nsec);
+    // Mirror at `i64` min: borrow past the bound pins to `(min, 0)`.
+    const planted_min: OriginId = .{ .mtime_sec = std.math.minInt(i64), .mtime_nsec = -1, .ino = 7, .known = true };
+    planted_min.write(&raw);
+    const floored_min = OriginId.read(&raw);
+    try std.testing.expectEqual(std.math.minInt(i64), floored_min.mtime_sec);
+    try std.testing.expectEqual(@as(i64, 0), floored_min.mtime_nsec);
+    const at_min: OriginId = .{ .mtime_sec = std.math.minInt(i64), .mtime_nsec = 999_999_999, .ino = 7, .known = true };
+    try std.testing.expect(OriginId.contentChanged(floored_min, at_min));
+    try std.testing.expect(!OriginId.contentChanged(at_min, floored_min));
 }
 
 test "store get file size update and pin" {

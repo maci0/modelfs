@@ -167,7 +167,7 @@ A path is `(peer id, ip, port)`:
 score = ewma_goodput_bps / (1 + hops) / (1 + inflight)
 ```
 
-* **goodput**: EWMA of Range replies (bytes / monotonic elapsed time, B/s; immune to NTP steps). Prior until first piece fetch (not `/have`) is 100 MB/s, or nonzero lease `mbps` converted to B/s and clamped to the 1 TB/s `rangeBps` ceiling (an extreme declared `mbps` cannot outrank every measurement). `rangeBps` returns 0 for non-positive, non-finite, or `> 1 TB/s` (a 1 ns tick on an 8 MiB piece is ~8.4e15 B/s); `Catalog.updateGoodput` drops non-positive/non-finite samples; `pathScore` floors non-finite EWMA (`+inf`/NaN) to 1 B/s; EWMA writers (`updateGoodput`, `finishFetch`) reset a non-finite prior to the new sample instead of blending.
+* **goodput**: EWMA of Range replies (bytes / monotonic elapsed time, B/s; immune to NTP steps). Prior until first piece fetch (not `/have`) is 100 MB/s, or nonzero lease `mbps` converted to B/s and clamped to the 1 TB/s `rangeBps` ceiling (an extreme declared `mbps` cannot outrank every measurement). `rangeBps` returns 0 for non-positive, non-finite, or `> 1 TB/s` (a 1 ns tick on an 8 MiB piece is ~8.4e15 B/s); `Catalog.updateGoodput` drops non-positive/non-finite samples; `pathScore` floors non-finite EWMA (`+inf`/NaN) to 1 B/s; EWMA writers (`updateGoodput`, `finishFetch`) reset a non-finite prior to the new sample instead of blending. `clampEwma` (`max_ewma_bps`, 1 TB/s) caps lease-declared priors and samples so a planted `mbps` of `u32` max (~5.4e14 B/s) cannot outrank measured fabric paths.
 * **hops**: 0 if same IPv4 `/24` as a local address, else 1.
 * **inflight**: pieces currently assigned to that path.
 
@@ -317,7 +317,7 @@ Digests survive punches and clear with marks on size change, same-size rewrite (
 
 `Bitfield.decode` accepts a sidecar only when both recorded and requested geometries match one of three lengths: bare body, body + 24-byte v1 trailer, or body + 40-byte v2 trailer; mismatched or torn lengths return `BadBitfield` (preventing oversized-body bytes from decoding as trailers in `Store.loadBits`). Pre-v2 binaries reject v2 sidecars (`loadBits` treats empty and refills) and v2 manifests (peer fills unverified). The same optional trailer protects origin manifests; hashes live in memory and manifests, never in bit bytes.
 
-`OriginId` decodes `(i64 sec, i64 nsec, u64 ino)` plus v2 `(i64 csec, i64 cnsec)` for `st_ctim`, floor-carrying out-of-range nanoseconds into seconds (saturating at `i64` bounds) so lexicographic `(sec, nsec)` predicates (`eql`, `contentChanged`, `newerThanMtime`) cannot be aliased by unnormalized stamps; a fuzz harness exercises decode, write/read, and all three predicates on raw bytes.
+`OriginId` decodes `(i64 sec, i64 nsec, u64 ino)` plus v2 `(i64 csec, i64 cnsec)` for `st_ctim`, floor-carrying out-of-range nanoseconds into seconds (carry overflow past `i64` bounds pins to `(max, 999_999_999)` / `(min, 0)` so overflowed stamps cannot alias bound stamps) so lexicographic `(sec, nsec)` predicates (`eql`, `contentChanged`, `newerThanMtime`) cannot be aliased by unnormalized stamps; a fuzz harness exercises decode, write/read, and all three predicates on raw bytes.
 
 Manifests are capped at 64 MiB (`Store.max_manifest_bytes`), parsed by fuzzed `piece.manifestDecode`, published atomically (tmp + rename, lazy mkdir of `.cluster/manifests`), and skipped by lease walks (no `.json`). Crashed staging files `<hex>.tmp.<pid>.<seq>` are swept after 300 s alongside stale leases; published flat-hex manifests are never swept.
 
