@@ -1729,8 +1729,9 @@ fn cmdMount(init: std.process.Init, opts: Opts, mount: []const u8) !u8 {
     }
 
     var seed_list = buildSeeds(gpa, opts.seed.items) catch |err| switch (err) {
-        // Already reported with the offending flag inside buildSeeds.
-        error.SeedUnresolved, error.SeedUndialable => return 1,
+        // Already reported via diagUsage inside buildSeeds; exit 2 keeps the
+        // schema kind/exit pairing (usage = 2, nothing attempted).
+        error.SeedUnresolved, error.SeedUndialable => return 2,
         else => {
             diagFailed("build seeds: {t}\n", .{err});
             return 1;
@@ -6857,6 +6858,9 @@ test "buildSeeds passes numeric ips through and resolves names" {
     // Mount-time backstop for undialable IPs (e.g. DNS resolving to 0.0.0.0).
     try std.testing.expectError(error.SeedUndialable, buildSeeds(gpa, &.{"0.0.0.0"}));
     try std.testing.expectError(error.SeedUndialable, buildSeeds(gpa, &.{"255.255.255.255:19099"}));
+    // Unresolvable hosts fail the same way (cmdMount maps both to exit 2,
+    // matching the diagUsage kind; see the return in cmdMount).
+    try std.testing.expectError(error.SeedUnresolved, buildSeeds(gpa, &.{"nonexistent.invalid"}));
 }
 
 test "buildSeeds releases resolved ips on allocation failure" {

@@ -21,6 +21,25 @@ MAX_PORT = 65535
 READY_TIMEOUT_S = 30.0
 
 
+def _strict_int(s: str) -> int:
+    # Strict ASCII decimal like Zig parseStrictUint / peer_auth_probe._parse_port:
+    # int() alone accepts '+18080', ' 18080 ', '1_8080', and Unicode digits.
+    if not s or not s.isascii() or not s.isdigit():
+        raise ValueError(s)
+    return int(s)
+
+
+def _read_psk_token(psk_file: str) -> bytes | None:
+    # Match main.zig loadPsk: read raw bytes and trim only b" \t\r\n" (not
+    # str.strip(), which strips \v/\f). Decode latin-1 so http.client re-encodes
+    # the Authorization header byte-exact.
+    try:
+        psk_bytes = Path(psk_file).read_bytes()
+    except OSError:
+        return None
+    return b"Bearer " + psk_bytes.strip(b" \t\r\n")
+
+
 def main(argv: list[str]) -> int:
     help_only = argv[1:] == ["-h"] or argv[1:] == ["--help"]
     if help_only or len(argv) != ARGC:
@@ -31,7 +50,11 @@ def main(argv: list[str]) -> int:
         return 0 if help_only else 2
     rel, psk_file = argv[1], argv[2]
     try:
-        base_port, num_nodes, total_pieces = int(argv[3]), int(argv[4]), int(argv[5])
+        base_port, num_nodes, total_pieces = (
+            _strict_int(argv[3]),
+            _strict_int(argv[4]),
+            _strict_int(argv[5]),
+        )
     except ValueError:
         print(
             f"{argv[0]}: BASE_PORT, NUM_NODES, TOTAL_PIECES must be integers",
@@ -49,10 +72,10 @@ def main(argv: list[str]) -> int:
         )
         return 2
 
-    # Match main.zig loadPsk: read raw bytes and trim only b" \t\r\n" (not
-    # str.strip(), which strips \v/\f). Decode latin-1 so http.client re-encodes
-    # the Authorization header byte-exact.
-    token = b"Bearer " + Path(psk_file).read_bytes().strip(b" \t\r\n")
+    token = _read_psk_token(psk_file)
+    if token is None:
+        print(f"{argv[0]}: cannot read PSK file {psk_file!r}", file=sys.stderr)
+        return 1
     headers = {"Authorization": token.decode("latin-1")}
 
     # Poll readiness before starting the timed sweep.

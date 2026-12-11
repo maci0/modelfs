@@ -16,10 +16,23 @@ MAX_PORT = 65535
 
 
 def _parse_port(port_s: str) -> int | None:
-    if not port_s.isdigit():
+    # ASCII digits only: str.isdigit() also accepts Unicode digits (some crash
+    # int(), e.g. '²'; others parse, e.g. Arabic-Indic), unlike Zig parseStrictUint.
+    if not port_s or not port_s.isascii() or not port_s.isdigit():
         return None
     port = int(port_s)
     return port if 1 <= port <= MAX_PORT else None
+
+
+def _valid_host(host: str) -> bool:
+    # Reject hosts urllib would mangle or crash on (spaces raise InvalidURL
+    # traceback; '/', '?', '#', '@' rewrite the URL authority silently).
+    if not host or host != host.strip():
+        return False
+    if any(ch.isspace() or ch in "/?#@" for ch in host):
+        return False
+    # Bracketed IPv6 only; bare '::1' parses as host '::1:PORT' by luck.
+    return not (":" in host and not (host.startswith("[") and host.endswith("]")))
 
 
 def main(argv: list[str]) -> int:
@@ -34,6 +47,9 @@ def main(argv: list[str]) -> int:
     port = _parse_port(port_s)
     if port is None:
         print(f"Error: port must be 1..{MAX_PORT}, got {port_s!r}", file=sys.stderr)
+        return 2
+    if not _valid_host(host):
+        print(f"Error: invalid host {host!r}", file=sys.stderr)
         return 2
     return _probe(host, port)
 
