@@ -330,47 +330,38 @@ fn cli(
     unreachable;
 }
 
+fn outputModeOrDiag(raw: []const u8) !clispec.Output {
+    return clispec.parseOutput(raw) orelse {
+        diagUsage("--output must be auto, text, or json (got {s})\n", .{raw});
+        return error.BadOutput;
+    };
+}
+
 /// `-o` / `--output` before the command. Later copies inside parseArgs win.
 fn peelOutput(args: []const []const u8) !struct { output: clispec.Output, args: []const []const u8 } {
     var output: clispec.Output = .auto;
     var i: usize = 0;
     while (i < args.len) {
         const a = args[i];
+        var raw: []const u8 = undefined;
+        var advance: usize = 1;
         if (std.mem.eql(u8, a, "-o") or std.mem.eql(u8, a, "--output")) {
             if (i + 1 >= args.len) {
                 diagUsage("{s} needs a value (see 'modelfs help')\n", .{a});
                 return error.MissingValue;
             }
-            output = clispec.parseOutput(args[i + 1]) orelse {
-                diagUsage("--output must be auto, text, or json (got {s})\n", .{args[i + 1]});
-                return error.BadOutput;
-            };
-            clispec.errors_as_json = clispec.asJson(output, false);
-            i += 2;
-            continue;
+            raw = args[i + 1];
+            advance = 2;
+        } else if (std.mem.startsWith(u8, a, "-o=")) {
+            raw = a["-o=".len..];
+        } else {
+            const split = splitFlag(a);
+            if (!std.mem.eql(u8, split.name, "--output")) break;
+            raw = split.value orelse "";
         }
-        const split = splitFlag(a);
-        if (std.mem.eql(u8, split.name, "--output")) {
-            const raw = split.value orelse "";
-            output = clispec.parseOutput(raw) orelse {
-                diagUsage("--output must be auto, text, or json (got {s})\n", .{raw});
-                return error.BadOutput;
-            };
-            clispec.errors_as_json = clispec.asJson(output, false);
-            i += 1;
-            continue;
-        }
-        if (std.mem.startsWith(u8, a, "-o=")) {
-            const raw = a["-o=".len..];
-            output = clispec.parseOutput(raw) orelse {
-                diagUsage("--output must be auto, text, or json (got {s})\n", .{raw});
-                return error.BadOutput;
-            };
-            clispec.errors_as_json = clispec.asJson(output, false);
-            i += 1;
-            continue;
-        }
-        break;
+        output = try outputModeOrDiag(raw);
+        clispec.setErrorMode(output);
+        i += advance;
     }
     return .{ .output = output, .args = args[i..] };
 }
@@ -443,16 +434,17 @@ fn jsonMessageClean(message: []const u8) bool {
     return std.unicode.utf8ValidateSlice(message);
 }
 
-fn writeErrorJson(kind: []const u8, message: []const u8, hint: []const u8) void {
-    if (!jsonMessageClean(message) or !jsonMessageClean(kind)) {
-        const fallback = "{\"error\":{\"kind\":\"failed\",\"message\":\"failed to encode error\"}}\n";
-        if (builtin.is_test) {
-            if (captured_stderr) |b| b.appendSlice(std.testing.allocator, fallback) catch {};
-        } else {
-            std.debug.print("{s}", .{fallback});
-        }
+fn emitStderr(bytes: []const u8) void {
+    if (builtin.is_test) {
+        if (captured_stderr) |b| b.appendSlice(std.testing.allocator, bytes) catch {};
         return;
     }
+    std.debug.print("{s}", .{bytes});
+}
+
+fn writeErrorJson(kind: []const u8, message: []const u8, hint: []const u8) void {
+    const fallback = "{\"error\":{\"kind\":\"failed\",\"message\":\"failed to encode error\"}}\n";
+    if (!jsonMessageClean(message) or !jsonMessageClean(kind)) return emitStderr(fallback);
     const Body = struct {
         kind: []const u8,
         message: []const u8,
@@ -465,22 +457,9 @@ fn writeErrorJson(kind: []const u8, message: []const u8, hint: []const u8) void 
         .writer = &w,
         .options = .{ .emit_null_optional_fields = false },
     };
-    sty.write(.{ .@"error" = Body{ .kind = kind, .message = message, .hint = hint_opt } }) catch {
-        const fallback = "{\"error\":{\"kind\":\"failed\",\"message\":\"failed to encode error\"}}\n";
-        if (builtin.is_test) {
-            if (captured_stderr) |b| b.appendSlice(std.testing.allocator, fallback) catch {};
-        } else {
-            std.debug.print("{s}", .{fallback});
-        }
-        return;
-    };
+    sty.write(.{ .@"error" = Body{ .kind = kind, .message = message, .hint = hint_opt } }) catch return emitStderr(fallback);
     w.writeByte('\n') catch {};
-    const bytes = w.buffered();
-    if (builtin.is_test) {
-        if (captured_stderr) |b| b.appendSlice(std.testing.allocator, bytes) catch {};
-        return;
-    }
-    std.debug.print("{s}", .{bytes});
+    emitStderr(w.buffered());
 }
 
 /// Encodes arbitrary path bytes as a JSON string: valid UTF-8 via std.json,
@@ -1091,11 +1070,7 @@ fn parseArgs(gpa: std.mem.Allocator, environ: *const std.process.Environ.Map, ar
             break;
         }
         if (std.mem.startsWith(u8, a, "-o=")) {
-            const raw = a["-o=".len..];
-            opts.output = clispec.parseOutput(raw) orelse {
-                diagUsage("--output must be auto, text, or json (got {s})\n", .{raw});
-                return error.BadOutput;
-            };
+            opts.output = try outputModeOrDiag(a["-o=".len..]);
             opts.output_set = true;
             clispec.setErrorMode(opts.output);
             continue;
@@ -1118,10 +1093,7 @@ fn parseArgs(gpa: std.mem.Allocator, environ: *const std.process.Environ.Map, ar
             log_set = true;
         } else if (std.mem.eql(u8, flag, "-o") or std.mem.eql(u8, flag, "--output")) {
             const raw = try takeValue(args, flag, &i, inline_val);
-            opts.output = clispec.parseOutput(raw) orelse {
-                diagUsage("--output must be auto, text, or json (got {s})\n", .{raw});
-                return error.BadOutput;
-            };
+            opts.output = try outputModeOrDiag(raw);
             opts.output_set = true;
             clispec.setErrorMode(opts.output);
         } else if (std.mem.eql(u8, flag, "--origin")) {

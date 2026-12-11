@@ -1139,6 +1139,14 @@ pub const Store = struct {
         id: OriginId = .{},
     };
 
+    fn emptyBits(self: *Store, file_size: u64, discarded: bool) !LoadedBits {
+        return .{
+            .bits = try piece.Bitfield.init(self.gpa, piece.count(file_size, self.piece_size)),
+            .discarded = discarded,
+            .id = .{},
+        };
+    }
+
     fn loadBits(self: *Store, rel: []const u8, file_size: u64, origin_id: OriginId) !LoadedBits {
         var buf: [sys.c.PATH_MAX]u8 = undefined;
         const p = try self.cacheMetaPath(&buf, rel);
@@ -1149,22 +1157,14 @@ pub const Store = struct {
                 if (open_errno != c.ENOENT)
                     std.log.warn("cannot read piece sidecar for {s} (errno {d}); treating cache as empty", .{ rel, open_errno });
                 // Non-ENOENT = present but unreadable; persist empty field to prevent old-size decode.
-                return .{
-                    .bits = try piece.Bitfield.init(self.gpa, piece.count(file_size, self.piece_size)),
-                    .discarded = open_errno != c.ENOENT,
-                    .id = .{},
-                };
+                return self.emptyBits(file_size, open_errno != c.ENOENT);
             },
             // Propagate OOM (callers map to EIO/500, matching `beginFill` claim OOM).
             error.OutOfMemory => return error.OutOfMemory,
             // Log unreadable/oversized sidecar so failing `meta/` is visible, then start empty.
             else => {
                 std.log.warn("cannot read piece sidecar for {s}: {t}; treating cache as empty", .{ rel, err });
-                return .{
-                    .bits = try piece.Bitfield.init(self.gpa, piece.count(file_size, self.piece_size)),
-                    .discarded = true,
-                    .id = .{},
-                };
+                return self.emptyBits(file_size, true);
             },
         };
         defer self.gpa.free(blob);
@@ -1174,11 +1174,7 @@ pub const Store = struct {
             error.OutOfMemory => return error.OutOfMemory,
             error.BadBitfield => {
                 std.log.warn("corrupt piece sidecar for {s}; treating cache as empty", .{rel});
-                return .{
-                    .bits = try piece.Bitfield.init(self.gpa, piece.count(file_size, self.piece_size)),
-                    .discarded = true,
-                    .id = .{},
-                };
+                return self.emptyBits(file_size, true);
             },
         };
         // `decode()` returns empty bits on geometry mismatch; mark `discarded` so caller persists it.
