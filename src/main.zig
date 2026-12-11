@@ -2056,16 +2056,24 @@ fn cmdReload(io: std.Io, gpa: std.mem.Allocator, opts: Opts) !u8 {
     var waited: u32 = 0;
     while (waited < update_wait_ms) : (waited += update_poll_ms) {
         var open_errno: i32 = 0;
-        const ack_blob = sys.readFileAllocNoFollowOpenErrno(gpa, ack_path, handover.req_max_bytes, &open_errno, null) catch {
+        var ack_owner: u32 = 0;
+        const ack_blob = sys.readFileAllocNoFollowOpenErrno(gpa, ack_path, handover.req_max_bytes, &open_errno, &ack_owner) catch {
             sys.sleepMs(io, update_poll_ms);
             continue;
         };
+        // Mirror the daemon's `reqOwnerOk` gate: a forged ack from another
+        // uid must not certify a handover that never happened.
+        if (!handover.reqOwnerOk(ack_owner, sys.euidSelf())) {
+            gpa.free(ack_blob);
+            sys.sleepMs(io, update_poll_ms);
+            continue;
+        }
         // Free each polled ack blob/arena inside the loop, not at function exit.
         const matched = blk: {
             defer gpa.free(ack_blob);
             const ack = handover.decodeAck(gpa, ack_blob) catch break :blk false;
             defer ack.deinit();
-            break :blk std.mem.eql(u8, ack.value.token, &tok);
+            break :blk std.crypto.timing_safe.eql([32]u8, proto.bearerDigest(ack.value.token), proto.bearerDigest(&tok));
         };
         if (matched) {
             _ = sys.unlink(ack_path);
@@ -2541,9 +2549,12 @@ fn cmdHandover(init: std.process.Init, args: []const []const u8) !u8 {
         var pbuf: [c.PATH_MAX]u8 = undefined;
         if (sys.joinZ(&pbuf, owned.cache, handover.req_file)) |rp| {
             var open_errno: i32 = 0;
-            if (sys.readFileAllocNoFollowOpenErrno(gpa, rp, handover.req_max_bytes, &open_errno, null)) |req_blob| {
+            var req_owner: u32 = 0;
+            if (sys.readFileAllocNoFollowOpenErrno(gpa, rp, handover.req_max_bytes, &open_errno, &req_owner)) |req_blob| {
                 defer gpa.free(req_blob);
-                if (handover.decodeReq(gpa, req_blob)) |parsed| {
+                if (!handover.reqOwnerOk(req_owner, sys.euidSelf())) {
+                    printErr("modelfs: {s} owned by uid {d}, not this daemon (uid {d} or root); no update token, no ack\n", .{ rp, req_owner, sys.euidSelf() });
+                } else if (handover.decodeReq(gpa, req_blob)) |parsed| {
                     defer parsed.deinit();
                     if (adoptUpdateToken(st, parsed.value.token)) |tok| {
                         st.update_token = tok;

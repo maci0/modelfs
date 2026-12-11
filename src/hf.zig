@@ -371,7 +371,7 @@ pub fn pull(
         // skips only when size matches and, for LFS entries, the listed SHA-256
         // also matches the bytes on disk; a same-size corrupt/foreign file is
         // refetched instead of being certified by size alone.
-        if (sys.lstatPath(path, &st) == 0) {
+        if (sys.intermediatesOk(origin, rel) == 0 and sys.lstatPath(path, &st) == 0) {
             const regular = (st.st_mode & c.S_IFMT) == c.S_IFREG;
             const have = sys.sizeFromStatSaturating(st.st_size);
             if (regular and have == entry.size and presentMatchesListed(path, entry, body_buf)) {
@@ -431,6 +431,11 @@ fn fetchOne(
     body_buf: []u8,
 ) !void {
     const parent = sys.parentOf(rel);
+    // Refuse a planted intermediate symlink: `mkdirAll` follows ancestor
+    // links and the `.part` open/rename would land outside the origin.
+    // A missing parent (`-ENOENT`) is not a refusal: `mkdirAll` creates it.
+    const irc = sys.intermediatesOk(origin, rel);
+    if (irc != 0 and irc != -c.ENOENT) return error.MakeDirFailed;
     // "." means top-level under `origin`; no parent directory to create.
     if (!std.mem.eql(u8, parent, ".")) {
         var dir_buf: [c.PATH_MAX]u8 = undefined;
@@ -495,6 +500,10 @@ fn fetchOne(
     closed = true;
     if (sys.closeWrite(fd) != 0) {
         return error.WriteFailed;
+    }
+    if (sys.intermediatesOk(origin, rel) != 0) {
+        _ = sys.unlink(part);
+        return error.RenameFailed;
     }
     // Atomic publish only after size/hash verification and `closeWrite`.
     if (sys.rename(part, path) != 0) {

@@ -2567,23 +2567,8 @@ pub const Store = struct {
     /// Residual TOCTOU (swap after check) needs `openat2(RESOLVE_BENEATH)`;
     /// this closes the steady-state planted-link case the final-component
     /// guard already assumes handled.
-    fn originIntermediatesOk(self: *const Store, rel: []const u8) i32 {
-        if (std.mem.indexOfScalar(u8, rel, '/') == null) return 0;
-        var buf: [c.PATH_MAX]u8 = undefined;
-        var prefix_len: usize = 0;
-        var it = std.mem.splitScalar(u8, rel, '/');
-        while (it.next()) |seg| {
-            if (it.peek() == null) break;
-            const cur_rel = if (prefix_len == 0) seg else rel[0 .. prefix_len + 1 + seg.len];
-            const cur = sys.joinZ(&buf, self.origin, cur_rel) catch return -c.ENAMETOOLONG;
-            var lst: c.struct_stat = undefined;
-            const rc = sys.lstatPath(cur, &lst);
-            if (rc != 0) return rc;
-            if ((lst.st_mode & c.S_IFMT) == c.S_IFLNK) return -c.ELOOP;
-            if ((lst.st_mode & c.S_IFMT) != c.S_IFDIR) return -c.ENOTDIR;
-            prefix_len += seg.len + 1;
-        }
-        return 0;
+    pub fn originIntermediatesOk(self: *const Store, rel: []const u8) i32 {
+        return sys.intermediatesOk(self.origin, rel);
     }
 
     /// Opens `rel` on origin read-only (`O_NOFOLLOW | O_NONBLOCK`, matching `originPread`);
@@ -2630,7 +2615,7 @@ pub const Store = struct {
     /// (FUSE `mf_write`) avoid a second path lookup (`statOrigin` retry loop)
     /// and its TOCTOU window. `stat_out` valid only when return >= 0.
     pub fn originPwriteStat(self: *Store, rel: []const u8, buf: []const u8, off: u64, stat_out: *c.struct_stat) isize {
-        var path: [sys.c.PATH_MAX]u8 = undefined;
+        var path: [c.PATH_MAX]u8 = undefined;
         const p = self.originPath(&path, rel) catch return -c.ENAMETOOLONG;
         // `O_NOFOLLOW` blocks planted-symlink redirects; `O_NONBLOCK` fails reader-less
         // FIFOs with ENXIO instead of hanging FUSE writes (matches `originPwriteWithIo`).
@@ -2708,6 +2693,8 @@ pub const Store = struct {
     /// `statfs` on origin via `O_NOFOLLOW` open (`statfsNoFollow`), preventing planted
     /// symlinks (or lstat->statfs TOCTOU) from leaking another filesystem's stats.
     pub fn originStatfs(self: *const Store, rel: []const u8, vs: *c.struct_statfs) i32 {
+        const irc = self.originIntermediatesOk(rel);
+        if (irc != 0) return irc;
         var buf: [c.PATH_MAX]u8 = undefined;
         const p = self.originPath(&buf, rel) catch return -c.ENAMETOOLONG;
         return sys.statfsNoFollow(p, vs);
@@ -2718,6 +2705,8 @@ pub const Store = struct {
     /// unlink (including on ENOENT) so crashes/retries cannot leave stale sidecars;
     /// skips `forget` for empty `rel` (FUSE "/") to avoid targeting `cache/data`.
     pub fn unlinkOrigin(self: *Store, rel: []const u8) i32 {
+        const irc = self.originIntermediatesOk(rel);
+        if (irc != 0) return irc;
         var buf: [c.PATH_MAX]u8 = undefined;
         const op = self.originPath(&buf, rel) catch return -c.ENAMETOOLONG;
         if (rel.len != 0) self.forget(rel);
@@ -2732,6 +2721,10 @@ pub const Store = struct {
     /// `RENAME_NOREPLACE`/`RENAME_EXCHANGE`), calling `forget` on non-empty names before
     /// and after (even on error) so retries cannot leave pre-rename sidecars.
     pub fn renameOrigin(self: *Store, orel: []const u8, nrel: []const u8, flags: c_uint) i32 {
+        const irc_a = self.originIntermediatesOk(orel);
+        if (irc_a != 0) return irc_a;
+        const irc_b = self.originIntermediatesOk(nrel);
+        if (irc_b != 0) return irc_b;
         var a: [c.PATH_MAX]u8 = undefined;
         var b: [c.PATH_MAX]u8 = undefined;
         const oa = self.originPath(&a, orel) catch return -c.ENAMETOOLONG;
@@ -2815,6 +2808,8 @@ pub const Store = struct {
     /// Origin `mkdir` with FUSE-retry convergence: EEXIST on an existing directory
     /// returns 0 (including empty `rel`); non-directories keep EEXIST.
     pub fn mkdirOrigin(self: *const Store, rel: []const u8, mode: c.mode_t) i32 {
+        const irc = self.originIntermediatesOk(rel);
+        if (irc != 0) return irc;
         var buf: [c.PATH_MAX]u8 = undefined;
         const op = self.originPath(&buf, rel) catch return -c.ENAMETOOLONG;
         const rc = sys.mkdir(op, mode);
@@ -2829,6 +2824,8 @@ pub const Store = struct {
     /// keep ENOTDIR/ENOTEMPTY; empty `rel` (FUSE "/") returns EBUSY.
     pub fn rmdirOrigin(self: *const Store, rel: []const u8) i32 {
         if (rel.len == 0) return -c.EBUSY;
+        const irc = self.originIntermediatesOk(rel);
+        if (irc != 0) return irc;
         var buf: [c.PATH_MAX]u8 = undefined;
         const op = self.originPath(&buf, rel) catch return -c.ENAMETOOLONG;
         const rc = sys.rmdir(op);
@@ -7523,13 +7520,13 @@ test "originPwriteStat fstats the fd it wrote" {
     var st = Store.init(gpa, std.testing.io, origin_d, cache_d, 16);
     defer st.deinit();
     try std.testing.expectEqual(@as(i32, 0), st.ensureLayout());
-    var pb: [sys.c.PATH_MAX]u8 = undefined;
+    var pb: [c.PATH_MAX]u8 = undefined;
     const origin_z = try st.originPath(&pb, "pwstat.bin");
     try std.testing.expectEqual(@as(i32, 0), sys.writeFile(origin_z, "0123456789abcdef"));
 
     var ost: c.struct_stat = undefined;
     try std.testing.expectEqual(@as(isize, 4), st.originPwriteStat("pwstat.bin", "wxyz", 12, &ost));
-    try std.testing.expectEqual(@as(@TypeOf(ost.st_mode), sys.c.S_IFREG), ost.st_mode & sys.c.S_IFMT);
+    try std.testing.expectEqual(@as(@TypeOf(ost.st_mode), c.S_IFREG), ost.st_mode & c.S_IFMT);
     try std.testing.expectEqual(@as(i64, 16), ost.st_size);
     const oid = OriginId.fromStat(ost);
     try std.testing.expect(oid.known);
@@ -7871,6 +7868,15 @@ test "origin access refuses an intermediate symlink component" {
     try std.testing.expectEqual(@as(i32, -c.ELOOP), st.originPread("sub/secret.bin", &rbuf, 0));
     try std.testing.expectEqual(@as(i32, -c.ELOOP), st.originPwrite("sub/secret.bin", &rbuf, 0));
     try std.testing.expectEqual(@as(i32, -c.ELOOP), st.originFsync("sub/secret.bin", false));
+    try std.testing.expectEqualStrings("s3cret", try sys.readFileBuf(&rbuf, secret_z));
+    // Mutations must refuse the same planted link: unlink/rmdir would delete
+    // outside the origin, rename/mkdir would create or move there.
+    try std.testing.expectEqual(@as(i32, -c.ELOOP), st.unlinkOrigin("sub/secret.bin"));
+    try std.testing.expectEqual(@as(i32, -c.ELOOP), st.mkdirOrigin("sub/newdir", 0o755));
+    try std.testing.expectEqual(@as(i32, -c.ELOOP), st.rmdirOrigin("sub/nested"));
+    try std.testing.expectEqual(@as(i32, -c.ENOTDIR), st.rmdirOrigin("sub"));
+    try std.testing.expectEqual(@as(i32, -c.ELOOP), st.renameOrigin("sub/secret.bin", "moved.bin", 0));
+    try std.testing.expectEqual(@as(i32, -c.ELOOP), st.renameOrigin("moved.bin", "sub/moved.bin", 0));
     try std.testing.expectEqualStrings("s3cret", try sys.readFileBuf(&rbuf, secret_z));
 
     try std.testing.expectEqual(@as(i32, 0), sys.mkdirAll(std.mem.span(try st.originPath(&eb, "real")), 0o755));

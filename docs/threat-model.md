@@ -180,7 +180,7 @@ Semi-trusted storage carrying peer control data: lease JSON, `.cluster` filename
 
 `modelfs update --reload` (and post-update `modelfs update` with live mount) triggers live exec without unmount (`cmdReload` `src/main.zig`, `src/handover.zig`):
 - **Trigger**: CLI writes `<cache>/update.req.tmp.<pid>` (0600 durable `writeFileOwnerOnlyDurable` `src/sys.zig`, `O_NOFOLLOW`) with absolute binary path + random 16-byte hex token, renames onto `<cache>/update.req`, signals `SIGUSR2`.
-- **Verification**: `onUsr2` (`src/fuse_fs.zig`) ignores signal if `st.init_len == 0` or `update.req` cannot open `O_RDONLY | O_NOFOLLOW | O_NONBLOCK`; wakes event loop via non-blocking pipe (`wakeup_w`). `execHandover` (`src/fuse_fs.zig`) verifies fd owner is daemon uid or root (`handover.reqOwnerOk` `src/handover.zig`, via fd not path-stat).
+- **Verification**: `onUsr2` (`src/fuse_fs.zig`) ignores signal if `st.init_len == 0` or `update.req` cannot open `O_RDONLY | O_NOFOLLOW | O_NONBLOCK`; wakes event loop via non-blocking pipe (`wakeup_w`). `execHandover` (`src/fuse_fs.zig`) verifies fd owner is daemon uid or root (`handover.reqOwnerOk` `src/handover.zig`, via fd not path-stat); `_handover` adoption (`src/main.zig`) and `cmdReload` ack polling apply the same owner gate, and ack tokens compare via SHA-256 digests (`bearerDigest` in `src/proto.zig`).
 - **Transition**: verifies `bin[0] == '/'`, encodes live state into sealed memfd (`handover.encode` `src/handover.zig`), clears `CLOEXEC` on memfd, FUSE fd, and listen fds, calls `execve(replacement_bin, ["modelfs", "_handover", "--state-fd", N], environ)`.
 - **Blast radius**: daemon uid or root can plant `update.req` + `SIGUSR2` and inherit FUSE session, listen sockets, and PSK.
 

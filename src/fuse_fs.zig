@@ -1032,6 +1032,8 @@ fn mf_create(path: [*c]const u8, mode: fuse.mode_t, fi: ?*fuse.fuse_file_info) c
     var rel: []const u8 = "";
     const rerr = resolveRel(p, -c.EPERM, &rel);
     if (rerr != 0) return rerr;
+    const irc = st.store.originIntermediatesOk(rel);
+    if (irc != 0) return irc;
     var buf: [c.PATH_MAX]u8 = undefined;
     const op = st.store.originPath(&buf, rel) catch return -c.ENAMETOOLONG;
     // O_NOFOLLOW blocks symlink truncation; O_NONBLOCK avoids FIFO hang; forward caller O_EXCL.
@@ -1481,6 +1483,8 @@ fn truncateWithClose(path: [*c]const u8, size: fuse.off_t, _: ?*fuse.fuse_file_i
     const rerr = resolveRel(cPath(path), -c.EPERM, &rel);
     if (rerr != 0) return rerr;
     if (size < 0) return -c.EINVAL;
+    const irc = st.store.originIntermediatesOk(rel);
+    if (irc != 0) return irc;
     const new_size: u64 = @intCast(size);
     var buf: [c.PATH_MAX]u8 = undefined;
     const op = st.store.originPath(&buf, rel) catch return -c.ENAMETOOLONG;
@@ -1568,6 +1572,8 @@ fn mf_chmod(path: [*c]const u8, mode: fuse.mode_t, _: ?*fuse.fuse_file_info) cal
     // though create/unlink deny the same paths.
     const rerr = resolveRel(cPath(path), -c.EPERM, &rel);
     if (rerr != 0) return rerr;
+    const irc = st.store.originIntermediatesOk(rel);
+    if (irc != 0) return irc;
     var buf: [c.PATH_MAX]u8 = undefined;
     const op = st.store.originPath(&buf, rel) catch return -c.ENAMETOOLONG;
     // Mask special bits (`clientCreateMode`) and use `sys.chmod` (`O_NOFOLLOW` + `fchmod`).
