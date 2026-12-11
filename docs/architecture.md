@@ -335,9 +335,8 @@ sequenceDiagram
     participant O as NFS origin
     participant C as this node's cache
     K->>W: write(buf, off)
-    W->>O: originPwrite
-    O-->>W: n bytes landed
-    W->>O: statOrigin (size + identity sample)
+    W->>O: originPwriteStat (pwrite + fstat on write fd)
+    O-->>W: n bytes landed + size/identity sample
     alt observed size == write end
         W->>C: cacheFillIdentified (marks preserved, short tail dropped)
     else size diverged (NFS lag or foreign write)
@@ -368,7 +367,7 @@ If the cache copy fails, overlapping marks drop and the sidecar is saved so read
 * `mf_read` holds `xfer` from size sample through cache pread (blocking culls between bit check and pread even on straddling hydrations past the 10 s recency window). `Store.beginXfer` claims `xfer` lock-free on uncontended reads via `seq_cst` Dekker handshake against `Cached.content_active`, falling back to `content_mu` when a mutator is active. Warm hits resolve the cache fd under that single `file.mu` (`Store.readServedHeld`) and drop the lock before pread (no second `xfer` or `file.mu` trip); misses unlock before `ensureRange`.
 * `Store.punchPiece` takes `content_mu`, preventing culls between write-through pwrite and mark.
 * `Store.truncateCacheFd` refuses to truncate a live cache fd while `Cached.xfer != 0`.
-* `Cached.xfer` pins bitfield storage and cache fd. Cold-miss probes (`ensureRange`, `hydratePiece`, `hydrateRange`) lock `file.mu` (`Store.bitSet`) against concurrent bit updates in the same byte. Mutators that would replace the field (`reconcile`, `mf_write` grow, `mf_truncate`, `cacheFillIdentified`) take the in-place route while `Cached.xferBusy`: clear existing buffer bits rather than `resize` or swap/free. Grows defer reallocation (appended pieces refill); shrinks/rewrites clear marks. Recorded size still follows origin in both directions so warm `fileForRead` (`lookupRef`) never returns premature EOF after `ftruncate`; deferred reallocation lands on the next size/identity change with no active reader.
+* `Cached.xfer` pins bitfield storage and cache fd. Cold-miss probes (`ensureRange`, `hydratePiece`, `hydrateRange`) lock `file.mu` (`Store.rangeBits` snapshot) against concurrent bit updates in the same byte. Mutators that would replace the field (`reconcile`, `mf_write` grow, `mf_truncate`, `cacheFillIdentified`) take the in-place route while `Cached.xferBusy`: clear existing buffer bits rather than `resize` or swap/free. Grows defer reallocation (appended pieces refill); shrinks/rewrites clear marks. Recorded size still follows origin in both directions so warm `fileForRead` (`lookupRef`) never returns premature EOF after `ftruncate`; deferred reallocation lands on the next size/identity change with no active reader.
 
 Further misses on the writing node take origin (`hydratePiece` in `src/fuse_fs.zig`). A fill discarded by a concurrent write-through retries once from origin, then returns `EIO`.
 

@@ -1209,10 +1209,25 @@ fn ensureRange(st: *State, file: *store_mod.Store.Cached, span: piece.Span, file
     var origin_fd: c_int = -c.EIO;
     var origin_opened = false;
     defer if (origin_opened and origin_fd >= 0) sys.close(origin_fd);
+    // Snapshot marks under one `file.mu` acquisition (was one lock per piece);
+    // `hydratePiece` rechecks under `xfer` so a concurrent punch/mutation
+    // between snapshot and hydrate still cannot serve stale holes.
+    var marked_buf: [256]bool = undefined;
+    const marked: []bool = if (cov.end - cov.start <= marked_buf.len)
+        marked_buf[0 .. cov.end - cov.start]
+    else blk: {
+        const heap = st.gpa.alloc(bool, cov.end - cov.start) catch {
+            std.log.warn("hydration mark snapshot alloc failed for {s}; failing read", .{file.rel});
+            return -c.ENOMEM;
+        };
+        break :blk heap;
+    };
+    defer if (marked.ptr != marked_buf[0..].ptr) st.gpa.free(marked);
+    st.store.rangeBits(file, cov.start, cov.end, marked);
     var i = cov.start;
     while (i < cov.end) : (i += 1) {
         if (file.dead.load(.acquire) or file.invalPending()) return 0;
-        if (st.store.bitSet(file, i)) continue;
+        if (marked[i - cov.start]) continue;
         if (hbuf == null) {
             hbuf = st.store.claimHydrateBuf() orelse {
                 // Log hydration-buffer OOM (matches `hydratePiece` and `serveData`).
@@ -1398,7 +1413,8 @@ fn mf_write(path: [*c]const u8, buf: [*c]const u8, size: usize, off: fuse.off_t,
     // Snapshot entry/generation/purge_epoch before `originPwrite` so concurrent unlink/rename/truncate cannot race.
     const write_base = st.store.snapshotWriteBase(rel);
     defer if (write_base.file) |bf| st.store.releaseFile(bf);
-    const n = st.store.originPwrite(rel, buf[0..want], uoff);
+    var ost: c.struct_stat = undefined;
+    const n = st.store.originPwriteStat(rel, buf[0..want], uoff, &ost);
     if (n < 0) {
         _ = st.store.stats.writes_err.fetchAdd(1, .monotonic);
         return @intCast(n);
@@ -1407,12 +1423,11 @@ fn mf_write(path: [*c]const u8, buf: [*c]const u8, size: usize, off: fuse.off_t,
     _ = st.store.stats.bytes_written.fetchAdd(@intCast(n), .monotonic);
     const end = uoff + @as(u64, @intCast(n));
 
-    var ost: c.struct_stat = undefined;
-    var rc = st.store.statOrigin(rel, &ost);
-    // One retry on transient GETATTR failure so a single flaky stat cannot
-    // wipe marks, matching the prior cachedFor fallback.
-    if (rc != 0) rc = st.store.statOrigin(rel, &ost);
-    const regular = rc == 0 and (ost.st_mode & c.S_IFMT) == c.S_IFREG;
+    // `ost` is an `fstat` on the fd we just wrote (`originPwriteStat`), so
+    // `osize`/`oid` need no second `statOrigin` path lookup (and no retry /
+    // TOCTOU window between pwrite and stat). A non-regular result (planted
+    // symlink/FIFO raced in) still distrusts via `osize == null` below.
+    const regular = (ost.st_mode & c.S_IFMT) == c.S_IFREG;
     const osize: ?u64 = if (regular) sys.sizeFromStat(ost.st_size) else null;
     const oid = if (regular) store_mod.OriginId.fromStat(ost) else store_mod.OriginId{};
     st.store.applyWriteThrough(write_base, rel, osize, end, uoff, buf[0..@intCast(n)], oid, sys.monoSec(st.io));

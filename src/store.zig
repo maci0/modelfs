@@ -2004,6 +2004,17 @@ pub const Store = struct {
         return file.bits.get(idx);
     }
 
+    /// Copies marked bits for `[start, end)` under one `file.mu` acquisition
+    /// (for `ensureRange`, avoiding one lock per piece on multi-piece spans).
+    /// `out` must hold `end - start` bits; bits past `nbits` read as clear.
+    pub fn rangeBits(self: *Store, file: *Cached, start: u32, end: u32, out: []bool) void {
+        std.debug.assert(out.len == end - start);
+        file.mu.lockUncancelable(self.io);
+        defer file.mu.unlock(self.io);
+        var i = start;
+        while (i < end) : (i += 1) out[i - start] = file.bits.get(i);
+    }
+
     pub const RangeReady = enum { filled, missing, mismatch };
 
     /// Stamps recency and checks live geometry + marks for `span` at `file_size`;
@@ -2613,6 +2624,33 @@ pub const Store = struct {
 
     pub fn originPwrite(self: *Store, rel: []const u8, buf: []const u8, off: u64) isize {
         return self.originPwriteWithIo(rel, buf, off, sys.pwriteAll, sys.closeWrite);
+    }
+
+    /// Like `originPwrite`, also `fstat`s the write fd before close so callers
+    /// (FUSE `mf_write`) avoid a second path lookup (`statOrigin` retry loop)
+    /// and its TOCTOU window. `stat_out` valid only when return >= 0.
+    pub fn originPwriteStat(self: *Store, rel: []const u8, buf: []const u8, off: u64, stat_out: *c.struct_stat) isize {
+        var path: [sys.c.PATH_MAX]u8 = undefined;
+        const p = self.originPath(&path, rel) catch return -c.ENAMETOOLONG;
+        // `O_NOFOLLOW` blocks planted-symlink redirects; `O_NONBLOCK` fails reader-less
+        // FIFOs with ENXIO instead of hanging FUSE writes (matches `originPwriteWithIo`).
+        const fd = sys.open(p, c.O_WRONLY | c.O_NOFOLLOW | c.O_NONBLOCK, 0);
+        if (fd < 0) {
+            const rc = sys.negErrno();
+            self.noteOriginIo(rel, rc, "write");
+            return rc;
+        }
+        const n = sys.pwriteAll(fd, buf, off);
+        // `fstat` before `closeWrite`: same inode we wrote, no path race.
+        const frc = if (n >= 0) sys.fstat(fd, stat_out) else 0;
+        const cr = sys.closeWrite(fd);
+        const rc: i32 = if (n < 0) @intCast(n) else if (frc != 0) frc else if (cr != 0) cr else 0;
+        self.noteOriginIo(rel, rc, "write");
+        if (rc != 0) {
+            self.distrust(rel);
+            return rc;
+        }
+        return n;
     }
 
     fn originPwriteWithIo(self: *Store, rel: []const u8, buf: []const u8, off: u64, comptime write: anytype, comptime close: anytype) isize {
@@ -7452,6 +7490,54 @@ test "beginFill surfaces allocation failure instead of spinning" {
     failing.fail_index = std.math.maxInt(usize);
     try std.testing.expectEqual(@as(u32, 16), (try st.beginFill(f, 0, sys.monoSec(std.testing.io))).len);
     try std.testing.expectEqual(@as(?u64, f.writes), f.filling.get(0));
+}
+
+test "rangeBits snapshots a span under one lock, past-nbits bits clear" {
+    const gpa = std.testing.allocator;
+    var st = Store.init(gpa, std.testing.io, "/unused", "/unused", 16);
+    defer st.deinit();
+    const f = try st.get("rangebits.bin", 64, sys.monoSec(std.testing.io));
+    defer st.releaseFile(f);
+    f.mu.lockUncancelable(std.testing.io);
+    f.bits.set(1);
+    f.bits.set(3);
+    f.mu.unlock(std.testing.io);
+
+    var out = [_]bool{ true, true, true, true, true, true };
+    st.rangeBits(f, 0, 4, out[0..4]);
+    try std.testing.expectEqualSlices(bool, &.{ false, true, false, true }, out[0..4]);
+    // Past `nbits` (4 pieces at 64 B / 16 B): reads clear, never stale `true`.
+    st.rangeBits(f, 2, 6, out[0..4]);
+    try std.testing.expectEqualSlices(bool, &.{ false, true, false, false }, out[0..4]);
+}
+
+test "originPwriteStat fstats the fd it wrote" {
+    const gpa = std.testing.allocator;
+    var ob: [128]u8 = undefined;
+    var cb: [128]u8 = undefined;
+    const origin_d = try sys.scratchDir(&ob, "modelfs-o-pwstat");
+    defer sys.deleteTree(std.testing.io, origin_d);
+    const cache_d = try sys.scratchDir(&cb, "modelfs-c-pwstat");
+    defer sys.deleteTree(std.testing.io, cache_d);
+
+    var st = Store.init(gpa, std.testing.io, origin_d, cache_d, 16);
+    defer st.deinit();
+    try std.testing.expectEqual(@as(i32, 0), st.ensureLayout());
+    var pb: [sys.c.PATH_MAX]u8 = undefined;
+    const origin_z = try st.originPath(&pb, "pwstat.bin");
+    try std.testing.expectEqual(@as(i32, 0), sys.writeFile(origin_z, "0123456789abcdef"));
+
+    var ost: c.struct_stat = undefined;
+    try std.testing.expectEqual(@as(isize, 4), st.originPwriteStat("pwstat.bin", "wxyz", 12, &ost));
+    try std.testing.expectEqual(@as(@TypeOf(ost.st_mode), sys.c.S_IFREG), ost.st_mode & sys.c.S_IFMT);
+    try std.testing.expectEqual(@as(i64, 16), ost.st_size);
+    const oid = OriginId.fromStat(ost);
+    try std.testing.expect(oid.known);
+    var sb: c.struct_stat = undefined;
+    try std.testing.expectEqual(@as(i32, 0), sys.statPath(origin_z, &sb));
+    try std.testing.expectEqual(oid.ino, OriginId.fromStat(sb).ino);
+    // Missing file: negative errno, `stat_out` untouched semantics untested.
+    try std.testing.expectEqual(@as(isize, -c.ENOENT), st.originPwriteStat("gone.bin", "x", 0, &ost));
 }
 
 test "beginFill answers filled and raced without claiming or marking" {
