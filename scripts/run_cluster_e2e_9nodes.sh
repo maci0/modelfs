@@ -31,8 +31,8 @@ TEMP_DIR="$(mktemp -d "${SCRATCH_DIR}/cluster9-XXXXXX")"
 cleanup() {
     echo "Tearing down cluster processes and unmounting..."
     for m in "${TEMP_DIR}"/mount_*; do
-        if [ -d "$m" ]; then
-            fusermount3 -u "$m" 2>/dev/null || fusermount -u "$m" 2>/dev/null || umount -l "$m" 2>/dev/null || true
+        if [[ -d "${m}" ]]; then
+            fusermount3 -u "${m}" 2>/dev/null || fusermount -u "${m}" 2>/dev/null || umount -l "${m}" 2>/dev/null || true
         fi
     done
     local pids=()
@@ -179,7 +179,7 @@ for i in $(seq 1 "${NUM_NODES}"); do
     # Use POSIX du -sk (KB); GNU -b fails on busybox and would silently fall back to 0.
     USAGE_KB=$(du -sk "${CACHE_DIR}" 2>/dev/null | cut -f1 || echo "0")
     USAGE_MB=$((USAGE_KB / 1024))
-    if [ "${USAGE_MB}" -gt "${FILE_SIZE_MB}" ]; then
+    if [[ "${USAGE_MB}" -gt "${FILE_SIZE_MB}" ]]; then
         echo "Error: Node spark_${i} cache exceeds file size!" >&2
         exit 1
     fi

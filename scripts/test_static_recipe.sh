@@ -148,10 +148,29 @@ ci_shell="$(awk -f "${ROOT_DIR}/scripts/ci_run_steps.awk" \
 # shellcheck disable=SC2016 # literal extracted shell, not an expansion here
 [[ "${ci_shell}" == *'zig build test "${STATIC_TEST_FLAGS[@]}"'* ]] \
     || fail "ci_run_steps.awk truncated the static test step; the gate would lint a different command than CI runs"
-printf '%s\n' "${ci_shell}" | shellcheck \
+# shellcheck disable=SC2016 # the guard line is literal shell for the linted stdin, not an expansion here
+printf '%s\n%s\n' ': "${TAG:=}" "${GITHUB_OUTPUT:=}"' "${ci_shell}" | shellcheck \
     --external-sources --source-path="${ROOT_DIR}" \
-    -s bash -e SC2154 - >/dev/null \
+    -s bash - >/dev/null \
     || fail "shellcheck reported violations in the extracted CI run steps"
+
+# CI run-step lint must keep SC2154 on: external YAML vars are declared by
+# `: "${VAR:=}"` guards in check.sh/test_static_recipe.sh, never by a
+# blanket -e SC2154 that would also hide a future unassigned var.
+# shellcheck disable=SC2016 # literal lint-flag text, not an expansion here
+drop_pat='-e SC''2154'
+if grep -Fq -- "${drop_pat}" "${ROOT_DIR}/scripts/check.sh"; then
+    fail "check.sh CI run-step shellcheck drops SC2154; declare external vars (TAG, GITHUB_OUTPUT) explicitly instead"
+fi
+# shellcheck disable=SC2016 # literal guard line, not an expansion here
+grep -Fq ': "${TAG:=}" "${GITHUB_OUTPUT:=}"' "${ROOT_DIR}/scripts/check.sh" \
+    || fail "check.sh CI lint omits the TAG/GITHUB_OUTPUT guards that keep SC2154 meaningful"
+# .shellcheckrc must enable the full optional surface at the pinned version
+# (check.sh enforces both directions against --list-optional).
+grep -Fq 'enable=require-double-brackets' "${ROOT_DIR}/.shellcheckrc" \
+    || fail ".shellcheckrc drops require-double-brackets; enable every optional at the pinned version"
+grep -Fq 'enable=require-variable-braces' "${ROOT_DIR}/.shellcheckrc" \
+    || fail ".shellcheckrc drops require-variable-braces; enable every optional at the pinned version"
 
 # Require weekly scheduled CI run so pin/snapshot drift surfaces before release time.
 # shellcheck disable=SC2016 # literal workflow text, not an expansion here

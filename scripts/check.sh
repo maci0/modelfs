@@ -200,6 +200,17 @@ done <<<"${enabled_optional}"
 # that admits versions check.sh refuses (0.10 sat below the 0.11.0+ optional-checks floor).
 grep -Fq 'shellcheck >=0.11.0,<0.12.0' "${ROOT_DIR}/README.md" \
     || fail "README.md Requirements must name shellcheck >=0.11.0,<0.12.0 (the gated window in check.sh)"
+# Every listed optional must be enabled: an optional silently dropped from
+# .shellcheckrc (or newly added upstream) would otherwise weaken the gate
+# with no failure. Only a name in `--list-optional` with no `enable=` line
+# is a gap; keep .shellcheckrc's full-surface comment in sync.
+disabled_optional=""
+while IFS= read -r opt; do
+    [[ -n "${opt}" ]] || continue
+    grep -qxF -- "${opt}" <<<"${enabled_optional}" || disabled_optional="${disabled_optional} ${opt}"
+done <<<"${optional_checks}"
+[[ -z "${disabled_optional}" ]] \
+    || fail "optional ShellCheck checks${disabled_optional} are not enabled in .shellcheckrc; enable every optional at the pinned version or record a refusal there (see .shellcheckrc)"
 
 # Local uv floor must still bound the CI pin: pyproject [tool.uv] floor vs
 # setup-gate-tooling exact version (sbom.py inventories the CI pin; drift --
@@ -336,11 +347,11 @@ changelog_ver_lt_set() {
     b1="${b1:-0}"
     b2="${b2:-0}"
     b3="${b3:-0}"
-    if ((10#$a1 < 10#$b1)); then changelog_lt=0; return; fi
-    if ((10#$a1 > 10#$b1)); then return; fi
-    if ((10#$a2 < 10#$b2)); then changelog_lt=0; return; fi
-    if ((10#$a2 > 10#$b2)); then return; fi
-    if ((10#$a3 < 10#$b3)); then changelog_lt=0; return; fi
+    if ((10#${a1} < 10#${b1})); then changelog_lt=0; return; fi
+    if ((10#${a1} > 10#${b1})); then return; fi
+    if ((10#${a2} < 10#${b2})); then changelog_lt=0; return; fi
+    if ((10#${a2} > 10#${b2})); then return; fi
+    if ((10#${a3} < 10#${b3})); then changelog_lt=0; return; fi
 }
 changelog_ver_lt_set "0.4.0" "0.5.0"
 [[ "${changelog_lt}" -eq 0 ]] || fail "changelog_ver_lt_set 0.4.0 < 0.5.0"
@@ -475,14 +486,14 @@ gate_step "vendored libfuse3 static-source hashes"
     # (build.zig only validates listed entries).
     listed="$(grep -c '^[0-9a-f]\{64\}' SHA256SUMS)"
     present="$(find . -type f ! -name SHA256SUMS | wc -l)"
-    if [ "${listed}" -ne "${present}" ]; then
+    if [[ "${listed}" -ne "${present}" ]]; then
         echo "SHA256SUMS lists ${listed} files but the tree holds ${present}; regenerate per README.md" >&2
         exit 1
     fi
 ) || fail "vendored libfuse3 static-source integrity failed; refresh per .deps/libfuse3-3.16.2/README.md"
 
 gate_step "shellcheck"
-# Optional checks live in .shellcheckrc (style-only brace/double-bracket checks off;
+# Optional checks live in .shellcheckrc (every optional at the pinned version on;
 # avoid-negated-conditions and useless-use-of-cat on). Recurse via globstar.
 shopt -s globstar nullglob
 sh_files=(scripts/**/*.sh)
@@ -492,8 +503,11 @@ shellcheck "${sh_files[@]}" || fail "shellcheck reported violations"
 
 # Extract every CI `run:` step via scripts/ci_run_steps.awk and lint as bash,
 # asserting extracted count == declared `run:` keys so extractor drift fails.
-# SC2154 excluded here only: YAML `env:`/`with:` vars (TAG, GITHUB_OUTPUT,
-# STATIC_TEST_FLAGS set by lib.sh function) are external to the shell body.
+# External YAML vars (TAG from `env:`, GITHUB_OUTPUT from the runner) are
+# declared with `: "${VAR:=}"` guards below, so SC2154 stays on: a future
+# unassigned var in any run: step fails here instead of passing under a
+# blanket SC2154 exclusion. STATIC_TEST_FLAGS is assigned by lib.sh's
+# static_test_flags (sourced inside the step); --external-sources follows it.
 gate_step "shellcheck (CI run steps)"
 ci_shell_files=(.github/workflows/*.yml .github/actions/*/action.yml)
 [[ "${#ci_shell_files[@]}" -gt 0 ]] || fail "no CI workflow or composite action files found"
@@ -503,7 +517,8 @@ ci_shell="$(awk -f "${SCRIPTS_DIR}/ci_run_steps.awk" "${ci_shell_files[@]}")"
 ci_steps="$(awk '/^# modelfs-ci-run-step$/ { n++ } END { print n + 0 }' <<<"${ci_shell}")"
 [[ "${ci_steps}" -eq "${ci_runs}" ]] \
     || fail "extracted ${ci_steps} CI run steps but the workflows declare ${ci_runs} (scripts/ci_run_steps.awk stopped matching)"
-printf '%s\n' "${ci_shell}" | shellcheck -s bash -e SC2154 - \
+# shellcheck disable=SC2016 # the guard line is literal shell for the linted stdin, not an expansion here
+printf '%s\n%s\n' ': "${TAG:=}" "${GITHUB_OUTPUT:=}"' "${ci_shell}" | shellcheck --external-sources --source-path="${ROOT_DIR}" -s bash - \
     || fail "shellcheck reported violations in the CI run steps"
 
 # Harness invariants not caught by linters: no /tmp payloads, lib.sh sourcing,

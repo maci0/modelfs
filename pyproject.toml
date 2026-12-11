@@ -37,11 +37,11 @@ ignore = [
 ]
 
 [tool.ruff.lint.per-file-ignores]
-# Documented subprocess spawn (calls still carry inline ignores) + SVG chart
-# layout/append helpers.
+# Documented subprocess spawn (calls still carry inline ignores) + large
+# single-scope benchmark/chart functions. repeated-append stays on (sites
+# fixed to extend); the two below still fire and are scoped to this file.
 "scripts/run_benchmarks_and_plots.py" = [
     "suspicious-subprocess-import",
-    "repeated-append",
     "too-many-locals",
 ]
 # Single-scope piece sweep in main().

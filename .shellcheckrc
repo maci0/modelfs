@@ -3,10 +3,11 @@
 # every `enable=` name against `shellcheck --list-optional` (fail-closed; implicitly
 # requires ShellCheck 0.11.0+ via check-set-e-suppressed, see CONTRIBUTING.md).
 #
-# Defect-oriented checks only: exhaustive case defaults, direct comparisons,
-# non-nullary tests, portable command lookup, quoted variables, unsuppressed set -e,
-# assigned uppercase vars, unmasked substitution returns, no cat-to-filter pipes.
-# Style-only require-double-brackets and require-variable-braces stay off.
+# Every optional check ShellCheck 0.11 offers is enabled (verified against
+# `shellcheck --list-optional` by scripts/check.sh; no optional stays off).
+# The list is the full optional surface at the pinned version, so a future
+# ShellCheck adding an optional fails the name check until it is enabled or
+# explicitly refused here with a reason.
 enable=add-default-case
 enable=avoid-negated-conditions
 enable=avoid-nullary-conditions
@@ -16,3 +17,5 @@ enable=check-set-e-suppressed
 enable=check-unassigned-uppercase
 enable=check-extra-masked-returns
 enable=useless-use-of-cat
+enable=require-double-brackets
+enable=require-variable-braces

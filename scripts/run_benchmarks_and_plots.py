@@ -859,13 +859,17 @@ def _chart_frame(box: _Box, title: str, xlabel: str, ylabel: str, y_max: float) 
         frac = i / _Y_TICKS
         y = box.top + plot_h * (1 - frac)
         value = y_max * frac
-        parts.append(
-            f'<line x1="{box.left}" y1="{y:.1f}" x2="{box.left + plot_w}" y2="{y:.1f}" '
-            f'stroke="#333333" stroke-dasharray="4 4" stroke-opacity="0.35"/>'
-        )
-        parts.append(
-            f'<text x="{box.left - 6}" y="{y + 3:.1f}" text-anchor="end" '
-            f'font-family="{_FONT}" font-size="9">{_svg_escape(_fmt_tick(value))}</text>'
+        parts.extend(
+            (
+                (
+                    f'<line x1="{box.left}" y1="{y:.1f}" x2="{box.left + plot_w}" y2="{y:.1f}" '
+                    f'stroke="#333333" stroke-dasharray="4 4" stroke-opacity="0.35"/>'
+                ),
+                (
+                    f'<text x="{box.left - 6}" y="{y + 3:.1f}" text-anchor="end" '
+                    f'font-family="{_FONT}" font-size="9">{_svg_escape(_fmt_tick(value))}</text>'
+                ),
+            )
         )
     return "\n".join(parts) + "\n"
 
@@ -890,10 +894,14 @@ def _write_line_chart(path: Path, ys: list[float], x_labels: list[str], title: s
         px = box.left + (i / span) * box.plot_w
         py = box.top + box.plot_h * (1 - y / y_max)
         pts.append(f"{px:.1f},{py:.1f}")
-        extras.append(f'<circle cx="{px:.1f}" cy="{py:.1f}" r="4" fill="#1f77b4"/>')
-        extras.append(
-            f'<text x="{px:.1f}" y="{box.top + box.plot_h + 16}" text-anchor="middle" '
-            f'font-family="{_FONT}" font-size="10">{_svg_escape(x_labels[i])}</text>'
+        extras.extend(
+            (
+                f'<circle cx="{px:.1f}" cy="{py:.1f}" r="4" fill="#1f77b4"/>',
+                (
+                    f'<text x="{px:.1f}" y="{box.top + box.plot_h + 16}" text-anchor="middle" '
+                    f'font-family="{_FONT}" font-size="10">{_svg_escape(x_labels[i])}</text>'
+                ),
+            )
         )
     body = (
         frame
@@ -946,10 +954,14 @@ def _write_two_line_chart(
         pa = box.top + box.plot_h * (1 - ya / y_max)
         pb = box.top + box.plot_h * (1 - yb / y_max)
         dots_a.append(f'<circle cx="{px:.1f}" cy="{pa:.1f}" r="4" fill="#1f77b4"/>')
-        dots_b.append(f'<circle cx="{px:.1f}" cy="{pb:.1f}" r="4" fill="#2ca02c"/>')
-        dots_b.append(
-            f'<text x="{px:.1f}" y="{box.top + box.plot_h + 16}" text-anchor="middle" '
-            f'font-family="{_FONT}" font-size="10">{_svg_escape(x_labels[i])}</text>'
+        dots_b.extend(
+            (
+                f'<circle cx="{px:.1f}" cy="{pb:.1f}" r="4" fill="#2ca02c"/>',
+                (
+                    f'<text x="{px:.1f}" y="{box.top + box.plot_h + 16}" text-anchor="middle" '
+                    f'font-family="{_FONT}" font-size="10">{_svg_escape(x_labels[i])}</text>'
+                ),
+            )
         )
     # Opaque top-right legend plate so data peaks do not strike through labels.
     lx = box.left + box.plot_w - 220
@@ -1005,18 +1017,23 @@ def _write_bar_chart(
         bh = box.plot_h * (value / y_max)
         x = box.left + i * slot + (slot - bar_w) / 2
         y = box.top + box.plot_h - bh
-        extras.append(
-            f'<rect x="{x:.1f}" y="{y:.1f}" width="{bar_w:.1f}" height="{bh:.1f}" '
-            f'fill="{_svg_escape(color)}" stroke="#333333" stroke-width="0.8"/>'
-        )
-        extras.append(
-            f'<text x="{x + bar_w / 2:.1f}" y="{y - 6:.1f}" text-anchor="middle" '
-            f'font-family="{_FONT}" font-size="8" font-weight="bold">'
-            f"{_svg_escape(spec.value_fmt.format(value))}</text>"
-        )
-        extras.append(
-            f'<text x="{x + bar_w / 2:.1f}" y="{box.top + box.plot_h + 16}" text-anchor="middle" '
-            f'font-family="{_FONT}" font-size="10">{_svg_escape(label)}</text>'
+        extras.extend(
+            (
+                (
+                    f'<rect x="{x:.1f}" y="{y:.1f}" width="{bar_w:.1f}" height="{bh:.1f}" '
+                    f'fill="{_svg_escape(color)}" stroke="#333333" stroke-width="0.8"/>'
+                ),
+                (
+                    f'<text x="{x + bar_w / 2:.1f}" y="{y - 6:.1f}" text-anchor="middle" '
+                    f'font-family="{_FONT}" font-size="8" font-weight="bold">'
+                    f"{_svg_escape(spec.value_fmt.format(value))}</text>"
+                ),
+                (
+                    f'<text x="{x + bar_w / 2:.1f}" '
+                    f'y="{box.top + box.plot_h + 16}" text-anchor="middle" '
+                    f'font-family="{_FONT}" font-size="10">{_svg_escape(label)}</text>'
+                ),
+            )
         )
     _write_svg(path, frame + "\n".join(extras) + "\n", box)
 
@@ -1375,9 +1392,7 @@ def _self_test() -> None:
         (_rate_range_mibs(mib, [1.0, 2.0])[1], mib),
     ]
     rates, ranges = _summarize_sweep_rates(mib, [3.0], [[1.0]], n_sweeps=3)
-    cases.append((rates[0], mib))
-    cases.append((ranges[0][0], mib))
-    cases.append((ranges[0][1], mib))
+    cases.extend(((rates[0], mib), (ranges[0][0], mib), (ranges[0][1], mib)))
     for got, want in cases:
         if not math.isclose(got, want, rel_tol=0, abs_tol=1e-9):
             sys.exit(f"self-test failed: got {got}, want {want}")

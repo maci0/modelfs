@@ -236,13 +236,13 @@ done
 # Fail here, not at the first ssh, when a guest never answers keyscan: an empty
 # known_hosts passed to ssh with StrictHostKeyChecking=yes fails opaquely later.
 for vm in "${VMS[@]}"; do
-    if ! ssh-keyscan -T 30 -t ed25519,rsa,ecdsa "${VM_IP[$vm]}" >> "${SSH_KNOWN_HOSTS}" 2>/dev/null; then
-        fail "ssh-keyscan found no host key for ${vm} (${VM_IP[$vm]}); guest SSH did not come up within 30s"
+    if ! ssh-keyscan -T 30 -t ed25519,rsa,ecdsa "${VM_IP[${vm}]}" >> "${SSH_KNOWN_HOSTS}" 2>/dev/null; then
+        fail "ssh-keyscan found no host key for ${vm} (${VM_IP[${vm}]}); guest SSH did not come up within 30s"
     fi
 done
 SSH_READY_DEADLINE="$(mono_deadline_s 180)"
 for vm in "${VMS[@]}"; do
-    while ! ssh "${ssh_opts[@]}" "ubuntu@${VM_IP[$vm]}" true 2>/dev/null; do
+    while ! ssh "${ssh_opts[@]}" "ubuntu@${VM_IP[${vm}]}" true 2>/dev/null; do
         # shellcheck disable=SC2310 # mono_deadline_passed is a probe; its status is the answer
         if mono_deadline_passed "${SSH_READY_DEADLINE}"; then
             echo "Error: ${vm} never became reachable over SSH" >&2
@@ -256,11 +256,11 @@ done
 # Wait for cloud-init package installs and NFS export setup to finish.
 # --wait exits 0 even when cloud-init ends in error, so also require status done.
 for vm in "${VMS[@]}"; do
-    if ! timeout 300 ssh "${ssh_opts[@]}" "ubuntu@${VM_IP[$vm]}" "cloud-init status --wait >/dev/null 2>&1"; then
+    if ! timeout 300 ssh "${ssh_opts[@]}" "ubuntu@${VM_IP[${vm}]}" "cloud-init status --wait >/dev/null 2>&1"; then
         echo "Error: cloud-init did not finish on ${vm}" >&2
         exit 1
     fi
-    ci_status="$(ssh "${ssh_opts[@]}" "ubuntu@${VM_IP[$vm]}" "cloud-init status --format json" 2>/dev/null)" \
+    ci_status="$(ssh "${ssh_opts[@]}" "ubuntu@${VM_IP[${vm}]}" "cloud-init status --format json" 2>/dev/null)" \
         || fail "cannot read cloud-init status on ${vm}"
     if [[ "${ci_status}" != *'"status": "done"'* ]]; then
         echo "Error: cloud-init on ${vm} ended without status done: ${ci_status}" >&2
@@ -326,7 +326,7 @@ fi
 echo "✓ modelfs built in-VM and shared via the NFS origin"
 
 for vm in "${C1_VM}" "${C2_VM}" "${C3_VM}"; do
-    ip="${VM_IP[$vm]}"
+    ip="${VM_IP[${vm}]}"
     if ! ssh "${ssh_opts[@]}" "ubuntu@${ip}" "test -e /dev/fuse && command -v fusermount3"; then
         echo "Error: ${vm} missing /dev/fuse or fusermount3" >&2
         exit 1
@@ -361,8 +361,8 @@ done
 echo "=== starting modelfs on the 3 clients ==="
 declare -A CLIENT_ID=( ["${C1_VM}"]="spark1" ["${C2_VM}"]="spark2" ["${C3_VM}"]="spark3" )
 for vm in "${C1_VM}" "${C2_VM}" "${C3_VM}"; do
-    ip="${VM_IP[$vm]}"
-    id="${CLIENT_ID[$vm]}"
+    ip="${VM_IP[${vm}]}"
+    id="${CLIENT_ID[${vm}]}"
     daemon_cmd="nohup /home/ubuntu/modelfs mount /models --origin /net/origin --cache /home/ubuntu/cache --id ${id} --piece ${PIECE_SIZE_MB}M --psk /home/ubuntu/modelfs.psk </dev/null >/home/ubuntu/modelfs.log 2>&1 &"
     # shellcheck disable=SC2029 # command is built client-side by design (pinned digest/flags expand here)
     ssh "${ssh_opts[@]}" "ubuntu@${ip}" "${daemon_cmd}"
@@ -379,7 +379,7 @@ while :; do
     if mono_deadline_passed "${LEASE_DEADLINE}"; then
         echo "Error: only ${leases}/3 peer leases published; dumping client state" >&2
         for vm in "${C1_VM}" "${C2_VM}" "${C3_VM}"; do
-            ip="${VM_IP[$vm]}"
+            ip="${VM_IP[${vm}]}"
             echo "--- ${vm} (${ip}) ---" >&2
             ssh "${ssh_opts[@]}" "ubuntu@${ip}" \
                 "pgrep -af modelfs; echo '--- log ---'; tail -30 /home/ubuntu/modelfs.log 2>/dev/null; echo '--- mount ---'; mount | grep -E '/net/origin|/models' || true; echo '--- origin ---'; ls -la /net/origin/.cluster 2>/dev/null || true" >&2
@@ -430,7 +430,7 @@ echo "✓ piece-hash manifest published by client 1 (${manifests} file(s))"
 
 echo "=== clients 2 and 3 read the model (verified peer fills from client 1) ==="
 for vm in "${C2_VM}" "${C3_VM}"; do
-    ip="${VM_IP[$vm]}"
+    ip="${VM_IP[${vm}]}"
     if ! ssh "${ssh_opts[@]}" "ubuntu@${ip}" "cmp /models/big.gguf /net/origin/big.gguf"; then
         echo "Error: ${vm} read of big.gguf does not match the origin" >&2
         exit 1
@@ -451,7 +451,7 @@ while :; do
     if mono_deadline_passed "${PEER_FILL_DEADLINE}"; then
         echo "Error: client 2 reported no peer fills; dumping cluster state" >&2
         for vm in "${C1_VM}" "${C2_VM}" "${C3_VM}"; do
-            ip="${VM_IP[$vm]}"
+            ip="${VM_IP[${vm}]}"
             echo "--- ${vm} (${ip}) status ---" >&2
             ssh "${ssh_opts[@]}" "ubuntu@${ip}" \
                 "/home/ubuntu/modelfs status --cache /home/ubuntu/cache 2>/dev/null || echo 'no status'; echo '--- log ---'; tail -20 /home/ubuntu/modelfs.log 2>/dev/null; echo '--- cache ---'; du -sk /home/ubuntu/cache 2>/dev/null || true" >&2
@@ -468,7 +468,7 @@ done
 
 echo "=== integrity held across the cluster ==="
 for vm in "${C1_VM}" "${C2_VM}" "${C3_VM}"; do
-    ip="${VM_IP[$vm]}"
+    ip="${VM_IP[${vm}]}"
     STATUS_OUT="$(ssh "${ssh_opts[@]}" "ubuntu@${ip}" "/home/ubuntu/modelfs status --cache /home/ubuntu/cache 2>/dev/null || true")"
     VERIFY_FAIL="$(python3 "${SCRIPTS_DIR}/status_stat.py" fill_err_verify --fallback n/a <<<"${STATUS_OUT}")"
     SERVE_FAIL="$(python3 "${SCRIPTS_DIR}/status_stat.py" serve_verify_fail --fallback n/a <<<"${STATUS_OUT}")"
@@ -499,7 +499,7 @@ echo "✓ dupes --all scanned the published manifest"
 
 echo "=== cache bounds ==="
 for vm in "${C1_VM}" "${C2_VM}" "${C3_VM}"; do
-    ip="${VM_IP[$vm]}"
+    ip="${VM_IP[${vm}]}"
     du_out="$(ssh "${ssh_opts[@]}" "ubuntu@${ip}" "du -sk /home/ubuntu/cache 2>/dev/null | cut -f1" || true)"
     if [[ -z "${du_out}" ]]; then
         echo "Error: cannot measure cache on ${vm} (ssh failed); refusing to fake a passing bound" >&2

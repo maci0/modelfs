@@ -12,7 +12,7 @@ Every tool below is pinned in a file CI also reads:
 | Python | exact `3.12.16` | [.python-version](.python-version) (`setup-uv` reads it; `check.sh` pins venv patch) |
 | uv | `>=0.12.13` | `[tool.uv] required-version` in [pyproject.toml](pyproject.toml); CI installs `0.12.13` via `setup-uv`'s `version` input |
 | ruff, ty | exact | `[dependency-groups] dev` in [pyproject.toml](pyproject.toml), hash-locked in [uv.lock](uv.lock) |
-| shellcheck | `>=0.11.0,<0.12.0` | `check.sh` (`version_ge` window); [.shellcheckrc](.shellcheckrc) `enable=` names verified against `shellcheck --list-optional` |
+| shellcheck | `>=0.11.0,<0.12.0` | `check.sh` (`version_ge` window); [.shellcheckrc](.shellcheckrc) `enable=` names verified both directions against `shellcheck --list-optional` (every optional enabled) |
 
 `shellcheck` is a distro package on CI runners (currently 0.11.0). `check.sh` requires `>=0.11.0,<0.12.0` and verifies every `.shellcheckrc` `enable=` name against `shellcheck --list-optional`, so an older `shellcheck` that silently ignores unknown optional names (notably `check-set-e-suppressed`) fails closed. Ubuntu 24.04 apt ships only 0.9.0, which the gate refuses by name; install a newer binary instead (https://github.com/koalaman/shellcheck/releases, https://www.shellcheck.net/wiki/Install) onto `PATH` ahead of the apt copy, e.g. into `~/.local/bin`.
 
