@@ -16,6 +16,7 @@
 - **Breaking: origin IO refuses intermediate symlink components (`originIntermediatesOk` in `src/store.zig`).** `originPread`/`originPwrite`/`originFsync`/`statOrigin` now `lstat` each non-final component and fail `ELOOP` on symlinks; origins reached through a symlinked intermediate directory must be rooted at the real path.
 
 ### Documentation - 2026-12-11
+- **AGENTS.md instruction wording aligned with `build.zig`, `scripts/check.sh`, and `src/main.zig` (`AGENTS.md`).** Layout row names the single `modelfs-test` binary `build.zig` builds (no peer fixtures); `src/c.h`/`src/c_musl.h` row states the standalone musl entry point with `#include "c.h"` after its `timespec` shim; Gates row scopes the shellcheck flag exception (`-s bash -e SC2154`, CI `run:` steps only) and complete-coverage digest check to `.deps/libfuse3-3.16.2/`; PSK constraint scopes `MODELFS_PSK_VALUE` refusal to `mount`/`config` (`mountScope`); suites table drops the unsupported CI attribution for `test_dr_restore_drill.sh`. No daemon, CLI, or wire changes.
 - Threat model (`docs/threat-model.md`) and `SECURITY.md` now record the `[Unreleased]` security controls above (lease dialable-range refusal, origin intermediate-symlink refusal, pull rerun hash verification, fail-closed mode enforcement, `update --reload` req retention) and correct stale claims: `scripts/nas/syncoid-models.service` already requires `StrictHostKeyChecking=yes`, and `modelfs-drill.service` no longer sets `PrivateTmp=`.
 
 ### Fixed - 2026-12-11
