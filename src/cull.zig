@@ -43,23 +43,19 @@ test "phase matches cachefilesd watermarks" {
     const w = Water{};
     try std.testing.expectEqual(Phase.run, phase(50, w, false));
     try std.testing.expectEqual(Phase.run, phase(10, w, false));
-    // Not culling: (bcull, brun) stays `.run` without flapping.
     try std.testing.expectEqual(Phase.run, phase(8, w, false));
     try std.testing.expectEqual(Phase.cull, phase(7, w, false));
     try std.testing.expectEqual(Phase.cull, phase(5, w, false));
     try std.testing.expectEqual(Phase.stop, phase(3, w, false));
     try std.testing.expectEqual(Phase.stop, phase(0, w, true));
     try std.testing.expectEqual(Phase.cull, phase(8, w, true));
-    // Culling continues while below `brun`.
     try std.testing.expectEqual(Phase.cull, phase(9, w, true));
     try std.testing.expectEqual(Phase.run, phase(10, w, true));
 }
 
 test "ordered rejects the orderings that break phase hysteresis" {
-    // Valid strict orderings.
     try std.testing.expect(ordered(.{}));
     try std.testing.expect(ordered(.{ .brun = 100, .bcull = 99, .bstop = 0 }));
-    // `bstop >= bcull`: `.stop` overrides `bcull`.
     try std.testing.expect(!ordered(.{ .brun = 90, .bcull = 70, .bstop = 80 }));
     try std.testing.expect(!ordered(.{ .brun = 7, .bcull = 3, .bstop = 3 }));
     // `brun <= bcull`: `[brun, bcull]` flaps run/cull every tick.
@@ -77,9 +73,7 @@ test "freePercent" {
     try std.testing.expectEqual(@as(u32, 100), freePercent(100, 0));
     try std.testing.expectEqual(@as(u32, 10), freePercent(10, 100));
     try std.testing.expectEqual(@as(u32, 7), freePercent(7, 100));
-    // Clamp at 100.
     try std.testing.expectEqual(@as(u32, 100), freePercent(150, 100));
-    // `bavail * 100` exceeds u64; u128 widening avoids overflow.
     const max = std.math.maxInt(u64);
     try std.testing.expectEqual(@as(u32, 0), freePercent(1, max));
     try std.testing.expectEqual(@as(u32, 50), freePercent(max / 2 + 1, max));

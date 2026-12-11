@@ -199,7 +199,6 @@ pub const Bitfield = struct {
         var total: u32 = 0;
         var i: usize = 0;
         while (i + 8 <= self.bytes.len) : (i += 8) {
-            // Mask trailing pad bits in case of corruption or an unmasked writer.
             const lo: u32 = @intCast(i * 8);
             var w = std.mem.readInt(u64, self.bytes[i..][0..8], .little);
             if (tailValidBits(lo, 64, self.nbits)) |valid| {
@@ -208,7 +207,6 @@ pub const Bitfield = struct {
             total += @popCount(w);
         }
         while (i < self.bytes.len) : (i += 1) {
-            // Mask trailing pad bits in the byte tail as well.
             const lo: u32 = @intCast(i * 8);
             var b = self.bytes[i];
             if (tailValidBits(lo, 8, self.nbits)) |valid|
@@ -225,7 +223,6 @@ pub const Bitfield = struct {
             const lo: u32 = @intCast((end - 8) * 8);
             var w = std.mem.readInt(u64, self.bytes[end - 8 ..][0..8], .little);
             if (tailValidBits(lo, 64, self.nbits)) |valid| {
-                // Mask pad bits above `nbits` locally on read.
                 w &= (@as(u64, 1) << valid) - 1;
             }
             if (w != 0) return lo + @as(u32, 63 - @clz(w));

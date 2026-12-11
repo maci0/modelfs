@@ -384,12 +384,6 @@ fn writeOut(io: std.Io, bytes: []const u8) bool {
 var captured_stdout: ?*std.ArrayList(u8) = null;
 var captured_stderr: ?*std.ArrayList(u8) = null;
 
-/// Writes one operator line to stderr (512B stack buffer, unformatted fallback
-/// if longer; routed to `captured_stderr` in tests, ignoring append failure).
-fn printErr(comptime fmt: []const u8, args: anytype) void {
-    diagKind("failed", "", fmt, args);
-}
-
 /// Emits a text line or single JSON error object (last stderr line) to stderr,
 /// or to `captured_stderr` under test.
 fn diagKind(kind: []const u8, hint: []const u8, comptime fmt: []const u8, args: anytype) void {
@@ -408,11 +402,7 @@ fn diagKind(kind: []const u8, hint: []const u8, comptime fmt: []const u8, args: 
         writeErrorJson(kind, std.mem.trimEnd(u8, line, "\n"), hint);
         return;
     }
-    if (builtin.is_test) {
-        if (captured_stderr) |b| b.appendSlice(std.testing.allocator, line) catch {};
-        return;
-    }
-    std.debug.print("{s}", .{line});
+    emitStderr(line);
 }
 
 fn diagUsage(comptime fmt: []const u8, args: anytype) void {
@@ -434,6 +424,8 @@ fn jsonMessageClean(message: []const u8) bool {
     return std.unicode.utf8ValidateSlice(message);
 }
 
+const error_json_fallback = "{\"error\":{\"kind\":\"failed\",\"message\":\"failed to encode error\"}}\n";
+
 fn emitStderr(bytes: []const u8) void {
     if (builtin.is_test) {
         if (captured_stderr) |b| b.appendSlice(std.testing.allocator, bytes) catch {};
@@ -443,8 +435,7 @@ fn emitStderr(bytes: []const u8) void {
 }
 
 fn writeErrorJson(kind: []const u8, message: []const u8, hint: []const u8) void {
-    const fallback = "{\"error\":{\"kind\":\"failed\",\"message\":\"failed to encode error\"}}\n";
-    if (!jsonMessageClean(message) or !jsonMessageClean(kind)) return emitStderr(fallback);
+    if (!jsonMessageClean(message) or !jsonMessageClean(kind)) return emitStderr(error_json_fallback);
     const Body = struct {
         kind: []const u8,
         message: []const u8,
@@ -457,7 +448,10 @@ fn writeErrorJson(kind: []const u8, message: []const u8, hint: []const u8) void 
         .writer = &w,
         .options = .{ .emit_null_optional_fields = false },
     };
-    sty.write(.{ .@"error" = Body{ .kind = kind, .message = message, .hint = hint_opt } }) catch return emitStderr(fallback);
+    sty.write(.{ .@"error" = Body{ .kind = kind, .message = message, .hint = hint_opt } }) catch {
+        emitStderr(error_json_fallback);
+        return;
+    };
     w.writeByte('\n') catch {};
     emitStderr(w.buffered());
 }
@@ -1714,12 +1708,12 @@ fn statusAgeSecs(io: std.Io, doc: StatusLiveness) ?i64 {
 }
 
 /// Shared pid + 120s heartbeat check for `status`/`update`. Sets `blob_out`
-/// (caller frees) on success; prints via printErr and returns NotLive otherwise.
+/// (caller frees) on success; prints via diagFailed and returns NotLive otherwise.
 fn liveDaemon(io: std.Io, gpa: std.mem.Allocator, cache: []const u8, blob_out: *?[]u8) error{ NotLive, OutOfMemory }!i64 {
     blob_out.* = null;
     var z: [c.PATH_MAX]u8 = undefined;
     const p = store_mod.Store.cacheStatusPath(cache, &z) catch {
-        printErr("modelfs: cache path too long to name {s}/{s}\n", .{ cache, store_mod.status_file });
+        diagFailed("modelfs: cache path too long to name {s}/{s}\n", .{ cache, store_mod.status_file });
         return error.NotLive;
     };
     var open_errno: i32 = 0;
@@ -1728,21 +1722,21 @@ fn liveDaemon(io: std.Io, gpa: std.mem.Allocator, cache: []const u8, blob_out: *
         if (err == error.OutOfMemory) return error.OutOfMemory;
         // Distinguish oversized/unreadable files from missing status.json.
         if (err == error.FileTooBig)
-            printErr("modelfs: not running ({s}/{s} is larger than any document the daemon writes)\n", .{ cache, store_mod.status_file })
+            diagFailed("modelfs: not running ({s}/{s} is larger than any document the daemon writes)\n", .{ cache, store_mod.status_file })
         else if (err == error.OpenFailed and open_errno != c.ENOENT)
-            printErr("modelfs: cannot read {s}/{s} (errno {d}); cannot tell whether the daemon is running\n", .{ cache, store_mod.status_file, open_errno })
+            diagFailed("modelfs: cannot read {s}/{s} (errno {d}); cannot tell whether the daemon is running\n", .{ cache, store_mod.status_file, open_errno })
         else
-            printErr("modelfs: not running (no {s}/{s})\n", .{ cache, store_mod.status_file });
+            diagFailed("modelfs: not running (no {s}/{s})\n", .{ cache, store_mod.status_file });
         return error.NotLive;
     };
     const doc = std.json.parseFromSlice(StatusLiveness, gpa, blob, .{ .ignore_unknown_fields = true }) catch {
-        printErr("modelfs: not running ({s}/{s} is unreadable)\n", .{ cache, store_mod.status_file });
+        diagFailed("modelfs: not running ({s}/{s} is unreadable)\n", .{ cache, store_mod.status_file });
         gpa.free(blob);
         return error.NotLive;
     };
     defer doc.deinit();
     if (!sys.pidAlive(doc.value.pid)) {
-        printErr("modelfs: not running (stale status.json names exited pid {d})\n", .{doc.value.pid});
+        diagFailed("modelfs: not running (stale status.json names exited pid {d})\n", .{doc.value.pid});
         gpa.free(blob);
         return error.NotLive;
     }
@@ -1755,7 +1749,7 @@ fn liveDaemon(io: std.Io, gpa: std.mem.Allocator, cache: []const u8, blob_out: *
         else
             false;
         if (age > max_status_age_secs or future_mono) {
-            printErr("modelfs: not serving ({s}/{s} is {d}s stale; the daemon stopped ticking)\n", .{ cache, store_mod.status_file, age });
+            diagFailed("modelfs: not serving ({s}/{s} is {d}s stale; the daemon stopped ticking)\n", .{ cache, store_mod.status_file, age });
             gpa.free(blob);
             return error.NotLive;
         }
@@ -1911,39 +1905,39 @@ fn cmdReload(io: std.Io, gpa: std.mem.Allocator, opts: Opts) !u8 {
 
     var exe_buf: [c.PATH_MAX]u8 = undefined;
     const bin = sys.selfExe(io, &exe_buf) catch {
-        printErr("modelfs: cannot resolve this binary via /proc/self/exe\n", .{});
+        diagFailed("modelfs: cannot resolve this binary via /proc/self/exe\n", .{});
         return 1;
     };
     var tok: [handover.token_bytes * 2]u8 = undefined;
     handover.randomToken(io, &tok) catch {
-        printErr("modelfs: cannot read random bytes for the update handshake token\n", .{});
+        diagFailed("modelfs: cannot read random bytes for the update handshake token\n", .{});
         return 1;
     };
     const req = handover.encodeReq(gpa, bin, &tok) catch return 1;
     defer gpa.free(req);
     var pbuf: [c.PATH_MAX]u8 = undefined;
     const req_path = sys.joinZ(&pbuf, opts.cache, handover.req_file) catch {
-        printErr("modelfs: cache path too long to name {s}/{s}\n", .{ opts.cache, handover.req_file });
+        diagFailed("modelfs: cache path too long to name {s}/{s}\n", .{ opts.cache, handover.req_file });
         return 1;
     };
     // Atomic rename avoids concurrent `modelfs update` truncating update.req mid-read.
     publishReqStaged(opts.cache, req) catch |err| {
         switch (err) {
-            error.StageNameTooLong => printErr("modelfs: cache path too long to stage {s}/{s}\n", .{ opts.cache, handover.req_file }),
-            error.StageWriteFailed => printErr("modelfs: cannot write {s}/{s}\n", .{ opts.cache, handover.req_file }),
-            error.StageRenameFailed => printErr("modelfs: cannot publish {s}/{s}\n", .{ opts.cache, handover.req_file }),
+            error.StageNameTooLong => diagFailed("modelfs: cache path too long to stage {s}/{s}\n", .{ opts.cache, handover.req_file }),
+            error.StageWriteFailed => diagFailed("modelfs: cannot write {s}/{s}\n", .{ opts.cache, handover.req_file }),
+            error.StageRenameFailed => diagFailed("modelfs: cannot publish {s}/{s}\n", .{ opts.cache, handover.req_file }),
         }
         return 1;
     };
     std.posix.kill(@intCast(pid), .USR2) catch {
-        printErr("modelfs: cannot signal pid {d} to replace its image\n", .{pid});
+        diagFailed("modelfs: cannot signal pid {d} to replace its image\n", .{pid});
         _ = sys.unlink(req_path);
         return 1;
     };
 
     var ack_buf: [c.PATH_MAX]u8 = undefined;
     const ack_path = sys.joinZ(&ack_buf, opts.cache, handover.ack_file) catch {
-        printErr("modelfs: cache path too long to name {s}/{s}\n", .{ opts.cache, handover.ack_file });
+        diagFailed("modelfs: cache path too long to name {s}/{s}\n", .{ opts.cache, handover.ack_file });
         return 1;
     };
     var waited: u32 = 0;
@@ -1967,7 +1961,7 @@ fn cmdReload(io: std.Io, gpa: std.mem.Allocator, opts: Opts) !u8 {
         }
         sys.sleepMs(io, update_poll_ms);
     }
-    printErr("modelfs: update timed out waiting for pid {d} to replace its image\n", .{pid});
+    diagFailed("modelfs: update timed out waiting for pid {d} to replace its image\n", .{pid});
     // Clean up req/ack on timeout so a later SIGUSR2 cannot replay a stale update.
     _ = sys.unlink(req_path);
     _ = sys.unlink(ack_path);
@@ -2020,16 +2014,16 @@ fn cmdUpdate(io: std.Io, gpa: std.mem.Allocator, environ: ?*const std.process.En
     const bearer = blk: {
         const b = update_mod.githubBearer(&bearer_buf, environ) catch |err| {
             switch (err) {
-                error.TokenTooLarge => printErr("error: {s} exceeds {d} bytes\n", .{ update_mod.token_env, update_mod.max_token_bytes }),
-                error.TokenNotHeaderSafe => printErr("error: {s} holds a line break\n", .{update_mod.token_env}),
-                error.NameTooLong => printErr("error: {s} does not fit the request head\n", .{update_mod.token_env}),
+                error.TokenTooLarge => diagFailed("error: {s} exceeds {d} bytes\n", .{ update_mod.token_env, update_mod.max_token_bytes }),
+                error.TokenNotHeaderSafe => diagFailed("error: {s} holds a line break\n", .{update_mod.token_env}),
+                error.NameTooLong => diagFailed("error: {s} does not fit the request head\n", .{update_mod.token_env}),
             }
             return 1;
         };
         // Disable core dumps while GITHUB_TOKEN is in memory (refuse rather than drop auth).
         if (b != null) {
             disableCoreDumps() catch {
-                printErr("error: cannot disable core dumps; refusing to update with a token in a dumpable process\n", .{});
+                diagFailed("error: cannot disable core dumps; refusing to update with a token in a dumpable process\n", .{});
                 return 1;
             };
         }
@@ -2037,19 +2031,19 @@ fn cmdUpdate(io: std.Io, gpa: std.mem.Allocator, environ: ?*const std.process.En
     };
 
     const rel_json = update_mod.fetchUrl(io, gpa, api, bearer, update_mod.max_json_bytes) catch |err| {
-        printErr("error: {s} ({s})\n", .{ updateFetchHint(err), repo });
+        diagFailed("error: {s} ({s})\n", .{ updateFetchHint(err), repo });
         return 1;
     };
     defer gpa.free(rel_json);
 
     var rel = update_mod.parseRelease(gpa, rel_json) catch {
-        printErr("error: the latest release could not be read\n", .{});
+        diagFailed("error: the latest release could not be read\n", .{});
         return 1;
     };
     defer rel.deinit();
 
     if (!update_mod.trustedGithubUrl(rel.page)) {
-        printErr("error: refusing to install unverified binary\n", .{});
+        diagFailed("error: refusing to install unverified binary\n", .{});
         return 1;
     }
 
@@ -2062,7 +2056,7 @@ fn cmdUpdate(io: std.Io, gpa: std.mem.Allocator, environ: ?*const std.process.En
         else
             update_mod.formatAhead(&line_buf, update_mod.tool_name, build_options.version, rel.tag);
         const line = rendered catch {
-            printErr("error: could not format the version comparison\n", .{});
+            diagFailed("error: could not format the version comparison\n", .{});
             return 1;
         };
         // Command result (exit 0) prints on stdout in every mode; stderr stays clean.
@@ -2075,7 +2069,7 @@ fn cmdUpdate(io: std.Io, gpa: std.mem.Allocator, environ: ?*const std.process.En
     }
 
     const line = update_mod.formatNewRelease(&line_buf, rel.tag, build_options.version) catch {
-        printErr("error: could not format the version comparison\n", .{});
+        diagFailed("error: could not format the version comparison\n", .{});
         return 1;
     };
     if (!printOut(io, gpa, "{s}\n", .{line})) return 1;
@@ -2086,33 +2080,33 @@ fn cmdUpdate(io: std.Io, gpa: std.mem.Allocator, environ: ?*const std.process.En
     }
 
     const target_asset = update_mod.thisAssetName() orelse {
-        printErr("error: unsupported platform for prebuilt releases\n", .{});
+        diagFailed("error: unsupported platform for prebuilt releases\n", .{});
         return 1;
     };
 
     const a_url = update_mod.assetUrl(rel, target_asset) orelse {
-        printErr("error: missing release asset {s}; the binary was not replaced\n", .{target_asset});
+        diagFailed("error: missing release asset {s}; the binary was not replaced\n", .{target_asset});
         return 1;
     };
 
     const s_url = update_mod.assetUrl(rel, "SHA256SUMS") orelse {
-        printErr("error: missing checksum sidecar; the binary was not replaced\n", .{});
+        diagFailed("error: missing checksum sidecar; the binary was not replaced\n", .{});
         return 1;
     };
 
     if (!update_mod.trustedGithubUrl(a_url) or !update_mod.trustedGithubUrl(s_url)) {
-        printErr("error: refusing to install unverified binary\n", .{});
+        diagFailed("error: refusing to install unverified binary\n", .{});
         return 1;
     }
 
     const sums_bytes = update_mod.fetchUrl(io, gpa, s_url, bearer, update_mod.max_sums_bytes) catch |err| {
-        printErr("error: could not download the checksum sidecar: {s}; the binary was not replaced\n", .{updateFetchHint(err)});
+        diagFailed("error: could not download the checksum sidecar: {s}; the binary was not replaced\n", .{updateFetchHint(err)});
         return 1;
     };
     defer gpa.free(sums_bytes);
 
     const asset_bytes = update_mod.fetchUrl(io, gpa, a_url, bearer, update_mod.max_asset_bytes) catch |err| {
-        printErr("error: could not download {s}: {s}; the binary was not replaced\n", .{ target_asset, updateFetchHint(err) });
+        diagFailed("error: could not download {s}: {s}; the binary was not replaced\n", .{ target_asset, updateFetchHint(err) });
         return 1;
     };
     defer gpa.free(asset_bytes);
@@ -2130,36 +2124,36 @@ fn cmdUpdate(io: std.Io, gpa: std.mem.Allocator, environ: ?*const std.process.En
     switch (verdict) {
         .replaced => {},
         .checksum_mismatch => {
-            printErr("error: checksum mismatch; refusing to install unverified binary\n", .{});
+            diagFailed("error: checksum mismatch; refusing to install unverified binary\n", .{});
             return 1;
         },
         .checksum_not_found, .missing_checksums => {
-            printErr("error: missing checksum sidecar; the binary was not replaced\n", .{});
+            diagFailed("error: missing checksum sidecar; the binary was not replaced\n", .{});
             return 1;
         },
         .missing_asset => {
-            printErr("error: missing release asset; the binary was not replaced\n", .{});
+            diagFailed("error: missing release asset; the binary was not replaced\n", .{});
             return 1;
         },
         .untrusted_url => {
-            printErr("error: refusing to install unverified binary\n", .{});
+            diagFailed("error: refusing to install unverified binary\n", .{});
             return 1;
         },
         .unsupported_target => {
-            printErr("error: unsupported platform for prebuilt releases\n", .{});
+            diagFailed("error: unsupported platform for prebuilt releases\n", .{});
             return 1;
         },
         .current, .ahead => return 0,
     }
 
     const installed_path = update_mod.replaceExecutable(io, gpa, asset_bytes) catch |err| {
-        printErr("error: could not replace the binary ({s})\n", .{@errorName(err)});
+        diagFailed("error: could not replace the binary ({s})\n", .{@errorName(err)});
         return 1;
     };
     defer gpa.free(installed_path);
 
     const installed_line = update_mod.formatInstalled(&line_buf, rel.tag, installed_path) catch {
-        printErr("error: could not format the install line\n", .{});
+        diagFailed("error: could not format the install line\n", .{});
         return 1;
     };
     if (!printOut(io, gpa, "{s}\n", .{installed_line})) return 1;
@@ -2261,19 +2255,19 @@ fn cmdPull(io: std.Io, gpa: std.mem.Allocator, environ: *const std.process.Envir
     const token: ?[]u8 = hf.loadToken(gpa, environ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.TokenTooLarge => {
-            printErr("modelfs: Hugging Face token exceeds {d} bytes; check HF_TOKEN or the token file\n", .{hf.max_token_bytes});
+            diagFailed("modelfs: Hugging Face token exceeds {d} bytes; check HF_TOKEN or the token file\n", .{hf.max_token_bytes});
             return 1;
         },
         error.TokenPathTooLong => {
-            printErr("modelfs: Hugging Face token path is too long; check HF_HOME, XDG_CACHE_HOME, or HOME\n", .{});
+            diagFailed("modelfs: Hugging Face token path is too long; check HF_HOME, XDG_CACHE_HOME, or HOME\n", .{});
             return 1;
         },
         error.TokenFileUnreadable => {
-            printErr("modelfs: cannot read Hugging Face token file; check HF_HOME/token, XDG_CACHE_HOME/huggingface/token, or HOME/.cache/huggingface/token and its permissions\n", .{});
+            diagFailed("modelfs: cannot read Hugging Face token file; check HF_HOME/token, XDG_CACHE_HOME/huggingface/token, or HOME/.cache/huggingface/token and its permissions\n", .{});
             return 1;
         },
         error.TokenNotHeaderSafe => {
-            printErr("modelfs: token contains a line break; refusing header-unsafe token\n", .{});
+            diagFailed("modelfs: token contains a line break; refusing header-unsafe token\n", .{});
             return 1;
         },
     };
@@ -2284,7 +2278,7 @@ fn cmdPull(io: std.Io, gpa: std.mem.Allocator, environ: *const std.process.Envir
     // Disable core dumps while HF bearer token is in memory.
     if (token != null) {
         disableCoreDumps() catch {
-            printErr("modelfs: cannot disable core dumps; refusing to pull with a token in a dumpable process\n", .{});
+            diagFailed("modelfs: cannot disable core dumps; refusing to pull with a token in a dumpable process\n", .{});
             return 1;
         };
     }
@@ -2341,12 +2335,12 @@ fn refused_overlap_names(io: std.Io, gpa: std.mem.Allocator, origin: []const u8,
 fn cmdHandover(init: std.process.Init, args: []const []const u8) !u8 {
     const gpa = init.gpa;
     const handoff = handover.parseHandoffArgs(args) catch {
-        printErr("modelfs: _handover needs --state-fd N MOUNTPOINT\n", .{});
+        diagFailed("modelfs: _handover needs --state-fd N MOUNTPOINT\n", .{});
         return 1;
     };
     var owned = handover.readStateFd(gpa, @intCast(handoff.state_fd)) catch |err| {
         sys.close(handoff.state_fd);
-        printErr("modelfs: cannot read handover state fd {d} ({t})\n", .{ handoff.state_fd, err });
+        diagFailed("modelfs: cannot read handover state fd {d} ({t})\n", .{ handoff.state_fd, err });
         return 1;
     };
     // Close the PSK-bearing memfd immediately so it does not remain in /proc/<pid>/fd.
@@ -2358,18 +2352,18 @@ fn cmdHandover(init: std.process.Init, args: []const []const u8) !u8 {
     active_log_level = owned.log_level;
     // Verify argv mountpoint matches the handover state blob.
     if (!std.mem.eql(u8, handoff.mount, owned.mount)) {
-        printErr("modelfs: handover state names {s} but argv names {s}\n", .{ owned.mount, handoff.mount });
+        diagFailed("modelfs: handover state names {s} but argv names {s}\n", .{ owned.mount, handoff.mount });
         return 1;
     }
     disableCoreDumps() catch {
-        printErr("modelfs: cannot disable core dumps; refusing handover with the PSK in a dumpable process\n", .{});
+        diagFailed("modelfs: cannot disable core dumps; refusing handover with the PSK in a dumpable process\n", .{});
         return 1;
     };
     scrubPskEnv();
 
     // Re-check disjoint realpaths against symlink repoints since outgoing mount.
     if (refused_overlap_names(init.io, gpa, owned.origin, owned.cache, owned.mount)) |pair| {
-        printErr("modelfs: handover state {s} now overlap; refusing to serve\n", .{pair});
+        diagFailed("modelfs: handover state {s} now overlap; refusing to serve\n", .{pair});
         return 1;
     }
 
@@ -2388,7 +2382,7 @@ fn cmdHandover(init: std.process.Init, args: []const []const u8) !u8 {
     st.log_level = owned.log_level;
     st.listen_port = owned.listen;
     st.setInitRequest(owned.init) catch {
-        printErr("modelfs: handover state carries no usable FUSE_INIT request\n", .{});
+        diagFailed("modelfs: handover state carries no usable FUSE_INIT request\n", .{});
         teardownMount(st);
         return 1;
     };
@@ -2398,7 +2392,7 @@ fn cmdHandover(init: std.process.Init, args: []const []const u8) !u8 {
         return 1;
     };
     fuse_fs.restoreMaps(st, &owned) catch {
-        printErr("modelfs: cannot restore the inode and open-file tables after handover\n", .{});
+        diagFailed("modelfs: cannot restore the inode and open-file tables after handover\n", .{});
         teardownMount(st);
         return 1;
     };
@@ -2432,14 +2426,14 @@ fn cmdHandover(init: std.process.Init, args: []const []const u8) !u8 {
                     if (adoptUpdateToken(st, parsed.value.token)) |tok| {
                         st.update_token = tok;
                     } else {
-                        printErr("modelfs: cannot copy update token from {s} (out of memory); no ack, waiting CLI will time out\n", .{rp});
+                        diagFailed("modelfs: cannot copy update token from {s} (out of memory); no ack, waiting CLI will time out\n", .{rp});
                     }
                 } else |err| {
-                    printErr("modelfs: cannot decode {s} ({t}); no update token, no ack\n", .{ rp, err });
+                    diagFailed("modelfs: cannot decode {s} ({t}); no update token, no ack\n", .{ rp, err });
                 }
             } else |err| {
                 if (err != error.OpenFailed or open_errno != c.ENOENT)
-                    printErr("modelfs: cannot read {s} ({t} errno {d}); no update token, no ack\n", .{ rp, err, open_errno });
+                    diagFailed("modelfs: cannot read {s} ({t} errno {d}); no update token, no ack\n", .{ rp, err, open_errno });
             }
             _ = sys.unlink(rp);
         } else |_| {}

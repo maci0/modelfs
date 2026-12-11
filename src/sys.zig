@@ -406,7 +406,6 @@ pub fn fsCount(v: anytype) u64 {
     if (info.bits != 64) @compileError("fsCount expects a 64-bit statfs counter");
     return switch (info.signedness) {
         .unsigned => v,
-        // Bitcast signed two's-complement counter >= 2^63 without sign-extension.
         .signed => @as(u64, @bitCast(v)),
     };
 }
@@ -439,10 +438,8 @@ pub fn preadAll(fd: c_int, buf: []u8, off: u64) isize {
     var got: usize = 0;
     while (got < buf.len) {
         const pos = offT(off +| got) orelse return -c.EFBIG;
-        // Raw syscall returns `-errno` directly (no TLS errno clobber).
         const rc = linuxRead(fd, buf[got..], pos);
         if (rc < 0) {
-            // Retry EINTR; return `-errno` directly (never `-1`/EPERM).
             if (rc == -c.EINTR) continue;
             return rc;
         }
@@ -470,10 +467,8 @@ pub fn pwriteAll(fd: c_int, buf: []const u8, off: u64) isize {
     var put: usize = 0;
     while (put < buf.len) {
         const pos = offT(off +| put) orelse return -c.EFBIG;
-        // Raw syscall returns `-errno` directly.
         const rc = linuxWrite(fd, buf[put..], pos);
         if (rc < 0) {
-            // Retry EINTR; surface `-errno` directly.
             if (rc == -c.EINTR) continue;
             return rc;
         }
@@ -692,10 +687,8 @@ pub fn ftruncate(fd: c_int, size: u64) i32 {
 pub fn writeAll(fd: c_int, buf: []const u8) isize {
     var put: usize = 0;
     while (put < buf.len) {
-        // Raw syscall returns `-errno` directly.
         const rc = linuxWrite(fd, buf[put..], null);
         if (rc < 0) {
-            // Retry EINTR; return `-errno` directly.
             if (rc == -c.EINTR) continue;
             return rc;
         }
@@ -708,7 +701,6 @@ pub fn writeAll(fd: c_int, buf: []const u8) isize {
 /// Single `read(2)` retrying `EINTR`; other errors (including `SO_RCVTIMEO` `EAGAIN`) return `error.Read`.
 pub fn readOnce(fd: c_int, buf: []u8) !usize {
     while (true) {
-        // Raw syscall returns `-errno` directly so EINTR is never misread.
         const rc = linuxRead(fd, buf, null);
         if (rc >= 0) return @intCast(rc);
         if (rc != -c.EINTR) return error.Read;

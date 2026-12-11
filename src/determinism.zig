@@ -98,7 +98,6 @@ test "wall clock and sleep are read only through the sys.zig clock door" {
         defer std.testing.allocator.free(src);
         try expectClean(name, src, &clock_patterns);
     }
-    // Confirm `sys.zig` actually owns the clock door.
     const sys_src = try readModule(io, "sys.zig");
     defer std.testing.allocator.free(sys_src);
     try std.testing.expect(firstPattern(sys_src, &clock_patterns) != null);
@@ -111,7 +110,6 @@ test "entropy is read through io.randomSecure, never the kernel directly" {
         defer std.testing.allocator.free(src);
         try expectClean(name, src, &entropy_patterns);
     }
-    // Confirm handover tokens use injected `io.randomSecure`.
     const ho = try readModule(io, "handover.zig");
     defer std.testing.allocator.free(ho);
     try std.testing.expect(std.mem.find(u8, ho, "io.randomSecure") != null);
@@ -181,7 +179,6 @@ test "the scanned module list is exactly what root.zig imports" {
             return error.UnscannedModule;
         }
     }
-    // Guard against parser matching zero imports.
     try std.testing.expect(seen >= modules.len);
     for (modules) |m| {
         if (std.mem.find(u8, src, m) == null) {
