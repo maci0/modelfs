@@ -812,10 +812,15 @@ pub const Store = struct {
     pub fn ensureLayout(self: *const Store) i32 {
         // Tighten cache root to 0700 so unprivileged local uids cannot search it or
         // race `status.json.tmp.<pid>` / `update.req` / `update.ack` with symlinks.
+        // Fail closed when the root/subdirs cannot be created or tightened: silently
+        // keeping a legacy 0755 root would report a hardened layout that is not.
         {
             var rbuf: [sys.c.PATH_MAX]u8 = undefined;
             const rp = sys.joinZ(&rbuf, self.cache, "") catch return -sys.c.ENAMETOOLONG;
-            tightenCacheDir(rp);
+            const mrc = sys.mkdirAll(std.mem.span(rp), cache_dir_mode);
+            if (mrc != 0) return mrc;
+            const trc = tightenCacheDir(rp);
+            if (trc != 0) return trc;
         }
         var buf: [sys.c.PATH_MAX]u8 = undefined;
         for ([_][]const u8{ "data", "meta", "pin" }) |sub| {
@@ -824,17 +829,21 @@ pub const Store = struct {
             if (rc != 0) return rc;
             // `mkdirAll` leaves existing dir modes intact; tighten legacy 0755 dirs
             // via `O_DIRECTORY|O_NOFOLLOW` `fchmod` so planted symlinks cannot steer it.
-            tightenCacheDir(p);
+            const trc = tightenCacheDir(p);
+            if (trc != 0) return trc;
         }
         return 0;
     }
 
-    /// Best-effort 0700 `fchmod` on a cache dir via `O_DIRECTORY|O_NOFOLLOW`.
-    fn tightenCacheDir(path_z: [*:0]const u8) void {
+    /// `O_DIRECTORY|O_NOFOLLOW` `fchmod` to `cache_dir_mode`; returns `-errno` when the
+    /// dir cannot be opened or tightened, so `ensureLayout` fails closed instead of
+    /// reporting success over a looser (e.g. legacy `0755`) cache root.
+    fn tightenCacheDir(path_z: [*:0]const u8) i32 {
         const fd = sys.open(path_z, c.O_RDONLY | c.O_DIRECTORY | c.O_NOFOLLOW, 0);
-        if (fd < 0) return;
+        if (fd < 0) return sys.negErrno();
         defer sys.close(fd);
-        _ = c.fchmod(fd, cache_dir_mode);
+        if (c.fchmod(fd, cache_dir_mode) != 0) return sys.negErrno();
+        return 0;
     }
 
     /// `lstat` on shared origin so planted final symlinks surface as `S_IFLNK` and
@@ -933,7 +942,8 @@ pub const Store = struct {
         const p = self.cachePinPath(&buf, rel) catch return -c.ENAMETOOLONG;
         if (on) {
             const parent = sys.parentOf(std.mem.span(p));
-            _ = sys.mkdirAll(parent, cache_dir_mode);
+            const mrc = sys.mkdirAll(parent, cache_dir_mode);
+            if (mrc != 0) return mrc;
             return sys.writeFileOwnerOnly(p, "");
         }
         const rc = sys.unlink(p);
@@ -1215,7 +1225,10 @@ pub const Store = struct {
         else
             sys.writeFileOwnerOnly(path_z, data);
         if (w != -c.ENOENT) return w;
-        _ = sys.mkdirAll(sys.parentOf(std.mem.span(path_z)), cache_dir_mode);
+        const mrc = sys.mkdirAll(sys.parentOf(std.mem.span(path_z)), cache_dir_mode);
+        // Surface the parent-create errno instead of masking it behind the retry's
+        // ENOENT; callers log `-w` as the failure cause.
+        if (mrc != 0) return mrc;
         return if (durable)
             sys.writeFileOwnerOnlyDurable(path_z, data)
         else
@@ -2298,9 +2311,14 @@ pub const Store = struct {
         if (w == -c.ENOENT) {
             // Lazy-create `.cluster/manifests` on ENOENT (matches lease publish; avoids
             // per-publish failed mkdirs). PATH_MAX errors fail on the retry write below.
+            // Surface mkdir errno instead of masking it behind the retry's ENOENT.
             var mid: [sys.c.PATH_MAX]u8 = undefined;
             if (self.manifestsDirPath(&mid)) |d| {
-                _ = sys.mkdirAll(std.mem.span(d), 0o755);
+                const mrc = sys.mkdirAll(std.mem.span(d), 0o755);
+                if (mrc != 0) {
+                    std.log.warn("piece manifest publish failed for {s} (errno {d}); retried on next close", .{ file.rel, -mrc });
+                    return;
+                }
             } else |_| {}
             w = sys.writeFileNoFollow(ztmp, enc);
         }
@@ -3493,12 +3511,19 @@ pub const Store = struct {
         // lazy `mkdirAll` on ENOENT avoids mkdir walks on reopen.
         var fd = sys.open(p, c.O_RDWR | c.O_CREAT | c.O_NOFOLLOW, cache_data_mode);
         if (fd < 0 and sys.errno() == c.ENOENT) {
-            _ = sys.mkdirAll(parent, cache_dir_mode);
+            const mrc = sys.mkdirAll(parent, cache_dir_mode);
+            if (mrc != 0) return mrc;
             fd = sys.open(p, c.O_RDWR | c.O_CREAT | c.O_NOFOLLOW, cache_data_mode);
         }
         if (fd < 0) return sys.negErrno();
-        // Tighten legacy 0644 files (`O_CREAT` ignores mode on existing files).
-        _ = c.fchmod(fd, cache_data_mode);
+        // Tighten legacy 0644 files (`O_CREAT` ignores mode on existing files);
+        // fail closed (close + `-errno`) rather than caching bytes in a file whose
+        // documented 0600 mode was not actually enforced.
+        if (c.fchmod(fd, cache_data_mode) != 0) {
+            const e = sys.negErrno();
+            sys.close(fd);
+            return e;
+        }
         if (sys.ftruncate(fd, file.size) != 0) {
             const e = sys.negErrno();
             sys.close(fd);
@@ -3946,7 +3971,12 @@ pub const Store = struct {
             if (self.files.contains(rel)) return false;
             if (self.purgeEpochLocked(rel) != epoch0) return false;
             if (self.disk_ops.contains(rel)) return false;
-            self.disk_ops.put(self.gpa, rel, {}) catch return false;
+            // OOM claiming `disk_ops`: skip culling this victim and log the reason
+            // (matches the sibling `punchDiskCulled` path).
+            self.disk_ops.put(self.gpa, rel, {}) catch {
+                std.log.warn("unclaimed-byte punch skipped for {s}; cannot claim disk-op ownership; bytes stay cached", .{rel});
+                return false;
+            };
         }
         var mutated = false;
         defer {
@@ -7474,6 +7504,29 @@ test "ensureLayout preserves mkdirAll errors for non-directory paths" {
         try std.testing.expectEqual(@as(i32, 0), sys.unlink(path));
     }
     try std.testing.expectEqual(@as(i32, 0), st.ensureLayout());
+}
+
+test "tightenCacheDir and setPin surface mkdir/open errnos instead of swallowing them" {
+    var cb: [128]u8 = undefined;
+    const cache_d = try sys.scratchDir(&cb, "modelfs-c-tighten-error");
+    defer sys.deleteTree(std.testing.io, cache_d);
+
+    var st = Store.init(std.testing.allocator, std.testing.io, cache_d, cache_d, 16);
+    defer st.deinit();
+    try std.testing.expectEqual(@as(i32, 0), st.ensureLayout());
+
+    // Missing path: open fails ENOENT and the errno reaches the caller (the old
+    // `void` helper returned silently and `ensureLayout` reported success).
+    var zb: [sys.c.PATH_MAX]u8 = undefined;
+    const missing = try sys.joinZ(&zb, cache_d, "no-such-dir");
+    try std.testing.expectEqual(@as(i32, -c.ENOENT), Store.tightenCacheDir(missing));
+
+    // Regular file where the pin parent must be created: setPin reports the
+    // mkdir errno rather than masking it behind a retry-open ENOENT.
+    var fb: [sys.c.PATH_MAX]u8 = undefined;
+    const blocker = try st.cacheSubPath(&fb, "pin", "blocker");
+    try std.testing.expectEqual(@as(i32, 0), sys.writeFile(blocker, ""));
+    try std.testing.expectEqual(@as(i32, -c.ENOTDIR), st.setPin("blocker/x.bin", true));
 }
 
 test "openCache creates owner-only data files and tightens leftovers" {

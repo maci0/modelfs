@@ -755,7 +755,13 @@ pub const Catalog = struct {
         // on ENOENT to avoid per-tick `mkdirAll` NFS round trips.
         var w = sys.writeFileNoFollow(ztmp, json);
         if (w == -c.ENOENT) {
-            _ = sys.mkdirAll(std.mem.span(dir), 0o755);
+            // Surface mkdir failure as the publish errno instead of masking it
+            // behind the retry write's (usually identical) ENOENT.
+            const mrc = sys.mkdirAll(std.mem.span(dir), 0o755);
+            if (mrc != 0) {
+                self.notePublishFail(zpath, mrc);
+                return;
+            }
             w = sys.writeFileNoFollow(ztmp, json);
         }
         if (w != 0) {

@@ -716,11 +716,18 @@ pub fn readOnce(fd: c_int, buf: []u8) !usize {
 }
 
 /// Writes `data` at `path`, enforcing `mode` via `fchmod` (overrides umask/pre-existing
-/// mode) and `fsync`ing before `closeWrite` when `durable` is true.
+/// mode) and `fsync`ing before `closeWrite` when `durable` is true. A failed `fchmod`
+/// fails closed with `-errno` and closes the fd: callers document `mode` as enforced
+/// (e.g. `0600` sidecars/pins), so silently keeping a looser pre-existing mode loses
+/// the guarantee. Mirrors `hf.fetchOne`'s staged-file `fchmod` gate.
 fn writeFileFull(path: [*:0]const u8, data: []const u8, extra_flags: c_int, durable: bool, mode: c.mode_t) i32 {
     const fd = open(path, c.O_WRONLY | c.O_CREAT | c.O_TRUNC | extra_flags, mode);
     if (fd < 0) return negErrno();
-    _ = c.fchmod(fd, mode);
+    if (c.fchmod(fd, mode) != 0) {
+        const e = negErrno();
+        _ = closeWrite(fd);
+        return e;
+    }
     const n = writeAll(fd, data);
     if (n < 0) {
         _ = closeWrite(fd);
@@ -1825,4 +1832,26 @@ test "writeFileExec sets 0755 permissions and selfExe resolves" {
     try std.testing.expect(exe.ptr == exe_buf[0..].ptr);
     var exe_buf2: [c.PATH_MAX]u8 = undefined;
     try std.testing.expectEqualStrings(exe, try selfExe(std.testing.io, &exe_buf2));
+}
+
+test "writeFileOwnerOnly tightens a pre-existing world-readable file to 0600" {
+    var db: [128]u8 = undefined;
+    const scratch = try scratchDir(&db, "modelfs-test-owneronly-tighten");
+    defer deleteTree(std.testing.io, scratch);
+    var pb: [192]u8 = undefined;
+    const path = try std.mem.printSentinel(&pb, "{s}/meta.pieces", .{scratch}, 0);
+
+    try std.testing.expectEqual(@as(i32, 0), writeFile(path, "old"));
+    try std.testing.expectEqual(@as(i32, 0), chmod(path, 0o644));
+    var st: c.struct_stat = undefined;
+    try std.testing.expectEqual(@as(i32, 0), statPath(path, &st));
+    try std.testing.expectEqual(@as(c.mode_t, 0o644), st.st_mode & 0o777);
+
+    // `fchmod` in `writeFileFull` must override the pre-existing mode; a silent
+    // failure there would leave the documented 0600 guarantee unenforced.
+    try std.testing.expectEqual(@as(i32, 0), writeFileOwnerOnly(path, "new\n"));
+    try std.testing.expectEqual(@as(i32, 0), statPath(path, &st));
+    try std.testing.expectEqual(@as(c.mode_t, 0o600), st.st_mode & 0o777);
+    var rb: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("new\n", try readFileBuf(&rb, path));
 }

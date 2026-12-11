@@ -374,7 +374,10 @@ pub fn replaceVerifiedPath(io: std.Io, dest_path: []const u8, asset_bytes: []con
     const sfd = sys.open(staged, sys.c.O_WRONLY | sys.c.O_CREAT | sys.c.O_EXCL | sys.c.O_NOFOLLOW | sys.c.O_NONBLOCK, 0o755);
     if (sfd < 0) return error.WriteFailed;
     defer sys.close(sfd);
-    _ = sys.c.fchmod(sfd, 0o755);
+    if (sys.c.fchmod(sfd, 0o755) != 0) {
+        _ = sys.unlink(staged);
+        return error.WriteFailed;
+    }
     if (sys.writeAll(sfd, asset_bytes) < 0) {
         _ = sys.unlink(staged);
         return error.WriteFailed;
