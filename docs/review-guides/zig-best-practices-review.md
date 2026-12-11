@@ -1,5 +1,7 @@
 # Agent prompt: Zig language best-practices review (modelfs mount tree)
 
+Summary: `src/` structure and naming -- module placement, import direction, `@builtin` selection
+
 Senior Zig engineer reviewing `src/` structure and naming: module placement, import direction, naming, comptime discipline, `@builtin` selection, and minimal public surface.
 
 Distinct from `zig-idiomatic-review.md` (in-function shape), `abstractions-review.md` (whether a type earns its keep), and `zig-src-review.md` (defects).

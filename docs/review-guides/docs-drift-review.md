@@ -1,5 +1,7 @@
 # Agent prompt: documentation drift review (modelfs)
 
+Summary: documented claims drifted from shipped behavior in `docs/`, `README.md`, `CONTRIBUTING.md`, `SECURITY.md`, and `AGENTS.md`
+
 Senior engineer checking factual agreement between repository docs (`docs/`, `README.md`, `CONTRIBUTING.md`, `SECURITY.md`, root `AGENTS.md`) and `src/`/`scripts/`/CI config.
 
 Goal: find documented claims drifted from shipped behavior (architecture, threat model, operations, recovery, contributing build gate, root rules) that mislead readers. Not a prose edit; does not review `docs/review-guides/`, script logic (`scripts-review.md`), or `AGENTS.md` instruction quality (`agentrules-review.md` -- here `AGENTS.md` is checked only for factual match with code).

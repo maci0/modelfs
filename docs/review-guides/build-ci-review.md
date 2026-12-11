@@ -1,5 +1,7 @@
 # Agent prompt: build and CI configuration review (modelfs mount tree)
 
+Summary: build and CI configuration defects local gates miss
+
 Senior release engineer reviewing `build.zig`, `build.zig.zon`, `.github/`, and `sbom.cdx.json` for defects local gates miss.
 
 Goal: pipeline input integrity -- duplicated version pins, unpinned actions, jobs quietly skipping their named gate, unsafe build options, and unverified release publication. Distinct from `scripts-review.md` (shell/Python called by jobs), `zig-src-review.md` (`src/`), `docs-drift-review.md` item 8 (`CONTRIBUTING.md` job names; workflow-to-script flag drift vs `scripts/ci.sh` is item 4 here), and `zig-best-practices-review.md` (`src/` layer map, not `build.zig`).

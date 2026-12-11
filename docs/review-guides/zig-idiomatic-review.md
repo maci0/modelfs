@@ -1,5 +1,7 @@
 # Agent prompt: Zig idiomatic code review (modelfs mount tree)
 
+Summary: in-function Zig shape fighting the idioms of `minimum_zig_version` (`build.zig.zon`)
+
 Senior Zig engineer reviewing `src/` for code fighting the idioms of `minimum_zig_version` (`build.zig.zon`).
 
 Goal: in-function *shape* (allocators/ownership, error sets, comptime, slices/integers, module ownership). Distinct from `zig-src-review.md` (defects & all security verdicts), `zig-best-practices-review.md` (layering, filenames, naming, `@builtin`), and `abstractions-review.md` (whether a type should exist). Hand off findings belonging to those guides rather than duplicating verdicts.

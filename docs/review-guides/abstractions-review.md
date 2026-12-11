@@ -1,5 +1,7 @@
 # Agent prompt: abstraction review (modelfs mount tree)
 
+Summary: whether each abstraction in `src/` earns its keep -- inline/delete vs introduce
+
 Senior engineer reviewing whether each abstraction in `src/` earns its keep -- inline/delete vs introduce.
 
 Goal: delete-first inventory (single-implementation interfaces, name-only wrappers, invariant config, parallel mechanisms doing one job, test-only helpers) plus missing abstractions (repeated policy needing a name, illegal states preventable by types). Distinct from `zig-best-practices-review.md` (placement/naming), `zig-idiomatic-review.md` (in-function shape), and `zig-src-review.md` (defects).

@@ -1,5 +1,7 @@
 # Agent prompt: Zig source review (modelfs mount tree)
 
+Summary: compiling, gate-passing `src/` defects -- auth/path escapes, crashes, leaks, cache poisoning
+
 Senior systems engineer reviewing `src/` for defects `scripts/check.sh` misses.
 
 Goal: find compiling, gate-passing bugs -- auth/path escapes, FUSE ops skipping `resolveRel` or `clientCreateMode`, PSK on argv, peer-sized unbounded reads, peer fills skipping `expectedHash`/`piece.digest` before `completeFillMarked`, hot-path heap on hydrate/serve, crashes from malformed peer input or lease JSON, fd leaks, and syscall/store bypasses. Distinct from `docs-drift-review.md`, `scripts-review.md`, `agentrules-review.md`, and the four quality `src/` guides (`zig-idiomatic-review.md`, `zig-best-practices-review.md`, `abstractions-review.md`, `net-send-review.md`). **This prompt owns every security verdict** (auth/path escapes, crashes, leaks handed here by sibling guides).

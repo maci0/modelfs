@@ -1,5 +1,7 @@
 # Agent prompt: peer transfer path review (modelfs mount tree)
 
+Summary: peer transfer contract in `src/peer.zig` and `src/discover.zig` -- source selection, deadlines, saturation
+
 Senior networking engineer reviewing peer send/fetch in `src/peer.zig` and `src/discover.zig`.
 
 Goal: transfer contract (source selection, fallback ladder, retry/singleflight, deadlines, saturation, failure counters) -- bugs here silently degrade the fleet to origin speed or stall readers without crashing. Distinct from `zig-src-review.md` (auth, path containment, crashes -- hand those verdicts there) and `zig-idiomatic-review.md` (code shape).
@@ -14,11 +16,11 @@ Goal: transfer contract (source selection, fallback ladder, retry/singleflight, 
 ## Transfer contract
 
 Read `docs/architecture.md` sections "Path score" and "Auth and HTTP" first. Invariants:
-1. **One piece, one source**: fills claim via `Store.beginFill`; no second concurrent source (two sources racing into `completeFill` relies solely on generation check against torn marks -> P0).
+1. **One piece, one source**: fills claim via `Store.beginFill`; no second concurrent source (two sources racing into `completeFillMarked` relies solely on generation check against torn marks -> P0).
 2. **Unidirectional fallback ladder**: peer `/data` -> next path -> origin; never loops. Re-entering a tried rung or uncounted fallback -> P1.
 3. **One miss blocks one reader for one piece**: no background striping or whole-file read-ahead (OOMed UMA; documented non-goal; reintroducing -> P0).
 4. **Origin-only after local write** (`Store.wroteLocally`): peer pieces may predate the local write.
-5. **No unverified peer admission**: `expectedHash` -> `piece.digest` -> `completeFill` (security verdict is `zig-src-review.md` item 7; here ensure no fetch route reaches `completeFill` skipping it).
+5. **No unverified peer admission**: `expectedHash` -> `piece.digest` -> `completeFillMarked` (security verdict is `zig-src-review.md` item 7; here ensure no fetch route reaches `completeFillMarked` skipping it). `completeFill` is the `marked_out=null` wrapper in `src/store.zig`; a peer route using it drops the discard-retry signal -> finding here, P0 verdict in `zig-src-review.md`.
 
 ## Checklist
 
