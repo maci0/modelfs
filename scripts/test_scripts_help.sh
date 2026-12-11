@@ -123,6 +123,26 @@ probe_out="$(python3 "${SCRIPTS_DIR}/peer_auth_probe.py" 127.0.0.1 abc 2>&1)" &&
 [[ "${probe_rc}" -eq 2 ]] || fail "peer_auth_probe.py with a non-numeric port exited ${probe_rc}, want 2: ${probe_out}"
 [[ "${probe_out}" == *"1..65535"* ]] || fail "peer_auth_probe.py omitted the port range: ${probe_out}"
 
+# status_stat.py is the single status-counter reader for the cluster harnesses:
+# strict int only (float/bool/string/missing -> fallback, never truncated).
+stat_doc='{"stats":{"fills_peer":3,"fill_err_verify":0}}'
+stat_got="$(python3 "${SCRIPTS_DIR}/status_stat.py" fills_peer <<<"${stat_doc}")"
+[[ "${stat_got}" == "3" ]] || fail "status_stat.py fills_peer did not read 3"
+stat_got="$(python3 "${SCRIPTS_DIR}/status_stat.py" fill_err_verify --fallback n/a <<<"${stat_doc}")"
+[[ "${stat_got}" == "0" ]] || fail "status_stat.py fill_err_verify did not read 0"
+for bad_doc in '{"stats":{"fills_peer":3.9}}' '{"stats":{"fills_peer":true}}' \
+    '{"stats":{"fills_peer":"3"}}' '{"stats":{}}' 'not json' ''; do
+    stat_got="$(python3 "${SCRIPTS_DIR}/status_stat.py" fills_peer <<<"${bad_doc}")"
+    [[ "${stat_got}" == "0" ]] \
+        || fail "status_stat.py accepted non-int/missing fills_peer in: ${bad_doc}"
+    stat_got="$(python3 "${SCRIPTS_DIR}/status_stat.py" fills_peer --fallback n/a <<<"${bad_doc}")"
+    [[ "${stat_got}" == "n/a" ]] \
+        || fail "status_stat.py fallback n/a not used for: ${bad_doc}"
+done
+stat_rc=0
+python3 "${SCRIPTS_DIR}/status_stat.py" fills_peer --bogus x <<<"${stat_doc}" >/dev/null 2>&1 || stat_rc=$?
+[[ "${stat_rc}" -eq 2 ]] || fail "status_stat.py --bogus exited ${stat_rc}, want 2"
+
 # Verify release_notes.sh extracts only the requested CHANGELOG.md version section.
 notes_body="$("${SCRIPTS_DIR}/release_notes.sh" "${zon_pin}")"
 [[ "${notes_body}" == *"- "* ]] || fail "release_notes.sh ${zon_pin} printed no entry: ${notes_body}"

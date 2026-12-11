@@ -152,7 +152,7 @@ while :; do
     STATUS_OUT="$("${MODELFS_BIN}" status --cache "${TEMP_DIR}/node_2_cache" 2>/dev/null)" && STATUS_RC=0 || STATUS_RC=$?
     FILLS=0
     if [[ "${STATUS_RC}" -eq 0 ]]; then
-        FILLS="$(python3 -c 'import json,sys; print(int(json.load(sys.stdin)["stats"]["fills_peer"]))' <<<"${STATUS_OUT}" 2>/dev/null || echo 0)"
+        FILLS="$(python3 "${SCRIPTS_DIR}/status_stat.py" fills_peer <<<"${STATUS_OUT}")"
     fi
     if [[ "${FILLS}" -gt 0 ]]; then
         echo "✓ Node spark_2 filled ${FILLS} piece(s) from peers"

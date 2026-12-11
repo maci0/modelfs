@@ -442,7 +442,7 @@ echo "=== verifying peer piece exchange over the network ==="
 PEER_FILL_DEADLINE="$(mono_deadline_s 20)"
 while :; do
     STATUS_OUT="$(ssh "${ssh_opts[@]}" "ubuntu@${C2_IP}" "/home/ubuntu/modelfs status --cache /home/ubuntu/cache 2>/dev/null || true")"
-    FILLS_PEER="$(python3 -c 'import json,sys; print(int(json.load(sys.stdin)["stats"]["fills_peer"]))' <<<"${STATUS_OUT}" 2>/dev/null || echo 0)"
+    FILLS_PEER="$(python3 "${SCRIPTS_DIR}/status_stat.py" fills_peer <<<"${STATUS_OUT}")"
     if [[ "${FILLS_PEER}" -gt 0 ]]; then
         echo "✓ client 2 filled ${FILLS_PEER} piece(s) from peers (not origin)"
         break
@@ -470,8 +470,8 @@ echo "=== integrity held across the cluster ==="
 for vm in "${C1_VM}" "${C2_VM}" "${C3_VM}"; do
     ip="${VM_IP[$vm]}"
     STATUS_OUT="$(ssh "${ssh_opts[@]}" "ubuntu@${ip}" "/home/ubuntu/modelfs status --cache /home/ubuntu/cache 2>/dev/null || true")"
-    VERIFY_FAIL="$(python3 -c 'import json,sys; print(int(json.load(sys.stdin)["stats"]["fill_err_verify"]))' <<<"${STATUS_OUT}" 2>/dev/null || echo n/a)"
-    SERVE_FAIL="$(python3 -c 'import json,sys; print(int(json.load(sys.stdin)["stats"]["serve_verify_fail"]))' <<<"${STATUS_OUT}" 2>/dev/null || echo n/a)"
+    VERIFY_FAIL="$(python3 "${SCRIPTS_DIR}/status_stat.py" fill_err_verify --fallback n/a <<<"${STATUS_OUT}")"
+    SERVE_FAIL="$(python3 "${SCRIPTS_DIR}/status_stat.py" serve_verify_fail --fallback n/a <<<"${STATUS_OUT}")"
     if [[ "${VERIFY_FAIL}" != "0" || "${SERVE_FAIL}" != "0" ]]; then
         echo "Error: ${vm} integrity counters nonzero (fill_err_verify=${VERIFY_FAIL}, serve_verify_fail=${SERVE_FAIL})" >&2
         exit 1
