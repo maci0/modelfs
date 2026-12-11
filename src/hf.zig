@@ -430,6 +430,13 @@ fn fetchOne(
     auth: []const std.http.Header,
     body_buf: []u8,
 ) !void {
+    // Refuse planted intermediate symlink components under the origin before
+    // `mkdirAll`/`.part` open/`rename` below follow them outside `origin`.
+    const irc = sys.intermediatesOk(origin, rel);
+    if (irc != 0 and irc != -sys.c.ENOENT) {
+        std.log.err("refusing symlink intermediate for {s} on the origin (errno {d})", .{ rel, -irc });
+        return error.MakeDirFailed;
+    }
     const parent = sys.parentOf(rel);
     // Refuse a planted intermediate symlink: `mkdirAll` follows ancestor
     // links and the `.part` open/rename would land outside the origin.
@@ -587,6 +594,24 @@ test "stagePartial lands a part file at 0600 under a permissive umask and tighte
     sys.close(again);
     try std.testing.expectEqual(@as(i32, 0), sys.lstatPath(part, &st));
     try std.testing.expectEqual(@as(c.mode_t, 0o600), st.st_mode & 0o777);
+}
+
+test "intermediatesOk gate names the pull staging refusal" {
+    // `fetchOne` refuses a planted intermediate symlink under the origin
+    // before `mkdirAll`/`.part` open follows it; pin the errno mapping via
+    // the shared `sys.intermediatesOk` core it calls.
+    var dir_buf: [128]u8 = undefined;
+    const origin = try sys.scratchDir(&dir_buf, "modelfs-hf-intok");
+    defer sys.deleteTree(std.testing.io, origin);
+    var zb: [256]u8 = undefined;
+    var oz: [256]u8 = undefined;
+    const link = try sys.toZ(&oz, try std.mem.print(&zb, "{s}/sub", .{origin}));
+    try std.testing.expectEqual(@as(i32, 0), sys.c.symlink("/tmp", link));
+    const irc = sys.intermediatesOk(origin, "sub/model.bin");
+    try std.testing.expectEqual(@as(i32, -sys.c.ELOOP), irc);
+    // Top-level and not-yet-created parents pass the gate (mkdirAll runs next).
+    try std.testing.expectEqual(@as(i32, 0), sys.intermediatesOk(origin, "model.bin"));
+    try std.testing.expectEqual(@as(i32, -sys.c.ENOENT), sys.intermediatesOk(origin, "fresh/model.bin"));
 }
 
 test "revision slashes are encoded as one URL segment" {

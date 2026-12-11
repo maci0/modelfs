@@ -180,6 +180,32 @@ pub fn appendExt(buf: []u8, src: [*:0]const u8, ext: []const u8) ![*:0]u8 {
     return buf[0 .. base.len + ext.len :0];
 }
 
+/// Refuses symlink (or non-dir) intermediate components of `root/rel`
+/// (`lstat` per prefix up to the parent). `O_NOFOLLOW` covers only the final
+/// component, so this is the steady-state guard for by-path ops
+/// (create/unlink/rename/mkdir/chmod, `hf.pull` staging) where the kernel
+/// would otherwise follow a planted intermediate symlink out of `root`.
+/// TOCTOU swap after the check still needs `openat2(RESOLVE_BENEATH)`;
+/// ancestors above `root` (cloned worktrees, symlinked mounts) pass.
+pub fn intermediatesOk(root: []const u8, rel: []const u8) i32 {
+    if (std.mem.indexOfScalar(u8, rel, '/') == null) return 0;
+    var buf: [c.PATH_MAX]u8 = undefined;
+    var prefix_len: usize = 0;
+    var it = std.mem.splitScalar(u8, rel, '/');
+    while (it.next()) |seg| {
+        if (it.peek() == null) break;
+        const cur_rel = if (prefix_len == 0) seg else rel[0 .. prefix_len + 1 + seg.len];
+        const cur = joinZ(&buf, root, cur_rel) catch return -c.ENAMETOOLONG;
+        var lst: c.struct_stat = undefined;
+        const rc = lstatPath(cur, &lst);
+        if (rc != 0) return rc;
+        if ((lst.st_mode & c.S_IFMT) == c.S_IFLNK) return -c.ELOOP;
+        if ((lst.st_mode & c.S_IFMT) != c.S_IFDIR) return -c.ENOTDIR;
+        prefix_len += seg.len + 1;
+    }
+    return 0;
+}
+
 /// `mkdir -p`: existing dirs succeed; planted final symlinks/non-dirs fail
 /// `-ELOOP`/`-ENOTDIR`. Ancestor symlinks pass (kernel resolves them on
 /// `mkdir`); only the final component is link-checked, so cloned/symlinked
@@ -538,30 +564,6 @@ pub fn statfsNoFollow(path: [*:0]const u8, vs: *c.struct_statfs) i32 {
     const lk = fstatNotLink(fd);
     if (lk != 0) return lk;
     return fstatfs(fd, vs);
-}
-
-/// Refuses symlink (or non-dir) intermediate components of `root`/`rel`
-/// (`relOk`-shaped, no `.`/`..`): `lstat`s each prefix under `root` up to the
-/// parent of `rel`. Returns `-ELOOP`/`-ENOTDIR`/lookup errno, else 0.
-/// Closes the steady-state planted-link redirect `O_NOFOLLOW` cannot (final
-/// component only); residual TOCTOU swap needs `openat2(RESOLVE_BENEATH)`.
-pub fn intermediatesOk(root: []const u8, rel: []const u8) i32 {
-    if (std.mem.indexOfScalar(u8, rel, '/') == null) return 0;
-    var buf: [c.PATH_MAX]u8 = undefined;
-    var prefix_len: usize = 0;
-    var it = std.mem.splitScalar(u8, rel, '/');
-    while (it.next()) |seg| {
-        if (it.peek() == null) break;
-        const cur_rel = if (prefix_len == 0) seg else rel[0 .. prefix_len + 1 + seg.len];
-        const cur = joinZ(&buf, root, cur_rel) catch return -c.ENAMETOOLONG;
-        var lst: c.struct_stat = undefined;
-        const rc = lstatPath(cur, &lst);
-        if (rc != 0) return rc;
-        if ((lst.st_mode & c.S_IFMT) == c.S_IFLNK) return -c.ELOOP;
-        if ((lst.st_mode & c.S_IFMT) != c.S_IFDIR) return -c.ENOTDIR;
-        prefix_len += seg.len + 1;
-    }
-    return 0;
 }
 
 pub fn mkdir(path: [*:0]const u8, mode: c.mode_t) i32 {
@@ -1175,7 +1177,7 @@ test "mkdirAll twice converges and refuses a file or symlink at the name" {
     try std.testing.expectEqual(@as(c.mode_t, c.S_IFDIR), vst.st_mode & c.S_IFMT);
 }
 
-test "intermediatesOk refuses a planted intermediate symlink, admits missing parents" {
+test "intermediatesOk refuses planted symlink and non-dir prefixes, admits missing parents" {
     var db: [128]u8 = undefined;
     var ob: [128]u8 = undefined;
     const root = try scratchDir(&db, "modelfs-intok-root");
@@ -1183,16 +1185,34 @@ test "intermediatesOk refuses a planted intermediate symlink, admits missing par
     const outside = try scratchDir(&ob, "modelfs-intok-outside");
     defer deleteTree(std.testing.io, outside);
 
+    // Top-level rel: no intermediates to check.
+    try std.testing.expectEqual(@as(i32, 0), intermediatesOk(root, "file.bin"));
+    // Missing parent surfaces ENOENT (callers decide fall-through).
+    try std.testing.expectEqual(@as(i32, -c.ENOENT), intermediatesOk(root, "gone/file.bin"));
+
+    var zb: [192]u8 = undefined;
+    const real = try std.mem.print(&zb, "{s}/real", .{root});
+    try std.testing.expectEqual(@as(i32, 0), mkdirAll(real, 0o755));
+    try std.testing.expectEqual(@as(i32, 0), intermediatesOk(root, "real/file.bin"));
+
+    var fb: [192]u8 = undefined;
+    var fz: [192]u8 = undefined;
+    const afile = try std.mem.print(&fb, "{s}/afile", .{root});
+    try std.testing.expectEqual(@as(i32, 0), writeFile(try toZ(&fz, afile), "x"));
+    try std.testing.expectEqual(@as(i32, -c.ENOTDIR), intermediatesOk(root, "afile/file.bin"));
+
     var lb: [c.PATH_MAX]u8 = undefined;
     var lz: [c.PATH_MAX]u8 = undefined;
     const link = try joinZ(&lb, root, "sub");
     const outside_z = try toZ(&lz, outside);
     try std.testing.expectEqual(@as(i32, 0), c.symlink(outside_z, link));
-
     try std.testing.expectEqual(@as(i32, -c.ELOOP), intermediatesOk(root, "sub/file.bin"));
-    try std.testing.expectEqual(@as(i32, 0), intermediatesOk(root, "file.bin"));
-    // Missing parent keeps callers' create path (mkdir/open ENOENT), not a refusal.
-    try std.testing.expectEqual(@as(i32, -c.ENOENT), intermediatesOk(root, "gone/file.bin"));
+
+    var pb: [192]u8 = undefined;
+    var pz: [192]u8 = undefined;
+    const link2 = try std.mem.print(&pb, "{s}/planted", .{root});
+    try std.testing.expectEqual(@as(i32, 0), c.symlink("real", try toZ(&pz, link2)));
+    try std.testing.expectEqual(@as(i32, -c.ELOOP), intermediatesOk(root, "planted/file.bin"));
 }
 
 test "errno follows a failed libc call" {

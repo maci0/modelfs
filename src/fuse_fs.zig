@@ -2582,6 +2582,8 @@ export fn ll_readdir(req: fuse.fuse_req_t, ino: fuse.fuse_ino_t, size: usize, of
     var rel: []const u8 = "";
     const rerr = resolveRel(p, -c.ENOENT, &rel);
     if (rerr != 0) return replyErr(req, rerr);
+    const irc = st.store.originIntermediatesOk(rel);
+    if (irc != 0) return replyErr(req, irc);
     var opbuf: [c.PATH_MAX]u8 = undefined;
     const op = st.store.originPath(&opbuf, rel) catch return replyErr(req, c.ENAMETOOLONG);
     // O_NOFOLLOW blocks listing a planted directory symlink's target (no TOCTOU window).

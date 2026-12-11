@@ -7888,6 +7888,57 @@ test "origin access refuses an intermediate symlink component" {
     try std.testing.expectEqualStrings("model", rbuf[0..5]);
 }
 
+test "origin mutators refuse an intermediate symlink component" {
+    // By-path mutators (unlink/rename/mkdir/rmdir/statfs) must not follow a
+    // planted intermediate dir symlink outside the origin; ENOENT parents
+    // still fall through so FUSE-retry convergence and new-dir mkdirs work.
+    const gpa = std.testing.allocator;
+    var ob: [128]u8 = undefined;
+    var cb: [128]u8 = undefined;
+    const origin_d = try sys.scratchDir(&ob, "modelfs-o-intmut");
+    defer sys.deleteTree(std.testing.io, origin_d);
+    const cache_d = try sys.scratchDir(&cb, "modelfs-c-intmut");
+    defer sys.deleteTree(std.testing.io, cache_d);
+
+    var st = Store.init(gpa, std.testing.io, origin_d, cache_d, 16);
+    defer st.deinit();
+    try std.testing.expectEqual(@as(i32, 0), st.ensureLayout());
+
+    var xb: [192]u8 = undefined;
+    const outside_d = try sys.scratchDir(&xb, "modelfs-o-intmut-out");
+    defer sys.deleteTree(std.testing.io, outside_d);
+    var pb: [256]u8 = undefined;
+    var zb2: [256]u8 = undefined;
+    const victim_z = try sys.toZ(&zb2, try std.mem.print(&pb, "{s}/victim.bin", .{outside_d}));
+    try std.testing.expectEqual(@as(i32, 0), sys.writeFile(victim_z, "keepme"));
+
+    var eb: [c.PATH_MAX]u8 = undefined;
+    const evil = try st.originPath(&eb, "sub");
+    var ob2: [256]u8 = undefined;
+    const outside_z = try sys.toZ(&ob2, outside_d);
+    try std.testing.expectEqual(@as(i32, 0), c.symlink(outside_z, evil));
+
+    try std.testing.expectEqual(@as(i32, -c.ELOOP), st.unlinkOrigin("sub/victim.bin"));
+    try std.testing.expectEqual(@as(i32, -c.ELOOP), st.renameOrigin("sub/victim.bin", "moved.bin", 0));
+    try std.testing.expectEqual(@as(i32, -c.ELOOP), st.renameOrigin("top.bin", "sub/moved.bin", 0));
+    try std.testing.expectEqual(@as(i32, -c.ELOOP), st.mkdirOrigin("sub/newdir", 0o755));
+    try std.testing.expectEqual(@as(i32, -c.ELOOP), st.rmdirOrigin("sub/victim.bin"));
+    var vs: c.struct_statfs = undefined;
+    try std.testing.expectEqual(@as(i32, -c.ELOOP), st.originStatfs("sub/victim.bin", &vs));
+
+    // Victim untouched outside the origin.
+    var rbuf: [8]u8 = undefined;
+    try std.testing.expectEqualStrings("keepme", try sys.readFileBuf(&rbuf, victim_z));
+    var ost: c.struct_stat = undefined;
+    try std.testing.expect(sys.lstatPath(victim_z, &ost) == 0);
+
+    // Missing parents fall through: mkdir of a new top-level dir and
+    // ENOENT-convergent unlink/rmdir still succeed.
+    try std.testing.expectEqual(@as(i32, 0), st.mkdirOrigin("fresh", 0o755));
+    try std.testing.expectEqual(@as(i32, 0), st.unlinkOrigin("fresh/missing.bin"));
+    try std.testing.expectEqual(@as(i32, 0), st.rmdirOrigin("fresh/missing-dir"));
+}
+
 test "origin access refuses a symlink planted at the model path" {
     const gpa = std.testing.allocator;
     var ob: [128]u8 = undefined;
