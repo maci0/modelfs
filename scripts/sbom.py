@@ -78,14 +78,13 @@ _VENDORED_VERSION = re.compile(r"^libfuse3-(\d+\.\d+\.\d+)$")
 _VENDORED_UPSTREAM = "libfuse/libfuse"
 _SUMS_NAME = "SHA256SUMS"
 
-# Required SPDX IDs for all emitted components (missing entries fail generation).
-# Sources: PyPI wheel METADATA License-Expression (pathspec: Trove classifier),
-# .deps/fuse3-arm64/{NOTICE,copyright}, vendored libfuse3 {LGPL2,GPL2}.txt,
-# Action LICENSE at pinned commit, zig/uv MIT, CPython PSF-2.0.
+# Required SPDX IDs for all emitted components (missing entries fail generation;
+# stale entries fail the self-test). Sources: PyPI wheel METADATA
+# License-Expression, .deps/fuse3-arm64/{NOTICE,copyright}, vendored libfuse3
+# {LGPL2,GPL2}.txt, Action LICENSE at pinned commit, zig/uv MIT, CPython PSF-2.0.
 _SPDX: dict[str, str] = {
     "ty": "MIT OR Apache-2.0",
     "ruff": "MIT",
-    "typing-extensions": "PSF-2.0",
     "libfuse3": "GPL-2.0-only AND LGPL-2.1-or-later",
     "libfuse3-3": "LGPL-2.1-or-later",
     "libfuse3-dev": "GPL-2.0-only AND LGPL-2.1-or-later",
@@ -1108,6 +1107,16 @@ def _self_test_repo(root: Path) -> None:
     for pkg in packages:
         if pkg.name not in _SPDX:
             sys.exit(f"self-test failed: {_LOCK_REL} package {pkg.name} has no _SPDX entry")
+    # Stale _SPDX entries mask a future lock package's real license; also cover
+    # the fixed components build_bom emits (actions, vendored, toolchain, apt).
+    bom = build_bom(root)
+    allowed = {
+        str(_table(raw, "BOM component")["name"])
+        for raw in _array(bom.get("components", []), "BOM components")
+    }
+    stale = sorted(set(_SPDX) - allowed)
+    if stale:
+        sys.exit(f"self-test failed: _SPDX lists unused entries {stale}")
     actions = load_actions(root)
     wanted = {"actions/checkout", "mlugg/setup-zig", "astral-sh/setup-uv"}
     got = {action.name for action in actions}
