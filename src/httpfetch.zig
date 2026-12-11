@@ -26,7 +26,7 @@ pub fn fetchWithTimeout(
     options: std.http.Client.FetchOptions,
     timeout: std.Io.Timeout,
 ) !std.http.Client.FetchResult {
-    if (timeout == .none) return fetchNoRedirectLeak(client, options);
+    std.debug.assert(timeout != .none);
     const Fetched = struct { res: anyerror!std.http.Client.FetchResult };
     const Outcome = union(enum) { fetched: Fetched, slept: void };
     var buffer: [2]Outcome = undefined;
@@ -60,27 +60,22 @@ pub fn fetchWithTimeout(
 /// Max redirect hops (matches stdlib `fetch` default of 3).
 const max_redirects: usize = 3;
 
-/// Fetches with manual redirect handling so `privileged_headers` are emitted on
-/// hop 1 only and stripped on every redirect (regardless of host/subdomain; CDN
-/// targets are pre-signed). Works around Zig 0.17.1 stdlib issues: `sendHead`
-/// never emits `privileged_headers`, and stdlib redirect stripping keeps them on
-/// `sameParentDomain` redirects. Payload requests delegate to `client.fetch` with
-/// `.unhandled` redirects (unreachable from `hf`/`update` today).
+/// Fetches (GET, no payload) with manual redirect handling so
+/// `privileged_headers` are emitted on hop 1 only and stripped on every
+/// redirect (regardless of host/subdomain; CDN targets are pre-signed).
+/// Works around Zig 0.17.1 stdlib issues: `sendHead` never emits
+/// `privileged_headers`, and stdlib redirect stripping keeps them on
+/// `sameParentDomain` redirects. Callers are `hf`/`update` GET-only.
 fn fetchNoRedirectLeak(
     client: *std.http.Client,
     options: std.http.Client.FetchOptions,
 ) !std.http.Client.FetchResult {
+    std.debug.assert(options.payload == null and options.method == null);
     const uri = switch (options.location) {
         .url => |u| try std.Uri.parse(u),
         .uri => |u| u,
     };
-    const method: std.http.Method = options.method orelse
-        if (options.payload != null) .POST else .GET;
-    if (options.payload != null) {
-        var opts = options;
-        opts.redirect_behavior = .unhandled;
-        return client.fetch(opts);
-    }
+    const method: std.http.Method = .GET;
     const redirect_buffer: []u8 = options.redirect_buffer orelse
         try client.allocator.alloc(u8, 8 * 1024);
     defer if (options.redirect_buffer == null) client.allocator.free(redirect_buffer);
@@ -164,15 +159,15 @@ fn fetchNoRedirectLeak(
     }
 }
 
-test "fetchWithTimeout with no deadline fetches directly" {
-    // `.none` bypasses the race and surfaces the direct connection error.
+test "fetchWithTimeout surfaces the direct connection error" {
     var client: std.http.Client = .{ .allocator = std.testing.allocator, .io = std.testing.io };
     defer client.deinit();
     var head_buf: [1024]u8 = undefined;
+    const timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(5000), .clock = .awake } };
     const res = fetchWithTimeout(std.testing.io, &client, .{
         .location = .{ .url = "http://127.0.0.1:1/unreachable" },
         .redirect_buffer = &head_buf,
-    }, .none);
+    }, timeout);
     try std.testing.expectError(error.ConnectionRefused, res);
 }
 
@@ -286,7 +281,7 @@ test "a redirect hop is followed without the privileged header" {
         .privileged_headers = &auth,
         .redirect_buffer = &head_buf,
         .response_writer = &writer,
-    }, .none);
+    }, .{ .duration = .{ .raw = .fromMilliseconds(5000), .clock = .awake } });
     try std.testing.expectEqual(std.http.Status.ok, res.status);
     try std.testing.expectEqualStrings("body", writer.buffered());
     try std.testing.expect(probe.first_had_token);
