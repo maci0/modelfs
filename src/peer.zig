@@ -4132,7 +4132,7 @@ fn refHasPiece(bits: []const u8, piece_size: u32, idx: u32, local_piece_size: u3
 /// `[start, end]`, and `Content-Length` (absent -> 0) matching span length.
 fn refCheckRangeReply(head: []const u8, start: u64, end: u64) !void {
     const status_end = std.mem.find(u8, head, "\r\n") orelse return error.BadHttp;
-    if (!proto.refHttpStatusIs(head[0..status_end], 206)) return error.HttpStatus;
+    if (!proto.Testing.httpStatusIs(head[0..status_end], 206)) return error.HttpStatus;
     const cr = blk: {
         var pos: usize = status_end + 2;
         while (pos <= head.len) {
@@ -4161,12 +4161,12 @@ fn refCheckRangeReply(head: []const u8, start: u64, end: u64) !void {
     const dash = std.mem.findScalar(u8, body, '-') orelse return error.BadContentRange;
     const rest = body[dash + 1 ..];
     const slash = std.mem.findScalar(u8, rest, '/') orelse return error.BadContentRange;
-    const a = proto.refDigitsU64(body[0..dash]) orelse return error.BadContentRange;
-    const b = proto.refDigitsU64(rest[0..slash]) orelse return error.BadContentRange;
+    const a = proto.Testing.digitsU64(body[0..dash]) orelse return error.BadContentRange;
+    const b = proto.Testing.digitsU64(rest[0..slash]) orelse return error.BadContentRange;
     if (b < a) return error.BadContentRange;
     const complete_s = rest[slash + 1 ..];
     if (!(complete_s.len == 1 and complete_s[0] == '*')) {
-        const complete = proto.refDigitsU64(complete_s) orelse return error.BadContentRange;
+        const complete = proto.Testing.digitsU64(complete_s) orelse return error.BadContentRange;
         if (complete <= b) return error.BadContentRange;
     }
     if (a != start or b < start or b > end) return error.RangeMismatch;
@@ -4188,7 +4188,7 @@ fn refCheckRangeReply(head: []const u8, start: u64, end: u64) !void {
         }
         break :blk "0";
     };
-    const cl = proto.refDigitsU64(cl_str) orelse return error.BadContentLength;
+    const cl = proto.Testing.digitsU64(cl_str) orelse return error.BadContentLength;
     const want = std.math.add(u64, b - a, 1) catch return error.LengthMismatch;
     if (cl != want) return error.LengthMismatch;
 }
@@ -4212,9 +4212,9 @@ fn fuzzHaveReplyOne(_: void, smith: *std.testing.Smith) anyerror!void {
                     const head = head_buf[0..head_len];
                     const status_end = std.mem.find(u8, head, "\r\n") orelse return error.TestUnexpectedResult;
                     try std.testing.expect(proto.httpStatusIs(head[0..status_end], 200));
-                    try std.testing.expect(proto.refHttpStatusIs(head[0..status_end], 200));
-                    try std.testing.expect(!proto.refHttpStatusIs(head[0..status_end], 206));
-                    try std.testing.expect(!proto.refHttpStatusIs(head[0..status_end], 404));
+                    try std.testing.expect(proto.Testing.httpStatusIs(head[0..status_end], 200));
+                    try std.testing.expect(!proto.Testing.httpStatusIs(head[0..status_end], 206));
+                    try std.testing.expect(!proto.Testing.httpStatusIs(head[0..status_end], 404));
                     const cl_str, const ps_str = proto.headerGet2(head, "Content-Length", "X-Piece-Size");
                     const want_len = std.math.cast(usize, proto.parseU64Fast(cl_str orelse "0") orelse 0) orelse 0;
                     try std.testing.expectEqual(want_len, rep.bits.len);
@@ -4260,15 +4260,15 @@ fn fuzzHaveReplyOne(_: void, smith: *std.testing.Smith) anyerror!void {
                 }
                 const status_end = std.mem.find(u8, dest_head, "\r\n") orelse return;
                 try std.testing.expectEqual(
-                    proto.refHttpStatusIs(dest_head[0..status_end], 200),
+                    proto.Testing.httpStatusIs(dest_head[0..status_end], 200),
                     proto.httpStatusIs(dest_head[0..status_end], 200),
                 );
                 try std.testing.expectEqual(
-                    proto.refHttpStatusIs(dest_head[0..status_end], 206),
+                    proto.Testing.httpStatusIs(dest_head[0..status_end], 206),
                     proto.httpStatusIs(dest_head[0..status_end], 206),
                 );
                 try std.testing.expectEqual(
-                    proto.refHttpStatusIs(dest_head[0..status_end], 404),
+                    proto.Testing.httpStatusIs(dest_head[0..status_end], 404),
                     proto.httpStatusIs(dest_head[0..status_end], 404),
                 );
                 const dest_status = proto.httpStatusCode(dest_head[0..status_end]);
@@ -4373,9 +4373,10 @@ fn refRelOk(rel: []const u8) bool {
         if (i != rel.len and rel[i] != '/') {
             const ch = rel[i];
             if (ch < 0x20 or ch == 0x7f) return false;
-            // Independent restatement of relOk's UTF-8 control set
-            // (C1 and Default_Ignorable, including VS, tags, soft hyphen).
-            if (proto.utf8FormatControlAt(rel, i)) return false;
+            // Oracle via public `containsControl` on the 1-byte tail (covers
+            // C1/Default_Ignorable incl. VS/tags/soft hyphen; truncated
+            // prefixes correctly read as non-controls).
+            if (proto.containsControl(rel[i..])) return false;
             continue;
         }
         const seg = rel[seg_start..i];
@@ -4496,7 +4497,7 @@ fn classifyServedHead(head: []const u8) ServeClass {
         (!std.mem.eql(u8, version, "HTTP/1.1") and !std.mem.eql(u8, version, "HTTP/1.0")) or
         it.next() != null) return .bad_path;
     if (cl_h) |length| {
-        if (proto.refDigitsU64(length) == null) return .bad_path;
+        if (proto.Testing.digitsU64(length) == null) return .bad_path;
     }
     const path = proto.pathOnly(target);
     if (std.mem.eql(u8, path, "/ping")) return .ping_ok;
@@ -4695,7 +4696,7 @@ fn classifyDataHead(head: []const u8) DataClass {
         (!std.mem.eql(u8, version, "HTTP/1.1") and !std.mem.eql(u8, version, "HTTP/1.0")) or
         it.next() != null) return .bad_path;
     if (cl_h) |length| {
-        if (proto.refDigitsU64(length) == null) return .bad_path;
+        if (proto.Testing.digitsU64(length) == null) return .bad_path;
     }
     const path = proto.pathOnly(target);
     if (std.mem.eql(u8, path, "/ping")) return .ping_ok;

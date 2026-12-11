@@ -1007,7 +1007,9 @@ pub fn isLeaseDialableHost(oct: *const [4]u8) bool {
 }
 
 /// True when lease `ip` is a dotted quad passing `isLeaseDialableHost`.
-pub fn isLeaseDialableIp(ip: []const u8) bool {
+/// Module-private: production callers gate on the `[4]u8` form
+/// (`isLeaseDialableHost` in `discover.pushPath`); kept for the unit test.
+fn isLeaseDialableIp(ip: []const u8) bool {
     var quad: [4]u8 = undefined;
     if (!parseV4(ip, &quad)) return false;
     return isLeaseDialableHost(&quad);

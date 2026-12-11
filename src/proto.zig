@@ -316,7 +316,9 @@ fn containsControlBytes(s: []const u8) bool {
 
 /// UTF-8 C1 and Default_Ignorable / invisible Cf sequences refused in
 /// identity-bearing input. Truncated prefixes are not controls.
-pub fn utf8FormatControlAt(s: []const u8, i: usize) bool {
+/// Module-private: peer's `refRelOk` oracle restates via `containsControl`
+/// so the fast-path table has no second public door.
+fn utf8FormatControlAt(s: []const u8, i: usize) bool {
     const ch = s[i];
     // C1 (U+0080..U+009F, 8-bit CSI/OSC) and U+00AD SOFT HYPHEN (Default_Ignorable).
     if (ch == 0xc2 and i + 1 < s.len) {
@@ -1790,15 +1792,32 @@ fn refQueryGet(target: []const u8, key: []const u8) ?[]const u8 {
     return null;
 }
 
-/// Digit-only `u64` oracle using `std.fmt.parseInt` (independent of `parseU64Fast`
-/// mul/add ladder). Test-only; called by `peer.zig` as `proto.refDigitsU64`.
-pub fn refDigitsU64(s: []const u8) ?u64 {
-    if (s.len == 0) return null;
-    for (s) |ch| {
-        if (ch < '0' or ch > '9') return null;
+/// Test-only oracles for `parseU64Fast`/`httpStatusIs`, shared with `peer.zig`
+/// fuzz legs. Nested so the production surface (`proto.ref*`) carries no
+/// test-only entry points; internal callers use `Testing.digitsU64` etc.
+pub const Testing = struct {
+    pub fn digitsU64(s: []const u8) ?u64 {
+        if (s.len == 0) return null;
+        for (s) |ch| {
+            if (ch < '0' or ch > '9') return null;
+        }
+        return std.fmt.parseInt(u64, s, 10) catch null;
     }
-    return std.fmt.parseInt(u64, s, 10) catch null;
-}
+
+    pub fn httpStatusIs(status_line: []const u8, code: u16) bool {
+        const tag = "HTTP/1.1 ";
+        if (status_line.len < tag.len + 3) return false;
+        if (!std.mem.eql(u8, status_line[0..tag.len], tag)) return false;
+        const d0 = status_line[tag.len];
+        const d1 = status_line[tag.len + 1];
+        const d2 = status_line[tag.len + 2];
+        if (d0 < '0' or d0 > '9' or d1 < '0' or d1 > '9' or d2 < '0' or d2 > '9') return false;
+        const n: u16 = (@as(u16, d0 - '0') * 100) + (@as(u16, d1 - '0') * 10) + (d2 - '0');
+        if (n != code) return false;
+        if (status_line.len == tag.len + 3) return true;
+        return status_line[tag.len + 3] == ' ';
+    }
+};
 
 fn refParseRange(h: []const u8) ?Range {
     const s = std.mem.trim(u8, h, " \t");
@@ -1809,9 +1828,9 @@ fn refParseRange(h: []const u8) ?Range {
     }
     const body = s[prefix.len..];
     const dash = std.mem.findScalar(u8, body, '-') orelse return null;
-    const start = refDigitsU64(body[0..dash]) orelse return null;
+    const start = Testing.digitsU64(body[0..dash]) orelse return null;
     const tail = body[dash + 1 ..];
-    const end: u64 = if (tail.len == 0) std.math.maxInt(u64) else refDigitsU64(tail) orelse return null;
+    const end: u64 = if (tail.len == 0) std.math.maxInt(u64) else Testing.digitsU64(tail) orelse return null;
     if (end < start) return null;
     return .{ .start = start, .end = end };
 }
@@ -1827,34 +1846,18 @@ fn refParseContentRange(h: []const u8) ?ContentRange {
     const dash = std.mem.findScalar(u8, body, '-') orelse return null;
     const rest = body[dash + 1 ..];
     const slash = std.mem.findScalar(u8, rest, '/') orelse return null;
-    const start = refDigitsU64(body[0..dash]) orelse return null;
-    const end = refDigitsU64(rest[0..slash]) orelse return null;
+    const start = Testing.digitsU64(body[0..dash]) orelse return null;
+    const end = Testing.digitsU64(rest[0..slash]) orelse return null;
     if (end < start) return null;
     const complete_s = rest[slash + 1 ..];
     const complete: u64 = if (complete_s.len == 1 and complete_s[0] == '*')
         std.math.maxInt(u64)
     else blk: {
-        const length = refDigitsU64(complete_s) orelse return null;
+        const length = Testing.digitsU64(complete_s) orelse return null;
         if (length <= end) return null;
         break :blk length;
     };
     return .{ .start = start, .end = end, .complete = complete };
-}
-
-/// Independent `httpStatusIs` oracle: `"HTTP/1.1 " 3DIGIT (EOL / SP)`.
-/// Uses direct digit math instead of `parseU64Fast`.
-pub fn refHttpStatusIs(status_line: []const u8, code: u16) bool {
-    const tag = "HTTP/1.1 ";
-    if (status_line.len < tag.len + 3) return false;
-    if (!std.mem.eql(u8, status_line[0..tag.len], tag)) return false;
-    const d0 = status_line[tag.len];
-    const d1 = status_line[tag.len + 1];
-    const d2 = status_line[tag.len + 2];
-    if (d0 < '0' or d0 > '9' or d1 < '0' or d1 > '9' or d2 < '0' or d2 > '9') return false;
-    const n: u16 = (@as(u16, d0 - '0') * 100) + (@as(u16, d1 - '0') * 10) + (d2 - '0');
-    if (n != code) return false;
-    if (status_line.len == tag.len + 3) return true;
-    return status_line[tag.len + 3] == ' ';
 }
 
 /// Five framed slices per corpus entry: head, header name, target, Range, Content-Range.
@@ -2038,7 +2041,7 @@ fn fuzzExtractorsOne(_: void, smith: *std.testing.Smith) anyerror!void {
         const status_end = std.mem.find(u8, head, "\r\n") orelse head.len;
         const status_line = head[0..status_end];
         for ([_]u16{ 200, 206, 404 }) |code| {
-            try std.testing.expectEqual(refHttpStatusIs(status_line, code), httpStatusIs(status_line, code));
+            try std.testing.expectEqual(Testing.httpStatusIs(status_line, code), httpStatusIs(status_line, code));
         }
         const matched: ?u16 = if (httpStatusIs(status_line, 200))
             200
@@ -2052,7 +2055,7 @@ fn fuzzExtractorsOne(_: void, smith: *std.testing.Smith) anyerror!void {
             var canon: [16]u8 = undefined;
             const rt = try std.mem.print(&canon, "HTTP/1.1 {d}", .{n});
             try std.testing.expect(httpStatusIs(rt, n));
-            try std.testing.expect(refHttpStatusIs(rt, n));
+            try std.testing.expect(Testing.httpStatusIs(rt, n));
         }
     }
 
@@ -2130,7 +2133,7 @@ fn fuzzExtractorsOne(_: void, smith: *std.testing.Smith) anyerror!void {
     {
         const status_end = std.mem.find(u8, head, "\r\n") orelse head.len;
         const drawn: u16 = @truncate(smith.value(u64));
-        try std.testing.expectEqual(refHttpStatusIs(head[0..status_end], drawn), httpStatusIs(head[0..status_end], drawn));
+        try std.testing.expectEqual(Testing.httpStatusIs(head[0..status_end], drawn), httpStatusIs(head[0..status_end], drawn));
     }
 }
 

@@ -55,7 +55,7 @@ Flat `src/*.zig`, acyclic downward dependencies; new code belongs in the module 
 | `c.h`, `c.zig` | Sole door to libfuse3 and libc |
 | `sys.zig` | Syscall wrappers (`EINTR` retry, `CLOEXEC`, nofollow/owner-only writes, `pidAlive`); IPv4 `bind`/`accept`/`connectIn`/`listen`/`getsockname` and socket options via `std.c`; IPv4 text (`parseV4`, `isDialableHost`, `dottedQuad` taking network-order `s_addr`, returning buffer slice or null) |
 | `piece.zig` | Piece arithmetic (`count`/`cover`/`trackedEnd`), persisted bitfield codec, piece-hash manifest overlap (`manifestOverlapPrepared`) |
-| `proto.zig` | Peer HTTP and lease wire helpers (`HaveBits`, Range, bearer, lease JSON, `containsControl`), origin-relative path gates (`relOk`, `relIsCluster`), cluster namespace (`cluster_dir`, `manifests_dir`), shared `HOST[:PORT]` parser (`parseHostPort` for `--seed`, `--advertise`, `buildSeeds`) |
+| `proto.zig` | Peer HTTP and lease wire helpers (`HaveBits`, Range, bearer, lease JSON, `containsControl`; test oracles under `Testing`), origin-relative path gates (`relOk`, `relIsCluster`), cluster namespace (`cluster_dir`, `manifests_dir`), shared `HOST[:PORT]` parser (`parseHostPort` for `--seed`, `--advertise`, `buildSeeds`) |
 | `cull.zig` | Free-space watermark policy |
 | `fuzzcorpus.zig` | Shared framing for `std.testing.fuzz` seed corpora |
 | `store.zig` | Local piece cache and cache-root artifact names (`cacheMetaPath`, `sidecarPieceSize`, `manifestPath`) |
