@@ -366,11 +366,14 @@ pub fn pull(
 
         var st: sys.c.struct_stat = undefined;
         // Use `lstat` and require `S_IFREG`: a planted symlink is never treated as
-        // present and gets atomically replaced by `.part` rename below.
+        // present and gets atomically replaced by `.part` rename below. A rerun
+        // skips only when size matches and, for LFS entries, the listed SHA-256
+        // also matches the bytes on disk; a same-size corrupt/foreign file is
+        // refetched instead of being certified by size alone.
         if (sys.lstatPath(path, &st) == 0) {
             const regular = (st.st_mode & sys.c.S_IFMT) == sys.c.S_IFREG;
             const have = sys.sizeFromStatSaturating(st.st_size);
-            if (regular and have == entry.size) {
+            if (regular and have == entry.size and presentMatchesListed(path, entry, body_buf)) {
                 report.addSkipped();
                 continue;
             }
@@ -380,6 +383,37 @@ pub fn pull(
         report.addBytes(entry.size);
         std.log.info("pulled {s} ({d} bytes)", .{ rel, entry.size });
     }
+}
+
+/// True when the file at `path` may be skipped on a rerun: always true without a
+/// listed digest (size already matched by the caller); with one, true only when
+/// the on-disk SHA-256 equals it. Open/read failures refuse the skip so `fetchOne`
+/// refetches (and surfaces any real origin error) instead of trusting the bytes.
+// ponytail: full rehash on every verified rerun trades bandwidth for local reads;
+// keep size-only skip only when no digest is listed.
+fn presentMatchesListed(path: [*:0]const u8, entry: Entry, buf: []u8) bool {
+    const want = entry.sha256 orelse return true;
+    if (buf.len == 0) return false;
+    const fd = sys.open(path, sys.c.O_RDONLY | sys.c.O_NOFOLLOW | sys.c.O_NONBLOCK, 0);
+    if (fd < 0) return false;
+    defer sys.close(fd);
+    var fst: sys.c.struct_stat = undefined;
+    if (sys.fstat(fd, &fst) != 0) return false;
+    if ((fst.st_mode & sys.c.S_IFMT) != sys.c.S_IFREG) return false;
+    if (sys.sizeFromStatSaturating(fst.st_size) != entry.size) return false;
+    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    var off: u64 = 0;
+    while (off < entry.size) {
+        const take: usize = @intCast(@min(@as(u64, buf.len), entry.size - off));
+        const n = sys.preadAll(fd, buf[0..take], off);
+        if (n != @as(isize, @intCast(take))) return false;
+        hasher.update(buf[0..take]);
+        off += take;
+    }
+    var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+    hasher.final(&digest);
+    const got = std.fmt.bytesToHex(digest, .lower);
+    return std.mem.eql(u8, &got, &want);
 }
 
 fn fetchOne(
@@ -474,6 +508,31 @@ fn openPartial(rel: []const u8, part: [*:0]const u8) !std.c.fd_t {
         }
         return err;
     };
+}
+
+test "presentMatchesListed refuses a same-size file with wrong bytes and accepts exact bytes" {
+    var dir_buf: [128]u8 = undefined;
+    const origin = try sys.scratchDir(&dir_buf, "modelfs-hf-present");
+    defer sys.deleteTree(std.testing.io, origin);
+    var path_buf: [sys.c.PATH_MAX]u8 = undefined;
+    const path = try sys.joinZ(&path_buf, origin, "model.bin");
+    const good = "0123456789abcdef0123456789abcdef";
+    const bad = "fedcba9876543210fedcba9876543210";
+    var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(good, &digest, .{});
+    const want = std.fmt.bytesToHex(digest, .lower);
+    var sha: [64]u8 = undefined;
+    @memcpy(&sha, &want);
+    const entry = Entry{ .path = "model.bin", .size = good.len, .sha256 = sha };
+    var buf: [8]u8 = undefined;
+    try std.testing.expect(presentMatchesListed(path, .{ .path = "model.bin", .size = good.len }, &buf));
+    const fd = try stagePartial(path);
+    defer sys.close(fd);
+    try std.testing.expect(!presentMatchesListed(path, entry, &buf));
+    try std.testing.expectEqual(@as(isize, @intCast(bad.len)), sys.pwriteAll(fd, bad, 0));
+    try std.testing.expect(!presentMatchesListed(path, entry, &buf));
+    try std.testing.expectEqual(@as(isize, @intCast(good.len)), sys.pwriteAll(fd, good, 0));
+    try std.testing.expect(presentMatchesListed(path, entry, &buf));
 }
 
 /// Opens `.part` with `O_NOFOLLOW | O_NONBLOCK | O_TRUNC`, enforces 0600 via

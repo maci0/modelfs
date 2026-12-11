@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Fixed - 2026-12-11
+- **`modelfs pull` rerun verifies listed LFS SHA-256 before skipping (`presentMatchesListed` in `src/hf.zig`).** A same-size regular file with wrong bytes (copy error, truncation rewrite, foreign file) was skipped by size alone and never repaired; reruns now hash the on-disk file against `lfs.oid` when listed and refetch on mismatch. Size-only skip unchanged when no digest is listed.
+
 ### Documentation - 2026-12-11
 - **Threat model and security policy reconciled with `v0.28.0` code (`docs/threat-model.md`, `SECURITY.md`).** Corrected cache-root 0700 tightening (`Store.ensureLayout`/`tightenCacheDir` in `src/store.zig`, B4), self-update `O_EXCL` staging (`replaceVerifiedPath` in `src/update.zig`, B7), added `modelfs pull` LFS SHA-256 verify (`listedSha256`/`fetchOne` in `src/hf.zig`, B6) and https downgrade refusal (`fetchNoRedirectLeak` in `src/httpfetch.zig`), and bumped Last reviewed to 2026-12-11. No runtime changes.
 - **Corrected dependency graph and stale former-behavior comments (`docs/architecture.md`, `src/httpfetch.zig`, `src/determinism.zig`, `src/peer.zig`, `src/fuse_fs.zig`, `docs/benchmarks.md`, `docs/recovery.md`).** Graph now lists direct `discover` imports in `peer`/`fuse_fs` and `fuse_fs` -> `store`; `httpfetch` imports only `std`; removed references to former `undialablePeerIp`, double-`httpStatusIs` path, and old 64 MiB cap; normalized section references to sentence case. No runtime or wire changes.

@@ -409,7 +409,7 @@ Unreachable or non-directory `--origin` exits 1 for `mount`, `peers`, `verify`, 
 
 ### `pull`
 
-Downloads one Hugging Face model revision onto the origin. Recursive revision tree lists all files/sizes; files already present at listed size are skipped (resumable). Each file stages to `<name>.part` and renames on completion. `stagePartial` (`src/hf.zig`) creates `0600` and `fchmod`s the fd to `0600` (immune to umask or leftover `0644` parts), preserved across rename; directories stay `0755`.
+Downloads one Hugging Face model revision onto the origin. Recursive revision tree lists all files/sizes; files already present at listed size are skipped (resumable), except LFS entries whose on-disk SHA-256 (`presentMatchesListed` in `src/hf.zig`) mismatches the listed `lfs.oid`, which refetch. Each file stages to `<name>.part` and renames on completion. `stagePartial` (`src/hf.zig`) creates `0600` and `fchmod`s the fd to `0600` (immune to umask or leftover `0644` parts), preserved across rename; directories stay `0755`.
 
 `--revision` accepts branch, tag, or commit (default `main`); `--dest` sets destination under origin (default repo id; `--dest ""` refused). Token lookup: `HF_TOKEN`, else `$HF_HOME/token`, else absolute `$XDG_CACHE_HOME/huggingface/token` (relative treated unset per XDG spec), else `~/.cache/huggingface/token`. Sent as a privileged header on the first request only (`fetchWithTimeout` in `src/httpfetch.zig`), dropped on redirects to CDN. No token flag (argv is world-readable); core dumps disabled when a token is active.
 
@@ -429,7 +429,7 @@ flowchart TD
     listing --> parse["parseTree: files only, every path through<br/>relOk + relIsCluster against the destination"]
     anon --> parse
     parse --> have{"lstat: regular file already at the listed size?"}
-    have --> "|yes|" skip["skip; a rerun resumes here"]
+    have --> "|yes|" skip["skip only if LFS sha256 matches when listed; a rerun resumes here"]
     have --> "|no|" get["GET resolve URL into name.part (O_NOFOLLOW, O_TRUNC)"]
     get --> size{"bytes landed == listed size<br/>and == listed lfs.oid sha256<br/>(hashed inline while streaming, no re-read)?"}
     size --> "|yes|" rename["rename part onto the real name"]

@@ -386,7 +386,7 @@ fn commands() [command_total]Command {
         },
         .{
             .name = "pull",
-            .description = "Download one Hugging Face revision onto the origin. Files already present at the listed size are skipped, so a rerun exits 0. changed is false when this run wrote nothing. The token stays in HF_TOKEN or the token file; there is no token flag. A retry of a branch can observe a moved tip; a commit revision converges.",
+            .description = "Download one Hugging Face revision onto the origin. Files already present at the listed size are skipped, unless a listed LFS SHA-256 mismatches the on-disk bytes, so a rerun exits 0 and repairs same-size corruption. changed is false when this run wrote nothing. The token stays in HF_TOKEN or the token file; there is no token flag. A retry of a branch can observe a moved tip; a commit revision converges.",
             .effects = "idempotent",
             .output_kind = "data",
             .cardinality = "single",
