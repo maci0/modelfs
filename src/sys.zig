@@ -967,6 +967,32 @@ pub fn isDialableHost(oct: *const [4]u8) bool {
     return true;
 }
 
+/// True when `oct` is safe to dial from a lease-learned address. Lease IPs come
+/// from the shared origin (R10: any writer can plant one), so link-local
+/// (incl. cloud metadata `169.254.169.254`), multicast, reserved, and
+/// documentation ranges are refused; loopback/private unicast stay dialable
+/// for same-host and LAN clusters. Operator `--seed`/`--advertise` keep
+/// `isDialableHost` (explicit config, may name loopback/link-local).
+pub fn isLeaseDialableHost(oct: *const [4]u8) bool {
+    if (!isDialableHost(oct)) return false;
+    if (oct[0] >= 224) return false; // multicast + reserved (224.0.0.0/4, 240.0.0.0/4)
+    if (oct[0] == 169 and oct[1] == 254) return false; // link-local incl. 169.254.169.254 metadata
+    if (oct[0] == 100 and oct[1] >= 64 and oct[1] <= 127) return false; // CGNAT 100.64.0.0/10
+    if (oct[0] == 192 and oct[1] == 0 and oct[2] == 0) return false; // 192.0.0.0/24 IETF special
+    if (oct[0] == 192 and oct[1] == 0 and oct[2] == 2) return false; // TEST-NET-1
+    if (oct[0] == 198 and oct[1] == 51 and oct[2] == 100) return false; // TEST-NET-2
+    if (oct[0] == 203 and oct[1] == 0 and oct[2] == 113) return false; // TEST-NET-3
+    if (oct[0] == 198 and (oct[1] == 18 or oct[1] == 19)) return false; // benchmarking 198.18.0.0/15
+    return true;
+}
+
+/// True when lease `ip` is a dotted quad passing `isLeaseDialableHost`.
+pub fn isLeaseDialableIp(ip: []const u8) bool {
+    var quad: [4]u8 = undefined;
+    if (!parseV4(ip, &quad)) return false;
+    return isLeaseDialableHost(&quad);
+}
+
 /// True when `ip` is a dialable dotted quad (`parseV4` + `isDialableHost`; rejects hostnames).
 pub fn isDialablePeerIp(ip: []const u8) bool {
     var quad: [4]u8 = undefined;
@@ -1512,6 +1538,29 @@ test "isDialableHost refuses unspecified and limited broadcast" {
     try std.testing.expect(isDialableHost(&.{ 169, 254, 1, 1 }));
     try std.testing.expect(!isDialableHost(&.{ 0, 0, 0, 0 }));
     try std.testing.expect(!isDialableHost(&.{ 255, 255, 255, 255 }));
+}
+
+test "isLeaseDialableHost refuses link-local metadata and non-unicast ranges" {
+    try std.testing.expect(isLeaseDialableHost(&.{ 10, 0, 0, 1 }));
+    try std.testing.expect(isLeaseDialableHost(&.{ 127, 0, 0, 1 }));
+    try std.testing.expect(isLeaseDialableHost(&.{ 192, 168, 1, 1 }));
+    try std.testing.expect(isLeaseDialableHost(&.{ 203, 0, 114, 1 }));
+    try std.testing.expect(!isLeaseDialableHost(&.{ 169, 254, 169, 254 }));
+    try std.testing.expect(!isLeaseDialableHost(&.{ 169, 254, 1, 1 }));
+    try std.testing.expect(!isLeaseDialableHost(&.{ 224, 0, 0, 1 }));
+    try std.testing.expect(!isLeaseDialableHost(&.{ 240, 0, 0, 1 }));
+    try std.testing.expect(!isLeaseDialableHost(&.{ 255, 255, 255, 255 }));
+    try std.testing.expect(!isLeaseDialableHost(&.{ 0, 0, 0, 0 }));
+    try std.testing.expect(!isLeaseDialableHost(&.{ 100, 64, 0, 1 }));
+    try std.testing.expect(!isLeaseDialableHost(&.{ 100, 127, 255, 255 }));
+    try std.testing.expect(isLeaseDialableHost(&.{ 100, 128, 0, 1 }));
+    try std.testing.expect(!isLeaseDialableHost(&.{ 192, 0, 2, 1 }));
+    try std.testing.expect(!isLeaseDialableHost(&.{ 198, 51, 100, 1 }));
+    try std.testing.expect(!isLeaseDialableHost(&.{ 203, 0, 113, 1 }));
+    try std.testing.expect(!isLeaseDialableHost(&.{ 198, 18, 0, 1 }));
+    try std.testing.expect(isLeaseDialableIp("10.0.0.1"));
+    try std.testing.expect(!isLeaseDialableIp("169.254.169.254"));
+    try std.testing.expect(!isLeaseDialableIp("spark9.example"));
 }
 
 test "isDialablePeerIp gates dotted quads by unicast" {

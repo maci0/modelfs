@@ -850,6 +850,11 @@ pub const Store = struct {
     /// fail callers' `S_IFREG` checks; paired with `O_NOFOLLOW` opens in
     /// `originPread`/`originPwrite` to close the TOCTOU window.
     pub fn statOrigin(self: *Store, rel: []const u8, st: *c.struct_stat) i32 {
+        const irc = self.originIntermediatesOk(rel);
+        if (irc != 0) {
+            self.noteOriginIo(rel, irc, "stat");
+            return irc;
+        }
         var buf: [sys.c.PATH_MAX]u8 = undefined;
         const p = self.originPath(&buf, rel) catch return -c.ENAMETOOLONG;
         const rc = sys.lstatPath(p, st);
@@ -2533,9 +2538,41 @@ pub const Store = struct {
         return self.originPread(file.rel, slice, off);
     }
 
+    /// Refuses intermediate symlink components under the origin root.
+    /// `O_NOFOLLOW` covers only the final component; a planted intermediate
+    /// dir symlink (e.g. `evil -> /etc`) would otherwise redirect pread/write
+    /// outside the origin. `relOk` already bans `.`/`..`; each prefix up to
+    /// the parent is `lstat`-checked. Returns `-ELOOP` on a symlink, else 0.
+    /// Residual TOCTOU (swap after check) needs `openat2(RESOLVE_BENEATH)`;
+    /// this closes the steady-state planted-link case the final-component
+    /// guard already assumes handled.
+    fn originIntermediatesOk(self: *const Store, rel: []const u8) i32 {
+        if (std.mem.indexOfScalar(u8, rel, '/') == null) return 0;
+        var buf: [sys.c.PATH_MAX]u8 = undefined;
+        var prefix_len: usize = 0;
+        var it = std.mem.splitScalar(u8, rel, '/');
+        while (it.next()) |seg| {
+            if (it.peek() == null) break;
+            const cur_rel = if (prefix_len == 0) seg else rel[0 .. prefix_len + 1 + seg.len];
+            const cur = sys.joinZ(&buf, self.origin, cur_rel) catch return -c.ENAMETOOLONG;
+            var lst: c.struct_stat = undefined;
+            const rc = sys.lstatPath(cur, &lst);
+            if (rc != 0) return rc;
+            if ((lst.st_mode & c.S_IFMT) == c.S_IFLNK) return -c.ELOOP;
+            if ((lst.st_mode & c.S_IFMT) != c.S_IFDIR) return -c.ENOTDIR;
+            prefix_len += seg.len + 1;
+        }
+        return 0;
+    }
+
     /// Opens `rel` on origin read-only (`O_NOFOLLOW | O_NONBLOCK`, matching `originPread`);
     /// returns negative errno on failure. Caller closes (amortizes NFS open across span fills).
     pub fn originOpenRead(self: *Store, rel: []const u8) c_int {
+        const irc = self.originIntermediatesOk(rel);
+        if (irc != 0) {
+            self.noteOriginIo(rel, irc, "read");
+            return irc;
+        }
         var path: [sys.c.PATH_MAX]u8 = undefined;
         const p = self.originPath(&path, rel) catch return -c.ENAMETOOLONG;
         const fd = sys.open(p, c.O_RDONLY | c.O_NOFOLLOW | c.O_NONBLOCK, 0);
@@ -2569,6 +2606,12 @@ pub const Store = struct {
     }
 
     fn originPwriteWithIo(self: *Store, rel: []const u8, buf: []const u8, off: u64, comptime write: anytype, comptime close: anytype) isize {
+        const irc = self.originIntermediatesOk(rel);
+        if (irc != 0) {
+            self.noteOriginIo(rel, irc, "write");
+            self.distrust(rel);
+            return irc;
+        }
         var path: [sys.c.PATH_MAX]u8 = undefined;
         const p = self.originPath(&path, rel) catch return -c.ENAMETOOLONG;
         // `O_NOFOLLOW` blocks planted-symlink redirects; `O_NONBLOCK` fails reader-less
@@ -2594,6 +2637,11 @@ pub const Store = struct {
     /// COMMIT). Opens `O_RDONLY | O_NOFOLLOW | O_NONBLOCK` (COMMIT is per-inode, so
     /// readers can fsync unwritable files; matches `originPread` symlink/FIFO guards).
     pub fn originFsync(self: *Store, rel: []const u8, data_only: bool) i32 {
+        const irc = self.originIntermediatesOk(rel);
+        if (irc != 0) {
+            self.noteOriginIo(rel, irc, if (data_only) "fdatasync" else "fsync");
+            return irc;
+        }
         var path: [sys.c.PATH_MAX]u8 = undefined;
         const p = self.originPath(&path, rel) catch return -c.ENAMETOOLONG;
         const what: []const u8 = if (data_only) "fdatasync" else "fsync";
@@ -7658,6 +7706,52 @@ test "loadBits refuses a symlink planted at the sidecar path" {
     const f = try st.get("sym.bin", 16, sys.monoSec(std.testing.io));
     defer st.releaseFile(f);
     try std.testing.expect(!f.bits.get(0));
+}
+
+test "origin access refuses an intermediate symlink component" {
+    // `O_NOFOLLOW` covers only the final component; a planted intermediate
+    // dir symlink must not redirect pread/pwrite/stat outside the origin.
+    const gpa = std.testing.allocator;
+    var ob: [128]u8 = undefined;
+    var cb: [128]u8 = undefined;
+    const origin_d = try sys.scratchDir(&ob, "modelfs-o-intlink");
+    defer sys.deleteTree(std.testing.io, origin_d);
+    const cache_d = try sys.scratchDir(&cb, "modelfs-c-intlink");
+    defer sys.deleteTree(std.testing.io, cache_d);
+
+    var st = Store.init(gpa, std.testing.io, origin_d, cache_d, 16);
+    defer st.deinit();
+    try std.testing.expectEqual(@as(i32, 0), st.ensureLayout());
+
+    var xb: [192]u8 = undefined;
+    const outside_d = try sys.scratchDir(&xb, "modelfs-o-outside");
+    defer sys.deleteTree(std.testing.io, outside_d);
+    var pb: [256]u8 = undefined;
+    var zb2: [256]u8 = undefined;
+    const secret_z = try sys.toZ(&zb2, try std.mem.print(&pb, "{s}/secret.bin", .{outside_d}));
+    try std.testing.expectEqual(@as(i32, 0), sys.writeFile(secret_z, "s3cret"));
+
+    var eb: [sys.c.PATH_MAX]u8 = undefined;
+    const evil = try st.originPath(&eb, "sub");
+    var ob2: [256]u8 = undefined;
+    const outside_z = try sys.toZ(&ob2, outside_d);
+    try std.testing.expectEqual(@as(i32, 0), c.symlink(outside_z, evil));
+
+    var st2: c.struct_stat = undefined;
+    try std.testing.expectEqual(@as(i32, -c.ELOOP), st.statOrigin("sub/secret.bin", &st2));
+    var rbuf: [8]u8 = undefined;
+    try std.testing.expectEqual(@as(i32, -c.ELOOP), st.originPread("sub/secret.bin", &rbuf, 0));
+    try std.testing.expectEqual(@as(i32, -c.ELOOP), st.originPwrite("sub/secret.bin", &rbuf, 0));
+    try std.testing.expectEqual(@as(i32, -c.ELOOP), st.originFsync("sub/secret.bin", false));
+    try std.testing.expectEqualStrings("s3cret", try sys.readFileBuf(&rbuf, secret_z));
+
+    try std.testing.expectEqual(@as(i32, 0), sys.mkdirAll(std.mem.span(try st.originPath(&eb, "real")), 0o755));
+    var fb: [256]u8 = undefined;
+    var zb3: [256]u8 = undefined;
+    const real_z = try sys.toZ(&zb3, try std.mem.print(&fb, "{s}/real/file.bin", .{origin_d}));
+    try std.testing.expectEqual(@as(i32, 0), sys.writeFile(real_z, "model"));
+    try std.testing.expectEqual(@as(isize, 5), st.originPread("real/file.bin", rbuf[0..5], 0));
+    try std.testing.expectEqualStrings("model", rbuf[0..5]);
 }
 
 test "origin access refuses a symlink planted at the model path" {

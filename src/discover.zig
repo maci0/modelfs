@@ -665,8 +665,10 @@ pub const Catalog = struct {
         var quad: [4]u8 = undefined;
         if (!sys.parseV4(addr.ip, &quad)) return;
         if (addr.port == 0) return;
-        // Reject 0.0.0.0, 255.255.255.255, etc. (same gate as `shouldAdvertise`).
-        if (!sys.isDialableHost(&quad)) return;
+        // Lease IPs are origin-plantable (R10): refuse link-local/metadata,
+        // multicast, reserved, CGNAT, and documentation ranges before any
+        // dial with the cluster PSK. Operator seeds keep `isDialableHost`.
+        if (!sys.isLeaseDialableHost(&quad)) return;
         const id = arena.dupe(u8, peer_id) catch return;
         const ip = arena.dupe(u8, addr.ip) catch return;
         var hops: u32 = 1;
@@ -2313,7 +2315,8 @@ test "refresh drops undialable lease addresses" {
     const cluster_d = try std.mem.print(&cbuf, "{s}/.cluster", .{origin_d});
     try std.testing.expectEqual(@as(i32, 0), sys.mkdirAll(cluster_d, 0o755));
 
-    // Reject CR-injection, hostname, leading-zero quad, and port 0; keep valid dotted quad only.
+    // Reject CR-injection, hostname, leading-zero quad, port 0, and
+    // link-local/metadata + multicast lease IPs; keep valid dotted quad only.
     var zbuf: [192]u8 = undefined;
     var pbuf: [192]u8 = undefined;
     const fp = try std.mem.print(&pbuf, "{s}/forged.json", .{cluster_d});
@@ -2322,6 +2325,8 @@ test "refresh drops undialable lease addresses" {
         "{\"ip\":\"spark9.example\",\"port\":18080,\"mbps\":0}," ++
         "{\"ip\":\"010.0.0.7\",\"port\":18080,\"mbps\":0}," ++
         "{\"ip\":\"10.0.0.8\",\"port\":0,\"mbps\":0}," ++
+        "{\"ip\":\"169.254.169.254\",\"port\":18080,\"mbps\":0}," ++
+        "{\"ip\":\"224.0.0.1\",\"port\":18080,\"mbps\":0}," ++
         "{\"ip\":\"10.0.0.9\",\"port\":18080,\"mbps\":0}]}";
     try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zbuf, fp), forged));
 
