@@ -435,7 +435,7 @@ fn emitStderr(bytes: []const u8) void {
 }
 
 fn writeErrorJson(kind: []const u8, message: []const u8, hint: []const u8) void {
-    if (!jsonMessageClean(message) or !jsonMessageClean(kind)) return emitStderr(error_json_fallback);
+    if (!jsonMessageClean(message) or !jsonMessageClean(kind) or !jsonMessageClean(hint)) return emitStderr(error_json_fallback);
     const Body = struct {
         kind: []const u8,
         message: []const u8,
@@ -466,7 +466,25 @@ fn jsonStringBytes(gpa: std.mem.Allocator, s: []const u8) ![]u8 {
     errdefer out.deinit(gpa);
     try out.append(gpa, '"');
     const hex = "0123456789abcdef";
-    for (s) |b| {
+    // Decode valid UTF-8 sequences verbatim; only stray bytes become \u00XX.
+    // Byte-wise \u00XX would re-encode valid multibyte text as mojibake
+    // (e.g. "café\xff" would decode as "cafÃ©ÿ", not the original bytes).
+    var i: usize = 0;
+    while (i < s.len) {
+        const b = s[i];
+        if (b >= 0x80) {
+            const seq_len = std.unicode.utf8ByteSequenceLength(b) catch 0;
+            if (seq_len > 1 and i + seq_len <= s.len and std.unicode.utf8ValidateSlice(s[i .. i + seq_len])) {
+                try out.appendSlice(gpa, s[i .. i + seq_len]);
+                i += seq_len;
+                continue;
+            }
+            try out.appendSlice(gpa, "\\u00");
+            try out.append(gpa, hex[b >> 4]);
+            try out.append(gpa, hex[b & 0x0f]);
+            i += 1;
+            continue;
+        }
         switch (b) {
             '"' => try out.appendSlice(gpa, "\\\""),
             '\\' => try out.appendSlice(gpa, "\\\\"),
@@ -480,17 +498,9 @@ fn jsonStringBytes(gpa: std.mem.Allocator, s: []const u8) ![]u8 {
                 try out.append(gpa, hex[b >> 4]);
                 try out.append(gpa, hex[b & 0x0f]);
             },
-            else => {
-                // Invalid UTF-8 path only: escape bytes >= 0x80 as \u00XX; keep ASCII literal.
-                if (b >= 0x80) {
-                    try out.appendSlice(gpa, "\\u00");
-                    try out.append(gpa, hex[b >> 4]);
-                    try out.append(gpa, hex[b & 0x0f]);
-                } else {
-                    try out.append(gpa, b);
-                }
-            },
+            else => try out.append(gpa, b),
         }
+        i += 1;
     }
     try out.append(gpa, '"');
     return out.toOwnedSlice(gpa);
@@ -1807,6 +1817,27 @@ fn writeStatusTable(io: std.Io, gpa: std.mem.Allocator, blob: []const u8) bool {
     return true;
 }
 
+/// Code-point count of valid UTF-8 `s` (`s.len` bytes on invalid input, matching
+/// the old byte-counted `{s:<16}` pad for non-UTF-8 keys).
+fn utf8CodePointCount(s: []const u8) usize {
+    var it = std.unicode.Utf8View.init(s) catch return s.len;
+    var iter = it.iterator();
+    var n: usize = 0;
+    while (iter.nextCodepoint() != null) n += 1;
+    return n;
+}
+
+/// `{s:<width}` pads by bytes, so a 2-code-point CJK key got 10 spaces instead
+/// of 14 and misaligned the value column; pad by code points instead.
+fn printPaddedCell(io: std.Io, gpa: std.mem.Allocator, key: []const u8, shown: []const u8) bool {
+    const shown_key = proto.displayName(key);
+    const pad = 16 -| utf8CodePointCount(shown_key);
+    if (pad == 0) return printOut(io, gpa, "{s} {s}\n", .{ shown_key, shown });
+    var spaces_buf: [16]u8 = @splat(' ');
+    const spaces = spaces_buf[0..pad];
+    return printOut(io, gpa, "{s}{s} {s}\n", .{ shown_key, spaces, shown });
+}
+
 fn printStatusCell(io: std.Io, gpa: std.mem.Allocator, key: []const u8, value: std.json.Value) bool {
     var buf: [128]u8 = undefined;
     const shown = switch (value) {
@@ -1823,7 +1854,7 @@ fn printStatusCell(io: std.Io, gpa: std.mem.Allocator, key: []const u8, value: s
         else => false,
     };
     defer if (owned) gpa.free(shown);
-    return printOut(io, gpa, "{s:<16} {s}\n", .{ proto.displayName(key), shown });
+    return printPaddedCell(io, gpa, key, shown);
 }
 
 test "json string bytes escape non-UTF-8 paths as strings" {
@@ -1840,6 +1871,40 @@ test "json string bytes escape non-UTF-8 paths as strings" {
     const utf8 = try jsonStringBytes(gpa, "café");
     defer gpa.free(utf8);
     try std.testing.expectEqualStrings("\"café\"", utf8);
+    // Mixed valid+invalid: valid multibyte sequences stay verbatim; only the
+    // stray 0xff becomes \u00ff (byte-wise escaping mojibakes "é" to "Ã©").
+    const mixed = try jsonStringBytes(gpa, "café\xff");
+    defer gpa.free(mixed);
+    try std.testing.expectEqualStrings("\"café\\u00ff\"", mixed);
+    const mixed_parsed = try std.json.parseFromSlice(std.json.Value, gpa, mixed, .{});
+    defer mixed_parsed.deinit();
+    try std.testing.expectEqualStrings("café\xc3\xbf", mixed_parsed.value.string);
+    // Truncated multibyte prefix: each stray byte escapes singly.
+    const trunc = try jsonStringBytes(gpa, "a\xc3");
+    defer gpa.free(trunc);
+    try std.testing.expectEqualStrings("\"a\\u00c3\"", trunc);
+}
+
+test "status text table pads keys by code points, not bytes" {
+    const gpa = std.testing.allocator;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    captured_stdout = &out;
+    defer captured_stdout = null;
+    // 2-codepoint CJK key (6 bytes): 14 pad spaces + separator = value at column 17.
+    try std.testing.expect(writeStatusTable(std.testing.io, gpa, "{\"权重\":1}"));
+    try std.testing.expect(std.mem.find(u8, out.items, "权重               1") != null);
+    out.clearRetainingCapacity();
+    // ASCII keys unchanged.
+    try std.testing.expect(writeStatusTable(std.testing.io, gpa, "{\"id\":\"n1\"}"));
+    try std.testing.expect(std.mem.find(u8, out.items, "id               n1") != null);
+}
+
+test "utf8CodePointCount counts code points and falls back to bytes on invalid UTF-8" {
+    try std.testing.expectEqual(@as(usize, 4), utf8CodePointCount("café"));
+    try std.testing.expectEqual(@as(usize, 2), utf8CodePointCount("权重"));
+    try std.testing.expectEqual(@as(usize, 0), utf8CodePointCount(""));
+    try std.testing.expectEqual(@as(usize, 3), utf8CodePointCount("a\xffb"));
 }
 
 test "status text table withholds control bytes in keys and values" {
@@ -6930,6 +6995,11 @@ test "json error encoding refuses invalid UTF-8 argv bytes" {
     defer parsed.deinit();
     try std.testing.expectEqualStrings("usage", parsed.value.object.get("error").?.object.get("kind").?.string);
     try std.testing.expect(std.unicode.utf8ValidateSlice(err.items));
+    // Invalid UTF-8 in hint alone must also fall back: otherwise std.json
+    // emits the hint as a byte array ([...]) instead of a string.
+    err.clearRetainingCapacity();
+    writeErrorJson("usage", "unknown command \"x\"", "see \xff help");
+    try std.testing.expectEqualStrings("{\"error\":{\"kind\":\"failed\",\"message\":\"failed to encode error\"}}\n", err.items);
 }
 
 test "countManifestPairs matches pairwise manifestOverlapPrepared across edge cases" {
