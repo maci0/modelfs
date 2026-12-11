@@ -27,7 +27,7 @@ dnf install -y nfs-utils
 systemctl enable --now nfs-server rpcbind
 
 zfs create -o mountpoint=/export/ai -o compression=lz4 \
-  -o recordsize=1M -o atime=off -o xattr=sa -o relatime=off tank/ai
+  -o recordsize=1M -o atime=off -o xattr=sa -o relatime=off -o sync=standard tank/ai
 
 # Colon-separated sharenfs hosts are supported by OpenZFS on Linux.
 zfs set sharenfs="rw=192.168.0.77:192.168.0.211:192.168.0.212,sync,root_squash,no_subtree_check" tank/ai

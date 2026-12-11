@@ -1246,6 +1246,8 @@ elif ! grep -q "systemctl edit syncoid-models.service" <<<"${DRY_OUT}"; then
     fail "installer next steps missing drop-in edit for syncoid source: ${DRY_OUT}"
 elif ! grep -q "systemctl edit modelfs-offsite-age.service" <<<"${DRY_OUT}"; then
     fail "installer next steps missing drop-in edit for offsite dataset: ${DRY_OUT}"
+elif ! grep -q "name the replica so a stale pull alarms" <<<"${DRY_OUT}"; then
+    fail "installer next steps do not mark the replica age alarm as required: ${DRY_OUT}"
 elif ! grep -q "modelfs-backup-config | tee -a /var/log/modelfs-backup-config.log" <<<"${DRY_OUT}"; then
     fail "installer next steps append the backup-config capture to the drill log: ${DRY_OUT}"
 elif grep -q "tee -a /var/log/modelfs-drill.log" <<<"${DRY_OUT}"; then
@@ -2170,6 +2172,7 @@ case "${sub}" in
     set)
         mp=""
         nfs=""
+        syncprop=""
         dest=""
         for arg in "$@"; do
             case "${arg}" in
@@ -2178,6 +2181,9 @@ case "${sub}" in
                     ;;
                 sharenfs=*)
                     nfs="${arg#sharenfs=}"
+                    ;;
+                sync=*)
+                    syncprop="${arg#sync=}"
                     ;;
                 *=*)
                     ;;
@@ -2188,7 +2194,7 @@ case "${sub}" in
         done
         read_state
         printf 'DEST_EXISTS=1\nDEST_MOUNTED=%q\nDEST_MP=%q\nDEST_RECV_SNAP=%q\n' "${DEST_MOUNTED_AFTER:-yes}" "${mp:-${RESTORE_PAYLOAD_MP}}" "${DEST_RECV_SNAP:-}" >"${STATE}/runtime"
-        printf 'zfs set dest=%s mp=%s nfs=%s\n' "${dest}" "${mp}" "${nfs}" >>"${STATE}/set.log"
+        printf 'zfs set dest=%s mp=%s nfs=%s sync=%s\n' "${dest}" "${mp}" "${nfs}" "${syncprop}" >>"${STATE}/set.log"
         exit 0
         ;;
     hold)
@@ -2328,6 +2334,8 @@ elif ! grep -q "mp=${RESTORE_PAYLOAD}" "${RESTORE_STATE}/set.log"; then
     fail "pool restore zfs set lost mountpoint: $(cat "${RESTORE_STATE}/set.log" 2>/dev/null || true)"
 elif ! grep -qF "nfs=rw=192.168.0.77:192.168.0.211:192.168.0.212,sync,root_squash,no_subtree_check" "${RESTORE_STATE}/set.log"; then
     fail "pool restore lost the ZFS-controlled, restricted synchronous NFS policy"
+elif ! grep -qF "sync=standard" "${RESTORE_STATE}/set.log"; then
+    fail "pool restore zfs set lost sync=standard (acknowledged NFS writes would inherit replica sync policy)"
 elif [[ ! -f "${RESTORE_STATE}/hold.log" ]]; then
     fail "pool restore --execute --from did not hold monthlies"
 elif [[ ! -f "${RLOG}" ]] || ! grep -q "recv_s=" "${RLOG}"; then
@@ -2469,7 +2477,29 @@ else
     pass "backup config does not flag a chosen dataset that ends in the placeholder text"
 fi
 
-BC_MISSING_RC=0
+# Commented-out site knobs (MF_DRILL_REPLICA / MF_OFFSITE_DATASET) must flag
+# PLACEHOLDER when unset, not pass as caller-supplied units.
+cp "${SCRIPTS_DIR}/nas/modelfs-snap-age.service" "${SCRIPTS_DIR}/nas/modelfs-offsite-age.service" \
+    "${BC_TREE}/etc/systemd/system/"
+BC_UNSET_OUT="$("${BACKUP_CONFIG}" "${BC_TREE}" 2>&1)" || BC_UNSET_OUT=""
+if ! grep -q "MF_DRILL_REPLICA=<unset> PLACEHOLDER" <<<"${BC_UNSET_OUT}"; then
+    fail "backup config did not flag unset MF_DRILL_REPLICA: ${BC_UNSET_OUT}"
+elif ! grep -q "MF_OFFSITE_DATASET=<unset> PLACEHOLDER" <<<"${BC_UNSET_OUT}"; then
+    fail "backup config did not flag unset MF_OFFSITE_DATASET: ${BC_UNSET_OUT}"
+else
+    pass "backup config flags unset replica and offsite knobs"
+fi
+mkdir -p "${BC_TREE}/etc/systemd/system/modelfs-snap-age.service.d"
+printf '%s\n' '[Service]' 'Environment=MF_DRILL_REPLICA=tank/ai-backup' \
+    >"${BC_TREE}/etc/systemd/system/modelfs-snap-age.service.d/override.conf"
+BC_SET_OUT="$("${BACKUP_CONFIG}" "${BC_TREE}" 2>&1)" || BC_SET_OUT=""
+if grep -q "MF_DRILL_REPLICA=<unset>" <<<"${BC_SET_OUT}"; then
+    fail "backup config flagged a set MF_DRILL_REPLICA as unset: ${BC_SET_OUT}"
+else
+    pass "backup config does not flag a set MF_DRILL_REPLICA"
+fi
+
+BC_MISSING_RC=0 # missing-tree case follows
 BC_MISSING_OUT="$("${BACKUP_CONFIG}" "${TEMP}/no-such-root" 2>&1)" || BC_MISSING_RC=$?
 if [[ "${BC_MISSING_RC}" -eq 0 ]]; then
     fail "backup config passed a tree with no units: ${BC_MISSING_OUT}"

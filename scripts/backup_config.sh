@@ -55,6 +55,19 @@ SANOID_CONF="${ROOT}/etc/sanoid/sanoid.conf"
 # config or fails without recording the chosen NAS host.
 PLACEHOLDERS="nas:tank/ai"
 
+# Site knobs shipped commented out (unset = alarm disabled, not caller-supplied):
+# replica age checks and the offsite copy. Absence must flag PLACEHOLDER too,
+# or a rebuilt host captures a silently unchecked replica as healthy.
+required_knob() {
+    # modelfs-drill.service excluded: on the NAS primary drill MF_DRILL_REPLICA
+    # is legitimately unset (replica=unchecked); snap-age is its hourly alarm.
+    case "$1" in
+        modelfs-snap-age.service) echo "MF_DRILL_REPLICA" ;;
+        modelfs-offsite-age.service) echo "MF_OFFSITE_DATASET" ;;
+        *) echo "" ;;
+    esac
+}
+
 UNITS=(
     sanoid.service
     sanoid-prune.service
@@ -117,6 +130,10 @@ for unit in "${UNITS[@]}"; do
     fi
     echo "${unit} timer=${timer} (${state})"
     env_out="$(effective_env "${unit}")"
+    req="$(required_knob "${unit}")"
+    if [[ -n "${req}" ]] && ! grep -q "^${req}=" <<<"${env_out}"; then
+        echo "  ${req}=<unset> PLACEHOLDER: not a site value; set it with 'systemctl edit ${unit}' (docs/recovery.md section 3)"
+    fi
     if [[ -z "${env_out}" ]]; then
         echo "  (no Environment=; this unit takes its dataset from the caller)"
         continue

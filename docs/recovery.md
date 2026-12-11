@@ -77,8 +77,9 @@ systemctl edit syncoid-models.service
 # Environment=MF_SYNCOID_SRC=replica-user@nas:tank/ai
 systemctl daemon-reload
 systemctl enable --now syncoid-models.timer
-# optional: the same restore drill and hourly age check, with the replica
+# required: the same restore drill and hourly age check, with the replica
 # dataset named so a stale pull fails the same way a dead sanoid.timer does
+# (without MF_DRILL_REPLICA the hourly alarm checks only the local dataset).
 systemctl edit modelfs-drill.service      # Environment=MF_DRILL_REPLICA=tank/ai
 systemctl edit modelfs-snap-age.service   # same Environment=
 systemctl enable --now modelfs-drill.timer modelfs-snap-age.timer
@@ -100,7 +101,7 @@ Verify with [`scripts/check_offsite.sh`](../scripts/check_offsite.sh) (`modelfs-
 * `OnFailure=notify-admin@%n.service` is attached to **services** (`sanoid.service`, `sanoid-prune.service`, `syncoid-models.service`, `modelfs-drill.service`, `modelfs-drill-log.service`, `modelfs-snap-age.service`, `modelfs-offsite-age.service`), not timers. `notify-admin@.service` logs to syslog under `modelfs-backup` (replace `ExecStart` with a site mailer/webhook when available).
 * `modelfs-snap-age.timer` runs `modelfs-restore-drill --age-only` every hour of uptime (not `OnCalendar=hourly`) to catch a disabled `sanoid.timer`.
 * Age watchdogs (`modelfs-snap-age.timer`, `modelfs-drill-log.timer`, `modelfs-offsite-age.timer`) use `OnBootSec`/`OnUnitActiveSec` (DST-safe, firing after reboot via `OnBootSec` since `Persistent=` is OnCalendar-only). Replica pull and monthly drill use `OnCalendar=daily UTC` and `OnCalendar=monthly UTC`.
-* **Capturing drop-ins:** [`scripts/backup_config.sh`](../scripts/backup_config.sh) (`modelfs-backup-config`, read-only) prints effective `Environment=` lines (unit then drop-ins) and snapshot retention policy, flagging the `nas:tank/ai` placeholder (`MF_DRILL_REPLICA`/`MF_OFFSITE_DATASET` ship commented out so unset shows no `Environment=`). Run after edits and store in its own file (never append to the drill log that `modelfs-check-drill-log` ages), and diff across NAS/replica to verify alignment:
+* **Capturing drop-ins:** [`scripts/backup_config.sh`](../scripts/backup_config.sh) (`modelfs-backup-config`, read-only) prints effective `Environment=` lines (unit then drop-ins) and snapshot retention policy, flagging the `nas:tank/ai` placeholder and unset `MF_DRILL_REPLICA` (`modelfs-snap-age.service`) / `MF_OFFSITE_DATASET` (`modelfs-offsite-age.service`) as `<unset> PLACEHOLDER` (they ship commented out, so absence alone would otherwise read as a healthy caller-supplied unit). Run after edits and store in its own file (never append to the drill log that `modelfs-check-drill-log` ages), and diff across NAS/replica to verify alignment:
 
 ```bash
 modelfs-backup-config | tee -a /var/log/modelfs-backup-config.log

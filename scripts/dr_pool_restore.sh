@@ -178,7 +178,7 @@ print_plan() {
     else
         echo "  recv        syncoid --recursive --no-privilege-elevation --force-delete --sshoption=BatchMode=yes --sshoption=StrictHostKeyChecking=yes --sshoption=ConnectTimeout=30 ${FROM} ${DEST}"
     fi
-    echo "  then        zfs set mountpoint=${MOUNTPOINT} compression=lz4 recordsize=1M atime=off xattr=sa relatime=off sharenfs=${SHARENFS} ${DEST}"
+    echo "  then        zfs set mountpoint=${MOUNTPOINT} compression=lz4 recordsize=1M atime=off xattr=sa relatime=off sync=standard sharenfs=${SHARENFS} ${DEST}"
     echo "  then        hold monthlies on ${DEST}"
     echo "  log         ${LOG_FILE}"
     echo "without --execute this script writes nothing"
@@ -227,9 +227,11 @@ fi
 T1="$(awk '{print $1}' /proc/uptime)"
 ELAPSED="$(awk -v a="${T0}" -v b="${T1}" 'BEGIN { printf "%.1f", (b - a < 0) ? 0 : b - a }')"
 
-# Apply operations.md NFS export properties after pull (overriding replica settings).
+# Apply operations.md NFS/pool properties after pull (overriding replica
+# settings): sync=standard keeps acknowledged NFS writes durable even if the
+# replica dataset carried sync=disabled/always.
 zfs set "mountpoint=${MOUNTPOINT}" compression=lz4 recordsize=1M \
-    atime=off xattr=sa relatime=off \
+    atime=off xattr=sa relatime=off sync=standard \
     "sharenfs=${SHARENFS}" "${DEST}" \
     || die "zfs set of export properties on ${DEST} failed"
 
