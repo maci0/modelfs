@@ -215,6 +215,12 @@ require_zig
 # need GNU od (-An -t x1|u2|u8 -j -N); probe capabilities, not just presence.
 require_gnu_od
 
+# Dynamic builds need distro libfuse3 headers (build.zig defaults to
+# /usr/include/fuse3); name the install up front instead of failing minutes
+# into the gate at translate-c. Static builds compile the vendored copy.
+[[ -f /usr/include/fuse3/fuse.h ]] \
+    || fail "libfuse3 headers not found at /usr/include/fuse3/fuse.h; install libfuse3-dev (Debian/Ubuntu: ./scripts/install_libfuse3_dev.sh; Fedora/RHEL: fuse3-devel) or pass -Dfuse-include=<dir> (see CONTRIBUTING.md)"
+
 # Ensure CONTRIBUTING.md manual Zig install still instructs verifying against
 # lib.sh's ZIG_TARBALL_SHA256 / ZIG_AARCH64_TARBALL_SHA256 digests (also in SBOM).
 grep -Fq 'ZIG_TARBALL_SHA256' "${ROOT_DIR}/CONTRIBUTING.md" \
