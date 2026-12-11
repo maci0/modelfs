@@ -41,6 +41,7 @@ require_gnu_od
 require_zig
 # Same SOURCE_DATE_EPOCH pin as build_static.sh: Zig 0.17 embeds a wall-clock
 # timestamp unless it is set, so cross builds would differ per build time.
+# require_zig pins it via pin_source_date_epoch; require_epoch re-pins it.
 require_epoch
 
 "${SCRIPTS_DIR}/extract_fuse3_arm64.sh"

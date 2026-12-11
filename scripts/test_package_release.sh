@@ -20,6 +20,9 @@ metadata (mode, owner, mtime, gzip timestamp) is normalized.
 EOF
 
 DIST="${SCRATCH_DIR}/package-release-test/dist"
+# check.sh now exports the pinned SOURCE_DATE_EPOCH via require_zig;
+# unset it here so each run case below sets/unsets it explicitly.
+unset SOURCE_DATE_EPOCH
 rm -rf "${SCRATCH_DIR}/package-release-test"
 mkdir -p "${DIST}/rel-x86_64-linux-musl" "${DIST}/rel-aarch64-linux-musl" "${DIST}/rel-sparks"
 printf 'x86\n' >"${DIST}/rel-x86_64-linux-musl/modelfs-x86_64-linux-musl"
@@ -84,7 +87,9 @@ for asset in modelfs-x86_64-linux-musl modelfs-aarch64-linux-musl modelfs-aarch6
         || fail "${asset} differs between two packs of the same input"
 done
 # With SOURCE_DATE_EPOCH set, binaries match while tarball honors the epoch;
-# without SOURCE_DATE_EPOCH, foreign TZ/LC_ALL/umask must not change a byte.
+# without SOURCE_DATE_EPOCH (ambient pin unset above, incl. check.sh's
+# require_zig export), foreign TZ/LC_ALL/umask must not change a byte:
+# package_release.sh defaults tarball mtime to 0.
 (
     umask 077
     TZ=Asia/Tokyo LC_ALL=C.UTF-8 \

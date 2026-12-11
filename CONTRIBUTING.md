@@ -144,7 +144,7 @@ Release steps (keep in sync):
    zig build -Doptimize=fast && ./zig-out/bin/modelfs version
    ```
 
-**Reproducibility:** non-Debug builds strip debug info containing absolute paths, and shipped recipes (`scripts/build_static.sh`, `scripts/cross_aarch64.sh`) pin `SOURCE_DATE_EPOCH` (default `1704067200`, overridable) so Zig 0.17's embedded build timestamp stays fixed — set it explicitly for byte-identical rebuilds of bare `zig build`. `require_zig` (`scripts/lib.sh`) pins Zig caches under the tree (`ZIG_LOCAL_CACHE_DIR`/`ZIG_GLOBAL_CACHE_DIR`), never `~/.cache/zig`. Enforced by CI's `reproducibility` job and locally via:
+**Reproducibility:** non-Debug builds strip debug info containing absolute paths, and `require_zig` (`scripts/lib.sh`, via `pin_source_date_epoch`) pins `SOURCE_DATE_EPOCH` (default `1704067200`, overridable, malformed refused) for every script-driven `zig build` so Zig 0.17's embedded build timestamp stays fixed — set it explicitly for byte-identical rebuilds of bare `zig build`. `require_zig` also pins Zig caches under the tree (`ZIG_LOCAL_CACHE_DIR`/`ZIG_GLOBAL_CACHE_DIR`), never `~/.cache/zig`. The in-VM build (`scripts/run_vm_cluster_e2e.sh`) and release publish job (`.github/workflows/release.yml`) pin the same epoch. Enforced by CI's `reproducibility` job and locally via:
 
 ```bash
 ./scripts/repro_check.sh    # builds twice (path/TZ/locale varied), diffs the bytes

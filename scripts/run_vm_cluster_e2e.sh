@@ -310,7 +310,11 @@ if ! ssh "${ssh_opts[@]}" "ubuntu@${NFS_IP}" "${zig_cmd}"; then
     echo "Error: could not fetch zig ${zig_ver} into the NFS VM" >&2
     exit 1
 fi
-build_cmd="cd /home/ubuntu/src && LC_ALL=C TZ=UTC PATH=/home/ubuntu/zig:\$PATH zig build -Doptimize=fast"
+# Pin the same SOURCE_DATE_EPOCH require_zig gives host builds (host-side
+# validation rejects a malformed value before SSH); the guest runs no
+# require_zig, so the literal travels in build_cmd.
+pin_source_date_epoch
+build_cmd="cd /home/ubuntu/src && LC_ALL=C TZ=UTC SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH} PATH=/home/ubuntu/zig:\$PATH zig build -Doptimize=fast"
 # shellcheck disable=SC2029 # command is built client-side by design (pinned digest/flags expand here)
 if ! ssh "${ssh_opts[@]}" "ubuntu@${NFS_IP}" "${build_cmd}"; then
     echo "Error: modelfs build failed inside the NFS VM" >&2

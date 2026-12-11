@@ -503,7 +503,7 @@ shellcheck "${sh_files[@]}" || fail "shellcheck reported violations"
 
 # Extract every CI `run:` step via scripts/ci_run_steps.awk and lint as bash,
 # asserting extracted count == declared `run:` keys so extractor drift fails.
-# External YAML vars (TAG from `env:`, GITHUB_OUTPUT from the runner) are
+# External YAML vars (TAG from `env:`, GITHUB_OUTPUT/GITHUB_ENV from the runner) are
 # declared with `: "${VAR:=}"` guards below, so SC2154 stays on: a future
 # unassigned var in any run: step fails here instead of passing under a
 # blanket SC2154 exclusion. STATIC_TEST_FLAGS is assigned by lib.sh's
@@ -518,7 +518,7 @@ ci_steps="$(awk '/^# modelfs-ci-run-step$/ { n++ } END { print n + 0 }' <<<"${ci
 [[ "${ci_steps}" -eq "${ci_runs}" ]] \
     || fail "extracted ${ci_steps} CI run steps but the workflows declare ${ci_runs} (scripts/ci_run_steps.awk stopped matching)"
 # shellcheck disable=SC2016 # the guard line is literal shell for the linted stdin, not an expansion here
-printf '%s\n%s\n' ': "${TAG:=}" "${GITHUB_OUTPUT:=}"' "${ci_shell}" | shellcheck --external-sources --source-path="${ROOT_DIR}" -s bash - \
+printf '%s\n%s\n' ': "${TAG:=}" "${GITHUB_OUTPUT:=}" "${GITHUB_ENV:=}"' "${ci_shell}" | shellcheck --external-sources --source-path="${ROOT_DIR}" -s bash - \
     || fail "shellcheck reported violations in the CI run steps"
 
 # Harness invariants not caught by linters: no /tmp payloads, lib.sh sourcing,

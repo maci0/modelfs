@@ -143,9 +143,23 @@ pin_zig_caches() {
     export ZIG_GLOBAL_CACHE_DIR="${ROOT_DIR}/.zig-global-cache"
 }
 
+# Pin SOURCE_DATE_EPOCH for reproducible Zig builds: Zig 0.17 embeds a
+# wall-clock build timestamp when it is unset, so every `zig build` caller
+# gets the fixed default (overridable, malformed refused) via require_zig.
+# repro_check.sh varies it per leg on top of this pin. Standalone so
+# zig-less jobs (release.yml publish) can pin it too.
+pin_source_date_epoch() {
+    if [[ -n "${SOURCE_DATE_EPOCH:-}" && ! "${SOURCE_DATE_EPOCH}" =~ ^[0-9]+$ ]]; then
+        echo "cannot run: SOURCE_DATE_EPOCH must be a whole number of seconds, got '${SOURCE_DATE_EPOCH}'" >&2
+        exit 1
+    fi
+    export SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-1704067200}"
+}
+
 # Preflight for scripts running `zig build`; enforces exact minimum_zig_version match.
 require_zig() {
     pin_zig_caches
+    pin_source_date_epoch
     local min_zig zig_ver
     min_zig="$(sed -n 's/^[[:space:]]*\.minimum_zig_version *= *"\([^"]*\)".*/\1/p' "${ROOT_DIR}/build.zig.zon")"
     if [[ -z "${min_zig}" ]]; then

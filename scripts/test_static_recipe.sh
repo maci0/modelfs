@@ -149,7 +149,7 @@ ci_shell="$(awk -f "${ROOT_DIR}/scripts/ci_run_steps.awk" \
 [[ "${ci_shell}" == *'zig build test "${STATIC_TEST_FLAGS[@]}"'* ]] \
     || fail "ci_run_steps.awk truncated the static test step; the gate would lint a different command than CI runs"
 # shellcheck disable=SC2016 # the guard line is literal shell for the linted stdin, not an expansion here
-printf '%s\n%s\n' ': "${TAG:=}" "${GITHUB_OUTPUT:=}"' "${ci_shell}" | shellcheck \
+printf '%s\n%s\n' ': "${TAG:=}" "${GITHUB_OUTPUT:=}" "${GITHUB_ENV:=}"' "${ci_shell}" | shellcheck \
     --external-sources --source-path="${ROOT_DIR}" \
     -s bash - >/dev/null \
     || fail "shellcheck reported violations in the extracted CI run steps"
@@ -160,11 +160,11 @@ printf '%s\n%s\n' ': "${TAG:=}" "${GITHUB_OUTPUT:=}"' "${ci_shell}" | shellcheck
 # shellcheck disable=SC2016 # literal lint-flag text, not an expansion here
 drop_pat='-e SC''2154'
 if grep -Fq -- "${drop_pat}" "${ROOT_DIR}/scripts/check.sh"; then
-    fail "check.sh CI run-step shellcheck drops SC2154; declare external vars (TAG, GITHUB_OUTPUT) explicitly instead"
+    fail "check.sh CI run-step shellcheck drops SC2154; declare external vars (TAG, GITHUB_OUTPUT, GITHUB_ENV) explicitly instead"
 fi
 # shellcheck disable=SC2016 # literal guard line, not an expansion here
-grep -Fq ': "${TAG:=}" "${GITHUB_OUTPUT:=}"' "${ROOT_DIR}/scripts/check.sh" \
-    || fail "check.sh CI lint omits the TAG/GITHUB_OUTPUT guards that keep SC2154 meaningful"
+grep -Fq ': "${TAG:=}" "${GITHUB_OUTPUT:=}" "${GITHUB_ENV:=}"' "${ROOT_DIR}/scripts/check.sh" \
+    || fail "check.sh CI lint omits the TAG/GITHUB_OUTPUT/GITHUB_ENV guards that keep SC2154 meaningful"
 # .shellcheckrc must enable the full optional surface at the pinned version
 # (check.sh enforces both directions against --list-optional).
 grep -Fq 'enable=require-double-brackets' "${ROOT_DIR}/.shellcheckrc" \
@@ -239,10 +239,17 @@ grep -Fq 'ZIG_GLOBAL_CACHE_DIR="${ROOT_DIR}/.zig-global-cache"' "${ROOT_DIR}/scr
 # shellcheck disable=SC2016 # literal lib.sh text, not an expansion here
 grep -Fq 'ZIG_LOCAL_CACHE_DIR="${ROOT_DIR}/.zig-cache"' "${ROOT_DIR}/scripts/lib.sh" \
     || fail "lib.sh pin_zig_caches does not pin ZIG_LOCAL_CACHE_DIR under the tree"
+# shellcheck disable=SC2016 # literal lib.sh text, not an expansion here
+grep -Fq 'SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-1704067200}"' "${ROOT_DIR}/scripts/lib.sh" \
+    || fail "lib.sh pin_source_date_epoch does not pin SOURCE_DATE_EPOCH; Zig 0.17 embeds a wall-clock timestamp"
+grep -Fq 'pin_source_date_epoch' "${ROOT_DIR}/scripts/lib.sh" \
+    || fail "lib.sh does not define pin_source_date_epoch"
 for recipe in build_static.sh cross_aarch64.sh; do
     # shellcheck disable=SC2016 # literal recipe text, not an expansion here
     grep -Eq "^require_epoch$" "${ROOT_DIR}/scripts/${recipe}" \
         || fail "${recipe} does not call require_epoch; Zig 0.17 embeds a wall-clock timestamp"
+    grep -Fq 'require_zig' "${ROOT_DIR}/scripts/${recipe}" \
+        || fail "${recipe} does not call require_zig (which pins SOURCE_DATE_EPOCH); its build would embed wall-clock time"
 done
 # shellcheck disable=SC2016 # literal lib.sh text, not an expansion here
 grep -Fq 'SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-1704067200}"' "${ROOT_DIR}/scripts/lib.sh" \
@@ -254,5 +261,9 @@ if SOURCE_DATE_EPOCH=abc "${SCRIPTS_DIR}/build_static.sh" x86_64-linux-musl --pr
 fi
 grep -q "SOURCE_DATE_EPOCH must be" "${SCRATCH_DIR}/sde-bad.log" \
     || fail "build_static.sh hid the rejected SOURCE_DATE_EPOCH; see sde-bad.log"
+grep -Fq 'pin_source_date_epoch' "${ROOT_DIR}/scripts/run_vm_cluster_e2e.sh" \
+    || fail "run_vm_cluster_e2e.sh does not call pin_source_date_epoch; its in-VM build would embed wall-clock time"
+grep -Fq 'pin_source_date_epoch' "${ROOT_DIR}/.github/workflows/release.yml" \
+    || fail "release.yml publish job does not pin SOURCE_DATE_EPOCH; license tarball mtime would float"
 
 echo "=== static test recipe pinned ok ==="

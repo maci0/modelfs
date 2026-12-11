@@ -65,6 +65,33 @@ expect_zig_version 999.0.0 1
 expect_zig_version "${zig_pin}-dev.1" 1
 expect_zig_version "" 1
 
+# pin_source_date_epoch: unset pins the fixed default, a valid override
+# passes through, malformed refuses (named knob, like package_release.sh).
+epoch_out="$(
+    set -e
+    unset SOURCE_DATE_EPOCH
+    pin_source_date_epoch
+    printf '%s' "${SOURCE_DATE_EPOCH}"
+)"
+[[ "${epoch_out}" == "1704067200" ]] || fail "pin_source_date_epoch default is ${epoch_out}, want 1704067200"
+# shellcheck disable=SC2030,SC2031 # subshell-scoped epoch override is the point
+epoch_out="$(
+    set -e
+    export SOURCE_DATE_EPOCH=1234567890
+    pin_source_date_epoch
+    printf '%s' "${SOURCE_DATE_EPOCH}"
+)"
+[[ "${epoch_out}" == "1234567890" ]] || fail "pin_source_date_epoch dropped the override: ${epoch_out}"
+epoch_rc=0
+# shellcheck disable=SC2030,SC2031,SC2310 # probe must capture refusal, not exit
+epoch_out="$(
+    set -e
+    export SOURCE_DATE_EPOCH=abc
+    pin_source_date_epoch
+    printf '%s' "${SOURCE_DATE_EPOCH}"
+)" 2>/dev/null || epoch_rc=$?
+[[ "${epoch_rc}" -eq 1 ]] || fail "pin_source_date_epoch accepted SOURCE_DATE_EPOCH=abc (rc ${epoch_rc})"
+
 # require_python must prefer pinned .venv over a stale PATH python3; fail loudly if .venv
 # is missing rather than silently skipping the check.
 [[ -x "${ROOT_DIR}/.venv/bin/python3" ]] \
