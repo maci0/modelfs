@@ -431,7 +431,7 @@ flowchart TD
     parse --> have{"lstat: regular file already at the listed size?"}
     have --> "|yes|" skip["skip; a rerun resumes here"]
     have --> "|no|" get["GET resolve URL into name.part (O_NOFOLLOW, O_TRUNC)"]
-    get --> size{"bytes landed == listed size<br/>and == listed lfs.oid sha256?"}
+    get --> size{"bytes landed == listed size<br/>and == listed lfs.oid sha256<br/>(hashed inline while streaming, no re-read)?"}
     size --> "|yes|" rename["rename part onto the real name"]
     size --> "|no|" refuse["refuse the file; rerun refetches it"]
 ```

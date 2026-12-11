@@ -1481,8 +1481,10 @@ fn truncateWithClose(path: [*c]const u8, size: fuse.off_t, _: ?*fuse.fuse_file_i
         return origin_tr;
     }
     var ost: sys.c.struct_stat = undefined;
-    var stat_rc = st.store.statOrigin(rel, &ost);
-    if (stat_rc != 0) stat_rc = st.store.statOrigin(rel, &ost);
+    // `fstat` on the open (O_NOFOLLOW) fd we just truncated: same stat fields,
+    // no second path lookup, and no TOCTOU window where a swapped symlink
+    // could make `applyTruncate` adopt a different file's identity.
+    const stat_rc = sys.fstat(fd, &ost);
     const regular = stat_rc == 0 and (ost.st_mode & sys.c.S_IFMT) == sys.c.S_IFREG;
     const osize: ?u64 = if (regular) sys.sizeFromStat(ost.st_size) else null;
     const oid = if (regular) store_mod.OriginId.fromStat(ost) else store_mod.OriginId{};

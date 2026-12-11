@@ -421,12 +421,18 @@ fn fetchOne(
     const url = try fileUrl(gpa, repo, revision, entry.path);
     defer gpa.free(url);
     var file_writer = (std.Io.File{ .handle = fd, .flags = .{ .nonblocking = false } }).writerStreaming(io, body_buf);
+    // Hash inline while streaming to disk; avoids re-reading the full file from
+    // origin storage for SHA-256 verification (a 100 GiB pull previously paid a
+    // second full read pass). `Hashed` needs unbuffered output: give it a tiny
+    // buffer so `writeSplatHeader` passes chunks straight to the file writer.
+    var hash_buf: [512]u8 = undefined;
+    var hashed_writer = std.Io.Writer.Hashed(std.crypto.hash.sha2.Sha256).initHasher(&file_writer.interface, std.crypto.hash.sha2.Sha256.init(.{}), &hash_buf);
     var head_buf: [head_buffer_bytes]u8 = undefined;
     const res = httpfetch.fetchWithTimeout(io, client, .{
         .location = .{ .url = url },
         .privileged_headers = auth,
         .redirect_buffer = &head_buf,
-        .response_writer = &file_writer.interface,
+        .response_writer = &hashed_writer.writer,
     }, downloadTimeout(entry.size)) catch |err| switch (err) {
         error.Timeout => return error.DownloadTimeout,
         else => return error.DownloadFailed,
@@ -434,20 +440,12 @@ fn fetchOne(
     if (res.status != .ok) {
         return downloadError(res.status);
     }
+    hashed_writer.writer.flush() catch return error.WriteFailed;
     file_writer.interface.flush() catch return error.WriteFailed;
     // Verify LFS SHA-256 (`lfs.oid`) before rename so corrupted/tampered bytes never publish.
     if (entry.sha256) |want| {
-        var hasher = std.crypto.hash.sha2.Sha256.init(.{});
-        var off: u64 = 0;
-        while (off < entry.size) {
-            const take: usize = @intCast(@min(@as(u64, body_buf.len), entry.size - off));
-            const n = sys.preadAll(fd, body_buf[0..take], off);
-            if (n != @as(isize, @intCast(take))) return error.DownloadFailed;
-            hasher.update(body_buf[0..take]);
-            off += take;
-        }
         var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
-        hasher.final(&digest);
+        hashed_writer.hasher.final(&digest);
         const got = std.fmt.bytesToHex(digest, .lower);
         if (!std.mem.eql(u8, &got, &want)) return error.DownloadFailed;
     }
@@ -997,6 +995,38 @@ test "download timeout scales with the listed size" {
     // Exact boundary hits `max_download_timeout_ms`.
     const at_cap = downloadTimeout(@as(u64, @intCast(@divTrunc(max_download_timeout_ms - listing_timeout_ms, 1000))) * 1024 * 1024);
     try std.testing.expectEqual(max_download_timeout_ms, @divTrunc(at_cap.duration.raw.nanoseconds, std.time.ns_per_ms));
+}
+
+test "inline hashed writer digests exactly the streamed bytes" {
+    // `fetchOne` hashes via `Writer.Hashed` while writing to disk (no re-read).
+    // Pin that the chain digests the full payload across multiple writes,
+    // including a write larger than the hash buffer.
+    var sink_buf: [8192]u8 = undefined;
+    var sink = std.Io.Writer.fixed(&sink_buf);
+    var hash_buf: [512]u8 = undefined;
+    var hashed = std.Io.Writer.Hashed(std.crypto.hash.sha2.Sha256).initHasher(&sink, std.crypto.hash.sha2.Sha256.init(.{}), &hash_buf);
+    const pattern = "modelfs-pull-inline-hash-0123456789abcdef";
+    try hashed.writer.writeAll(pattern);
+    try hashed.writer.writeAll(pattern);
+    var big: [4096]u8 = undefined;
+    @memset(&big, 'x');
+    try hashed.writer.writeAll(&big);
+    try hashed.writer.flush();
+    try sink.flush();
+    var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+    hashed.hasher.final(&digest);
+    var want_hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    want_hasher.update(pattern);
+    want_hasher.update(pattern);
+    want_hasher.update(&big);
+    var want: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+    want_hasher.final(&want);
+    try std.testing.expectEqual(want, digest);
+    // Sink received byte-identical payload (hashing must not drop or reorder).
+    try std.testing.expectEqual(@as(usize, pattern.len * 2 + big.len), sink.end);
+    try std.testing.expectEqualStrings(pattern, sink_buf[0..pattern.len]);
+    try std.testing.expectEqualStrings(pattern, sink_buf[pattern.len .. pattern.len * 2]);
+    for (sink_buf[pattern.len * 2 .. pattern.len * 2 + big.len]) |b| try std.testing.expectEqual(@as(u8, 'x'), b);
 }
 
 test "Report counts saturate instead of wrapping" {

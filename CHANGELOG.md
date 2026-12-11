@@ -10,6 +10,9 @@
 - **Gate now probes GNU `od` capabilities instead of presence (`require_gnu_od` in `scripts/lib.sh`).** Verifies `od -An -t x1|u2|u8 -j -N` (used by `assert_aarch64_elf`/`assert_static_elf`) before ELF checks run; `require_gnu_tools`, `check.sh`, `cross_aarch64.sh`, and `build_static.sh` call it, so BusyBox/musl-userland hosts fail early naming GNU coreutils rather than mid-ELF-check. Pinned in `scripts/test_extract_fuse3_arm64.sh`; prerequisites in `CONTRIBUTING.md` now state the glibc/GNU-host requirement matching the README claim.
 - **`test_hot_reload.sh` keeps its per-run PSK in a 0700 `mktemp -d` dir (`scripts/test_hot_reload.sh`).** The fixed `SCRATCH_DIR/hot-reload` path recreated the PSK in a world-traversable leftover dir (644 window under umask 022); now per-run 0700 temp dir removed on exit trap, matching sibling harnesses. No daemon, wire, or test-behavior changes.
 
+### Performance - 2026-12-11
+- **`modelfs pull` hashes LFS bytes inline during download; FUSE `truncate` stats the open fd (`fetchOne` in `src/hf.zig`, `truncateWithClose` in `src/fuse_fs.zig`).** `fetchOne` now wraps the file writer in `std.Io.Writer.Hashed` so SHA-256 verification costs no second full read of the landed file from origin storage. `truncateWithClose` reads size/identity via `sys.fstat(fd)` on the `O_NOFOLLOW` fd it just truncated instead of a second `lstat` by path, removing a redundant origin lookup and a swap-window. No behavior, wire, or on-disk changes.
+
 ## [0.29.0] - 2026-12-09
 
 ### Documentation - 2026-12-09
