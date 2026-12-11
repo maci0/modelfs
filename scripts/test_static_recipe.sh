@@ -211,8 +211,18 @@ grep -Fq 'ZIG_LOCAL_CACHE_DIR="${ROOT_DIR}/.zig-cache"' "${ROOT_DIR}/scripts/lib
     || fail "lib.sh pin_zig_caches does not pin ZIG_LOCAL_CACHE_DIR under the tree"
 for recipe in build_static.sh cross_aarch64.sh; do
     # shellcheck disable=SC2016 # literal recipe text, not an expansion here
-    grep -Fq 'SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-1704067200}"' "${ROOT_DIR}/scripts/${recipe}" \
-        || fail "${recipe} does not pin SOURCE_DATE_EPOCH; Zig 0.17 embeds a wall-clock timestamp"
+    grep -Eq "^require_epoch$" "${ROOT_DIR}/scripts/${recipe}" \
+        || fail "${recipe} does not call require_epoch; Zig 0.17 embeds a wall-clock timestamp"
 done
+# shellcheck disable=SC2016 # literal lib.sh text, not an expansion here
+grep -Fq 'SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-1704067200}"' "${ROOT_DIR}/scripts/lib.sh" \
+    || fail "lib.sh require_epoch does not pin SOURCE_DATE_EPOCH to 1704067200"
+# A malformed SOURCE_DATE_EPOCH must fail before building, not be silently
+# dropped by zig into a non-reproducible wall-clock build.
+if SOURCE_DATE_EPOCH=abc "${SCRIPTS_DIR}/build_static.sh" x86_64-linux-musl --prefix "${SCRATCH_DIR}/sde-bad" 2>"${SCRATCH_DIR}/sde-bad.log"; then
+    fail "build_static.sh accepted SOURCE_DATE_EPOCH=abc"
+fi
+grep -q "SOURCE_DATE_EPOCH must be" "${SCRATCH_DIR}/sde-bad.log" \
+    || fail "build_static.sh hid the rejected SOURCE_DATE_EPOCH; see sde-bad.log"
 
 echo "=== static test recipe pinned ok ==="

@@ -485,7 +485,7 @@ Flags are listed in [../README.md](../README.md); rules below govern resolution.
 
 `MODELFS_ORIGIN`, `MODELFS_CACHE`, `MODELFS_PSK`, and `MODELFS_ID` (mount and `config`, matching `--id`) mirror their flags. `MODELFS_PSK_VALUE` carries an inline secret (no flag). `MODELFS_LOG` and `--log` set log ceiling (`err`, `warn`, `info` default, `debug`) on every command. Explicit flags win.
 
-All `MODELFS_*` values trim surrounding whitespace (`envValue` in `src/main.zig`) with empty/whitespace treated as unset, except whitespace-only `MODELFS_PSK_VALUE` is refused as empty rather than falling back to the PSK file (`loadPsk`). `MODELFS_PSK_VALUE` cannot be combined with `--psk` or `MODELFS_PSK` on `mount` or `config`. Flag paths are not trimmed; empty/whitespace-only `--origin`/`--cache`/`--psk` are refused (`refuseEmpty` in `src/main.zig`). Harness knobs (`MF_TEST_PORT`, `MF_HOTRELOAD_PORT` in `scripts/test_fault_tolerance.sh` / `scripts/test_hot_reload.sh`, `SOURCE_DATE_EPOCH` in `scripts/package_release.sh`) are validated as whole numbers in range at startup and refuse with the knob named.
+All `MODELFS_*` values trim surrounding whitespace (`envValue` in `src/main.zig`) with empty/whitespace treated as unset, except whitespace-only `MODELFS_PSK_VALUE` is refused as empty rather than falling back to the PSK file. On `mount`/`config`, `parseArgs` validates the inline secret's shape (empty, `proto.min_psk_bytes`/`proto.max_psk_bytes`, CR/LF) before any command runs, so `config` never reports a PSK `loadPsk` would refuse; the value is never printed. `MODELFS_PSK_VALUE` cannot be combined with `--psk` or `MODELFS_PSK` on `mount` or `config`. Flag paths are not trimmed; empty/whitespace-only `--origin`/`--cache`/`--psk` are refused (`refuseEmpty` in `src/main.zig`). Harness knobs (`MF_TEST_PORT`, `MF_HOTRELOAD_PORT` in `scripts/test_fault_tolerance.sh` / `scripts/test_hot_reload.sh`, `SOURCE_DATE_EPOCH` in `scripts/package_release.sh` and via `require_epoch` in `scripts/lib.sh` for the shipped build recipes) are validated as whole numbers in range at startup and refuse with the knob named.
 
 ### Required values
 
@@ -495,7 +495,7 @@ Any unknown `MODELFS_*` name is refused on every command (`env_knobs`/`checkKnow
 
 ### Reading the effective configuration
 
-`modelfs config` (`cmdConfig` in `src/main.zig`) prints every mount knob as `key = value (source)` (flag, env var, or `(default)`) using `Opts`'s `from_env`/`from_flag` (`KnobSet`) and `knobSource`. It accepts mount options, reads neither daemon nor origin, prints inline PSK as set (never value) and file PSK by path. Compare hosts by `diff`ing dumps.
+`modelfs config` (`cmdConfig` in `src/main.zig`) prints every mount knob as `key = value (source)` (flag, env var, or `(default)`) using `Opts`'s `from_env`/`from_flag` (`KnobSet`) and `knobSource`. It accepts mount options, reads neither daemon nor origin, prints inline PSK as set (never value) and file PSK by path, and passes paths through `proto.displayName` so control bytes cannot forge dump lines. Compare hosts by `diff`ing dumps.
 
 ### Addresses and paths
 

@@ -41,6 +41,17 @@ SCRATCH_DIR="${ROOT_DIR}/.scratch"
 # test_dr_restore_drill.sh (stub zfs): MF_STUB_CLONE_RACE, MF_STUB_DESTROY_FAIL, MF_STUB_UNMOUNT_FAIL;
 # install_libfuse3_dev.sh: MF_APT_SNAPSHOT_DATE.
 
+# Validate SOURCE_DATE_EPOCH (whole seconds) and pin it when unset, so a
+# malformed value fails fast instead of being silently dropped by zig/tar
+# into a non-reproducible build. Shipped recipes pin 1704067200 (2024-01-01).
+require_epoch() {
+    if [[ -n "${SOURCE_DATE_EPOCH:-}" && ! "${SOURCE_DATE_EPOCH}" =~ ^[0-9]+$ ]]; then
+        echo "SOURCE_DATE_EPOCH must be a whole number of seconds, got '${SOURCE_DATE_EPOCH}'" >&2
+        exit 1
+    fi
+    export SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-1704067200}"
+}
+
 # Dotted numeric compare (cur >= min); missing trailing components in cur default to 0.
 version_ge() {
     awk -v cur="$1" -v min="$2" 'BEGIN {

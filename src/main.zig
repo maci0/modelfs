@@ -1406,6 +1406,31 @@ fn parseArgs(gpa: std.mem.Allocator, environ: *const std.process.Environ.Map, ar
         diagUsage("MODELFS_PSK_VALUE cannot be combined with --psk or MODELFS_PSK; pick one\n", .{});
         return error.ConflictingPsk;
     }
+    // On mount/config, validate the inline secret's shape (never its value):
+    // `config` must not report a PSK mount would refuse at loadPsk.
+    if (mountScope(cmd)) {
+        if (opts.psk_value) |v| {
+            const trimmed = std.mem.trim(u8, v, " \t\r\n");
+            if (trimmed.len == 0) {
+                diagUsage("MODELFS_PSK_VALUE is empty; refusing to serve unauthenticated\n", .{});
+                return error.EmptyPsk;
+            }
+            if (trimmed.len > proto.max_psk_bytes) {
+                diagUsage("MODELFS_PSK_VALUE is longer than {d} bytes; refusing\n", .{proto.max_psk_bytes});
+                return error.PskTooLarge;
+            }
+            if (trimmed.len < proto.min_psk_bytes) {
+                diagUsage("MODELFS_PSK_VALUE is shorter than {d} bytes; refusing a guessable shared secret (generate one: umask 077; openssl rand -hex 32)\n", .{proto.min_psk_bytes});
+                return error.PskTooShort;
+            }
+            for (trimmed) |ch| {
+                if (ch == '\r' or ch == '\n') {
+                    diagUsage("MODELFS_PSK_VALUE contains a line break; it would corrupt the peer request head -- regenerate it (umask 077; openssl rand -hex 32)\n", .{});
+                    return error.PskNotHeaderSafe;
+                }
+            }
+        }
+    }
     // Refuse empty mountpoint positional at parse time.
     if (cmd == .mount) {
         for (rest.items) |r| {
@@ -2366,17 +2391,17 @@ fn cmdConfig(io: std.Io, gpa: std.mem.Allocator, opts: Opts) !u8 {
     const w = &aw.writer;
 
     if (opts.origin) |v| {
-        try w.print("origin = {s} ({s})\n", .{ v, knobSource(if (opts.from_env.origin) .origin else null, opts.from_flag.origin, "--origin") });
+        try w.print("origin = {s} ({s})\n", .{ proto.displayName(v), knobSource(if (opts.from_env.origin) .origin else null, opts.from_flag.origin, "--origin") });
     } else {
         try w.print("origin = (unset: modelfs mount needs --origin or MODELFS_ORIGIN) (default)\n", .{});
     }
-    try w.print("cache = {s} ({s})\n", .{ opts.cache, knobSource(if (opts.from_env.cache) .cache else null, opts.from_flag.cache, "--cache") });
+    try w.print("cache = {s} ({s})\n", .{ proto.displayName(opts.cache), knobSource(if (opts.from_env.cache) .cache else null, opts.from_flag.cache, "--cache") });
     if (opts.id) |v| {
-        try w.print("id = {s} ({s})\n", .{ v, knobSource(if (opts.from_env.id) .id else null, opts.from_flag.id, "--id") });
+        try w.print("id = {s} ({s})\n", .{ proto.displayName(v), knobSource(if (opts.from_env.id) .id else null, opts.from_flag.id, "--id") });
     } else {
         try w.print("id = (unset: mount uses the short hostname) (default)\n", .{});
     }
-    try w.print("psk_file = {s} ({s})\n", .{ opts.psk_file, knobSource(if (opts.from_env.psk_file) .psk_file else null, opts.from_flag.psk_file, "--psk") });
+    try w.print("psk_file = {s} ({s})\n", .{ proto.displayName(opts.psk_file), knobSource(if (opts.from_env.psk_file) .psk_file else null, opts.from_flag.psk_file, "--psk") });
     if (opts.psk_value != null) {
         // Never print the secret value; MODELFS_PSK_VALUE is its sole source.
         try w.print("psk_value = set, value not shown (MODELFS_PSK_VALUE)\n", .{});
@@ -2405,7 +2430,7 @@ fn cmdConfig(io: std.Io, gpa: std.mem.Allocator, opts: Opts) !u8 {
         try w.print("seed = ", .{});
         for (opts.seed.items, 0..) |s, i| {
             if (i != 0) try w.writeAll(",");
-            try w.print("{s}", .{s});
+            try w.print("{s}", .{proto.displayName(s)});
         }
         try w.print(" ({s})\n", .{knobSource(null, opts.from_flag.seed, "--seed")});
     }
@@ -3407,7 +3432,7 @@ test "every name in the MODELFS_ namespace applies to its option" {
             .origin => "/env/origin",
             .cache => "/env/cache",
             .psk_file => "/env/psk",
-            .psk_value => "envsecret",
+            .psk_value => "envsecret-envsecret-envsecret-0123",
             .id => "env-node",
             .log => "err",
         });
@@ -3417,7 +3442,7 @@ test "every name in the MODELFS_ namespace applies to its option" {
             .origin => try std.testing.expectEqualStrings("/env/origin", parsed.opts.origin.?),
             .cache => try std.testing.expectEqualStrings("/env/cache", parsed.opts.cache),
             .psk_file => try std.testing.expectEqualStrings("/env/psk", parsed.opts.psk_file),
-            .psk_value => try std.testing.expectEqualStrings("envsecret", parsed.opts.psk_value.?),
+            .psk_value => try std.testing.expectEqualStrings("envsecret-envsecret-envsecret-0123", parsed.opts.psk_value.?),
             .id => try std.testing.expectEqualStrings("env-node", parsed.opts.id.?),
             .log => try std.testing.expectEqual(std.log.Level.err, parsed.opts.log_level),
         }
@@ -3470,7 +3495,7 @@ test "config names the flag that beat its variable and never prints the secret" 
     try environ.put("PATH", "/usr/bin");
     try environ.put("MODELFS_ORIGIN", "/env/origin");
     try environ.put("MODELFS_CACHE", "/env/cache");
-    try environ.put("MODELFS_PSK_VALUE", "cluster-secret-hex");
+    try environ.put("MODELFS_PSK_VALUE", "cluster-secret-hex-cluster-secret-hex");
 
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(gpa);
@@ -3502,6 +3527,47 @@ test "config names the flag that beat its variable and never prints the secret" 
     );
     // Secret value must never appear anywhere in config output.
     try std.testing.expect(std.mem.find(u8, out.items, "cluster-secret-hex") == null);
+}
+
+test "config and mount refuse an inline PSK mount would reject, without printing it" {
+    const gpa = std.testing.allocator;
+    var environ = std.process.Environ.Map.init(gpa);
+    defer environ.deinit();
+    // Short, oversized, and line-break secrets fail at parse time on
+    // mount/config, but stay inert on non-mount commands that never load them.
+    try environ.put("MODELFS_PSK_VALUE", "short");
+    try std.testing.expectError(error.PskTooShort, parseArgs(gpa, &environ, &.{"config"}));
+    try std.testing.expectError(error.PskTooShort, parseArgs(gpa, &environ, &.{"mount"}));
+    {
+        const parsed = try parseArgs(gpa, &environ, &.{"status"});
+        defer freeParsed(parsed, gpa);
+        try std.testing.expectEqualStrings("short", parsed.opts.psk_value.?);
+    }
+    var big_buf: [proto.max_psk_bytes + 1]u8 = @splat('k');
+    try environ.put("MODELFS_PSK_VALUE", &big_buf);
+    try std.testing.expectError(error.PskTooLarge, parseArgs(gpa, &environ, &.{"config"}));
+    try environ.put("MODELFS_PSK_VALUE", "ab\ncd padded well past the floor ok");
+    try std.testing.expectError(error.PskNotHeaderSafe, parseArgs(gpa, &environ, &.{"mount"}));
+    try std.testing.expectError(error.PskNotHeaderSafe, parseArgs(gpa, &environ, &.{"config"}));
+}
+
+test "config withholds control bytes in reported paths" {
+    const gpa = std.testing.allocator;
+    var environ = std.process.Environ.Map.init(gpa);
+    defer environ.deinit();
+    try environ.put("MODELFS_ORIGIN", "/tmp/a\nFORGED");
+    try environ.put("MODELFS_CACHE", "/tmp/b\x1b]0;pwned\x07");
+    try environ.put("MODELFS_PSK", "/tmp/c\rd");
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    captured_stdout = &out;
+    defer captured_stdout = null;
+    const parsed = try parseArgs(gpa, &environ, &.{"config"});
+    defer freeParsed(parsed, gpa);
+    try std.testing.expectEqual(@as(u8, 0), try cmdConfig(std.testing.io, gpa, parsed.opts));
+    try std.testing.expect(std.mem.find(u8, out.items, "FORGED") == null);
+    try std.testing.expect(std.mem.find(u8, out.items, "pwned") == null);
+    try std.testing.expect(std.mem.find(u8, out.items, "<name withheld: control bytes>") != null);
 }
 
 test "config takes the mount options and is refused them nowhere else" {
@@ -5740,11 +5806,11 @@ test "empty environment variables read as unset" {
         try std.testing.expectEqualStrings("spark-env", parsed2.opts.id.?);
     }
     _ = environ.orderedRemove("MODELFS_PSK");
-    try environ.put("MODELFS_PSK_VALUE", "env-secret");
+    try environ.put("MODELFS_PSK_VALUE", "env-secret-env-secret-env-secret-0123");
     {
         const parsed3 = try parseArgs(gpa, &environ, &.{"mount"});
         defer freeParsed(parsed3, gpa);
-        try std.testing.expectEqualStrings("env-secret", parsed3.opts.psk_value.?);
+        try std.testing.expectEqualStrings("env-secret-env-secret-env-secret-0123", parsed3.opts.psk_value.?);
         try std.testing.expectEqualStrings("/etc/modelfs.psk", parsed3.opts.psk_file);
     }
 }
@@ -5792,20 +5858,17 @@ test "parseArgs trims surrounding whitespace on environment values" {
     }
     _ = environ.orderedRemove("MODELFS_PSK");
     _ = environ.orderedRemove("MODELFS_ID");
-    // Whitespace-only MODELFS_PSK_VALUE stays set so loadPsk refuses EmptyPsk instead of falling back to file.
+    // Whitespace-only MODELFS_PSK_VALUE stays set (not unset) and mount/config
+    // refuse it at parse time instead of falling back to the PSK file.
     try environ.put("MODELFS_PSK_VALUE", " \t\n");
-    {
-        const parsed = try parseArgs(gpa, &environ, &.{"mount"});
-        defer freeParsed(parsed, gpa);
-        try std.testing.expectEqualStrings("", parsed.opts.psk_value.?);
-        try std.testing.expectError(error.EmptyPsk, loadPsk(gpa, parsed.opts));
-    }
+    try std.testing.expectError(error.EmptyPsk, parseArgs(gpa, &environ, &.{"mount"}));
+    try std.testing.expectError(error.EmptyPsk, parseArgs(gpa, &environ, &.{"config"}));
     // Trim surrounding whitespace on inline secret; preserve interior spaces (matches file form).
-    try environ.put("MODELFS_PSK_VALUE", "  top secret \n");
+    try environ.put("MODELFS_PSK_VALUE", "  top secret padded well past the floor \n");
     {
         const parsed = try parseArgs(gpa, &environ, &.{"mount"});
         defer freeParsed(parsed, gpa);
-        try std.testing.expectEqualStrings("top secret", parsed.opts.psk_value.?);
+        try std.testing.expectEqualStrings("top secret padded well past the floor", parsed.opts.psk_value.?);
     }
 }
 
@@ -6483,11 +6546,11 @@ test "the inline secret comes from MODELFS_PSK_VALUE and has no flag" {
     const gpa = std.testing.allocator;
     var environ = std.process.Environ.Map.init(gpa);
     defer environ.deinit();
-    try environ.put("MODELFS_PSK_VALUE", "env-secret");
+    try environ.put("MODELFS_PSK_VALUE", "env-secret-env-secret-env-secret-0123");
     {
         const parsed = try parseArgs(gpa, &environ, &.{"mount"});
         defer freeParsed(parsed, gpa);
-        try std.testing.expectEqualStrings("env-secret", parsed.opts.psk_value.?);
+        try std.testing.expectEqualStrings("env-secret-env-secret-env-secret-0123", parsed.opts.psk_value.?);
     }
     // No `--psk-value` flag (argv is world-readable via /proc/<pid>/cmdline).
     try std.testing.expectError(
@@ -6503,7 +6566,7 @@ test "the inline secret comes from MODELFS_PSK_VALUE and has no flag" {
     {
         const parsed = try parseArgs(gpa, &environ, &.{ "status", "--psk", "/etc/modelfs.psk" });
         defer freeParsed(parsed, gpa);
-        try std.testing.expectEqualStrings("env-secret", parsed.opts.psk_value.?);
+        try std.testing.expectEqualStrings("env-secret-env-secret-env-secret-0123", parsed.opts.psk_value.?);
         try std.testing.expectEqualStrings("/etc/modelfs.psk", parsed.opts.psk_file);
     }
 }
