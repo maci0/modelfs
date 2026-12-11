@@ -3,7 +3,8 @@
 //! discovery/cull loops.
 const std = @import("std");
 const sys = @import("sys.zig");
-const fuse = sys.c;
+const fuse = @import("c.zig").c;
+const c = fuse;
 const piece = @import("piece.zig");
 const proto = @import("proto.zig");
 const store_mod = @import("store.zig");
@@ -218,7 +219,7 @@ fn isCluster(path: []const u8) bool {
 /// EPERM for mutation) and invalid/traversal paths with `-EPERM`. Returns 0 with `rel` set.
 fn resolveRel(p: []const u8, cluster_rc: c_int, rel: *[]const u8) c_int {
     if (isCluster(p)) return cluster_rc;
-    rel.* = relFromFuse(p) orelse return -sys.c.EPERM;
+    rel.* = relFromFuse(p) orelse return -c.EPERM;
     return 0;
 }
 
@@ -264,13 +265,13 @@ test "mf_create honors O_EXCL at the origin and keeps the legacy truncate" {
     std.mem.writeInt(
         i32,
         fi_buf[0..4],
-        sys.c.O_CREAT | sys.c.O_EXCL | sys.c.O_WRONLY,
+        c.O_CREAT | c.O_EXCL | c.O_WRONLY,
         .little,
     );
 
     // First exclusive create succeeds and lands the mode.
     try std.testing.expectEqual(@as(c_int, 0), mf_create(rel.ptr, 0o644, fi));
-    var sb: sys.c.struct_stat = undefined;
+    var sb: c.struct_stat = undefined;
     var zb: [256]u8 = undefined;
     var pb: [256]u8 = undefined;
     const zp = try sys.toZ(&zb, try std.mem.print(&pb, "{s}/excl.bin", .{origin_d}));
@@ -280,7 +281,7 @@ test "mf_create honors O_EXCL at the origin and keeps the legacy truncate" {
     // A second exclusive create fails EEXIST instead of truncating, and the
     // first creator's bytes survive.
     try std.testing.expectEqual(@as(i32, 0), sys.writeFile(zp, "keep"));
-    try std.testing.expectEqual(@as(c_int, -sys.c.EEXIST), mf_create(rel.ptr, 0o644, fi));
+    try std.testing.expectEqual(@as(c_int, -c.EEXIST), mf_create(rel.ptr, 0o644, fi));
     var rb: [4]u8 = undefined;
     try std.testing.expectEqualStrings("keep", try sys.readFileBuf(&rb, zp));
 
@@ -289,7 +290,7 @@ test "mf_create honors O_EXCL at the origin and keeps the legacy truncate" {
     std.mem.writeInt(
         i32,
         fi_buf[0..4],
-        sys.c.O_CREAT | sys.c.O_WRONLY,
+        c.O_CREAT | c.O_WRONLY,
         .little,
     );
     try std.testing.expectEqual(@as(c_int, 0), mf_create(rel.ptr, 0o644, fi));
@@ -332,7 +333,7 @@ test "mf_create replayed without intervening bytes keeps the one-create entry" {
     var fi_buf: [64]u8 align(8) = undefined;
     const fi: ?*fuse.fuse_file_info = @ptrCast(&fi_buf);
     @memset(&fi_buf, 0);
-    std.mem.writeInt(i32, fi_buf[0..4], sys.c.O_CREAT | sys.c.O_WRONLY, .little);
+    std.mem.writeInt(i32, fi_buf[0..4], c.O_CREAT | c.O_WRONLY, .little);
 
     try std.testing.expectEqual(@as(c_int, 0), mf_create(rel.ptr, 0o644, fi));
     const first = st.store.lookupRef("twice.bin") orelse return error.NoEntry;
@@ -374,7 +375,7 @@ test "mf_create replayed without intervening bytes keeps the one-create entry" {
     const zp = try sys.toZ(&zb, try std.mem.print(&pb, "{s}/twice.bin", .{origin_d}));
     try std.testing.expectEqual(@as(i32, 0), sys.writeFile(zp, "keep"));
     try std.testing.expectEqual(@as(c_int, 0), mf_create(rel.ptr, 0o644, fi));
-    var sb: sys.c.struct_stat = undefined;
+    var sb: c.struct_stat = undefined;
     try std.testing.expectEqual(@as(i32, 0), sys.statPath(zp, &sb));
     try std.testing.expectEqual(@as(u64, 0), @as(u64, @intCast(sb.st_size)));
     const third = st.store.lookupRef("twice.bin") orelse return error.NoEntry;
@@ -400,11 +401,11 @@ test "mf_statfs answers the origin filesystem in statvfs shape" {
     defer tls_state = previous_state;
     try std.testing.expectEqual(@as(i32, 0), st.store.ensureLayout());
 
-    var pbuf: [sys.c.PATH_MAX]u8 = undefined;
+    var pbuf: [c.PATH_MAX]u8 = undefined;
     const origin_z = try st.store.originPath(&pbuf, "model.bin");
     try std.testing.expectEqual(@as(i32, 0), sys.writeFile(origin_z, "weights"));
 
-    var raw: sys.c.struct_statfs = undefined;
+    var raw: c.struct_statfs = undefined;
     try std.testing.expectEqual(@as(i32, 0), sys.statfsNoFollow(origin_z, &raw));
     var out: fuse.struct_statvfs = undefined;
     try std.testing.expectEqual(@as(c_int, 0), mf_statfs("/model.bin", &out));
@@ -434,14 +435,14 @@ test "mf_statfs answers the origin filesystem in statvfs shape" {
     try std.testing.expectEqual(@as(c_int, 0), mf_statfs("/model.bin", null));
 
     // Denials: ENOENT for missing/`.cluster`, ELOOP for planted symlink.
-    try std.testing.expectEqual(@as(c_int, -sys.c.ENOENT), mf_statfs("/missing.bin", &out));
-    var lb: [sys.c.PATH_MAX]u8 = undefined;
+    try std.testing.expectEqual(@as(c_int, -c.ENOENT), mf_statfs("/missing.bin", &out));
+    var lb: [c.PATH_MAX]u8 = undefined;
     try std.testing.expectEqual(
         @as(i32, 0),
         fuse.symlink(origin_z, try st.store.originPath(&lb, "link.bin")),
     );
-    try std.testing.expectEqual(@as(c_int, -sys.c.ELOOP), mf_statfs("/link.bin", &out));
-    try std.testing.expectEqual(@as(c_int, -sys.c.ENOENT), mf_statfs("/.cluster", &out));
+    try std.testing.expectEqual(@as(c_int, -c.ELOOP), mf_statfs("/link.bin", &out));
+    try std.testing.expectEqual(@as(c_int, -c.ENOENT), mf_statfs("/.cluster", &out));
 }
 
 test "mf_open honors O_TRUNC for cold and cached files" {
@@ -469,20 +470,20 @@ test "mf_open honors O_TRUNC for cold and cached files" {
     const pattern = "0123456789abcdef";
     var rb: [16]u8 = undefined;
     for ([_][:0]const u8{ "cold.bin", "warm.bin" }, 0..) |rel, i| {
-        var pb: [sys.c.PATH_MAX]u8 = undefined;
+        var pb: [c.PATH_MAX]u8 = undefined;
         const origin_z = try st.store.originPath(&pb, rel);
         try std.testing.expectEqual(@as(i32, 0), sys.writeFile(origin_z, pattern));
         if (i != 0) {
-            std.mem.writeInt(i32, fi_buf[0..4], sys.c.O_WRONLY, .little);
+            std.mem.writeInt(i32, fi_buf[0..4], c.O_WRONLY, .little);
             try std.testing.expectEqual(@as(c_int, 0), mf_open(rel.ptr, fi));
             try std.testing.expectEqualStrings(pattern, try sys.readFileBuf(&rb, origin_z));
             try std.testing.expectEqual(@as(c_int, 16), mf_read(rel.ptr, &rb, rb.len, 0, null));
             try std.testing.expectEqualStrings(pattern, &rb);
         }
 
-        std.mem.writeInt(i32, fi_buf[0..4], sys.c.O_WRONLY | sys.c.O_TRUNC, .little);
+        std.mem.writeInt(i32, fi_buf[0..4], c.O_WRONLY | c.O_TRUNC, .little);
         try std.testing.expectEqual(@as(c_int, 0), mf_open(rel.ptr, fi));
-        var ost: sys.c.struct_stat = undefined;
+        var ost: c.struct_stat = undefined;
         try std.testing.expectEqual(@as(i32, 0), sys.statPath(origin_z, &ost));
         try std.testing.expectEqual(@as(i64, 0), ost.st_size);
         const before_eof = st.store.stats.snap();
@@ -500,7 +501,7 @@ test "mf_open honors O_TRUNC for cold and cached files" {
         try std.testing.expectEqual(@as(c_int, 3), mf_read(rel.ptr, &rb, rb.len, 0, null));
         try std.testing.expectEqualStrings("new", rb[0..3]);
     }
-    try std.testing.expectEqual(@as(c_int, -sys.c.ENOENT), mf_open("missing.bin", fi));
+    try std.testing.expectEqual(@as(c_int, -c.ENOENT), mf_open("missing.bin", fi));
 }
 
 test "truncate invalidates cached bytes and succeeds even when origin close fails" {
@@ -520,11 +521,11 @@ test "truncate invalidates cached bytes and succeeds even when origin close fail
     const Close = struct {
         fn fail(fd: c_int) i32 {
             sys.close(fd);
-            return -sys.c.EIO;
+            return -c.EIO;
         }
     };
     const rel = "model.bin";
-    var pbuf: [sys.c.PATH_MAX]u8 = undefined;
+    var pbuf: [c.PATH_MAX]u8 = undefined;
     const origin_z = try st.store.originPath(&pbuf, rel);
     for ([_]bool{ true, false }) |live| {
         try std.testing.expectEqual(@as(i32, 0), sys.writeFile(origin_z, "0123456789abcdef"));
@@ -544,9 +545,9 @@ test "truncate invalidates cached bytes and succeeds even when origin close fail
             try std.testing.expect(file.bits.lastSet() == null);
             try std.testing.expectEqual(@as(u32, 0), file.hashes.count());
         } else {
-            var mbuf: [sys.c.PATH_MAX]u8 = undefined;
-            var sb: sys.c.struct_stat = undefined;
-            try std.testing.expectEqual(@as(i32, -sys.c.ENOENT), sys.statPath(try st.store.cacheMetaPath(&mbuf, rel), &sb));
+            var mbuf: [c.PATH_MAX]u8 = undefined;
+            var sb: c.struct_stat = undefined;
+            try std.testing.expectEqual(@as(i32, -c.ENOENT), sys.statPath(try st.store.cacheMetaPath(&mbuf, rel), &sb));
         }
         var out: [16]u8 = undefined;
         try std.testing.expectEqual(@as(c_int, 4), mf_read("/model.bin", &out, out.len, 0, null));
@@ -582,9 +583,9 @@ test "truncate to a larger size records the new size while a read holds xfer" {
     defer tls_state = null;
 
     const rel = "grow.bin";
-    var pbuf: [sys.c.PATH_MAX]u8 = undefined;
+    var pbuf: [c.PATH_MAX]u8 = undefined;
     const origin_z = try st.store.originPath(&pbuf, rel);
-    const ofd = sys.open(origin_z, sys.c.O_WRONLY | sys.c.O_CREAT | sys.c.O_NOFOLLOW, 0o600);
+    const ofd = sys.open(origin_z, c.O_WRONLY | c.O_CREAT | c.O_NOFOLLOW, 0o600);
     defer if (ofd >= 0) sys.close(ofd);
     try std.testing.expect(ofd >= 0);
     try std.testing.expectEqual(@as(isize, 16), sys.pwriteAll(ofd, "0123456789abcdef", 0));
@@ -600,7 +601,7 @@ test "truncate to a larger size records the new size while a read holds xfer" {
     const old_nbits = file.bits.nbits;
     {
         var grown: [160]u8 = undefined;
-        for (&grown, 0..) |*c, i| c.* = @intCast('0' + i % 10);
+        for (&grown, 0..) |*g, i| g.* = @intCast('0' + i % 10);
         try std.testing.expectEqual(@as(isize, 160), sys.pwriteAll(ofd, &grown, 0));
     }
     defer st.store.endXfer(file);
@@ -621,7 +622,7 @@ test "truncate to a larger size records the new size while a read holds xfer" {
     try std.testing.expectEqual(@as(c_int, 160), mf_read("/grow.bin", &out, out.len, 0, null));
     try std.testing.expectEqual(@as(c_int, 144), mf_read("/grow.bin", out[16..].ptr, 144, 16, null));
     var want: [160]u8 = undefined;
-    for (&want, 0..) |*c, i| c.* = @intCast('0' + i % 10);
+    for (&want, 0..) |*w, i| w.* = @intCast('0' + i % 10);
     try std.testing.expectEqualSlices(u8, &want, &out);
 }
 
@@ -636,21 +637,21 @@ test "clientCreateMode strips setuid, setgid, and sticky bits" {
 
 test "resolveRel denies cluster and traversal paths" {
     var rel: []const u8 = "";
-    try std.testing.expectEqual(@as(c_int, -sys.c.ENOENT), resolveRel("/.cluster", -sys.c.ENOENT, &rel));
-    try std.testing.expectEqual(@as(c_int, -sys.c.ENOENT), resolveRel("/.cluster/spark1.json", -sys.c.ENOENT, &rel));
+    try std.testing.expectEqual(@as(c_int, -c.ENOENT), resolveRel("/.cluster", -c.ENOENT, &rel));
+    try std.testing.expectEqual(@as(c_int, -c.ENOENT), resolveRel("/.cluster/spark1.json", -c.ENOENT, &rel));
     // Mutation-shaped handlers pass EPERM: cluster stays hidden, and the
     // errno is the caller's, not a hardcoded ENOENT.
-    try std.testing.expectEqual(@as(c_int, -sys.c.EPERM), resolveRel("/.cluster", -sys.c.EPERM, &rel));
-    try std.testing.expectEqual(@as(c_int, -sys.c.EPERM), resolveRel("/.cluster/spark1.json", -sys.c.EPERM, &rel));
+    try std.testing.expectEqual(@as(c_int, -c.EPERM), resolveRel("/.cluster", -c.EPERM, &rel));
+    try std.testing.expectEqual(@as(c_int, -c.EPERM), resolveRel("/.cluster/spark1.json", -c.EPERM, &rel));
     // Prefix, not substring: a model named .clusterfoo is not the lease dir.
-    try std.testing.expectEqual(@as(c_int, 0), resolveRel("/.clusterfoo", -sys.c.ENOENT, &rel));
+    try std.testing.expectEqual(@as(c_int, 0), resolveRel("/.clusterfoo", -c.ENOENT, &rel));
     try std.testing.expectEqualStrings(".clusterfoo", rel);
-    try std.testing.expectEqual(@as(c_int, 0), resolveRel("/.clusterfoo", -sys.c.EPERM, &rel));
+    try std.testing.expectEqual(@as(c_int, 0), resolveRel("/.clusterfoo", -c.EPERM, &rel));
     try std.testing.expectEqualStrings(".clusterfoo", rel);
-    try std.testing.expectEqual(@as(c_int, 0), resolveRel("/gguf/a.gguf", -sys.c.ENOENT, &rel));
+    try std.testing.expectEqual(@as(c_int, 0), resolveRel("/gguf/a.gguf", -c.ENOENT, &rel));
     try std.testing.expectEqualStrings("gguf/a.gguf", rel);
-    try std.testing.expectEqual(@as(c_int, -sys.c.EPERM), resolveRel("/../etc", -sys.c.ENOENT, &rel));
-    try std.testing.expectEqual(@as(c_int, -sys.c.EPERM), resolveRel("/../etc", -sys.c.EPERM, &rel));
+    try std.testing.expectEqual(@as(c_int, -c.EPERM), resolveRel("/../etc", -c.ENOENT, &rel));
+    try std.testing.expectEqual(@as(c_int, -c.EPERM), resolveRel("/../etc", -c.EPERM, &rel));
 }
 
 test "relFromFuse rejects .." {
@@ -722,8 +723,8 @@ fn fuzzPathGateOne(_: void, smith: *std.testing.Smith) anyerror!void {
 
     if (isCluster(p)) {
         var rel: []const u8 = "";
-        try std.testing.expectEqual(@as(c_int, -sys.c.ENOENT), resolveRel(p, -sys.c.ENOENT, &rel));
-        try std.testing.expectEqual(@as(c_int, -sys.c.EPERM), resolveRel(p, -sys.c.EPERM, &rel));
+        try std.testing.expectEqual(@as(c_int, -c.ENOENT), resolveRel(p, -c.ENOENT, &rel));
+        try std.testing.expectEqual(@as(c_int, -c.EPERM), resolveRel(p, -c.EPERM, &rel));
         return;
     }
 
@@ -736,7 +737,7 @@ fn fuzzPathGateOne(_: void, smith: *std.testing.Smith) anyerror!void {
     }
 
     var rel: []const u8 = "";
-    const rc = resolveRel(p, -sys.c.ENOENT, &rel);
+    const rc = resolveRel(p, -c.ENOENT, &rel);
     try std.testing.expectEqual(gated != null, rc == 0);
     if (rc != 0) return;
 
@@ -869,8 +870,8 @@ test "readdir omits names relOk would refuse" {
         "cafe\u{301}.bin",
         "\xff\xfe.bin",
     };
-    var zbuf: [sys.c.PATH_MAX]u8 = undefined;
-    var pbuf: [sys.c.PATH_MAX]u8 = undefined;
+    var zbuf: [c.PATH_MAX]u8 = undefined;
+    var pbuf: [c.PATH_MAX]u8 = undefined;
     for (files) |name| {
         const fp = try std.mem.print(&pbuf, "{s}/{s}", .{ scratch, name });
         try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zbuf, fp), "x"));
@@ -942,14 +943,14 @@ test "rename flag passthrough keeps NOREPLACE and EXCHANGE semantics" {
     try std.testing.expectEqual(@as(i32, 0), sys.writeFile(b_z, "BBB"));
 
     // NOREPLACE onto an existing destination fails EEXIST; b keeps its bytes.
-    const rc = mf_rename("/a.bin", "/b.bin", sys.c.RENAME_NOREPLACE);
-    try std.testing.expectEqual(-sys.c.EEXIST, rc);
+    const rc = mf_rename("/a.bin", "/b.bin", c.RENAME_NOREPLACE);
+    try std.testing.expectEqual(-c.EEXIST, rc);
     var rb: [4]u8 = undefined;
     try std.testing.expectEqualStrings("AAA", try sys.readFileBuf(&rb, a_z));
     try std.testing.expectEqualStrings("BBB", try sys.readFileBuf(&rb, b_z));
 
     // EXCHANGE swaps the two names' contents in place.
-    try std.testing.expectEqual(@as(i32, 0), mf_rename("/a.bin", "/b.bin", sys.c.RENAME_EXCHANGE));
+    try std.testing.expectEqual(@as(i32, 0), mf_rename("/a.bin", "/b.bin", c.RENAME_EXCHANGE));
     try std.testing.expectEqualStrings("BBB", try sys.readFileBuf(&rb, a_z));
     try std.testing.expectEqualStrings("AAA", try sys.readFileBuf(&rb, b_z));
 }
@@ -960,9 +961,9 @@ fn mf_getattr(path: [*c]const u8, stbuf: ?*fuse.struct_stat, _: ?*fuse.fuse_file
     defer _ = st.store.stats.getattr_nanos.fetchAdd(@intCast(@max(sys.monoNs(st.io) - getattr_t0, 0)), .monotonic);
     const p = cPath(path);
     var rel: []const u8 = "";
-    const rerr = resolveRel(p, -sys.c.ENOENT, &rel);
+    const rerr = resolveRel(p, -c.ENOENT, &rel);
     if (rerr != 0) return rerr;
-    var ost: sys.c.struct_stat = undefined;
+    var ost: c.struct_stat = undefined;
     const rc = st.store.statOrigin(rel, &ost);
     if (rc != 0) {
         countMetaErr(st, rc);
@@ -979,33 +980,33 @@ fn mf_open(path: [*c]const u8, fi: ?*fuse.fuse_file_info) callconv(.c) c_int {
     defer _ = st.store.stats.open_nanos.fetchAdd(@intCast(@max(sys.monoNs(st.io) - open_t0, 0)), .monotonic);
     const p = cPath(path);
     var rel: []const u8 = "";
-    const rerr = resolveRel(p, -sys.c.ENOENT, &rel);
+    const rerr = resolveRel(p, -c.ENOENT, &rel);
     if (rerr != 0) return rerr;
     var attempt: u32 = 0;
     while (true) : (attempt += 1) {
         const base = st.store.snapshotWriteBase(rel);
         defer if (base.file) |bf| st.store.releaseFile(bf);
-        var ost: sys.c.struct_stat = undefined;
+        var ost: c.struct_stat = undefined;
         // Return the captured `statOrigin` errno directly (not a later thread errno).
         const rc = st.store.statOrigin(rel, &ost);
         if (rc != 0) {
             countMetaErr(st, rc);
             return rc;
         }
-        if ((ost.st_mode & sys.c.S_IFMT) == sys.c.S_IFLNK) return -sys.c.ELOOP;
-        if ((ost.st_mode & sys.c.S_IFMT) != sys.c.S_IFREG) return 0;
-        if ((fiFlags(fi) & sys.c.O_TRUNC) != 0) return mf_truncate(path, 0, fi);
+        if ((ost.st_mode & c.S_IFMT) == c.S_IFLNK) return -c.ELOOP;
+        if ((ost.st_mode & c.S_IFMT) != c.S_IFREG) return 0;
+        if ((fiFlags(fi) & c.O_TRUNC) != 0) return mf_truncate(path, 0, fi);
         const size = sys.sizeFromStat(ost.st_size) orelse {
             // Count unusable origin size in `opens_err` (matching `reads_err` on read).
             _ = st.store.stats.opens_err.fetchAdd(1, .monotonic);
             std.log.warn("origin size unusable for {s}; failing open", .{rel});
-            return -sys.c.EIO;
+            return -c.EIO;
         };
         const opened = st.store.getIdentifiedGuarded(base, rel, size, store_mod.OriginId.fromStat(ost), sys.monoSec(st.io)) catch |err| {
             // Count cache-entry alloc failures in `opens_err` (matching `fileForRead`).
             _ = st.store.stats.opens_err.fetchAdd(1, .monotonic);
             std.log.warn("cache entry open failed for {s} ({t}); failing open", .{ rel, err });
-            return -sys.c.ENOMEM;
+            return -c.ENOMEM;
         };
         const file = switch (opened) {
             .entry => |f| f,
@@ -1029,14 +1030,14 @@ fn mf_create(path: [*c]const u8, mode: fuse.mode_t, fi: ?*fuse.fuse_file_info) c
     const st = statePtr();
     const p = cPath(path);
     var rel: []const u8 = "";
-    const rerr = resolveRel(p, -sys.c.EPERM, &rel);
+    const rerr = resolveRel(p, -c.EPERM, &rel);
     if (rerr != 0) return rerr;
-    var buf: [sys.c.PATH_MAX]u8 = undefined;
-    const op = st.store.originPath(&buf, rel) catch return -sys.c.ENAMETOOLONG;
+    var buf: [c.PATH_MAX]u8 = undefined;
+    const op = st.store.originPath(&buf, rel) catch return -c.ENAMETOOLONG;
     // O_NOFOLLOW blocks symlink truncation; O_NONBLOCK avoids FIFO hang; forward caller O_EXCL.
-    const excl = (fiFlags(fi) & sys.c.O_EXCL) != 0;
-    const cflags: c_int = sys.c.O_CREAT | sys.c.O_RDWR | sys.c.O_NOFOLLOW | sys.c.O_NONBLOCK |
-        (if (excl) sys.c.O_EXCL else @as(c_int, 0));
+    const excl = (fiFlags(fi) & c.O_EXCL) != 0;
+    const cflags: c_int = c.O_CREAT | c.O_RDWR | c.O_NOFOLLOW | c.O_NONBLOCK |
+        (if (excl) c.O_EXCL else @as(c_int, 0));
     const fd = sys.open(op, cflags, clientCreateMode(mode));
     if (fd < 0) {
         // Record origin I/O outages via `noteOriginIo` (ENOENT/EEXIST/EISDIR stay silent).
@@ -1046,9 +1047,9 @@ fn mf_create(path: [*c]const u8, mode: fuse.mode_t, fi: ?*fuse.fuse_file_info) c
     }
     // Avoid O_TRUNC on open (btrfs bumps mtime/ctime even on empty files); ftruncate
     // non-empty files instead so FUSE create replays on unchanged empty files keep the live entry.
-    var fst: sys.c.struct_stat = undefined;
+    var fst: c.struct_stat = undefined;
     const fstat_ok = sys.fstat(fd, &fst) == 0;
-    const is_reg = fstat_ok and (fst.st_mode & sys.c.S_IFMT) == sys.c.S_IFREG;
+    const is_reg = fstat_ok and (fst.st_mode & c.S_IFMT) == c.S_IFREG;
     if (!excl and is_reg and sys.sizeFromStat(fst.st_size) != 0) {
         const tr = sys.ftruncate(fd, 0);
         if (tr != 0) {
@@ -1087,7 +1088,7 @@ fn originFillBuf(st: *State, file: *store_mod.Store.Cached, idx: u32, buf: []u8,
     else
         std.log.warn("origin fill short for {s} piece {d} ({d}/{d} bytes); failing read", .{ file.rel, idx, n, buf.len });
     if (n < 0) return @intCast(n);
-    return -sys.c.EIO;
+    return -c.EIO;
 }
 
 fn hydratePiece(st: *State, file: *store_mod.Store.Cached, idx: u32, scratch: []u8, origin_fd: c_int) i32 {
@@ -1103,7 +1104,7 @@ fn hydratePiece(st: *State, file: *store_mod.Store.Cached, idx: u32, scratch: []
         if (file.dead.load(.acquire) or file.invalPending()) return 0;
         const cl = st.store.beginFill(file, idx, sys.monoSec(st.io)) catch |err| {
             std.log.warn("fill claim failed for {s} piece {d} ({t}); failing read", .{ file.rel, idx, err });
-            return -sys.c.ENOMEM;
+            return -c.ENOMEM;
         };
         piece_len = switch (cl) {
             // Filled concurrently, forgotten, or truncated past EOF (zero-len dropped as `.raced`).
@@ -1119,7 +1120,7 @@ fn hydratePiece(st: *State, file: *store_mod.Store.Cached, idx: u32, scratch: []
             std.debug.assert(piece_len > 0);
             std.debug.assert(piece_len <= scratch.len);
             st.store.abortFill(file, idx, sys.monoSec(st.io));
-            return -sys.c.EIO;
+            return -c.EIO;
         }
         const buf = scratch[0..piece_len];
         from_peer = !prefer_origin;
@@ -1170,7 +1171,7 @@ fn hydratePiece(st: *State, file: *store_mod.Store.Cached, idx: u32, scratch: []
         // (returning 0 unmarked would serve hole zeros; unbounded retries stall the FUSE worker).
         if (discard_retries >= 1) {
             std.log.warn("fill discarded for {s} piece {d} after origin retry; piece unmarked", .{ file.rel, idx });
-            return -sys.c.EIO;
+            return -c.EIO;
         }
         discard_retries += 1;
         prefer_origin = true;
@@ -1205,7 +1206,7 @@ fn ensureRange(st: *State, file: *store_mod.Store.Cached, span: piece.Span, file
     var hbuf: ?store_mod.Store.HydrateBuf = null;
     defer if (hbuf) |hb| hb.release();
     // Shared origin fd across the span (opened only if hydration runs).
-    var origin_fd: c_int = -sys.c.EIO;
+    var origin_fd: c_int = -c.EIO;
     var origin_opened = false;
     defer if (origin_opened and origin_fd >= 0) sys.close(origin_fd);
     var i = cov.start;
@@ -1216,7 +1217,7 @@ fn ensureRange(st: *State, file: *store_mod.Store.Cached, span: piece.Span, file
             hbuf = st.store.claimHydrateBuf() orelse {
                 // Log hydration-buffer OOM (matches `hydratePiece` and `serveData`).
                 std.log.warn("hydration buffer alloc failed for {s}; failing read", .{file.rel});
-                return -sys.c.ENOMEM;
+                return -c.ENOMEM;
             };
             origin_fd = st.store.originOpenRead(file.rel);
             origin_opened = true;
@@ -1282,7 +1283,7 @@ fn fileForRead(st: *State, rel: []const u8) union(enum) { err: c_int, bypass, fi
         }
         // Report the real origin failure (EIO on NFS, ENOENT, ...): collapsing it
         // into EISDIR would send readers hunting for a directory that is not there.
-        var ost: sys.c.struct_stat = undefined;
+        var ost: c.struct_stat = undefined;
         const rc_stat = st.store.statOrigin(rel, &ost);
         // `statOrigin` tracks `origin_down` for outage errnos; count every failed cold read here.
         if (rc_stat != 0) {
@@ -1290,16 +1291,16 @@ fn fileForRead(st: *State, rel: []const u8) union(enum) { err: c_int, bypass, fi
             _ = st.store.stats.reads_err.fetchAdd(1, .monotonic);
             return .{ .err = rc_stat };
         }
-        if ((ost.st_mode & sys.c.S_IFMT) != sys.c.S_IFREG) return .{ .err = -sys.c.EISDIR };
+        if ((ost.st_mode & c.S_IFMT) != c.S_IFREG) return .{ .err = -c.EISDIR };
         const origin_size = sys.sizeFromStat(ost.st_size) orelse {
             _ = st.store.stats.reads_err.fetchAdd(1, .monotonic);
             std.log.warn("origin size unusable for {s}; failing read", .{rel});
-            return .{ .err = -sys.c.EIO };
+            return .{ .err = -c.EIO };
         };
         const opened = st.store.getIdentifiedGuarded(base, rel, origin_size, store_mod.OriginId.fromStat(ost), sys.monoSec(st.io)) catch |err| {
             _ = st.store.stats.reads_err.fetchAdd(1, .monotonic);
             std.log.warn("cache entry open failed for {s} ({t}); failing read", .{ rel, err });
-            return .{ .err = -sys.c.ENOMEM };
+            return .{ .err = -c.ENOMEM };
         };
         switch (opened) {
             .entry => |file| return .{ .file = file },
@@ -1314,7 +1315,7 @@ fn fileForRead(st: *State, rel: []const u8) union(enum) { err: c_int, bypass, fi
 }
 
 fn mf_read(path: [*c]const u8, buf: [*c]u8, size: usize, off: fuse.off_t, _: ?*fuse.fuse_file_info) callconv(.c) c_int {
-    if (buf == null) return -sys.c.EFAULT;
+    if (buf == null) return -c.EFAULT;
     const st = statePtr();
     // Single `monoNs` sample times the whole read and supplies warm-path recency seconds.
     const rd_t0 = sys.monoNs(st.io);
@@ -1323,14 +1324,14 @@ fn mf_read(path: [*c]const u8, buf: [*c]u8, size: usize, off: fuse.off_t, _: ?*f
         _ = st.store.stats.reads_completed.fetchAdd(1, .monotonic);
     }
     var rel: []const u8 = "";
-    const rerr = resolveRel(cPath(path), -sys.c.ENOENT, &rel);
+    const rerr = resolveRel(cPath(path), -c.ENOENT, &rel);
     if (rerr != 0) return rerr;
     const opened = fileForRead(st, rel);
     const file = switch (opened) {
         .err => |e| return e,
         .bypass => {
             const want = @min(size, @as(usize, std.math.maxInt(c_int)));
-            if (off < 0) return -sys.c.EINVAL;
+            if (off < 0) return -c.EINVAL;
             const uoff: u64 = @intCast(off);
             const got = st.store.originPread(rel, buf[0..want], uoff);
             if (got < 0) {
@@ -1345,7 +1346,7 @@ fn mf_read(path: [*c]const u8, buf: [*c]u8, size: usize, off: fuse.off_t, _: ?*f
     };
     defer st.store.releaseFile(file);
     const want = @min(size, @as(usize, std.math.maxInt(c_int)));
-    if (off < 0) return -sys.c.EINVAL;
+    if (off < 0) return -c.EINVAL;
     const uoff: u64 = @intCast(off);
     // Pin `xfer` from bit check through pread so `punchPiece`/`copyIntoCache` cannot race.
     const xfer_ep = st.store.beginXferEpoch(file);
@@ -1377,7 +1378,7 @@ fn mf_read(path: [*c]const u8, buf: [*c]u8, size: usize, off: fuse.off_t, _: ?*f
 }
 
 fn mf_write(path: [*c]const u8, buf: [*c]const u8, size: usize, off: fuse.off_t, _: ?*fuse.fuse_file_info) callconv(.c) c_int {
-    if (buf == null) return -sys.c.EFAULT;
+    if (buf == null) return -c.EFAULT;
     const st = statePtr();
     // Same whole-handler coverage as mf_read: origin pwrite is the stall,
     // and wr_us on the tick line is the only way to see writes got slow.
@@ -1389,10 +1390,10 @@ fn mf_write(path: [*c]const u8, buf: [*c]const u8, size: usize, off: fuse.off_t,
     var rel: []const u8 = "";
     // Lookup-shaped denial: open on /.cluster already fails with ENOENT, so
     // write must agree instead of leaking that the control dir exists.
-    const rerr = resolveRel(cPath(path), -sys.c.ENOENT, &rel);
+    const rerr = resolveRel(cPath(path), -c.ENOENT, &rel);
     if (rerr != 0) return rerr;
     const want = @min(size, @as(usize, std.math.maxInt(c_int)));
-    if (off < 0) return -sys.c.EINVAL;
+    if (off < 0) return -c.EINVAL;
     const uoff: u64 = @intCast(off);
     // Snapshot entry/generation/purge_epoch before `originPwrite` so concurrent unlink/rename/truncate cannot race.
     const write_base = st.store.snapshotWriteBase(rel);
@@ -1406,12 +1407,12 @@ fn mf_write(path: [*c]const u8, buf: [*c]const u8, size: usize, off: fuse.off_t,
     _ = st.store.stats.bytes_written.fetchAdd(@intCast(n), .monotonic);
     const end = uoff + @as(u64, @intCast(n));
 
-    var ost: sys.c.struct_stat = undefined;
+    var ost: c.struct_stat = undefined;
     var rc = st.store.statOrigin(rel, &ost);
     // One retry on transient GETATTR failure so a single flaky stat cannot
     // wipe marks, matching the prior cachedFor fallback.
     if (rc != 0) rc = st.store.statOrigin(rel, &ost);
-    const regular = rc == 0 and (ost.st_mode & sys.c.S_IFMT) == sys.c.S_IFREG;
+    const regular = rc == 0 and (ost.st_mode & c.S_IFMT) == c.S_IFREG;
     const osize: ?u64 = if (regular) sys.sizeFromStat(ost.st_size) else null;
     const oid = if (regular) store_mod.OriginId.fromStat(ost) else store_mod.OriginId{};
     st.store.applyWriteThrough(write_base, rel, osize, end, uoff, buf[0..@intCast(n)], oid, sys.monoSec(st.io));
@@ -1422,7 +1423,7 @@ fn mf_fsync(path: [*c]const u8, datasync: c_int, _: ?*fuse.fuse_file_info) callc
     const st = statePtr();
     var rel: []const u8 = "";
     // Lookup-shaped denial: keep `.cluster` hidden and never fsync lease files.
-    const rerr = resolveRel(cPath(path), -sys.c.ENOENT, &rel);
+    const rerr = resolveRel(cPath(path), -c.ENOENT, &rel);
     if (rerr != 0) return rerr;
     const t0 = sys.monoNs(st.io);
     defer {
@@ -1462,17 +1463,17 @@ fn truncateWithClose(path: [*c]const u8, size: fuse.off_t, _: ?*fuse.fuse_file_i
     var rel: []const u8 = "";
     // Mutation-shaped denial: without this, ftruncate through the mount
     // could clobber lease files that create/unlink already protect.
-    const rerr = resolveRel(cPath(path), -sys.c.EPERM, &rel);
+    const rerr = resolveRel(cPath(path), -c.EPERM, &rel);
     if (rerr != 0) return rerr;
-    if (size < 0) return -sys.c.EINVAL;
+    if (size < 0) return -c.EINVAL;
     const new_size: u64 = @intCast(size);
-    var buf: [sys.c.PATH_MAX]u8 = undefined;
-    const op = st.store.originPath(&buf, rel) catch return -sys.c.ENAMETOOLONG;
+    var buf: [c.PATH_MAX]u8 = undefined;
+    const op = st.store.originPath(&buf, rel) catch return -c.ENAMETOOLONG;
     // Snapshot entry/generation/sequence before `ftruncate` so stale `new_size` cannot clobber concurrent writes.
     const base = st.store.snapshotWriteBase(rel);
     defer if (base.file) |bf| st.store.releaseFile(bf);
     // O_NOFOLLOW blocks symlink targets; O_NONBLOCK avoids FIFO hang.
-    const fd = sys.open(op, sys.c.O_WRONLY | sys.c.O_NOFOLLOW | sys.c.O_NONBLOCK, 0);
+    const fd = sys.open(op, c.O_WRONLY | c.O_NOFOLLOW | c.O_NONBLOCK, 0);
     if (fd < 0) {
         // Journal origin open/truncate refusals once via `noteOriginIo`.
         const rc = sys.negErrno();
@@ -1486,12 +1487,12 @@ fn truncateWithClose(path: [*c]const u8, size: fuse.off_t, _: ?*fuse.fuse_file_i
         st.store.noteOriginIo(rel, origin_tr, "truncate");
         return origin_tr;
     }
-    var ost: sys.c.struct_stat = undefined;
+    var ost: c.struct_stat = undefined;
     // `fstat` on the open (O_NOFOLLOW) fd we just truncated: same stat fields,
     // no second path lookup, and no TOCTOU window where a swapped symlink
     // could make `applyTruncate` adopt a different file's identity.
     const stat_rc = sys.fstat(fd, &ost);
-    const regular = stat_rc == 0 and (ost.st_mode & sys.c.S_IFMT) == sys.c.S_IFREG;
+    const regular = stat_rc == 0 and (ost.st_mode & c.S_IFMT) == c.S_IFREG;
     const osize: ?u64 = if (regular) sys.sizeFromStat(ost.st_size) else null;
     const oid = if (regular) store_mod.OriginId.fromStat(ost) else store_mod.OriginId{};
     const tr_rc = st.store.applyTruncate(base, rel, new_size, osize, oid);
@@ -1503,7 +1504,7 @@ fn mf_unlink(path: [*c]const u8) callconv(.c) c_int {
     const st = statePtr();
     const p = cPath(path);
     var rel: []const u8 = "";
-    const rerr = resolveRel(p, -sys.c.EPERM, &rel);
+    const rerr = resolveRel(p, -c.EPERM, &rel);
     if (rerr != 0) return rerr;
     return st.store.unlinkOrigin(rel);
 }
@@ -1512,7 +1513,7 @@ fn mf_mkdir(path: [*c]const u8, mode: fuse.mode_t) callconv(.c) c_int {
     const st = statePtr();
     const p = cPath(path);
     var rel: []const u8 = "";
-    const rerr = resolveRel(p, -sys.c.EPERM, &rel);
+    const rerr = resolveRel(p, -c.EPERM, &rel);
     if (rerr != 0) return rerr;
     return st.store.mkdirOrigin(rel, clientCreateMode(mode));
 }
@@ -1521,7 +1522,7 @@ fn mf_rmdir(path: [*c]const u8) callconv(.c) c_int {
     const st = statePtr();
     const p = cPath(path);
     var rel: []const u8 = "";
-    const rerr = resolveRel(p, -sys.c.EPERM, &rel);
+    const rerr = resolveRel(p, -c.EPERM, &rel);
     if (rerr != 0) return rerr;
     return st.store.rmdirOrigin(rel);
 }
@@ -1530,9 +1531,9 @@ fn mf_rename(old: [*c]const u8, new: [*c]const u8, flags: c_uint) callconv(.c) c
     const st = statePtr();
     var orel: []const u8 = "";
     var nrel: []const u8 = "";
-    const oerr = resolveRel(cPath(old), -sys.c.EPERM, &orel);
+    const oerr = resolveRel(cPath(old), -c.EPERM, &orel);
     if (oerr != 0) return oerr;
-    const nerr = resolveRel(cPath(new), -sys.c.EPERM, &nrel);
+    const nerr = resolveRel(cPath(new), -c.EPERM, &nrel);
     if (nerr != 0) return nerr;
     // Forward `renameat2` flags (`RENAME_NOREPLACE`/`EXCHANGE`) verbatim; `Store.renameOrigin` drops both cache names.
     return st.store.renameOrigin(orel, nrel, flags);
@@ -1543,10 +1544,10 @@ fn mf_chmod(path: [*c]const u8, mode: fuse.mode_t, _: ?*fuse.fuse_file_info) cal
     var rel: []const u8 = "";
     // Mutation-shaped denial: chmod on lease files was reachable here even
     // though create/unlink deny the same paths.
-    const rerr = resolveRel(cPath(path), -sys.c.EPERM, &rel);
+    const rerr = resolveRel(cPath(path), -c.EPERM, &rel);
     if (rerr != 0) return rerr;
-    var buf: [sys.c.PATH_MAX]u8 = undefined;
-    const op = st.store.originPath(&buf, rel) catch return -sys.c.ENAMETOOLONG;
+    var buf: [c.PATH_MAX]u8 = undefined;
+    const op = st.store.originPath(&buf, rel) catch return -c.ENAMETOOLONG;
     // Mask special bits (`clientCreateMode`) and use `sys.chmod` (`O_NOFOLLOW` + `fchmod`).
     return sys.chmod(op, clientCreateMode(mode));
 }
@@ -1594,9 +1595,9 @@ fn mf_statfs(path: [*c]const u8, stbuf: ?*fuse.struct_statvfs) callconv(.c) c_in
     defer _ = st.store.stats.statfs_nanos.fetchAdd(@intCast(@max(sys.monoNs(st.io) - statfs_t0, 0)), .monotonic);
     var rel: []const u8 = "";
     // Lookup-shaped denial: /.cluster is hidden from readdir and getattr.
-    const rerr = resolveRel(cPath(path), -sys.c.ENOENT, &rel);
+    const rerr = resolveRel(cPath(path), -c.ENOENT, &rel);
     if (rerr != 0) return rerr;
-    var vs: sys.c.struct_statfs = undefined;
+    var vs: c.struct_statfs = undefined;
     const rc = st.store.originStatfs(rel, &vs);
     if (rc != 0) return rc;
     if (stbuf) |out| {
@@ -1976,9 +1977,9 @@ fn statusJson(st: *State) !void {
         .stats = st.store.stats.snap(),
     });
     const json = w.buffered();
-    var pbuf: [sys.c.PATH_MAX]u8 = undefined;
+    var pbuf: [c.PATH_MAX]u8 = undefined;
     const p = try store_mod.Store.cacheStatusPath(st.store.cache, &pbuf);
-    var tbuf: [sys.c.PATH_MAX]u8 = undefined;
+    var tbuf: [c.PATH_MAX]u8 = undefined;
     const tp = try sys.appendExt(&tbuf, p, ".tmp");
     // Atomic swap via `O_NOFOLLOW` owner-only `.tmp` + rename.
     if (sys.writeFileOwnerOnly(tp, json) != 0) {
@@ -2047,7 +2048,7 @@ const cache_timeout_s: f64 = 1.0;
 const root_ino: u64 = 1;
 
 /// Copies `ino`'s path (NUL-terminated) into `buf` under `nodes_mu` so concurrent FORGET cannot UAF.
-fn pathForIno(st: *State, ino: u64, buf: *[sys.c.PATH_MAX]u8) ?[:0]const u8 {
+fn pathForIno(st: *State, ino: u64, buf: *[c.PATH_MAX]u8) ?[:0]const u8 {
     if (ino == root_ino) {
         buf[0] = '/';
         buf[1] = 0;
@@ -2063,7 +2064,7 @@ fn pathForIno(st: *State, ino: u64, buf: *[sys.c.PATH_MAX]u8) ?[:0]const u8 {
 }
 
 /// Copies `fh`'s path (NUL-terminated) into `buf`; preferred over `pathForIno` across renames.
-fn pathForFh(st: *State, fh: u64, buf: *[sys.c.PATH_MAX]u8) ?[:0]const u8 {
+fn pathForFh(st: *State, fh: u64, buf: *[c.PATH_MAX]u8) ?[:0]const u8 {
     if (fh == 0) return null;
     st.nodes_mu.lockUncancelable(st.io);
     defer st.nodes_mu.unlock(st.io);
@@ -2074,7 +2075,7 @@ fn pathForFh(st: *State, fh: u64, buf: *[sys.c.PATH_MAX]u8) ?[:0]const u8 {
     return buf[0..p.len :0];
 }
 
-fn pathForOp(st: *State, ino: u64, fi: ?*fuse.fuse_file_info, buf: *[sys.c.PATH_MAX]u8) ?[:0]const u8 {
+fn pathForOp(st: *State, ino: u64, fi: ?*fuse.fuse_file_info, buf: *[c.PATH_MAX]u8) ?[:0]const u8 {
     if (pathForFh(st, fiFh(fi), buf)) |p| return p;
     return pathForIno(st, ino, buf);
 }
@@ -2221,7 +2222,7 @@ fn forgetOpen(st: *State, fh: u64) void {
 }
 
 /// Joins `parent` + `name` NUL-terminated in `buf` without doubling leading `/`.
-fn childPath(buf: *[sys.c.PATH_MAX]u8, parent: []const u8, name: []const u8) ?[:0]const u8 {
+fn childPath(buf: *[c.PATH_MAX]u8, parent: []const u8, name: []const u8) ?[:0]const u8 {
     const stem: []const u8 = if (std.mem.eql(u8, parent, "/")) "" else parent;
     const total = stem.len + 1 + name.len;
     if (total >= buf.len) return null;
@@ -2238,7 +2239,7 @@ fn fillEntry(st: *State, path: [:0]const u8, e: *fuse.fuse_entry_param) c_int {
     e.* = std.mem.zeroes(fuse.fuse_entry_param);
     const rc = mf_getattr(path.ptr, &e.attr, null);
     if (rc != 0) return rc;
-    const ino = internPath(st, path) catch return -sys.c.ENOMEM;
+    const ino = internPath(st, path) catch return -c.ENOMEM;
     e.ino = ino;
     // Inode numbers are never reused, so one generation covers the mount.
     e.generation = 1;
@@ -2260,14 +2261,14 @@ fn replyErr(req: fuse.fuse_req_t, rc: c_int) void {
 
 export fn ll_lookup(req: fuse.fuse_req_t, parent: fuse.fuse_ino_t, name: [*c]const u8) callconv(.c) void {
     const st = llEnter(req);
-    var pbuf: [sys.c.PATH_MAX]u8 = undefined;
-    const parent_path = pathForIno(st, parent, &pbuf) orelse return replyErr(req, sys.c.ENOENT);
-    var cbuf: [sys.c.PATH_MAX]u8 = undefined;
-    const child = childPath(&cbuf, parent_path, cPath(name)) orelse return replyErr(req, sys.c.ENAMETOOLONG);
+    var pbuf: [c.PATH_MAX]u8 = undefined;
+    const parent_path = pathForIno(st, parent, &pbuf) orelse return replyErr(req, c.ENOENT);
+    var cbuf: [c.PATH_MAX]u8 = undefined;
+    const child = childPath(&cbuf, parent_path, cPath(name)) orelse return replyErr(req, c.ENAMETOOLONG);
     var e: fuse.fuse_entry_param = undefined;
     const rc = fillEntry(st, child, &e);
     if (rc != 0) return replyErr(req, rc);
-    if (fuse.fuse_reply_entry(req, &e) == -sys.c.ENOENT) dropLookup(st, e.ino, 1);
+    if (fuse.fuse_reply_entry(req, &e) == -c.ENOENT) dropLookup(st, e.ino, 1);
 }
 
 export fn ll_forget(req: fuse.fuse_req_t, ino: fuse.fuse_ino_t, nlookup: u64) callconv(.c) void {
@@ -2290,9 +2291,9 @@ export fn ll_forget_multi(req: fuse.fuse_req_t, count: usize, forgets: [*c]fuse.
 
 export fn ll_getattr(req: fuse.fuse_req_t, ino: fuse.fuse_ino_t, fi: ?*fuse.fuse_file_info) callconv(.c) void {
     const st = llEnter(req);
-    var pbuf: [sys.c.PATH_MAX]u8 = undefined;
-    const p = pathForOp(st, ino, fi, &pbuf) orelse return replyErr(req, sys.c.ENOENT);
-    var attr: sys.c.struct_stat = undefined;
+    var pbuf: [c.PATH_MAX]u8 = undefined;
+    const p = pathForOp(st, ino, fi, &pbuf) orelse return replyErr(req, c.ENOENT);
+    var attr: c.struct_stat = undefined;
     const rc = mf_getattr(p.ptr, &attr, fi);
     if (rc != 0) return replyErr(req, rc);
     attr.st_ino = ino;
@@ -2304,10 +2305,10 @@ const settable_attrs: c_int = fuse.FUSE_SET_ATTR_MODE | fuse.FUSE_SET_ATTR_SIZE;
 
 export fn ll_setattr(req: fuse.fuse_req_t, ino: fuse.fuse_ino_t, attr: [*c]fuse.struct_stat, to_set: c_int, fi: ?*fuse.fuse_file_info) callconv(.c) void {
     const st = llEnter(req);
-    var pbuf: [sys.c.PATH_MAX]u8 = undefined;
-    const p = pathForOp(st, ino, fi, &pbuf) orelse return replyErr(req, sys.c.ENOENT);
+    var pbuf: [c.PATH_MAX]u8 = undefined;
+    const p = pathForOp(st, ino, fi, &pbuf) orelse return replyErr(req, c.ENOENT);
     // Reject unsupported bits up front so partial mode/size changes never land before ENOSYS.
-    if ((to_set & ~settable_attrs) != 0) return replyErr(req, sys.c.ENOSYS);
+    if ((to_set & ~settable_attrs) != 0) return replyErr(req, c.ENOSYS);
     if ((to_set & fuse.FUSE_SET_ATTR_MODE) != 0) {
         const rc = mf_chmod(p.ptr, attr.*.st_mode, fi);
         if (rc != 0) return replyErr(req, rc);
@@ -2316,7 +2317,7 @@ export fn ll_setattr(req: fuse.fuse_req_t, ino: fuse.fuse_ino_t, attr: [*c]fuse.
         const rc = mf_truncate(p.ptr, attr.*.st_size, fi);
         if (rc != 0) return replyErr(req, rc);
     }
-    var out: sys.c.struct_stat = undefined;
+    var out: c.struct_stat = undefined;
     const rc = mf_getattr(p.ptr, &out, fi);
     if (rc != 0) return replyErr(req, rc);
     out.st_ino = ino;
@@ -2325,22 +2326,22 @@ export fn ll_setattr(req: fuse.fuse_req_t, ino: fuse.fuse_ino_t, attr: [*c]fuse.
 
 export fn ll_open(req: fuse.fuse_req_t, ino: fuse.fuse_ino_t, fi: ?*fuse.fuse_file_info) callconv(.c) void {
     const st = llEnter(req);
-    var pbuf: [sys.c.PATH_MAX]u8 = undefined;
-    const p = pathForIno(st, ino, &pbuf) orelse return replyErr(req, sys.c.ENOENT);
+    var pbuf: [c.PATH_MAX]u8 = undefined;
+    const p = pathForIno(st, ino, &pbuf) orelse return replyErr(req, c.ENOENT);
     const rc = mf_open(p.ptr, fi);
     if (rc != 0) return replyErr(req, rc);
     setFiFh(fi, rememberOpenForIno(st, ino, p));
     setFiCaching(st, fi);
     // `-ENOENT` means the request was interrupted; roll back the handle (no release will arrive).
-    if (fuse.fuse_reply_open(req, fi) == -sys.c.ENOENT) forgetOpen(st, fiFh(fi));
+    if (fuse.fuse_reply_open(req, fi) == -c.ENOENT) forgetOpen(st, fiFh(fi));
 }
 
 export fn ll_create(req: fuse.fuse_req_t, parent: fuse.fuse_ino_t, name: [*c]const u8, mode: fuse.mode_t, fi: ?*fuse.fuse_file_info) callconv(.c) void {
     const st = llEnter(req);
-    var pbuf: [sys.c.PATH_MAX]u8 = undefined;
-    const parent_path = pathForIno(st, parent, &pbuf) orelse return replyErr(req, sys.c.ENOENT);
-    var cbuf: [sys.c.PATH_MAX]u8 = undefined;
-    const child = childPath(&cbuf, parent_path, cPath(name)) orelse return replyErr(req, sys.c.ENAMETOOLONG);
+    var pbuf: [c.PATH_MAX]u8 = undefined;
+    const parent_path = pathForIno(st, parent, &pbuf) orelse return replyErr(req, c.ENOENT);
+    var cbuf: [c.PATH_MAX]u8 = undefined;
+    const child = childPath(&cbuf, parent_path, cPath(name)) orelse return replyErr(req, c.ENAMETOOLONG);
     const rc = mf_create(child.ptr, mode, fi);
     if (rc != 0) return replyErr(req, rc);
     var e: fuse.fuse_entry_param = undefined;
@@ -2349,7 +2350,7 @@ export fn ll_create(req: fuse.fuse_req_t, parent: fuse.fuse_ino_t, name: [*c]con
     setFiFh(fi, rememberOpenForIno(st, e.ino, child));
     setFiCaching(st, fi);
     // `-ENOENT` means interrupted request: roll back both open handle and lookup ref.
-    if (fuse.fuse_reply_create(req, &e, fi) == -sys.c.ENOENT) {
+    if (fuse.fuse_reply_create(req, &e, fi) == -c.ENOENT) {
         forgetOpen(st, fiFh(fi));
         dropLookup(st, e.ino, 1);
     }
@@ -2413,13 +2414,13 @@ fn claimReadBuf(st: *State, want: usize) ?ReadBuf {
 
 export fn ll_read(req: fuse.fuse_req_t, ino: fuse.fuse_ino_t, size: usize, off: fuse.off_t, fi: ?*fuse.fuse_file_info) callconv(.c) void {
     const st = llEnter(req);
-    var pbuf: [sys.c.PATH_MAX]u8 = undefined;
-    const p = pathForOp(st, ino, fi, &pbuf) orelse return replyErr(req, sys.c.ENOENT);
+    var pbuf: [c.PATH_MAX]u8 = undefined;
+    const p = pathForOp(st, ino, fi, &pbuf) orelse return replyErr(req, c.ENOENT);
     const want = @min(size, @as(usize, std.math.maxInt(c_int)));
     const buf = claimReadBuf(st, want) orelse {
         // Count buffer-claim OOM in `reads_err` so memory pressure surfaces in tick logs.
         _ = st.store.stats.reads_err.fetchAdd(1, .monotonic);
-        return replyErr(req, sys.c.ENOMEM);
+        return replyErr(req, c.ENOMEM);
     };
     defer buf.release();
     const n = mf_read(p.ptr, buf.bytes.ptr, want, off, fi);
@@ -2429,8 +2430,8 @@ export fn ll_read(req: fuse.fuse_req_t, ino: fuse.fuse_ino_t, size: usize, off: 
 
 export fn ll_write(req: fuse.fuse_req_t, ino: fuse.fuse_ino_t, buf: [*c]const u8, size: usize, off: fuse.off_t, fi: ?*fuse.fuse_file_info) callconv(.c) void {
     const st = llEnter(req);
-    var pbuf: [sys.c.PATH_MAX]u8 = undefined;
-    const p = pathForOp(st, ino, fi, &pbuf) orelse return replyErr(req, sys.c.ENOENT);
+    var pbuf: [c.PATH_MAX]u8 = undefined;
+    const p = pathForOp(st, ino, fi, &pbuf) orelse return replyErr(req, c.ENOENT);
     const n = mf_write(p.ptr, buf, size, off, fi);
     if (n < 0) return replyErr(req, n);
     _ = fuse.fuse_reply_write(req, @intCast(n));
@@ -2438,7 +2439,7 @@ export fn ll_write(req: fuse.fuse_req_t, ino: fuse.fuse_ino_t, buf: [*c]const u8
 
 export fn ll_release(req: fuse.fuse_req_t, ino: fuse.fuse_ino_t, fi: ?*fuse.fuse_file_info) callconv(.c) void {
     const st = llEnter(req);
-    var pbuf: [sys.c.PATH_MAX]u8 = undefined;
+    var pbuf: [c.PATH_MAX]u8 = undefined;
     const p = pathForOp(st, ino, fi, &pbuf);
     forgetOpen(st, fiFh(fi));
     if (p) |path| _ = mf_release(path.ptr, fi);
@@ -2447,65 +2448,65 @@ export fn ll_release(req: fuse.fuse_req_t, ino: fuse.fuse_ino_t, fi: ?*fuse.fuse
 
 export fn ll_fsync(req: fuse.fuse_req_t, ino: fuse.fuse_ino_t, datasync: c_int, fi: ?*fuse.fuse_file_info) callconv(.c) void {
     const st = llEnter(req);
-    var pbuf: [sys.c.PATH_MAX]u8 = undefined;
-    const p = pathForOp(st, ino, fi, &pbuf) orelse return replyErr(req, sys.c.ENOENT);
+    var pbuf: [c.PATH_MAX]u8 = undefined;
+    const p = pathForOp(st, ino, fi, &pbuf) orelse return replyErr(req, c.ENOENT);
     replyErr(req, mf_fsync(p.ptr, datasync, fi));
 }
 
 export fn ll_unlink(req: fuse.fuse_req_t, parent: fuse.fuse_ino_t, name: [*c]const u8) callconv(.c) void {
     const st = llEnter(req);
-    var pbuf: [sys.c.PATH_MAX]u8 = undefined;
-    const parent_path = pathForIno(st, parent, &pbuf) orelse return replyErr(req, sys.c.ENOENT);
-    var cbuf: [sys.c.PATH_MAX]u8 = undefined;
-    const child = childPath(&cbuf, parent_path, cPath(name)) orelse return replyErr(req, sys.c.ENAMETOOLONG);
+    var pbuf: [c.PATH_MAX]u8 = undefined;
+    const parent_path = pathForIno(st, parent, &pbuf) orelse return replyErr(req, c.ENOENT);
+    var cbuf: [c.PATH_MAX]u8 = undefined;
+    const child = childPath(&cbuf, parent_path, cPath(name)) orelse return replyErr(req, c.ENAMETOOLONG);
     replyErr(req, mf_unlink(child.ptr));
 }
 
 export fn ll_mkdir(req: fuse.fuse_req_t, parent: fuse.fuse_ino_t, name: [*c]const u8, mode: fuse.mode_t) callconv(.c) void {
     const st = llEnter(req);
-    var pbuf: [sys.c.PATH_MAX]u8 = undefined;
-    const parent_path = pathForIno(st, parent, &pbuf) orelse return replyErr(req, sys.c.ENOENT);
-    var cbuf: [sys.c.PATH_MAX]u8 = undefined;
-    const child = childPath(&cbuf, parent_path, cPath(name)) orelse return replyErr(req, sys.c.ENAMETOOLONG);
+    var pbuf: [c.PATH_MAX]u8 = undefined;
+    const parent_path = pathForIno(st, parent, &pbuf) orelse return replyErr(req, c.ENOENT);
+    var cbuf: [c.PATH_MAX]u8 = undefined;
+    const child = childPath(&cbuf, parent_path, cPath(name)) orelse return replyErr(req, c.ENAMETOOLONG);
     const rc = mf_mkdir(child.ptr, mode);
     if (rc != 0) return replyErr(req, rc);
     var e: fuse.fuse_entry_param = undefined;
     const erc = fillEntry(st, child, &e);
     if (erc != 0) return replyErr(req, erc);
-    if (fuse.fuse_reply_entry(req, &e) == -sys.c.ENOENT) dropLookup(st, e.ino, 1);
+    if (fuse.fuse_reply_entry(req, &e) == -c.ENOENT) dropLookup(st, e.ino, 1);
 }
 
 export fn ll_rmdir(req: fuse.fuse_req_t, parent: fuse.fuse_ino_t, name: [*c]const u8) callconv(.c) void {
     const st = llEnter(req);
-    var pbuf: [sys.c.PATH_MAX]u8 = undefined;
-    const parent_path = pathForIno(st, parent, &pbuf) orelse return replyErr(req, sys.c.ENOENT);
-    var cbuf: [sys.c.PATH_MAX]u8 = undefined;
-    const child = childPath(&cbuf, parent_path, cPath(name)) orelse return replyErr(req, sys.c.ENAMETOOLONG);
+    var pbuf: [c.PATH_MAX]u8 = undefined;
+    const parent_path = pathForIno(st, parent, &pbuf) orelse return replyErr(req, c.ENOENT);
+    var cbuf: [c.PATH_MAX]u8 = undefined;
+    const child = childPath(&cbuf, parent_path, cPath(name)) orelse return replyErr(req, c.ENAMETOOLONG);
     replyErr(req, mf_rmdir(child.ptr));
 }
 
 export fn ll_rename(req: fuse.fuse_req_t, parent: fuse.fuse_ino_t, name: [*c]const u8, newparent: fuse.fuse_ino_t, newname: [*c]const u8, flags: c_uint) callconv(.c) void {
     const st = llEnter(req);
-    var opbuf: [sys.c.PATH_MAX]u8 = undefined;
-    const old_parent = pathForIno(st, parent, &opbuf) orelse return replyErr(req, sys.c.ENOENT);
-    var ocbuf: [sys.c.PATH_MAX]u8 = undefined;
-    const old = childPath(&ocbuf, old_parent, cPath(name)) orelse return replyErr(req, sys.c.ENAMETOOLONG);
-    var npbuf: [sys.c.PATH_MAX]u8 = undefined;
-    const new_parent = pathForIno(st, newparent, &npbuf) orelse return replyErr(req, sys.c.ENOENT);
-    var ncbuf: [sys.c.PATH_MAX]u8 = undefined;
-    const new = childPath(&ncbuf, new_parent, cPath(newname)) orelse return replyErr(req, sys.c.ENAMETOOLONG);
+    var opbuf: [c.PATH_MAX]u8 = undefined;
+    const old_parent = pathForIno(st, parent, &opbuf) orelse return replyErr(req, c.ENOENT);
+    var ocbuf: [c.PATH_MAX]u8 = undefined;
+    const old = childPath(&ocbuf, old_parent, cPath(name)) orelse return replyErr(req, c.ENAMETOOLONG);
+    var npbuf: [c.PATH_MAX]u8 = undefined;
+    const new_parent = pathForIno(st, newparent, &npbuf) orelse return replyErr(req, c.ENOENT);
+    var ncbuf: [c.PATH_MAX]u8 = undefined;
+    const new = childPath(&ncbuf, new_parent, cPath(newname)) orelse return replyErr(req, c.ENAMETOOLONG);
     const rc = mf_rename(old.ptr, new.ptr, flags);
     if (rc != 0) return replyErr(req, rc);
     // `RENAME_EXCHANGE` keeps both paths in place (path-identity inodes stay valid);
     // only plain renames re-point `nodes`/`opens`.
-    if ((flags & sys.c.RENAME_EXCHANGE) == 0) renameNodes(st, old, new);
+    if ((flags & c.RENAME_EXCHANGE) == 0) renameNodes(st, old, new);
     _ = fuse.fuse_reply_err(req, 0);
 }
 
 export fn ll_statfs(req: fuse.fuse_req_t, ino: fuse.fuse_ino_t) callconv(.c) void {
     const st = llEnter(req);
-    var pbuf: [sys.c.PATH_MAX]u8 = undefined;
-    const p = pathForIno(st, ino, &pbuf) orelse return replyErr(req, sys.c.ENOENT);
+    var pbuf: [c.PATH_MAX]u8 = undefined;
+    const p = pathForIno(st, ino, &pbuf) orelse return replyErr(req, c.ENOENT);
     var vs: fuse.struct_statvfs = undefined;
     const rc = mf_statfs(p.ptr, &vs);
     if (rc != 0) return replyErr(req, rc);
@@ -2519,8 +2520,8 @@ const readdir_reply_max: usize = 64 * 1024;
 const unknown_dir_ino: u64 = 0xffff_ffff;
 
 /// Emits READDIR entries into `buf`, returning false when full (names `>= 256` B skipped defensively).
-const dir_entry_attr: sys.c.struct_stat = blk: {
-    var attr = std.mem.zeroes(sys.c.struct_stat);
+const dir_entry_attr: c.struct_stat = blk: {
+    var attr = std.mem.zeroes(c.struct_stat);
     attr.st_ino = unknown_dir_ino;
     break :blk attr;
 };
@@ -2548,13 +2549,13 @@ const LlDirFiller = struct {
 
 export fn ll_readdir(req: fuse.fuse_req_t, ino: fuse.fuse_ino_t, size: usize, off: fuse.off_t, _: ?*fuse.fuse_file_info) callconv(.c) void {
     const st = llEnter(req);
-    var pbuf: [sys.c.PATH_MAX]u8 = undefined;
-    const p = pathForIno(st, ino, &pbuf) orelse return replyErr(req, sys.c.ENOENT);
+    var pbuf: [c.PATH_MAX]u8 = undefined;
+    const p = pathForIno(st, ino, &pbuf) orelse return replyErr(req, c.ENOENT);
     var rel: []const u8 = "";
-    const rerr = resolveRel(p, -sys.c.ENOENT, &rel);
+    const rerr = resolveRel(p, -c.ENOENT, &rel);
     if (rerr != 0) return replyErr(req, rerr);
-    var opbuf: [sys.c.PATH_MAX]u8 = undefined;
-    const op = st.store.originPath(&opbuf, rel) catch return replyErr(req, sys.c.ENAMETOOLONG);
+    var opbuf: [c.PATH_MAX]u8 = undefined;
+    const op = st.store.originPath(&opbuf, rel) catch return replyErr(req, c.ENAMETOOLONG);
     // O_NOFOLLOW blocks listing a planted directory symlink's target (no TOCTOU window).
     const dir = sys.opendirNoFollow(op) orelse {
         const rc = sys.negErrno();
@@ -2645,7 +2646,7 @@ fn serve(st: *State, inherit_fd: ?c_int) c_int {
     if (inherit_fd) |fd| {
         st.fuse_fd = fd;
     } else {
-        var mz_buf: [sys.c.PATH_MAX]u8 = undefined;
+        var mz_buf: [c.PATH_MAX]u8 = undefined;
         const mz = sys.toZ(&mz_buf, st.mountpoint) catch return 1;
         if (fuse.fuse_session_mount(se, mz) != 0) return 1;
         st.fuse_fd = fuse.fuse_session_fd(se);
@@ -2666,7 +2667,7 @@ fn serve(st: *State, inherit_fd: ?c_int) c_int {
     _ = sys.setCloexec(st.fuse_fd, true);
     {
         var p: [2]c_int = .{ -1, -1 };
-        if (sys.c.pipe(&p) != 0) {
+        if (c.pipe(&p) != 0) {
             std.log.err("handover: wakeup pipe failed", .{});
             return 1;
         }
@@ -2719,11 +2720,11 @@ fn serve(st: *State, inherit_fd: ?c_int) c_int {
 /// Polls `fd` against the handover wakeup fd and returns its revents via
 /// `revents_0`; -2 when handover was asked for during the wait.
 fn pollFuseOrWakeup(st: *State, fd: c_int, revents_0: *c_short) c_int {
-    var pfds = [2]sys.c.pollfd{
-        .{ .fd = fd, .events = sys.c.POLLIN, .revents = 0 },
-        .{ .fd = st.wakeup_r, .events = sys.c.POLLIN, .revents = 0 },
+    var pfds = [2]c.pollfd{
+        .{ .fd = fd, .events = c.POLLIN, .revents = 0 },
+        .{ .fd = st.wakeup_r, .events = c.POLLIN, .revents = 0 },
     };
-    const pr = sys.c.poll(&pfds, 2, -1);
+    const pr = c.poll(&pfds, 2, -1);
     revents_0.* = pfds[0].revents;
     if (pr > 0 and st.handover_asked.load(.acquire)) return -2;
     return pr;
@@ -2734,13 +2735,13 @@ fn ioRead(fd: c_int, buf: ?*anyopaque, size: usize, userdata: ?*anyopaque) callc
     while (true) {
         if (st.handover_asked.load(.acquire)) {
             // `fuse_custom_io.read` follows `read(2)` ABI: return -1 with `errno = EINTR`.
-            std.c._errno().* = sys.c.EINTR;
+            std.c._errno().* = c.EINTR;
             return -1;
         }
         if (st.fuse_nonblock) {
             // Nonblocking `/dev/fuse`: 1-syscall read when queued, `poll` on `EAGAIN`
             // (prevents thundering-herd workers from blocking in `read` past SIGUSR2 wakeup).
-            const n = sys.c.read(fd, buf, size);
+            const n = c.read(fd, buf, size);
             if (n > 0) {
                 const bytes: [*]const u8 = @ptrCast(buf.?);
                 captureInit(st, bytes[0..@intCast(n)]);
@@ -2748,16 +2749,16 @@ fn ioRead(fd: c_int, buf: ?*anyopaque, size: usize, userdata: ?*anyopaque) callc
             }
             if (n == 0) return 0;
             const err = sys.errno();
-            if (err == sys.c.EINTR) continue;
-            if ((err == sys.c.EAGAIN or err == sys.c.EWOULDBLOCK) and st.wakeup_r >= 0) {
+            if (err == c.EINTR) continue;
+            if ((err == c.EAGAIN or err == c.EWOULDBLOCK) and st.wakeup_r >= 0) {
                 var revents_0: c_short = 0;
                 const pr = pollFuseOrWakeup(st, fd, &revents_0);
                 if (pr == -2) {
-                    std.c._errno().* = sys.c.EINTR;
+                    std.c._errno().* = c.EINTR;
                     return -1;
                 }
                 if (pr < 0) {
-                    if (sys.errno() == sys.c.EINTR) continue;
+                    if (sys.errno() == c.EINTR) continue;
                     return pr;
                 }
                 continue;
@@ -2768,22 +2769,22 @@ fn ioRead(fd: c_int, buf: ?*anyopaque, size: usize, userdata: ?*anyopaque) callc
             var revents_0: c_short = 0;
             const pr = pollFuseOrWakeup(st, fd, &revents_0);
             if (pr == -2) {
-                std.c._errno().* = sys.c.EINTR;
+                std.c._errno().* = c.EINTR;
                 return -1;
             }
             if (pr < 0) {
-                if (sys.errno() == sys.c.EINTR) continue;
+                if (sys.errno() == c.EINTR) continue;
                 return pr;
             }
-            if (revents_0 & sys.c.POLLIN == 0) continue;
+            if (revents_0 & c.POLLIN == 0) continue;
         }
-        const n = sys.c.read(fd, buf, size);
+        const n = c.read(fd, buf, size);
         if (n > 0) {
             const bytes: [*]const u8 = @ptrCast(buf.?);
             captureInit(st, bytes[0..@intCast(n)]);
             return n;
         }
-        if (n == 0 or sys.errno() != sys.c.EINTR) return n;
+        if (n == 0 or sys.errno() != c.EINTR) return n;
     }
 }
 
@@ -2802,13 +2803,13 @@ fn captureInit(st: *State, msg: []const u8) void {
     st.init_len.store(len, .release);
 }
 
-fn ioWritev(fd: c_int, iov: ?*sys.c.iovec, count: c_int, userdata: ?*anyopaque) callconv(.c) isize {
+fn ioWritev(fd: c_int, iov: ?*c.iovec, count: c_int, userdata: ?*anyopaque) callconv(.c) isize {
     const st: *State = @ptrCast(@alignCast(userdata.?));
-    if (!st.swallow_reply.load(.acquire)) return sys.c.writev(fd, iov, @intCast(count));
+    if (!st.swallow_reply.load(.acquire)) return c.writev(fd, iov, @intCast(count));
     // Synthetic handover INIT: kernel already got its reply, so report success without writing.
     var total: isize = 0;
     var i: usize = 0;
-    const vec: [*]const sys.c.iovec = @ptrCast(iov.?);
+    const vec: [*]const c.iovec = @ptrCast(iov.?);
     while (i < @as(usize, @intCast(count))) : (i += 1) total += @intCast(vec[i].iov_len);
     return total;
 }
@@ -2866,13 +2867,13 @@ fn onUsr2(_: c_int) callconv(.c) void {
     const st = live_state.load(.seq_cst) orelse return;
     if (st.init_len.load(.acquire) == 0) {
         const msg = "modelfs: SIGUSR2 ignored (no FUSE_INIT captured); update cannot proceed\n";
-        _ = sys.c.write(2, msg.ptr, msg.len);
+        _ = c.write(2, msg.ptr, msg.len);
         return;
     }
     // `update.req` authorizes handover so a stray SIGUSR2 cannot drop the mount (`open` is async-signal-safe).
-    var pbuf: [sys.c.PATH_MAX]u8 = undefined;
+    var pbuf: [c.PATH_MAX]u8 = undefined;
     const req_path = sys.joinZ(&pbuf, st.store.cache, handover.req_file) catch return;
-    const fd = sys.open(req_path, sys.c.O_RDONLY | sys.c.O_NOFOLLOW | sys.c.O_NONBLOCK, 0);
+    const fd = sys.open(req_path, c.O_RDONLY | c.O_NOFOLLOW | c.O_NONBLOCK, 0);
     if (fd < 0) return;
     _ = sys.close(fd);
     st.handover_asked.store(true, .release);
@@ -2881,20 +2882,20 @@ fn onUsr2(_: c_int) callconv(.c) void {
     if (live_session.load(.seq_cst)) |se| fuse.fuse_session_exit(se);
     if (st.wakeup_w >= 0) {
         var b: [1]u8 = .{1};
-        _ = sys.c.write(st.wakeup_w, &b, 1);
+        _ = c.write(st.wakeup_w, &b, 1);
     }
 }
 
 fn installHandoverSignal(st: *State, se: *fuse.fuse_session) void {
     live_state.store(st, .release);
     live_session.store(se, .release);
-    _ = sys.setSignalHandler(sys.c.SIGUSR2, onUsr2, sys.c.SA_RESTART);
+    _ = sys.setSignalHandler(c.SIGUSR2, onUsr2, c.SA_RESTART);
 }
 
 /// Restores SIGUSR2 to `SIG_DFL` (using `null` since musl `SIG_DFL` fails translate-c),
 /// clears `live_*` with `seq_cst`, and spins until `usr2_inflight == 0`. Idempotent.
 fn removeHandoverSignal() void {
-    _ = sys.setSignalHandler(sys.c.SIGUSR2, null, 0);
+    _ = sys.setSignalHandler(c.SIGUSR2, null, 0);
     live_state.store(null, .seq_cst);
     live_session.store(null, .seq_cst);
     while (usr2_inflight.load(.seq_cst) != 0) std.atomic.spinLoopHint();
@@ -2908,14 +2909,14 @@ test "removeHandoverSignal clears live_* and restores SIGUSR2 to SIG_DFL" {
     installHandoverSignal(&st, se);
     try std.testing.expect(live_state.load(.acquire) == &st);
     try std.testing.expect(live_session.load(.acquire) == se);
-    var installed = std.mem.zeroes(sys.c.struct_sigaction);
-    try std.testing.expectEqual(@as(c_int, 0), sys.c.sigaction(sys.c.SIGUSR2, null, &installed));
+    var installed = std.mem.zeroes(c.struct_sigaction);
+    try std.testing.expectEqual(@as(c_int, 0), c.sigaction(c.SIGUSR2, null, &installed));
     const installed_handler = if (comptime @import("builtin").target.abi == .musl)
         installed.__sa_handler.sa_handler
     else
         installed.__sigaction_handler.sa_handler;
     try std.testing.expect(installed_handler == onUsr2);
-    try std.testing.expect(installed.sa_flags & sys.c.SA_RESTART != 0);
+    try std.testing.expect(installed.sa_flags & c.SA_RESTART != 0);
 
     removeHandoverSignal();
     try std.testing.expect(live_state.load(.acquire) == null);
@@ -2926,13 +2927,13 @@ test "removeHandoverSignal clears live_* and restores SIGUSR2 to SIG_DFL" {
     try std.testing.expect(live_state.load(.acquire) == null);
     try std.testing.expect(live_session.load(.acquire) == null);
 
-    var cur = std.mem.zeroes(sys.c.struct_sigaction);
-    _ = sys.c.sigaction(sys.c.SIGUSR2, null, &cur);
+    var cur = std.mem.zeroes(c.struct_sigaction);
+    _ = c.sigaction(c.SIGUSR2, null, &cur);
     const handler = if (comptime @import("builtin").target.abi == .musl)
         cur.__sa_handler.sa_handler
     else
         cur.__sigaction_handler.sa_handler;
-    // null == SIG_DFL bits; avoid sys.c.SIG_DFL (musl translate-c @compileError).
+    // null == SIG_DFL bits; avoid c.SIG_DFL (musl translate-c @compileError).
     try std.testing.expect(handler == null);
 }
 
@@ -2996,7 +2997,7 @@ pub fn restoreMaps(st: *State, owned: *const handover.Owned) !void {
 /// passing `fuse_fd`, listen fds, and a sealed memfd state blob. Returns only on error.
 fn execHandover(st: *State) !void {
     const gpa = st.gpa;
-    var pbuf: [sys.c.PATH_MAX]u8 = undefined;
+    var pbuf: [c.PATH_MAX]u8 = undefined;
     const req_path = try sys.joinZ(&pbuf, st.store.cache, handover.req_file);
     var req_owner: u32 = 0;
     // The CLI fsyncs then SIGUSR2; still retry ENOENT briefly so a delayed
@@ -3006,7 +3007,7 @@ fn execHandover(st: *State) !void {
         while (true) {
             var open_errno: i32 = 0;
             break :blk sys.readFileAllocNoFollowOpenErrno(gpa, req_path, handover.req_max_bytes, &open_errno, &req_owner) catch |err| {
-                if (err == error.OpenFailed and open_errno == sys.c.ENOENT and waited < 1000) {
+                if (err == error.OpenFailed and open_errno == c.ENOENT and waited < 1000) {
                     sys.sleepMs(st.store.io, 50);
                     waited += 50;
                     continue;
@@ -3066,7 +3067,7 @@ fn execHandover(st: *State) !void {
     if (sys.setCloexec(st.fuse_fd, false) != 0) return error.Cloexec;
     st.server.setListenCloexec(false);
 
-    var bin_z: [sys.c.PATH_MAX]u8 = undefined;
+    var bin_z: [c.PATH_MAX]u8 = undefined;
     const bz = try sys.toZ(&bin_z, bin);
     const argv_z = try handover.execArgvZ(gpa, bin, state_fd, st.mountpoint);
     // Only reached when execve fails: on success this image is gone.
@@ -3077,7 +3078,7 @@ fn execHandover(st: *State) !void {
         st.mountpoint,
         st.listen_port,
     });
-    _ = sys.c.execve(bz, @ptrCast(argv_z.ptr), std.c.environ);
+    _ = c.execve(bz, @ptrCast(argv_z.ptr), std.c.environ);
     return error.ExecFailed;
 }
 
@@ -3089,7 +3090,7 @@ fn writeAck(st: *State, token: []const u8) void {
         return;
     };
     defer gpa.free(blob);
-    var pbuf: [sys.c.PATH_MAX]u8 = undefined;
+    var pbuf: [c.PATH_MAX]u8 = undefined;
     const p = sys.joinZ(&pbuf, st.store.cache, handover.ack_file) catch |err| {
         std.log.warn("handover ack path too long for cache {s} ({t}); update waiter will time out", .{ proto.displayName(st.store.cache), err });
         return;
@@ -3174,14 +3175,14 @@ test "read buffers come from slots, are reused, and fall back past the last one"
 }
 
 test "childPath joins under the root without doubling the slash" {
-    var buf: [sys.c.PATH_MAX]u8 = undefined;
+    var buf: [c.PATH_MAX]u8 = undefined;
     try std.testing.expectEqualStrings("/a", childPath(&buf, "/", "a").?);
     try std.testing.expectEqualStrings("/a/b", childPath(&buf, "/a", "b").?);
     try std.testing.expectEqualStrings("/a/b/c", childPath(&buf, "/a/b", "c").?);
     // A name that would not fit is refused rather than truncated: a
     // truncated path names a different file.
-    var tiny: [sys.c.PATH_MAX]u8 = undefined;
-    const long = &@as([sys.c.PATH_MAX - 1]u8, @splat('x'));
+    var tiny: [c.PATH_MAX]u8 = undefined;
+    const long = &@as([c.PATH_MAX - 1]u8, @splat('x'));
     try std.testing.expectEqual(@as(?[:0]const u8, null), childPath(&tiny, "/a", long));
 }
 
@@ -3202,7 +3203,7 @@ test "internPath mints once, counts lookups, and forgets at zero" {
     try std.testing.expectEqual(a, try internPath(&st, "/gguf/a.bin"));
     try std.testing.expectEqual(@as(u64, 2), st.nodes.get(a).?.nlookup);
 
-    var buf: [sys.c.PATH_MAX]u8 = undefined;
+    var buf: [c.PATH_MAX]u8 = undefined;
     try std.testing.expectEqualStrings("/gguf/a.bin", pathForIno(&st, a, &buf).?);
     try std.testing.expectEqualStrings("/", pathForIno(&st, root_ino, &buf).?);
 
@@ -3246,7 +3247,7 @@ test "open handles resolve to their path and are released by fh" {
     var st = tableFixture(gpa);
     defer freeTables(&st);
 
-    var buf: [sys.c.PATH_MAX]u8 = undefined;
+    var buf: [c.PATH_MAX]u8 = undefined;
     const fh = rememberOpen(&st, "/gguf/a.bin");
     try std.testing.expect(fh != 0);
     try std.testing.expectEqualStrings("/gguf/a.bin", pathForFh(&st, fh, &buf).?);
@@ -3287,9 +3288,9 @@ test "renamedPath rewrites only paths the rename covers" {
         .{ .path = "/b", .want = null },
         .{ .path = "/", .want = null },
     };
-    for (cases) |c| {
-        const got = try renamedPath(gpa, "/a", "/z", c.path);
-        if (c.want) |want| {
+    for (cases) |tc| {
+        const got = try renamedPath(gpa, "/a", "/z", tc.path);
+        if (tc.want) |want| {
             defer gpa.free(got.?);
             try std.testing.expectEqualStrings(want, got.?);
         } else {
@@ -3310,7 +3311,7 @@ test "renameNodes moves a subtree and its open handles, and lets the destination
 
     renameNodes(&st, "/d", "/moved");
 
-    var buf: [sys.c.PATH_MAX]u8 = undefined;
+    var buf: [c.PATH_MAX]u8 = undefined;
     // The kernel keeps these inode numbers across a rename, so they must
     // now resolve to the new names, not the old ones.
     try std.testing.expectEqualStrings("/moved", pathForIno(&st, dir, &buf).?);
@@ -3364,7 +3365,7 @@ test "restoreMaps rebuilds the tables a handover snapshot carried" {
 
     try restoreMaps(&st, &owned);
 
-    var buf: [sys.c.PATH_MAX]u8 = undefined;
+    var buf: [c.PATH_MAX]u8 = undefined;
     // The kernel still holds ino 5 and fh 9 across the exec, so both must
     // resolve without a fresh lookup.
     try std.testing.expectEqualStrings("/gguf/a.bin", pathForIno(&st, 5, &buf).?);
@@ -3577,15 +3578,15 @@ test "statusJson publishes parseable liveness atomically and replaces in place" 
 
     try statusJson(&st);
 
-    var pbuf: [sys.c.PATH_MAX]u8 = undefined;
+    var pbuf: [c.PATH_MAX]u8 = undefined;
     const fp = try store_mod.Store.cacheStatusPath(st.store.cache, &pbuf);
-    var zbuf: [sys.c.PATH_MAX]u8 = undefined;
+    var zbuf: [c.PATH_MAX]u8 = undefined;
     const tmp_fp = try sys.appendExt(&zbuf, fp, ".tmp");
-    var stbuf: sys.c.struct_stat = undefined;
+    var stbuf: c.struct_stat = undefined;
     // The rename must leave no staging file behind: a leftover .tmp next to
     // the live artifact means readers raced a torn write.
     try std.testing.expect(sys.statPath(fp, &stbuf) == 0);
-    try std.testing.expectEqual(@as(sys.c.mode_t, 0o600), stbuf.st_mode & 0o777);
+    try std.testing.expectEqual(@as(c.mode_t, 0o600), stbuf.st_mode & 0o777);
     try std.testing.expect(sys.statPath(tmp_fp, &stbuf) != 0);
 
     const blob = try sys.readFileAlloc(gpa, fp, status_doc_max_bytes);
@@ -3671,10 +3672,10 @@ test "statusJson publishes parseable liveness atomically and replaces in place" 
     try std.testing.expectEqual(@as(u64, 8000), doc2.value.stats.statfs_nanos);
 
     // Existing world-readable `status.json` is tightened to 0600 via `writeFileOwnerOnly`.
-    try std.testing.expectEqual(@as(i32, 0), sys.c.chmod(fp, 0o644));
+    try std.testing.expectEqual(@as(i32, 0), c.chmod(fp, 0o644));
     try statusJson(&st);
     try std.testing.expectEqual(@as(i32, 0), sys.statPath(fp, &stbuf));
-    try std.testing.expectEqual(@as(sys.c.mode_t, 0o600), stbuf.st_mode & 0o777);
+    try std.testing.expectEqual(@as(c.mode_t, 0o600), stbuf.st_mode & 0o777);
 }
 
 test "statusJson unlinks the staging file when rename fails" {
@@ -3687,15 +3688,15 @@ test "statusJson unlinks the staging file when rename fails" {
     st.init(gpa, std.testing.io, "/unused", cache_d, 4096, .{}, "me", &.{}, &.{}, &.{}, "", true);
     defer st.deinit();
 
-    var pbuf: [sys.c.PATH_MAX]u8 = undefined;
+    var pbuf: [c.PATH_MAX]u8 = undefined;
     const fp = try store_mod.Store.cacheStatusPath(st.store.cache, &pbuf);
     // Directory at destination fails rename; `.tmp` must be unlinked.
     try std.testing.expectEqual(@as(i32, 0), sys.mkdirAll(std.mem.span(fp), 0o755));
     try std.testing.expectError(error.StatusRenameFailed, statusJson(&st));
 
-    var zbuf: [sys.c.PATH_MAX]u8 = undefined;
+    var zbuf: [c.PATH_MAX]u8 = undefined;
     const tmp_fp = try sys.appendExt(&zbuf, fp, ".tmp");
-    var stbuf: sys.c.struct_stat = undefined;
+    var stbuf: c.struct_stat = undefined;
     try std.testing.expect(sys.statPath(tmp_fp, &stbuf) != 0);
 }
 
@@ -3708,9 +3709,9 @@ test "FUSE completion counters include timed caller errors without changing heal
     defer tls_state = previous_state;
 
     var buf: [16]u8 = undefined;
-    try std.testing.expectEqual(@as(c_int, -sys.c.ENOENT), mf_read("/.cluster/lease", &buf, buf.len, 0, null));
-    try std.testing.expectEqual(@as(c_int, -sys.c.ENOENT), mf_write("/.cluster/lease", "x", 1, 0, null));
-    try std.testing.expectEqual(@as(c_int, -sys.c.EINVAL), mf_write("/model.bin", "x", 1, -1, null));
+    try std.testing.expectEqual(@as(c_int, -c.ENOENT), mf_read("/.cluster/lease", &buf, buf.len, 0, null));
+    try std.testing.expectEqual(@as(c_int, -c.ENOENT), mf_write("/.cluster/lease", "x", 1, 0, null));
+    try std.testing.expectEqual(@as(c_int, -c.EINVAL), mf_write("/model.bin", "x", 1, -1, null));
     const timed = st.store.stats.snap();
     try std.testing.expectEqual(@as(u64, 1), timed.reads_completed);
     try std.testing.expectEqual(@as(u64, 2), timed.writes_completed);
@@ -3719,8 +3720,8 @@ test "FUSE completion counters include timed caller errors without changing heal
     try std.testing.expectEqual(@as(u64, 0), timed.writes_ok);
     try std.testing.expectEqual(@as(u64, 0), timed.writes_err);
 
-    try std.testing.expectEqual(@as(c_int, -sys.c.EFAULT), mf_read("/model.bin", null, 1, 0, null));
-    try std.testing.expectEqual(@as(c_int, -sys.c.EFAULT), mf_write("/model.bin", null, 1, 0, null));
+    try std.testing.expectEqual(@as(c_int, -c.EFAULT), mf_read("/model.bin", null, 1, 0, null));
+    try std.testing.expectEqual(@as(c_int, -c.EFAULT), mf_write("/model.bin", null, 1, 0, null));
     try std.testing.expectEqualDeep(timed, st.store.stats.snap());
 }
 
@@ -3739,10 +3740,10 @@ test "FUSE fsync publishes origin outcomes and latency without counting rejected
     tls_state = &st;
     defer tls_state = previous_state;
 
-    try std.testing.expectEqual(@as(c_int, -sys.c.ENOENT), mf_fsync("/.cluster/lease", 0, null));
+    try std.testing.expectEqual(@as(c_int, -c.ENOENT), mf_fsync("/.cluster/lease", 0, null));
     try std.testing.expectEqualDeep(store_mod.Stats.Snap{}, st.store.stats.snap());
-    try std.testing.expectEqual(@as(c_int, -sys.c.ENOENT), mf_fsync("/missing.bin", 0, null));
-    var pbuf: [sys.c.PATH_MAX]u8 = undefined;
+    try std.testing.expectEqual(@as(c_int, -c.ENOENT), mf_fsync("/missing.bin", 0, null));
+    var pbuf: [c.PATH_MAX]u8 = undefined;
     const origin_z = try st.store.originPath(&pbuf, "model.bin");
     try std.testing.expectEqual(@as(i32, 0), sys.writeFile(origin_z, "data"));
     try std.testing.expectEqual(@as(c_int, 0), mf_fsync("/model.bin", 0, null));
@@ -3852,7 +3853,7 @@ test "open-side failure counters reach the tick line and stay quiet on success" 
     try std.testing.expectEqual(@as(u64, 0), snap.create_warmup_err);
 
     // Missing origin file is an origin stat error, not a service-side `opens_err`.
-    try std.testing.expectEqual(@as(c_int, -sys.c.ENOENT), mf_open("absent.bin", fi));
+    try std.testing.expectEqual(@as(c_int, -c.ENOENT), mf_open("absent.bin", fi));
     snap = st.store.stats.snap();
     try std.testing.expectEqual(@as(u64, 0), snap.opens_err);
 
@@ -3960,11 +3961,11 @@ test "tickCluster counts lease_err on publish failure and meta_err on origin out
     // EISDIR is path-level, not NFS down.
     try std.testing.expect(!st.store.origin_io_down.load(.monotonic));
 
-    countMetaErr(&st, -sys.c.ENOENT);
+    countMetaErr(&st, -c.ENOENT);
     try std.testing.expectEqual(@as(u64, 0), st.store.stats.meta_err.load(.monotonic));
-    countMetaErr(&st, -sys.c.EIO);
+    countMetaErr(&st, -c.EIO);
     try std.testing.expectEqual(@as(u64, 1), st.store.stats.meta_err.load(.monotonic));
-    countMetaErr(&st, -sys.c.ESTALE);
+    countMetaErr(&st, -c.ESTALE);
     try std.testing.expectEqual(@as(u64, 2), st.store.stats.meta_err.load(.monotonic));
 }
 
@@ -3990,10 +3991,10 @@ test "tickCluster counts lease_err when refresh encounters an unreadable cluster
     // `0o300` on `.cluster`: publish succeeds, refresh `opendir` fails EACCES -> `lease_err`.
     var cbuf: [160]u8 = undefined;
     const cluster_d = try std.mem.print(&cbuf, "{s}/.cluster", .{origin_d});
-    var zbuf: [sys.c.PATH_MAX]u8 = undefined;
+    var zbuf: [c.PATH_MAX]u8 = undefined;
     const cz = try sys.toZ(&zbuf, cluster_d);
-    try std.testing.expectEqual(@as(i32, 0), sys.c.chmod(cz, 0o300));
-    defer _ = sys.c.chmod(cz, 0o755);
+    try std.testing.expectEqual(@as(i32, 0), c.chmod(cz, 0o300));
+    defer _ = c.chmod(cz, 0o755);
 
     const prev_log_level = std.testing.log_level;
     std.testing.log_level = .err;
@@ -4003,7 +4004,7 @@ test "tickCluster counts lease_err when refresh encounters an unreadable cluster
     try std.testing.expectEqual(@as(u64, 1), st.store.stats.lease_err.load(.monotonic));
     try std.testing.expect(st.catalog.originErrno() != 0);
     try std.testing.expectEqual(@as(i32, 0), st.catalog.publish_rc);
-    try std.testing.expectEqual(@as(i32, -sys.c.EACCES), st.catalog.refresh_rc);
+    try std.testing.expectEqual(@as(i32, -c.EACCES), st.catalog.refresh_rc);
 }
 
 test "hydratePiece fails closed when write generation keeps discarding fills" {
@@ -4092,7 +4093,7 @@ test "hydratePiece fails closed when write generation keeps discarding fills" {
     // thread still runs reports the initial 0 as a passing fill.
     hydrator.join();
     joined = true;
-    try std.testing.expectEqual(@as(i32, -sys.c.EIO), rc);
+    try std.testing.expectEqual(@as(i32, -c.EIO), rc);
     try std.testing.expect(!st.store.hasPiece(file, 0, sys.monoSec(st.io)));
 }
 
@@ -4121,7 +4122,7 @@ test "serveHydrated falls back to origin when the cache cannot land a fill" {
     const file = try st.store.get("fb.bin", pattern.len, sys.monoSec(st.io));
     defer st.store.releaseFile(file);
 
-    var db: [sys.c.PATH_MAX]u8 = undefined;
+    var db: [c.PATH_MAX]u8 = undefined;
     const dp = try st.store.cacheDataPath(&db, "fb.bin");
     try std.testing.expectEqual(@as(i32, 0), sys.mkdirAll(std.mem.span(dp), 0o755));
 
@@ -4157,7 +4158,7 @@ test "mf_read counts warm hits only when the cache serves the bytes" {
     try std.testing.expectEqual(@as(i32, 0), st.store.ensureLayout());
 
     const pattern = "0123456789abcdef";
-    var pb: [sys.c.PATH_MAX]u8 = undefined;
+    var pb: [c.PATH_MAX]u8 = undefined;
     const origin_z = try st.store.originPath(&pb, "warm.bin");
     try std.testing.expectEqual(@as(i32, 0), sys.writeFile(origin_z, pattern));
     var rb: [16]u8 = undefined;
@@ -4172,7 +4173,7 @@ test "mf_read counts warm hits only when the cache serves the bytes" {
     defer st.store.releaseFile(file);
     sys.close(file.cache_fd);
     file.cache_fd = -1;
-    var db: [sys.c.PATH_MAX]u8 = undefined;
+    var db: [c.PATH_MAX]u8 = undefined;
     const cache_z = try st.store.cacheDataPath(&db, "warm.bin");
     try std.testing.expectEqual(@as(i32, 0), sys.unlink(cache_z));
     try std.testing.expectEqual(@as(i32, 0), sys.mkdirAll(std.mem.span(cache_z), 0o755));
@@ -4184,12 +4185,12 @@ test "mf_read counts warm hits only when the cache serves the bytes" {
     try std.testing.expectEqual(@as(u64, 48), st.store.stats.snap().bytes_read);
 
     try std.testing.expectEqual(@as(i32, 0), sys.unlink(origin_z));
-    try std.testing.expectEqual(@as(c_int, -sys.c.ENOENT), mf_read("/warm.bin", &rb, rb.len, 0, null));
+    try std.testing.expectEqual(@as(c_int, -c.ENOENT), mf_read("/warm.bin", &rb, rb.len, 0, null));
     try std.testing.expectEqual(@as(u64, 1), st.store.stats.snap().reads_err);
     try std.testing.expectEqual(@as(u64, 1), st.store.stats.snap().reads_warm);
 
     try statusJson(&st);
-    var sb: [sys.c.PATH_MAX]u8 = undefined;
+    var sb: [c.PATH_MAX]u8 = undefined;
     const status_z = try store_mod.Store.cacheStatusPath(st.store.cache, &sb);
     const blob = try sys.readFileAlloc(gpa, status_z, 4096);
     defer gpa.free(blob);
@@ -4234,7 +4235,7 @@ test "fileForRead uses a live entry without restatting origin" {
 
     const cold = fileForRead(&st, "gone.bin");
     try std.testing.expect(std.meta.activeTag(cold) == .err);
-    try std.testing.expectEqual(@as(c_int, -sys.c.ENOENT), cold.err);
+    try std.testing.expectEqual(@as(c_int, -c.ENOENT), cold.err);
 }
 
 test "ioRead nonblocking mode reads queued bytes directly and wakes on wakeup_w" {
@@ -4253,10 +4254,10 @@ test "ioRead nonblocking mode reads queued bytes directly and wakes on wakeup_w"
 
     var data_pipe: [2]c_int = .{ -1, -1 };
     var wake_pipe: [2]c_int = .{ -1, -1 };
-    try std.testing.expectEqual(@as(c_int, 0), sys.c.pipe(&data_pipe));
+    try std.testing.expectEqual(@as(c_int, 0), c.pipe(&data_pipe));
     defer sys.close(data_pipe[0]);
     defer sys.close(data_pipe[1]);
-    try std.testing.expectEqual(@as(c_int, 0), sys.c.pipe(&wake_pipe));
+    try std.testing.expectEqual(@as(c_int, 0), c.pipe(&wake_pipe));
     defer sys.close(wake_pipe[0]);
     defer sys.close(wake_pipe[1]);
 
@@ -4290,7 +4291,7 @@ test "ioRead nonblocking mode reads queued bytes directly and wakes on wakeup_w"
     _ = sys.writeAll(wake_pipe[1], "x");
     worker.join();
     try std.testing.expectEqual(@as(isize, -1), rc_out);
-    try std.testing.expectEqual(@as(i32, sys.c.EINTR), errno_out);
+    try std.testing.expectEqual(@as(i32, c.EINTR), errno_out);
 }
 
 test "rememberOpenForIno records post-rename inode path under concurrent rename" {
@@ -4306,7 +4307,7 @@ test "rememberOpenForIno records post-rename inode path under concurrent rename"
     try std.testing.expect(fh != 0);
     defer forgetOpen(&st, fh);
 
-    var pbuf: [sys.c.PATH_MAX]u8 = undefined;
+    var pbuf: [c.PATH_MAX]u8 = undefined;
     const resolved = pathForFh(&st, fh, &pbuf) orelse return error.MissingFh;
     try std.testing.expectEqualStrings("/b.bin", resolved);
 }

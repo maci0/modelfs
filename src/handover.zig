@@ -5,6 +5,7 @@ const proto = @import("proto.zig");
 const sys = @import("sys.zig");
 const cull = @import("cull.zig");
 const fuzzcorpus = @import("fuzzcorpus.zig");
+const c = @import("c.zig").c;
 
 pub const magic = "MFHO1\n";
 pub const internal_cmd = "_handover";
@@ -128,7 +129,7 @@ fn checkKnobs(d: JsonDoc) !void {
     // Reject sentinel/overflow counter values (`next_ino` <= 1 or max; `next_fh` == 0 or max).
     if (d.next_ino <= 1 or d.next_ino == std.math.maxInt(u64)) return error.BadKnob;
     if (d.next_fh == 0 or d.next_fh == std.math.maxInt(u64)) return error.BadKnob;
-    if (d.id.len == 0 or d.id.len > sys.c.NAME_MAX - ".json.tmp".len or d.id[0] == '.') return error.BadKnob;
+    if (d.id.len == 0 or d.id.len > c.NAME_MAX - ".json.tmp".len or d.id[0] == '.') return error.BadKnob;
     for (d.id) |ch| {
         if (ch < 0x20 or ch > 0x7e or ch == '/' or ch == '"' or ch == '\\') return error.BadKnob;
     }

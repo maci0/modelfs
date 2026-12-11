@@ -8,7 +8,7 @@
 //! sealed memfds, `SO_SNDTIMEO`/`poll`, `fcntl` CLOEXEC, `environ`, `errno`, `getpid`/`geteuid`).
 const std = @import("std");
 const fuzzcorpus = @import("fuzzcorpus.zig");
-pub const c = @import("c.zig").c;
+const c = @import("c.zig").c;
 
 pub fn errno() i32 {
     // `std.c._errno` works across glibc/musl/Android; translate-c only exports glibc's symbol.

@@ -7,7 +7,7 @@ const proto = @import("proto.zig");
 const cull = @import("cull.zig");
 const sys = @import("sys.zig");
 const fuzzcorpus = @import("fuzzcorpus.zig");
-const c = sys.c;
+const c = @import("c.zig").c;
 
 /// Daemon liveness artifact at the cache root; the discovery tick writes it
 /// and `modelfs status` reads it. Not a piece sidecar (`data/`, `meta/`, `pin/`).
@@ -783,7 +783,7 @@ pub const Store = struct {
     /// Joins `cache/<sub>/<rel>` (empty `rel` names `sub` itself).
     fn cacheSubPath(self: *const Store, buf: []u8, sub: []const u8, rel: []const u8) ![*:0]u8 {
         if (rel.len != 0 and !proto.relOk(rel)) return error.NameTooLong;
-        var mid: [sys.c.PATH_MAX]u8 = undefined;
+        var mid: [c.PATH_MAX]u8 = undefined;
         const d = try sys.joinZ(&mid, self.cache, sub);
         return sys.joinZ(buf, std.mem.span(d), rel);
     }
@@ -793,7 +793,7 @@ pub const Store = struct {
     }
 
     pub fn cacheMetaPath(self: *const Store, buf: []u8, rel: []const u8) ![*:0]u8 {
-        var mid: [sys.c.PATH_MAX]u8 = undefined;
+        var mid: [c.PATH_MAX]u8 = undefined;
         const n = try self.cacheSubPath(&mid, "meta", rel);
         return sys.appendExt(buf, n, ".pieces");
     }
@@ -801,7 +801,7 @@ pub const Store = struct {
     /// Piece size from `meta/<rel>.pieces`, or null if missing/unreadable/invalid
     /// (used by `modelfs verify` instead of `--piece`).
     pub fn sidecarPieceSize(self: *const Store, rel: []const u8) ?u32 {
-        var buf: [sys.c.PATH_MAX]u8 = undefined;
+        var buf: [c.PATH_MAX]u8 = undefined;
         const z = self.cacheMetaPath(&buf, rel) catch return null;
         const fd = sys.open(z, c.O_RDONLY | c.O_NOFOLLOW, 0);
         if (fd < 0) return null;
@@ -825,16 +825,16 @@ pub const Store = struct {
         // Fail closed when the root/subdirs cannot be created or tightened: silently
         // keeping a legacy 0755 root would report a hardened layout that is not.
         {
-            var rbuf: [sys.c.PATH_MAX]u8 = undefined;
-            const rp = sys.joinZ(&rbuf, self.cache, "") catch return -sys.c.ENAMETOOLONG;
+            var rbuf: [c.PATH_MAX]u8 = undefined;
+            const rp = sys.joinZ(&rbuf, self.cache, "") catch return -c.ENAMETOOLONG;
             const mrc = sys.mkdirAll(std.mem.span(rp), cache_dir_mode);
             if (mrc != 0) return mrc;
             const trc = tightenCacheDir(rp);
             if (trc != 0) return trc;
         }
-        var buf: [sys.c.PATH_MAX]u8 = undefined;
+        var buf: [c.PATH_MAX]u8 = undefined;
         for ([_][]const u8{ "data", "meta", "pin" }) |sub| {
-            const p = self.cacheSubPath(&buf, sub, "") catch return -sys.c.ENAMETOOLONG;
+            const p = self.cacheSubPath(&buf, sub, "") catch return -c.ENAMETOOLONG;
             const rc = sys.mkdirAll(std.mem.span(p), cache_dir_mode);
             if (rc != 0) return rc;
             // `mkdirAll` leaves existing dir modes intact; tighten legacy 0755 dirs
@@ -865,7 +865,7 @@ pub const Store = struct {
             self.noteOriginIo(rel, irc, "stat");
             return irc;
         }
-        var buf: [sys.c.PATH_MAX]u8 = undefined;
+        var buf: [c.PATH_MAX]u8 = undefined;
         const p = self.originPath(&buf, rel) catch return -c.ENAMETOOLONG;
         const rc = sys.lstatPath(p, st);
         self.noteOriginIo(rel, rc, "stat");
@@ -896,7 +896,7 @@ pub const Store = struct {
     }
 
     pub fn pinExists(self: *const Store, rel: []const u8) bool {
-        var buf: [sys.c.PATH_MAX]u8 = undefined;
+        var buf: [c.PATH_MAX]u8 = undefined;
         const p = self.cachePinPath(&buf, rel) catch return false;
         var st: c.struct_stat = undefined;
         return sys.lstatPath(p, &st) == 0;
@@ -911,7 +911,7 @@ pub const Store = struct {
             for (out.items) |s| gpa.free(s);
             out.deinit(gpa);
         }
-        var buf: [sys.c.PATH_MAX]u8 = undefined;
+        var buf: [c.PATH_MAX]u8 = undefined;
         const root_z = self.cachePinPath(&buf, "") catch return null;
         self.walkPins(std.mem.span(root_z), "", &out, 0) catch return null;
         std.mem.sort([]u8, out.items, {}, struct {
@@ -924,7 +924,7 @@ pub const Store = struct {
 
     fn walkPins(self: *const Store, dir_path: []const u8, rel: []const u8, out: *std.ArrayList([]u8), depth: u32) !void {
         if (depth >= walk_max_depth) return;
-        var z: [sys.c.PATH_MAX]u8 = undefined;
+        var z: [c.PATH_MAX]u8 = undefined;
         const dz = sys.toZ(&z, dir_path) catch return;
         const dir = sys.opendirNoFollow(dz) orelse return;
         defer sys.closedir(dir);
@@ -932,14 +932,14 @@ pub const Store = struct {
             const name = sys.dirName(ent);
             if (name.len == 0 or std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
             if (!proto.relOk(name)) continue;
-            var nrel_buf: [sys.c.PATH_MAX]u8 = undefined;
+            var nrel_buf: [c.PATH_MAX]u8 = undefined;
             const nrel_z = if (rel.len == 0)
                 sys.toZ(&nrel_buf, name) catch continue
             else
                 sys.joinZ(&nrel_buf, rel, name) catch continue;
             const nrel = std.mem.span(nrel_z);
             if (!proto.relOk(nrel) or proto.relIsCluster(nrel)) continue;
-            var child: [sys.c.PATH_MAX]u8 = undefined;
+            var child: [c.PATH_MAX]u8 = undefined;
             const cp = sys.joinZ(&child, dir_path, name) catch continue;
             var st: c.struct_stat = undefined;
             if (sys.lstatPath(cp, &st) != 0) continue;
@@ -953,7 +953,7 @@ pub const Store = struct {
     }
 
     pub fn setPin(self: *const Store, rel: []const u8, on: bool) i32 {
-        var buf: [sys.c.PATH_MAX]u8 = undefined;
+        var buf: [c.PATH_MAX]u8 = undefined;
         const p = self.cachePinPath(&buf, rel) catch return -c.ENAMETOOLONG;
         if (on) {
             const parent = sys.parentOf(std.mem.span(p));
@@ -968,7 +968,7 @@ pub const Store = struct {
 
     /// Unlinks `data`/`meta` (and `pin` if `include_pin`); `PATH_MAX` failures count as absent.
     fn unlinkArtifacts(self: *Store, rel: []const u8, include_pin: bool) void {
-        var buf: [sys.c.PATH_MAX]u8 = undefined;
+        var buf: [c.PATH_MAX]u8 = undefined;
         if (self.cacheDataPath(&buf, rel)) |cp| unlinkOrWarn(cp, "data", rel) else |_| {}
         if (self.cacheMetaPath(&buf, rel)) |mp| unlinkOrWarn(mp, "meta", rel) else |_| {}
         if (include_pin) {
@@ -1089,7 +1089,7 @@ pub const Store = struct {
     /// the sidecar and clears live marks while keeping data/pins intact (unmarked
     /// pieces refill on demand). Uses `disk_ops` so unlinks/`file.mu` run outside `store.mu`.
     pub fn distrust(self: *Store, rel: []const u8) void {
-        var mbuf: [sys.c.PATH_MAX]u8 = undefined;
+        var mbuf: [c.PATH_MAX]u8 = undefined;
         // Even if the sidecar path exceeds PATH_MAX, still drop live marks below.
         const mp: ?[*:0]u8 = self.cacheMetaPath(&mbuf, rel) catch blk: {
             std.log.warn("cannot name piece sidecar for {s}; dropping live cache marks", .{rel});
@@ -1173,7 +1173,7 @@ pub const Store = struct {
     }
 
     fn loadBits(self: *Store, rel: []const u8, file_size: u64, origin_id: OriginId) !LoadedBits {
-        var buf: [sys.c.PATH_MAX]u8 = undefined;
+        var buf: [c.PATH_MAX]u8 = undefined;
         const p = try self.cacheMetaPath(&buf, rel);
         var open_errno: i32 = 0;
         const blob = sys.readFileAllocNoFollowOpenErrno(self.gpa, p, 8 * 1024 * 1024, &open_errno, null) catch |err| switch (err) {
@@ -1276,7 +1276,7 @@ pub const Store = struct {
             return false;
         };
         const blob: []const u8 = if (!file.origin_id.known) bits_blob else file.origin_id.appendTo(buf, bits_blob);
-        var path_buf: [sys.c.PATH_MAX]u8 = undefined;
+        var path_buf: [c.PATH_MAX]u8 = undefined;
         const p = self.cacheMetaPath(&path_buf, file.rel) catch {
             std.log.warn("bitfield save failed for {s}; cache path does not fit; cache state resets on restart", .{file.rel});
             return false;
@@ -1328,7 +1328,7 @@ pub const Store = struct {
         }
 
         const blob: []const u8 = if (heap.len != 0) heap[0..blob_len] else stack[0..blob_len];
-        var path_buf: [sys.c.PATH_MAX]u8 = undefined;
+        var path_buf: [c.PATH_MAX]u8 = undefined;
         const p = self.cacheMetaPath(&path_buf, file.rel) catch {
             std.log.warn("bitfield save failed for {s}; cache path does not fit; cache state resets on restart", .{file.rel});
             return;
@@ -2050,7 +2050,7 @@ pub const Store = struct {
     pub fn manifestPath(self: *const Store, buf: []u8, rel: []const u8) ![*:0]u8 {
         var mname: [2 * piece.digest_len]u8 = undefined;
         const name = piece.manifestName(rel, &mname);
-        var mid: [sys.c.PATH_MAX]u8 = undefined;
+        var mid: [c.PATH_MAX]u8 = undefined;
         const d = try self.manifestsDirPath(&mid);
         return sys.joinZ(buf, std.mem.span(d), name);
     }
@@ -2142,7 +2142,7 @@ pub const Store = struct {
         defer if (entries_to_free) |es| self.gpa.free(es);
 
         const outcome: Outcome = blk: {
-            var pbuf: [sys.c.PATH_MAX]u8 = undefined;
+            var pbuf: [c.PATH_MAX]u8 = undefined;
             const p = self.manifestPath(&pbuf, file.rel) catch {
                 // Path won't shrink: remember size to avoid retries, and warn why peer fills are unverified.
                 std.log.warn("piece manifest path does not fit for {s}; peer fills unverified", .{file.rel});
@@ -2302,12 +2302,12 @@ pub const Store = struct {
         };
         const enc: []const u8 = if (!snap_id.known) enc_body else snap_id.appendTo(blob, enc_body);
 
-        var pbuf: [sys.c.PATH_MAX]u8 = undefined;
+        var pbuf: [c.PATH_MAX]u8 = undefined;
         const p = self.manifestPath(&pbuf, file.rel) catch {
             std.log.warn("piece manifest publish failed for {s}; path does not fit; retried on next close", .{file.rel});
             return;
         };
-        var tbuf: [sys.c.PATH_MAX]u8 = undefined;
+        var tbuf: [c.PATH_MAX]u8 = undefined;
         // Per-publish temp name (`.tmp.<pid>.<manifest_seq>`): `pid` separates nodes
         // publishing the same content-hashed path; `manifest_seq` separates concurrent
         // FUSE release threads without naming OS thread IDs.
@@ -2327,7 +2327,7 @@ pub const Store = struct {
             // Lazy-create `.cluster/manifests` on ENOENT (matches lease publish; avoids
             // per-publish failed mkdirs). PATH_MAX errors fail on the retry write below.
             // Surface mkdir errno instead of masking it behind the retry's ENOENT.
-            var mid: [sys.c.PATH_MAX]u8 = undefined;
+            var mid: [c.PATH_MAX]u8 = undefined;
             if (self.manifestsDirPath(&mid)) |d| {
                 const mrc = sys.mkdirAll(std.mem.span(d), 0o755);
                 if (mrc != 0) {
@@ -2558,7 +2558,7 @@ pub const Store = struct {
     /// guard already assumes handled.
     fn originIntermediatesOk(self: *const Store, rel: []const u8) i32 {
         if (std.mem.indexOfScalar(u8, rel, '/') == null) return 0;
-        var buf: [sys.c.PATH_MAX]u8 = undefined;
+        var buf: [c.PATH_MAX]u8 = undefined;
         var prefix_len: usize = 0;
         var it = std.mem.splitScalar(u8, rel, '/');
         while (it.next()) |seg| {
@@ -2583,7 +2583,7 @@ pub const Store = struct {
             self.noteOriginIo(rel, irc, "read");
             return irc;
         }
-        var path: [sys.c.PATH_MAX]u8 = undefined;
+        var path: [c.PATH_MAX]u8 = undefined;
         const p = self.originPath(&path, rel) catch return -c.ENAMETOOLONG;
         const fd = sys.open(p, c.O_RDONLY | c.O_NOFOLLOW | c.O_NONBLOCK, 0);
         if (fd < 0) {
@@ -2622,7 +2622,7 @@ pub const Store = struct {
             self.distrust(rel);
             return irc;
         }
-        var path: [sys.c.PATH_MAX]u8 = undefined;
+        var path: [c.PATH_MAX]u8 = undefined;
         const p = self.originPath(&path, rel) catch return -c.ENAMETOOLONG;
         // `O_NOFOLLOW` blocks planted-symlink redirects; `O_NONBLOCK` fails reader-less
         // FIFOs with ENXIO instead of hanging FUSE writes.
@@ -2652,7 +2652,7 @@ pub const Store = struct {
             self.noteOriginIo(rel, irc, if (data_only) "fdatasync" else "fsync");
             return irc;
         }
-        var path: [sys.c.PATH_MAX]u8 = undefined;
+        var path: [c.PATH_MAX]u8 = undefined;
         const p = self.originPath(&path, rel) catch return -c.ENAMETOOLONG;
         const what: []const u8 = if (data_only) "fdatasync" else "fsync";
         const fd = sys.open(p, c.O_RDONLY | c.O_NOFOLLOW | c.O_NONBLOCK, 0);
@@ -2670,7 +2670,7 @@ pub const Store = struct {
     /// `statfs` on origin via `O_NOFOLLOW` open (`statfsNoFollow`), preventing planted
     /// symlinks (or lstat->statfs TOCTOU) from leaking another filesystem's stats.
     pub fn originStatfs(self: *const Store, rel: []const u8, vs: *c.struct_statfs) i32 {
-        var buf: [sys.c.PATH_MAX]u8 = undefined;
+        var buf: [c.PATH_MAX]u8 = undefined;
         const p = self.originPath(&buf, rel) catch return -c.ENAMETOOLONG;
         return sys.statfsNoFollow(p, vs);
     }
@@ -2680,7 +2680,7 @@ pub const Store = struct {
     /// unlink (including on ENOENT) so crashes/retries cannot leave stale sidecars;
     /// skips `forget` for empty `rel` (FUSE "/") to avoid targeting `cache/data`.
     pub fn unlinkOrigin(self: *Store, rel: []const u8) i32 {
-        var buf: [sys.c.PATH_MAX]u8 = undefined;
+        var buf: [c.PATH_MAX]u8 = undefined;
         const op = self.originPath(&buf, rel) catch return -c.ENAMETOOLONG;
         if (rel.len != 0) self.forget(rel);
         const rc = sys.unlink(op);
@@ -2694,8 +2694,8 @@ pub const Store = struct {
     /// `RENAME_NOREPLACE`/`RENAME_EXCHANGE`), calling `forget` on non-empty names before
     /// and after (even on error) so retries cannot leave pre-rename sidecars.
     pub fn renameOrigin(self: *Store, orel: []const u8, nrel: []const u8, flags: c_uint) i32 {
-        var a: [sys.c.PATH_MAX]u8 = undefined;
-        var b: [sys.c.PATH_MAX]u8 = undefined;
+        var a: [c.PATH_MAX]u8 = undefined;
+        var b: [c.PATH_MAX]u8 = undefined;
         const oa = self.originPath(&a, orel) catch return -c.ENAMETOOLONG;
         const ob = self.originPath(&b, nrel) catch return -c.ENAMETOOLONG;
         // `RENAME_EXCHANGE` is self-inverse: check `exchange_ring` (keyed by names,
@@ -2777,7 +2777,7 @@ pub const Store = struct {
     /// Origin `mkdir` with FUSE-retry convergence: EEXIST on an existing directory
     /// returns 0 (including empty `rel`); non-directories keep EEXIST.
     pub fn mkdirOrigin(self: *const Store, rel: []const u8, mode: c.mode_t) i32 {
-        var buf: [sys.c.PATH_MAX]u8 = undefined;
+        var buf: [c.PATH_MAX]u8 = undefined;
         const op = self.originPath(&buf, rel) catch return -c.ENAMETOOLONG;
         const rc = sys.mkdir(op, mode);
         if (rc != -c.EEXIST) return rc;
@@ -2791,7 +2791,7 @@ pub const Store = struct {
     /// keep ENOTDIR/ENOTEMPTY; empty `rel` (FUSE "/") returns EBUSY.
     pub fn rmdirOrigin(self: *const Store, rel: []const u8) i32 {
         if (rel.len == 0) return -c.EBUSY;
-        var buf: [sys.c.PATH_MAX]u8 = undefined;
+        var buf: [c.PATH_MAX]u8 = undefined;
         const op = self.originPath(&buf, rel) catch return -c.ENAMETOOLONG;
         const rc = sys.rmdir(op);
         if (rc == -c.ENOENT) return 0;
@@ -3378,7 +3378,7 @@ pub const Store = struct {
     /// Cache filesystem free %, or null on `statfs` error (never silently treated as 100%).
     pub fn freePercentChecked(self: *const Store) ?u32 {
         var vs: c.struct_statfs = undefined;
-        var z: [sys.c.PATH_MAX]u8 = undefined;
+        var z: [c.PATH_MAX]u8 = undefined;
         const p = sys.toZ(&z, self.cache) catch return null;
         if (sys.statfsPath(p, &vs) != 0) return null;
         return cull.freePercent(sys.fsCount(vs.f_bavail), sys.fsCount(vs.f_blocks));
@@ -3562,7 +3562,7 @@ pub const Store = struct {
         // Forgotten entries never open/ftruncate `cache/data/<rel>` (a new file may own the name).
         if (file.dead.load(.acquire)) return -c.ENOENT;
         if (file.cache_fd >= 0) return file.cache_fd;
-        var buf: [sys.c.PATH_MAX]u8 = undefined;
+        var buf: [c.PATH_MAX]u8 = undefined;
         const p = self.cacheDataPath(&buf, file.rel) catch return -c.ENAMETOOLONG;
         const parent = sys.parentOf(std.mem.span(p));
         // `O_NOFOLLOW` prevents symlink redirects on `O_RDWR|O_CREAT` + `ftruncate`;
@@ -3594,7 +3594,7 @@ pub const Store = struct {
 
     /// Read-only `O_NOFOLLOW|O_NONBLOCK` open of `cache/data/<rel>` for `cmdVerify` (no create/truncate).
     pub fn openCacheReadOnly(self: *const Store, rel: []const u8) i32 {
-        var buf: [sys.c.PATH_MAX]u8 = undefined;
+        var buf: [c.PATH_MAX]u8 = undefined;
         const p = self.cacheDataPath(&buf, rel) catch return -c.ENAMETOOLONG;
         const fd = sys.open(p, c.O_RDONLY | c.O_NOFOLLOW | c.O_NONBLOCK, 0);
         if (fd < 0) return sys.negErrno();
@@ -3658,7 +3658,7 @@ pub const Store = struct {
         var done: u32 = 0;
         var has_cursor = false;
         var cursor_at: i64 = 0;
-        var cursor_rel_buf: [sys.c.PATH_MAX]u8 = undefined;
+        var cursor_rel_buf: [c.PATH_MAX]u8 = undefined;
         var cursor_rel_len: usize = 0;
 
         while (done < max_punches) {
@@ -3713,7 +3713,7 @@ pub const Store = struct {
 
     /// One disk-only cull candidate sampled by walkData.
     const DiskVictim = struct {
-        rel: [sys.c.PATH_MAX]u8,
+        rel: [c.PATH_MAX]u8,
         len: usize,
         at: i64,
         at_nsec: i64,
@@ -3723,7 +3723,7 @@ pub const Store = struct {
     const walk_sample_cap: usize = 8;
 
     fn cullOneOnDisk(self: *Store, now_sec: i64) bool {
-        var data: [sys.c.PATH_MAX]u8 = undefined;
+        var data: [c.PATH_MAX]u8 = undefined;
         const root = sys.joinZ(&data, self.cache, "data") catch {
             // Warn once per round on PATH_MAX rather than silently reporting no victims.
             std.log.warn("disk cull skipped; cache data path for {s} does not fit; bytes stay cached", .{proto.displayName(self.cache)});
@@ -3750,7 +3750,7 @@ pub const Store = struct {
     }
 
     fn cullDiskBatch(self: *Store, now_sec: i64, max_punches: u32) u32 {
-        var data: [sys.c.PATH_MAX]u8 = undefined;
+        var data: [c.PATH_MAX]u8 = undefined;
         const root = sys.joinZ(&data, self.cache, "data") catch {
             std.log.warn("disk cull skipped; cache data path for {s} does not fit; bytes stay cached", .{proto.displayName(self.cache)});
             return 0;
@@ -3823,7 +3823,7 @@ pub const Store = struct {
 
     fn walkData(self: *Store, dir_path: []const u8, rel: []const u8, victims: *[walk_sample_cap]DiskVictim, count: *usize, depth: u32) void {
         if (depth >= walk_max_depth) return;
-        var z: [sys.c.PATH_MAX]u8 = undefined;
+        var z: [c.PATH_MAX]u8 = undefined;
         const dz = sys.toZ(&z, dir_path) catch return;
         // `O_NOFOLLOW` closes the lstat->opendir symlink-swap TOCTOU window.
         const dir = sys.opendirNoFollow(dz) orelse return;
@@ -3835,11 +3835,11 @@ pub const Store = struct {
             if (name.len == 0 or std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
             // Reject control/invalid component names (matching FUSE `readdir`).
             if (!proto.relOk(name)) continue;
-            var child: [sys.c.PATH_MAX]u8 = undefined;
+            var child: [c.PATH_MAX]u8 = undefined;
             const cp = sys.joinZ(&child, dir_path, name) catch continue;
             var st: c.struct_stat = undefined;
             if (sys.lstatPath(cp, &st) != 0) continue;
-            var nrel_buf: [sys.c.PATH_MAX]u8 = undefined;
+            var nrel_buf: [c.PATH_MAX]u8 = undefined;
             const nrel_z = if (rel.len == 0)
                 sys.toZ(&nrel_buf, name) catch continue
             else
@@ -3881,7 +3881,7 @@ pub const Store = struct {
             if (self.files.contains(rel) or self.disk_ops.contains(rel)) return 0;
             break :blk self.purgeEpochLocked(rel);
         };
-        var dbuf: [sys.c.PATH_MAX]u8 = undefined;
+        var dbuf: [c.PATH_MAX]u8 = undefined;
         const dp = self.cacheDataPath(&dbuf, rel) catch {
             std.log.warn("disk punch skipped for {s}; cache path does not fit; bytes stay cached", .{rel});
             return 0;
@@ -3945,7 +3945,7 @@ pub const Store = struct {
         if (loaded.id.known)
             _ = loaded.id.appendTo(blob_mem, bits_blob);
         const blob = blob_mem[0..need];
-        var mbuf: [sys.c.PATH_MAX]u8 = undefined;
+        var mbuf: [c.PATH_MAX]u8 = undefined;
         const mp = self.cacheMetaPath(&mbuf, rel) catch {
             std.log.warn("bitfield save skipped for {s}; cache path does not fit; piece {d} stays cached", .{ rel, first_idx });
             return 0;
@@ -4018,7 +4018,7 @@ pub const Store = struct {
             std.log.warn("bitfield encode failed for {s}; unclaimed bytes stay cached", .{rel});
             return false;
         };
-        var mbuf: [sys.c.PATH_MAX]u8 = undefined;
+        var mbuf: [c.PATH_MAX]u8 = undefined;
         const mp = self.cacheMetaPath(&mbuf, rel) catch {
             std.log.warn("bitfield save skipped for {s}; cache path does not fit; unclaimed bytes stay cached", .{rel});
             return false;
@@ -4196,7 +4196,7 @@ test "failed origin writes invalidate live and persisted cache trust" {
     const rel = "model.bin";
     const old = "0123456789abcdef";
     const fresh = "abcdefghijklmnop";
-    var pbuf: [sys.c.PATH_MAX]u8 = undefined;
+    var pbuf: [c.PATH_MAX]u8 = undefined;
     const origin_z = try st.originPath(&pbuf, rel);
     inline for (.{ false, true }) |partial| {
         for ([_]bool{ true, false }) |live| {
@@ -4208,7 +4208,7 @@ test "failed origin writes invalidate live and persisted cache trust" {
                 try std.testing.expect(cached.bits.get(0));
                 try std.testing.expectEqual(@as(u32, 1), cached.hashes.count());
             }
-            var mbuf: [sys.c.PATH_MAX]u8 = undefined;
+            var mbuf: [c.PATH_MAX]u8 = undefined;
             var sb: c.struct_stat = undefined;
             const meta_z = try st.cacheMetaPath(&mbuf, rel);
             try std.testing.expectEqual(@as(i32, 0), sys.statPath(meta_z, &sb));
@@ -4531,7 +4531,7 @@ test "cacheFillIdentified resets every mark when an external truncate shrinks th
     }
 
     // Persisted sidecar matches so a restart cannot resurrect pre-shrink marks.
-    var mb: [sys.c.PATH_MAX]u8 = undefined;
+    var mb: [c.PATH_MAX]u8 = undefined;
     const mp = try st.cacheMetaPath(&mb, "ext.bin");
     const blob = try sys.readFileAlloc(gpa, mp, 4096);
     defer gpa.free(blob);
@@ -4600,7 +4600,7 @@ test "size reconciliation persists the wipe so a restart cannot reload stale mar
     try std.testing.expectEqual(@as(i32, 0), st.ensureLayout());
 
     // Warm 64-byte entry with pieces 0 and 3 marked and persisted.
-    var mb: [sys.c.PATH_MAX]u8 = undefined;
+    var mb: [c.PATH_MAX]u8 = undefined;
     const mp = try st.cacheMetaPath(&mb, "rc.bin");
     {
         const f = try st.get("rc.bin", 64, sys.monoSec(std.testing.io));
@@ -4687,7 +4687,7 @@ test "cacheFillIdentified invalidates stale content when shrink allocation fails
     try std.testing.expectEqual(@as(u32, 0), f.bits.filled());
     try std.testing.expectEqual(@as(u32, 0), f.hashes.count());
     try std.testing.expect(f.writes > generation);
-    var mb: [sys.c.PATH_MAX]u8 = undefined;
+    var mb: [c.PATH_MAX]u8 = undefined;
     const mp = try st.cacheMetaPath(&mb, "shrink.bin");
     const blob = try sys.readFileAlloc(gpa, mp, 4096);
     defer gpa.free(blob);
@@ -4707,7 +4707,7 @@ test "cold get persists a stale-sidecar wipe so a restart cannot reload stale ma
     const cache_d = try sys.scratchDir(&cb, "modelfs-c-coldwipe");
     defer sys.deleteTree(std.testing.io, cache_d);
 
-    var mb: [sys.c.PATH_MAX]u8 = undefined;
+    var mb: [c.PATH_MAX]u8 = undefined;
     {
         var st = Store.init(gpa, std.testing.io, origin_d, cache_d, 16);
         defer st.deinit();
@@ -5177,7 +5177,7 @@ test "copyIntoCache unmarks overlapping pieces when the cache write fails" {
         // Read-only `cache_fd` forces write-through pwrite failure across both marked
         // pieces (8 bytes at off 12); both marks must clear so stale 0xAA is not served or advertised.
         try std.testing.expect(st.openCache(f) >= 0);
-        var dbuf: [sys.c.PATH_MAX]u8 = undefined;
+        var dbuf: [c.PATH_MAX]u8 = undefined;
         const dp = try st.cacheDataPath(&dbuf, "fail.bin");
         f.mu.lockUncancelable(std.testing.io);
         sys.close(f.cache_fd);
@@ -5208,7 +5208,7 @@ test "originPath and cacheDataPath refuse a rel that fails relOk" {
     const gpa = std.testing.allocator;
     var st = Store.init(gpa, std.testing.io, "/o", "/c", 16);
     defer st.deinit();
-    var buf: [sys.c.PATH_MAX]u8 = undefined;
+    var buf: [c.PATH_MAX]u8 = undefined;
     try std.testing.expectError(error.NameTooLong, st.originPath(&buf, "../etc/passwd"));
     try std.testing.expectError(error.NameTooLong, st.originPath(&buf, "/etc/passwd"));
     try std.testing.expectError(error.NameTooLong, st.originPath(&buf, "a/../b"));
@@ -5223,7 +5223,7 @@ test "manifestsDirPath and manifestPath join under origin/.cluster/manifests" {
     const gpa = std.testing.allocator;
     var st = Store.init(gpa, std.testing.io, "/o", "/c", 16);
     defer st.deinit();
-    var buf: [sys.c.PATH_MAX]u8 = undefined;
+    var buf: [c.PATH_MAX]u8 = undefined;
     const d = try st.manifestsDirPath(&buf);
     try std.testing.expectEqualStrings("/o/.cluster/manifests", std.mem.span(d));
     const p = try st.manifestPath(&buf, "a.bin");
@@ -5589,12 +5589,12 @@ test "forget drops bits, fd, and disk artifacts for the path" {
 
     // No live entry: artifacts from an earlier process must still be purged.
     try writeFilledSidecar(&st, "never-known.bin", 64, &.{ 0, 3 });
-    var db: [sys.c.PATH_MAX]u8 = undefined;
+    var db: [c.PATH_MAX]u8 = undefined;
     const stale_data = try st.cacheDataPath(&db, "never-known.bin");
     try std.testing.expectEqual(@as(i32, 0), sys.writeFile(stale_data, "0123456789abcdef" ++ "0123456789abcdef" ++ "0123456789abcdef" ++ "0123456789abcdef"));
-    var mb: [sys.c.PATH_MAX]u8 = undefined;
+    var mb: [c.PATH_MAX]u8 = undefined;
     const stale_meta = try st.cacheMetaPath(&mb, "never-known.bin");
-    var pb: [sys.c.PATH_MAX]u8 = undefined;
+    var pb: [c.PATH_MAX]u8 = undefined;
     const stale_pin = try st.cachePinPath(&pb, "never-known.bin");
     try std.testing.expectEqual(@as(i32, 0), st.setPin("never-known.bin", true));
     var st_buf: c.struct_stat = undefined;
@@ -5643,7 +5643,7 @@ test "corrupt sidecar degrades to empty bitfield" {
     defer std.testing.log_level = prev_log_level;
 
     // Torn sidecar shorter than header must degrade to empty, not fail reads.
-    var mb: [sys.c.PATH_MAX]u8 = undefined;
+    var mb: [c.PATH_MAX]u8 = undefined;
     const torn = try st.cacheMetaPath(&mb, "torn.bin");
     try std.testing.expectEqual(@as(i32, 0), sys.writeFile(torn, "MF"));
 
@@ -5652,7 +5652,7 @@ test "corrupt sidecar degrades to empty bitfield" {
     try std.testing.expectEqual(@as(u32, 0), f1.bits.filled());
 
     // Plausible length but wrong magic must also reset, not fail.
-    var bb: [sys.c.PATH_MAX]u8 = undefined;
+    var bb: [c.PATH_MAX]u8 = undefined;
     const bad = try st.cacheMetaPath(&bb, "bad.bin");
     const bad_data: [32]u8 = @splat('X');
     try std.testing.expectEqual(@as(i32, 0), sys.writeFile(bad, &bad_data));
@@ -5815,8 +5815,8 @@ test "distrust drops sidecar and live marks but keeps data bytes and pins" {
     st.distrust("d.bin");
     try std.testing.expectEqual(e0 + 1, st.purgeEpochLocked("d.bin"));
 
-    var mb: [sys.c.PATH_MAX]u8 = undefined;
-    var db: [sys.c.PATH_MAX]u8 = undefined;
+    var mb: [c.PATH_MAX]u8 = undefined;
+    var db: [c.PATH_MAX]u8 = undefined;
     var stbuf: c.struct_stat = undefined;
     // Sidecar unlinked so reloads cannot resurrect pre-write bits.
     const mp = try st.cacheMetaPath(&mb, "d.bin");
@@ -5897,7 +5897,7 @@ test "a finisher racing distrust never republishes the wiped marks" {
 
         st.distrust("dt.bin");
 
-        var mb: [sys.c.PATH_MAX]u8 = undefined;
+        var mb: [c.PATH_MAX]u8 = undefined;
         const mp = try st.cacheMetaPath(&mb, "dt.bin");
         var blob_buf: [4096]u8 = undefined;
         if (sys.readFileBuf(&blob_buf, mp)) |blob| {
@@ -6112,8 +6112,8 @@ test "a piece filled twice ends in the same state as filled once" {
     try std.testing.expect(once.hasPiece(f1, 0, sys.monoSec(std.testing.io)));
     try std.testing.expect(twice.hasPiece(f2, 0, sys.monoSec(std.testing.io)));
 
-    var mbuf1: [sys.c.PATH_MAX]u8 = undefined;
-    var mbuf2: [sys.c.PATH_MAX]u8 = undefined;
+    var mbuf1: [c.PATH_MAX]u8 = undefined;
+    var mbuf2: [c.PATH_MAX]u8 = undefined;
     const meta1 = try once.cacheMetaPath(&mbuf1, "fill.bin");
     const meta2 = try twice.cacheMetaPath(&mbuf2, "fill.bin");
     var blob1: [4096]u8 = undefined;
@@ -6178,8 +6178,8 @@ test "write-through copied twice marks the same pieces as one copy" {
     try std.testing.expectEqual(w_once, w_twice);
     try std.testing.expectEqual(@as(u64, 1), w_once);
 
-    var mbuf1: [sys.c.PATH_MAX]u8 = undefined;
-    var mbuf2: [sys.c.PATH_MAX]u8 = undefined;
+    var mbuf1: [c.PATH_MAX]u8 = undefined;
+    var mbuf2: [c.PATH_MAX]u8 = undefined;
     const meta1 = try once.cacheMetaPath(&mbuf1, "wt.bin");
     const meta2 = try twice.cacheMetaPath(&mbuf2, "wt.bin");
     var blob1: [4096]u8 = undefined;
@@ -6254,7 +6254,7 @@ test "a punched piece punched again stays culled with nothing rewritten" {
 
     try std.testing.expect(st.punchPiece(f, 0, t0 + 3600));
 
-    var mbuf: [sys.c.PATH_MAX]u8 = undefined;
+    var mbuf: [c.PATH_MAX]u8 = undefined;
     const meta = try st.cacheMetaPath(&mbuf, "punch.bin");
     var before: [4096]u8 = undefined;
     var after: [4096]u8 = undefined;
@@ -6282,9 +6282,9 @@ test "pin and unpin run twice converge on the one-marker state" {
     defer st.deinit();
     try std.testing.expectEqual(@as(i32, 0), st.ensureLayout());
 
-    var pbuf: [sys.c.PATH_MAX]u8 = undefined;
+    var pbuf: [c.PATH_MAX]u8 = undefined;
     const pp = try st.cachePinPath(&pbuf, "m.bin");
-    var zbuf: [sys.c.PATH_MAX]u8 = undefined;
+    var zbuf: [c.PATH_MAX]u8 = undefined;
     const pp_z = try sys.toZ(&zbuf, std.mem.span(pp));
     var stat: c.struct_stat = undefined;
 
@@ -6328,8 +6328,8 @@ test "unlinkOrigin twice matches once, and a retry after origin-only unlink stil
 
     const content = "0123456789abcdef";
     const now = sys.monoSec(std.testing.io);
-    var op1: [sys.c.PATH_MAX]u8 = undefined;
-    var op2: [sys.c.PATH_MAX]u8 = undefined;
+    var op1: [c.PATH_MAX]u8 = undefined;
+    var op2: [c.PATH_MAX]u8 = undefined;
     try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try once.originPath(&op1, "gone.bin"), content));
     try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try twice.originPath(&op2, "gone.bin"), content));
 
@@ -6352,12 +6352,12 @@ test "unlinkOrigin twice matches once, and a retry after origin-only unlink stil
     var stbuf: c.struct_stat = undefined;
     try std.testing.expect(sys.statPath(try once.originPath(&op1, "gone.bin"), &stbuf) != 0);
     try std.testing.expect(sys.statPath(try twice.originPath(&op2, "gone.bin"), &stbuf) != 0);
-    var mb1: [sys.c.PATH_MAX]u8 = undefined;
-    var mb2: [sys.c.PATH_MAX]u8 = undefined;
+    var mb1: [c.PATH_MAX]u8 = undefined;
+    var mb2: [c.PATH_MAX]u8 = undefined;
     try std.testing.expect(sys.statPath(try once.cacheMetaPath(&mb1, "gone.bin"), &stbuf) != 0);
     try std.testing.expect(sys.statPath(try twice.cacheMetaPath(&mb2, "gone.bin"), &stbuf) != 0);
-    var db1: [sys.c.PATH_MAX]u8 = undefined;
-    var db2: [sys.c.PATH_MAX]u8 = undefined;
+    var db1: [c.PATH_MAX]u8 = undefined;
+    var db2: [c.PATH_MAX]u8 = undefined;
     try std.testing.expect(sys.statPath(try once.cacheDataPath(&db1, "gone.bin"), &stbuf) != 0);
     try std.testing.expect(sys.statPath(try twice.cacheDataPath(&db2, "gone.bin"), &stbuf) != 0);
     try std.testing.expect(!once.pinExists("gone.bin"));
@@ -6373,7 +6373,7 @@ test "unlinkOrigin twice matches once, and a retry after origin-only unlink stil
     var retry = Store.init(gpa, std.testing.io, origin_3, cache_3, 16);
     defer retry.deinit();
     try std.testing.expectEqual(@as(i32, 0), retry.ensureLayout());
-    var op3: [sys.c.PATH_MAX]u8 = undefined;
+    var op3: [c.PATH_MAX]u8 = undefined;
     try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try retry.originPath(&op3, "gone.bin"), content));
     const f3 = try retry.get("gone.bin", content.len, now);
     defer retry.releaseFile(f3);
@@ -6381,7 +6381,7 @@ test "unlinkOrigin twice matches once, and a retry after origin-only unlink stil
     try std.testing.expectEqual(@as(i32, 0), retry.completeFill(f3, 0, content, null, now));
     try std.testing.expect(retry.hasPiece(f3, 0, now));
     try std.testing.expectEqual(@as(i32, 0), c.unlink(try retry.originPath(&op3, "gone.bin")));
-    var mb3: [sys.c.PATH_MAX]u8 = undefined;
+    var mb3: [c.PATH_MAX]u8 = undefined;
     const meta3 = try retry.cacheMetaPath(&mb3, "gone.bin");
     try std.testing.expect(sys.statPath(meta3, &stbuf) == 0);
     try std.testing.expectEqual(@as(i32, 0), retry.unlinkOrigin("gone.bin"));
@@ -6409,8 +6409,8 @@ test "renameOrigin EXCHANGE twice matches once, distinct second exchange still s
     var st = Store.init(gpa, std.testing.io, origin_d, cache_d, 16);
     defer st.deinit();
     try std.testing.expectEqual(@as(i32, 0), st.ensureLayout());
-    var oa: [sys.c.PATH_MAX]u8 = undefined;
-    var obuf: [sys.c.PATH_MAX]u8 = undefined;
+    var oa: [c.PATH_MAX]u8 = undefined;
+    var obuf: [c.PATH_MAX]u8 = undefined;
     try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try st.originPath(&oa, "a.bin"), "AAA"));
     try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try st.originPath(&obuf, "b.bin"), "BBB"));
     try std.testing.expectEqual(@as(i32, 0), st.renameOrigin("a.bin", "b.bin", c.RENAME_EXCHANGE));
@@ -6442,8 +6442,8 @@ test "renameOrigin on a retry after origin-only rename still drops cache" {
 
     const content = "0123456789abcdef";
     const now = sys.monoSec(std.testing.io);
-    var oa: [sys.c.PATH_MAX]u8 = undefined;
-    var obuf: [sys.c.PATH_MAX]u8 = undefined;
+    var oa: [c.PATH_MAX]u8 = undefined;
+    var obuf: [c.PATH_MAX]u8 = undefined;
     try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try st.originPath(&oa, "a.bin"), content));
     const f = try st.get("a.bin", content.len, now);
     defer st.releaseFile(f);
@@ -6453,14 +6453,14 @@ test "renameOrigin on a retry after origin-only rename still drops cache" {
 
     // First attempt's origin step, then crash before forget.
     try std.testing.expectEqual(@as(i32, 0), c.rename(try st.originPath(&oa, "a.bin"), try st.originPath(&obuf, "b.bin")));
-    var ma: [sys.c.PATH_MAX]u8 = undefined;
+    var ma: [c.PATH_MAX]u8 = undefined;
     var stbuf: c.struct_stat = undefined;
     try std.testing.expect(sys.statPath(try st.cacheMetaPath(&ma, "a.bin"), &stbuf) == 0);
 
     // ENOENT retry after completed origin rename returns 0 and still drops both sidecars.
     try std.testing.expectEqual(@as(i32, 0), st.renameOrigin("a.bin", "b.bin", 0));
     try std.testing.expect(sys.statPath(try st.cacheMetaPath(&ma, "a.bin"), &stbuf) != 0);
-    var mb: [sys.c.PATH_MAX]u8 = undefined;
+    var mb: [c.PATH_MAX]u8 = undefined;
     try std.testing.expect(sys.statPath(try st.cacheMetaPath(&mb, "b.bin"), &stbuf) != 0);
     try std.testing.expect(sys.statPath(try st.originPath(&oa, "a.bin"), &stbuf) != 0);
     try std.testing.expect(sys.statPath(try st.originPath(&obuf, "b.bin"), &stbuf) == 0);
@@ -6509,7 +6509,7 @@ test "mkdirOrigin twice matches once, and a file at that name stays EEXIST" {
     try std.testing.expectEqual(@as(i32, 0), st.mkdirOrigin("sub", 0o755));
 
     var stbuf: c.struct_stat = undefined;
-    var pb: [sys.c.PATH_MAX]u8 = undefined;
+    var pb: [c.PATH_MAX]u8 = undefined;
     try std.testing.expectEqual(@as(i32, 0), sys.lstatPath(try st.originPath(&pb, "sub"), &stbuf));
     try std.testing.expect((stbuf.st_mode & c.S_IFMT) == c.S_IFDIR);
 
@@ -6536,7 +6536,7 @@ test "rmdirOrigin twice matches once, a file stays ENOTDIR, nonempty stays ENOTE
     try std.testing.expectEqual(@as(i32, 0), st.rmdirOrigin("sub"));
 
     var stbuf: c.struct_stat = undefined;
-    var pb: [sys.c.PATH_MAX]u8 = undefined;
+    var pb: [c.PATH_MAX]u8 = undefined;
     try std.testing.expect(sys.lstatPath(try st.originPath(&pb, "sub"), &stbuf) != 0);
 
     try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try st.originPath(&pb, "file.bin"), "x"));
@@ -6705,7 +6705,7 @@ fn writeFilledSidecar(st: *Store, rel: []const u8, size: u64, filled: []const u3
     const blob_mem = try std.testing.allocator.alloc(u8, bits.encodedLen());
     defer std.testing.allocator.free(blob_mem);
     const blob = try bits.encodeTo(st.piece_size, size, blob_mem);
-    var mb: [sys.c.PATH_MAX]u8 = undefined;
+    var mb: [c.PATH_MAX]u8 = undefined;
     const mp = try st.cacheMetaPath(&mb, rel);
     try std.testing.expectEqual(@as(i32, 0), sys.writeFileNoFollow(mp, blob));
 }
@@ -6726,7 +6726,7 @@ test "punchDisk refuses a rel owned by a live entry" {
     // Disk-only victim hydrated into a live entry before `punchDisk` runs must be
     // skipped (rechecking map membership prevents punching behind live bits).
     const pattern = "0123456789abcdef";
-    var db: [sys.c.PATH_MAX]u8 = undefined;
+    var db: [c.PATH_MAX]u8 = undefined;
     const dp = try st.cacheDataPath(&db, "live.bin");
     try std.testing.expectEqual(@as(i32, 0), sys.writeFile(dp, pattern));
     try writeFilledSidecar(&st, "live.bin", pattern.len, &.{0});
@@ -6754,7 +6754,7 @@ test "punchDisk punches an orphaned rel and publishes cleared bits" {
     try std.testing.expectEqual(@as(i32, 0), st.ensureLayout());
 
     const pattern = "0123456789abcdef";
-    var db: [sys.c.PATH_MAX]u8 = undefined;
+    var db: [c.PATH_MAX]u8 = undefined;
     const dp = try st.cacheDataPath(&db, "orph.bin");
     try std.testing.expectEqual(@as(i32, 0), sys.writeFile(dp, pattern));
     try writeFilledSidecar(&st, "orph.bin", pattern.len, &.{0});
@@ -6766,7 +6766,7 @@ test "punchDisk punches an orphaned rel and publishes cleared bits" {
     try std.testing.expectEqual(@as(u64, 1), st.stats.pieces_culled.load(.monotonic));
 
     // Sidecar rewrite precedes epoch bump, so a fresh load sees post-punch bits.
-    var mb: [sys.c.PATH_MAX]u8 = undefined;
+    var mb: [c.PATH_MAX]u8 = undefined;
     const mp = try st.cacheMetaPath(&mb, "orph.bin");
     const blob = try sys.readFileAlloc(gpa, mp, 4096);
     defer gpa.free(blob);
@@ -6840,14 +6840,14 @@ test "punchDisk reclaims a data file no sidecar vouches for" {
     // Crash-before-first-save orphan (allocated data blocks, no sidecar): must be
     // reclaimed via `punchDiskUnclaimed` rather than stranding watermarks forever.
     const pattern = "0123456789abcdef0123456789abcdef";
-    var db: [sys.c.PATH_MAX]u8 = undefined;
+    var db: [c.PATH_MAX]u8 = undefined;
     const dp = try st.cacheDataPath(&db, "orphan.bin");
     try std.testing.expectEqual(@as(i32, 0), sys.writeFile(dp, pattern));
 
     // Live map entry is still refused even with empty bits.
     const kept = try st.get("kept.bin", 16, sys.monoSec(std.testing.io));
     defer st.releaseFile(kept);
-    var kb: [sys.c.PATH_MAX]u8 = undefined;
+    var kb: [c.PATH_MAX]u8 = undefined;
     const kp = try st.cacheDataPath(&kb, "kept.bin");
     try std.testing.expectEqual(@as(i32, 0), sys.writeFile(kp, pattern[0..16]));
     try std.testing.expect(!st.punchDisk("kept.bin"));
@@ -6858,7 +6858,7 @@ test "punchDisk reclaims a data file no sidecar vouches for" {
     try std.testing.expectEqual(@as(u64, 1), st.stats.pieces_culled.load(.monotonic));
 
     // Cleared sidecar persisted durably under real geometry; fresh load starts empty.
-    var mb: [sys.c.PATH_MAX]u8 = undefined;
+    var mb: [c.PATH_MAX]u8 = undefined;
     const mp = try st.cacheMetaPath(&mb, "orphan.bin");
     const blob = try sys.readFileAlloc(gpa, mp, 4096);
     defer gpa.free(blob);
@@ -6887,14 +6887,14 @@ test "punchDisk reclaims a data file whose sidecar names another geometry" {
 
     // Stale grid (`--piece` changed): `decode` resets marks, so file is reclaimable.
     const pattern = "0123456789abcdef";
-    var db: [sys.c.PATH_MAX]u8 = undefined;
+    var db: [c.PATH_MAX]u8 = undefined;
     const dp = try st.cacheDataPath(&db, "stale.bin");
     try std.testing.expectEqual(@as(i32, 0), sys.writeFile(dp, pattern));
     try writeFilledSidecar(&st, "stale.bin", 4 * 1024 * 1024, &.{0});
 
     try std.testing.expect(st.punchDisk("stale.bin"));
 
-    var mb: [sys.c.PATH_MAX]u8 = undefined;
+    var mb: [c.PATH_MAX]u8 = undefined;
     const mp = try st.cacheMetaPath(&mb, "stale.bin");
     const blob = try sys.readFileAlloc(gpa, mp, 4096);
     defer gpa.free(blob);
@@ -6964,7 +6964,7 @@ test "readServed falls back to origin when the cache tier cannot answer" {
 
     // Park a directory at the cache data path (EISDIR on open): warm reads must
     // fall back to origin rather than failing with EIO while origin is healthy.
-    var db: [sys.c.PATH_MAX]u8 = undefined;
+    var db: [c.PATH_MAX]u8 = undefined;
     const dp = try st.cacheDataPath(&db, "fb.bin");
     try std.testing.expectEqual(@as(i32, 0), sys.mkdirAll(std.mem.span(dp), 0o755));
 
@@ -7126,7 +7126,7 @@ test "walkData samples oldest-first disk-only files across subdirs" {
         .{ .rel = "gguf/mid.bin", .age = 200 },
         .{ .rel = "new.bin", .age = 100 },
     };
-    var zbuf: [sys.c.PATH_MAX]u8 = undefined;
+    var zbuf: [c.PATH_MAX]u8 = undefined;
     for (entries) |e| {
         var fb: [320]u8 = undefined;
         const fp = try std.mem.print(&fb, "{s}/data/{s}", .{ cache_d, e.rel });
@@ -7135,7 +7135,7 @@ test "walkData samples oldest-first disk-only files across subdirs" {
     }
     try std.testing.expectEqual(@as(i32, 0), st.setPin("pinned.bin", true));
 
-    var rb: [sys.c.PATH_MAX]u8 = undefined;
+    var rb: [c.PATH_MAX]u8 = undefined;
     const root = try sys.joinZ(&rb, cache_d, "data");
     var victims: [Store.walk_sample_cap]Store.DiskVictim = undefined;
     var count: usize = 0;
@@ -7164,7 +7164,7 @@ test "walkData keeps the oldest cap files when candidates exceed the sample" {
 
     // More candidates than `walk_sample_cap`: must sample the exact oldest 8 by ctime
     // (early `victimOlder` pruning before `store.mu`/`pinExists` must preserve sample).
-    var zbuf: [sys.c.PATH_MAX]u8 = undefined;
+    var zbuf: [c.PATH_MAX]u8 = undefined;
     const n: usize = Store.walk_sample_cap + 4;
     for (0..n) |i| {
         var fb: [320]u8 = undefined;
@@ -7175,7 +7175,7 @@ test "walkData keeps the oldest cap files when candidates exceed the sample" {
         sys.sleepMs(std.testing.io, 5);
     }
 
-    var rb: [sys.c.PATH_MAX]u8 = undefined;
+    var rb: [c.PATH_MAX]u8 = undefined;
     const root = try sys.joinZ(&rb, cache_d, "data");
     var victims: [Store.walk_sample_cap]Store.DiskVictim = undefined;
     var count: usize = 0;
@@ -7203,15 +7203,15 @@ test "walkData never samples or descends planted symlinks" {
     // Real cached files plus planted file and dir symlinks escaping `data/`: both
     // symlinks must be invisible to `walkData` so `punchDisk` never escapes the cache.
     const entries = [_][]const u8{ "real.bin", "hidden/target.bin", "../outside/escaped.bin" };
-    var zbuf: [sys.c.PATH_MAX]u8 = undefined;
+    var zbuf: [c.PATH_MAX]u8 = undefined;
     for (entries) |e| {
         var fb: [320]u8 = undefined;
         const fp = try std.mem.print(&fb, "{s}/data/{s}", .{ cache_d, e });
         try std.testing.expectEqual(@as(i32, 0), sys.mkdirAll(sys.parentOf(fp), 0o755));
         try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zbuf, fp), "cached"));
     }
-    var lbuf: [sys.c.PATH_MAX]u8 = undefined;
-    var tbuf: [sys.c.PATH_MAX]u8 = undefined;
+    var lbuf: [c.PATH_MAX]u8 = undefined;
+    var tbuf: [c.PATH_MAX]u8 = undefined;
     const sneaky = try std.mem.print(&lbuf, "{s}/data/sneaky.bin", .{cache_d});
     const target = try std.mem.print(&tbuf, "{s}/data/real.bin", .{cache_d});
     try std.testing.expect(c.symlink(try sys.toZ(&zbuf, target), try sys.toZ(&zbuf, sneaky)) == 0);
@@ -7219,7 +7219,7 @@ test "walkData never samples or descends planted symlinks" {
     const outside = try std.mem.print(&tbuf, "{s}/outside", .{cache_d});
     try std.testing.expect(c.symlink(try sys.toZ(&zbuf, outside), try sys.toZ(&zbuf, dirlink)) == 0);
 
-    var rb: [sys.c.PATH_MAX]u8 = undefined;
+    var rb: [c.PATH_MAX]u8 = undefined;
     const root = try sys.joinZ(&rb, cache_d, "data");
     var victims: [Store.walk_sample_cap]Store.DiskVictim = undefined;
     var count: usize = 0;
@@ -7254,7 +7254,7 @@ test "walkData samples dot-prefixed cache files that relOk allows" {
     try std.testing.expect(proto.relOk(".hidden.bin"));
     try std.testing.expect(proto.relOk("dir/.cache.bin"));
     const entries = [_][]const u8{ "plain.bin", ".hidden.bin", "dir/.cache.bin" };
-    var zbuf: [sys.c.PATH_MAX]u8 = undefined;
+    var zbuf: [c.PATH_MAX]u8 = undefined;
     for (entries) |e| {
         var fb: [320]u8 = undefined;
         const fp = try std.mem.print(&fb, "{s}/data/{s}", .{ cache_d, e });
@@ -7262,7 +7262,7 @@ test "walkData samples dot-prefixed cache files that relOk allows" {
         try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zbuf, fp), "cached"));
     }
 
-    var rb: [sys.c.PATH_MAX]u8 = undefined;
+    var rb: [c.PATH_MAX]u8 = undefined;
     const root = try sys.joinZ(&rb, cache_d, "data");
     var victims: [Store.walk_sample_cap]Store.DiskVictim = undefined;
     var count: usize = 0;
@@ -7336,7 +7336,7 @@ test "get survives concurrent artifact invalidation between loadBits and insert"
 
 /// Forces sidecar rewrites to fail via a read-only sidecar file until undone.
 const SidecarBroken = struct {
-    path_z: [sys.c.PATH_MAX]u8,
+    path_z: [c.PATH_MAX]u8,
 
     fn apply(st: *Store, rel: []const u8) !SidecarBroken {
         var self = SidecarBroken{ .path_z = undefined };
@@ -7413,7 +7413,7 @@ test "disk cull refuses to cut the hole unless the cleared bits persist" {
 
     // Orphaned artifacts (no live entry): data present, sidecar marks piece 0 filled.
     const pattern = "0123456789abcdef";
-    var db: [sys.c.PATH_MAX]u8 = undefined;
+    var db: [c.PATH_MAX]u8 = undefined;
     const dp = try st.cacheDataPath(&db, "d.bin");
     try std.testing.expectEqual(@as(i32, 0), sys.writeFile(dp, pattern));
     try writeFilledSidecar(&st, "d.bin", pattern.len, &.{0});
@@ -7519,18 +7519,18 @@ test "sidecar save and cache open recreate a deleted parent directory" {
     defer st.releaseFile(f);
     try std.testing.expect(st.openCache(f) >= 0);
 
-    var mb: [sys.c.PATH_MAX]u8 = undefined;
+    var mb: [c.PATH_MAX]u8 = undefined;
     const mp = try st.cacheMetaPath(&mb, "deep/sub/x.bin");
-    var db2: [sys.c.PATH_MAX]u8 = undefined;
+    var db2: [c.PATH_MAX]u8 = undefined;
     const dp = try st.cacheDataPath(&db2, "deep/sub/x.bin");
     var stbuf: c.struct_stat = undefined;
 
     // Remove both artifact subtrees; the next save and open must rebuild them.
     {
-        var pb: [sys.c.PATH_MAX]u8 = undefined;
+        var pb: [c.PATH_MAX]u8 = undefined;
         const meta_parent = try std.mem.print(&pb, "{s}/meta/deep", .{cache_d});
         sys.deleteTree(std.testing.io, meta_parent);
-        var qb: [sys.c.PATH_MAX]u8 = undefined;
+        var qb: [c.PATH_MAX]u8 = undefined;
         const data_parent = try std.mem.print(&qb, "{s}/data/deep", .{cache_d});
         sys.deleteTree(std.testing.io, data_parent);
     }
@@ -7566,7 +7566,7 @@ test "openCache refuses a symlink planted at the data path" {
     const target_z = try sys.toZ(&zb, target);
     try std.testing.expectEqual(@as(i32, 0), sys.writeFile(target_z, "keepme"));
 
-    var db: [sys.c.PATH_MAX]u8 = undefined;
+    var db: [c.PATH_MAX]u8 = undefined;
     const dp = try st.cacheDataPath(&db, "sym.bin");
     try std.testing.expectEqual(@as(i32, 0), c.symlink(target_z, dp));
 
@@ -7607,13 +7607,13 @@ test "tightenCacheDir and setPin surface mkdir/open errnos instead of swallowing
 
     // Missing path: open fails ENOENT and the errno reaches the caller (the old
     // `void` helper returned silently and `ensureLayout` reported success).
-    var zb: [sys.c.PATH_MAX]u8 = undefined;
+    var zb: [c.PATH_MAX]u8 = undefined;
     const missing = try sys.joinZ(&zb, cache_d, "no-such-dir");
     try std.testing.expectEqual(@as(i32, -c.ENOENT), Store.tightenCacheDir(missing));
 
     // Regular file where the pin parent must be created: setPin reports the
     // mkdir errno rather than masking it behind a retry-open ENOENT.
-    var fb: [sys.c.PATH_MAX]u8 = undefined;
+    var fb: [c.PATH_MAX]u8 = undefined;
     const blocker = try st.cacheSubPath(&fb, "pin", "blocker");
     try std.testing.expectEqual(@as(i32, 0), sys.writeFile(blocker, ""));
     try std.testing.expectEqual(@as(i32, -c.ENOTDIR), st.setPin("blocker/x.bin", true));
@@ -7632,7 +7632,7 @@ test "openCache creates owner-only data files and tightens leftovers" {
     defer st.deinit();
     try std.testing.expectEqual(@as(i32, 0), st.ensureLayout());
 
-    var db: [sys.c.PATH_MAX]u8 = undefined;
+    var db: [c.PATH_MAX]u8 = undefined;
     const data_dir = try st.cacheSubPath(&db, "data", "");
     var dst: c.struct_stat = undefined;
     try std.testing.expectEqual(@as(i32, 0), sys.statPath(data_dir, &dst));
@@ -7640,7 +7640,7 @@ test "openCache creates owner-only data files and tightens leftovers" {
 
     // Cache root (holding `status.json`, `update.req`/`update.ack`) is tightened from 0755 to 0700.
     {
-        var rb: [sys.c.PATH_MAX]u8 = undefined;
+        var rb: [c.PATH_MAX]u8 = undefined;
         const rootp = sys.joinZ(&rb, cache_d, "") catch return error.TestUnexpectedResult;
         try std.testing.expectEqual(@as(i32, 0), c.chmod(rootp, 0o755));
         try std.testing.expectEqual(@as(i32, 0), st.ensureLayout());
@@ -7664,7 +7664,7 @@ test "openCache creates owner-only data files and tightens leftovers" {
     defer st.releaseFile(f);
     try std.testing.expect(st.openCache(f) >= 0);
 
-    var dp: [sys.c.PATH_MAX]u8 = undefined;
+    var dp: [c.PATH_MAX]u8 = undefined;
     const path = try st.cacheDataPath(&dp, "weights.bin");
     var stbuf: c.struct_stat = undefined;
     try std.testing.expectEqual(@as(i32, 0), sys.statPath(path, &stbuf));
@@ -7733,11 +7733,11 @@ test "loadBits refuses a symlink planted at the sidecar path" {
     bits.set(0);
     var blob_buf: [64]u8 = undefined;
     const blob = try bits.encodeTo(16, 16, &blob_buf);
-    var tb: [sys.c.PATH_MAX]u8 = undefined;
+    var tb: [c.PATH_MAX]u8 = undefined;
     const target = try st.cacheMetaPath(&tb, "outside.bin");
     try std.testing.expectEqual(@as(i32, 0), sys.writeFile(target, blob));
 
-    var mb: [sys.c.PATH_MAX]u8 = undefined;
+    var mb: [c.PATH_MAX]u8 = undefined;
     const mp = try st.cacheMetaPath(&mb, "sym.bin");
     try std.testing.expectEqual(@as(i32, 0), c.symlink("outside.bin.pieces", mp));
 
@@ -7773,7 +7773,7 @@ test "origin access refuses an intermediate symlink component" {
     const secret_z = try sys.toZ(&zb2, try std.mem.print(&pb, "{s}/secret.bin", .{outside_d}));
     try std.testing.expectEqual(@as(i32, 0), sys.writeFile(secret_z, "s3cret"));
 
-    var eb: [sys.c.PATH_MAX]u8 = undefined;
+    var eb: [c.PATH_MAX]u8 = undefined;
     const evil = try st.originPath(&eb, "sub");
     var ob2: [256]u8 = undefined;
     const outside_z = try sys.toZ(&ob2, outside_d);
@@ -7817,13 +7817,13 @@ test "origin access refuses a symlink planted at the model path" {
     const target_z = try sys.toZ(&zb, target);
     try std.testing.expectEqual(@as(i32, 0), sys.writeFile(target_z, "s3cret"));
 
-    var lb: [sys.c.PATH_MAX]u8 = undefined;
+    var lb: [c.PATH_MAX]u8 = undefined;
     const lp = try st.originPath(&lb, "planted.gguf");
     try std.testing.expectEqual(@as(i32, 0), c.symlink(target_z, lp));
 
     var stbuf: c.struct_stat = undefined;
     try std.testing.expectEqual(@as(i32, 0), st.statOrigin("planted.gguf", &stbuf));
-    try std.testing.expect((stbuf.st_mode & sys.c.S_IFMT) == sys.c.S_IFLNK);
+    try std.testing.expect((stbuf.st_mode & c.S_IFMT) == c.S_IFLNK);
 
     var rbuf: [8]u8 = undefined;
     try std.testing.expectEqual(-c.ELOOP, st.originPread("planted.gguf", &rbuf, 0));
@@ -7859,7 +7859,7 @@ test "origin access refuses a FIFO planted at the model path" {
     try std.testing.expectEqual(@as(i32, 0), st.ensureLayout());
 
     // Origin `O_NONBLOCK`: FIFO fails immediately (ESPIPE on pread, ENXIO on writer-less pwrite) without hanging.
-    var lb: [sys.c.PATH_MAX]u8 = undefined;
+    var lb: [c.PATH_MAX]u8 = undefined;
     const lp = try st.originPath(&lb, "fifo.gguf");
     try std.testing.expectEqual(@as(c_int, 0), c.mkfifo(lp, 0o600));
 
@@ -7906,7 +7906,7 @@ test "late finisher on a forgotten entry does not resurrect the sidecar" {
     defer st.deinit();
     try std.testing.expectEqual(@as(i32, 0), st.ensureLayout());
 
-    var mb: [sys.c.PATH_MAX]u8 = undefined;
+    var mb: [c.PATH_MAX]u8 = undefined;
     var stbuf: c.struct_stat = undefined;
 
     // Fill claimed before `forget`: late `finishPiece` must drop claim without recreating a sidecar.
@@ -8835,7 +8835,7 @@ test "sub-piece copyIntoCache and abortFill skip empty sidecar writes" {
     const f = try st.get(rel, 64, 1_000);
     defer st.releaseFile(f);
 
-    var mbuf: [sys.c.PATH_MAX]u8 = undefined;
+    var mbuf: [c.PATH_MAX]u8 = undefined;
     const meta_z = try st.cacheMetaPath(&mbuf, rel);
     var mst: c.struct_stat = undefined;
 
@@ -8911,7 +8911,7 @@ test "cullBatch punches an unclaimed disk orphan once without spinning" {
     try std.testing.expectEqual(@as(i32, 0), st.ensureLayout());
 
     // Plant an unclaimed disk orphan (data file with real blocks, no sidecar).
-    var dbuf: [sys.c.PATH_MAX]u8 = undefined;
+    var dbuf: [c.PATH_MAX]u8 = undefined;
     const dp = try st.cacheDataPath(&dbuf, "orphan.bin");
     const payload: [ps * 2]u8 = @splat('X');
     try std.testing.expectEqual(@as(i32, 0), sys.writeFileOwnerOnly(dp, &payload));
@@ -8931,9 +8931,9 @@ test "cullBatch punches nothing when the cache data path does not fit" {
     defer sys.deleteTree(std.testing.io, cache_d);
 
     // Cache root past `PATH_MAX`: both disk-cull entry points refuse cleanly (0/false).
-    var long_buf: [sys.c.PATH_MAX + 64]u8 = undefined;
+    var long_buf: [c.PATH_MAX + 64]u8 = undefined;
     @memset(&long_buf, 'x');
-    const long_cache = long_buf[0 .. sys.c.PATH_MAX - 2];
+    const long_cache = long_buf[0 .. c.PATH_MAX - 2];
     var st = Store.init(gpa, std.testing.io, origin_d, long_cache, 4096);
     defer st.deinit();
 
@@ -9229,7 +9229,7 @@ test "distrust serializes on content_mu and copyIntoCacheLocked refuses stale wr
     f.mu.unlock(std.testing.io);
     try std.testing.expect(!st.copyIntoCacheLocked(f, 0, &page, null, stale_writes));
     try std.testing.expect(!st.bitSet(f, 0));
-    var mbuf: [sys.c.PATH_MAX]u8 = undefined;
+    var mbuf: [c.PATH_MAX]u8 = undefined;
     const mp = try st.cacheMetaPath(&mbuf, "race-dist.bin");
     var mst: c.struct_stat = undefined;
     try std.testing.expectEqual(@as(i32, -c.ENOENT), sys.lstatPath(mp, &mst));
@@ -9258,7 +9258,7 @@ test "finishPiece persists sidecar via sidecar_mu and coalesces saved_bits_gen" 
         try std.testing.expect(marked);
     }
 
-    var mbuf: [sys.c.PATH_MAX]u8 = undefined;
+    var mbuf: [c.PATH_MAX]u8 = undefined;
     const mp = try st.cacheMetaPath(&mbuf, "gc.bin");
     const blob = try sys.readFileAlloc(gpa, mp, 4096);
     defer gpa.free(blob);
@@ -9345,7 +9345,7 @@ test "sub-piece unmarked writes skip cache file creation and patch marked pieces
     defer st.releaseFile(f);
     try std.testing.expectEqual(@as(c_int, -1), f.cache_fd);
     try std.testing.expect(st.wroteLocally(f));
-    var dbuf: [sys.c.PATH_MAX]u8 = undefined;
+    var dbuf: [c.PATH_MAX]u8 = undefined;
     const dp = try st.cacheDataPath(&dbuf, "sub.bin");
     var dst: c.struct_stat = undefined;
     try std.testing.expectEqual(@as(i32, -c.ENOENT), sys.lstatPath(dp, &dst));
@@ -9417,7 +9417,7 @@ test "readServedLocked clamps cache reads to shrunk entry size and falls back to
     const cache_d = try sys.scratchDir(&cb, "modelfs-c-readclamp");
     defer sys.deleteTree(std.testing.io, cache_d);
 
-    var pbuf: [sys.c.PATH_MAX]u8 = undefined;
+    var pbuf: [c.PATH_MAX]u8 = undefined;
     const origin_z = try sys.joinZ(&pbuf, origin_d, "shrink-read.bin");
     const origin_body: [20]u8 = @splat('O');
     try std.testing.expectEqual(@as(i32, 0), sys.writeFile(origin_z, &origin_body));
@@ -9732,9 +9732,9 @@ test "verifyExpect and expectedHash skip manifest loads on local hash hits and d
     f.mu.unlock(std.testing.io);
 
     // Manifest with conflicting piece 0 + valid piece 1 loads piece 1 while preserving local piece 0 digest.
-    var mdir: [sys.c.PATH_MAX]u8 = undefined;
+    var mdir: [c.PATH_MAX]u8 = undefined;
     try std.testing.expectEqual(@as(i32, 0), sys.mkdirAll(std.mem.span(try st.manifestsDirPath(&mdir)), 0o755));
-    var mpath: [sys.c.PATH_MAX]u8 = undefined;
+    var mpath: [c.PATH_MAX]u8 = undefined;
     const mp = try st.manifestPath(&mpath, "skipmf.bin");
     const bogus: [piece.digest_len]u8 = @splat(0xEE);
     const ents = [_]piece.ManifestEntry{ .{ .idx = 0, .hash = bogus }, .{ .idx = 1, .hash = h1 } };
@@ -9966,8 +9966,8 @@ test "applyWriteThrough refuses zombie resurrection after unlink and forgets on 
         defer st.releaseFile(f);
         try std.testing.expectEqual(@as(i32, 0), st.setPin("iso.bin", true));
         try std.testing.expect(st.copyIntoCache(f, 0, &payload));
-        var db: [sys.c.PATH_MAX]u8 = undefined;
-        var mb: [sys.c.PATH_MAX]u8 = undefined;
+        var db: [c.PATH_MAX]u8 = undefined;
+        var mb: [c.PATH_MAX]u8 = undefined;
         const dp = try st.cacheDataPath(&db, "iso.bin");
         const mp = try st.cacheMetaPath(&mb, "iso.bin");
         var stbuf: c.struct_stat = undefined;
@@ -10133,7 +10133,7 @@ test "applyTruncate, warmupCreated, and getIdentifiedReadOnly guard concurrent r
 
     // Subcase E: `getIdentifiedReadOnly` never writes `meta/<rel>.pieces` (trailer-less or corrupt).
     {
-        var mb: [sys.c.PATH_MAX]u8 = undefined;
+        var mb: [c.PATH_MAX]u8 = undefined;
         const mp = try st.cacheMetaPath(&mb, "ro-legacy.bin");
         var bf = try piece.Bitfield.init(gpa, 1);
         defer bf.deinit(gpa);
@@ -10277,7 +10277,7 @@ test "getIdentifiedGuarded and reconcile prevent stale-stat rollback and zombie 
 
     // Legacy trailer-less marked sidecar loaded via `getIdentifiedGuarded` persists adopted `OriginId`.
     {
-        var mb: [sys.c.PATH_MAX]u8 = undefined;
+        var mb: [c.PATH_MAX]u8 = undefined;
         const mp = try st.cacheMetaPath(&mb, "legacy-guarded.bin");
         var bf = try piece.Bitfield.init(gpa, 1);
         defer bf.deinit(gpa);

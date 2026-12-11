@@ -7,7 +7,7 @@ const sys = @import("sys.zig");
 const store_mod = @import("store.zig");
 const discover = @import("discover.zig");
 const fuzzcorpus = @import("fuzzcorpus.zig");
-const c = sys.c;
+const c = @import("c.zig").c;
 
 pub const Server = struct {
     /// Max concurrent server handlers and max `fillFromPeers` probe workers.
@@ -401,7 +401,7 @@ const dial_timeout_ms: u32 = 15_000;
 const head_deadline_ms: i64 = 10_000;
 
 /// Max wire origin-relative path length in bytes (matches PATH_MAX join limit).
-pub const max_rel_bytes: usize = sys.c.PATH_MAX;
+pub const max_rel_bytes: usize = c.PATH_MAX;
 
 /// Max request head bytes: 3x `max_rel_bytes` (worst-case %XX) + `max_psk_bytes`
 /// + 512 B framing slack. Shared by `sendRequest` and `handleConn`.
@@ -668,14 +668,14 @@ const OriginReg = struct {
 /// reply (404 for non-regular/missing, 400 for ENAMETOOLONG, 502 for origin error).
 /// Shared by `/have` and `/data`; identity detects same-size rewrites.
 fn originRegular(self: *Server, fd: c_int, rel: []const u8) ?OriginReg {
-    var st: sys.c.struct_stat = undefined;
+    var st: c.struct_stat = undefined;
     const rc = self.store.statOrigin(rel, &st);
     if (rc != 0) {
         replyOriginStat(self, fd, rel, rc);
         return null;
     }
     // Non-regular files (e.g. directories) are 404 misses, not 502 origin errors.
-    if ((st.st_mode & sys.c.S_IFMT) != sys.c.S_IFREG) {
+    if ((st.st_mode & c.S_IFMT) != c.S_IFREG) {
         replyStatus(self, fd, "404 Not Found");
         return null;
     }
@@ -1207,9 +1207,9 @@ fn replyStatus(self: *Server, fd: c_int, status: []const u8) void {
 /// Maps origin stat errno: ENOENT/ENOTDIR -> 404, ENAMETOOLONG -> 400 (client
 /// input, not 5xx), other errnos -> 502 (upstream NFS/origin failure).
 fn replyOriginStat(self: *Server, fd: c_int, rel: []const u8, rc: i32) void {
-    if (rc == -sys.c.ENOENT or rc == -sys.c.ENOTDIR) {
+    if (rc == -c.ENOENT or rc == -c.ENOTDIR) {
         replyStatus(self, fd, "404 Not Found");
-    } else if (rc == -sys.c.ENAMETOOLONG) {
+    } else if (rc == -c.ENAMETOOLONG) {
         replyStatus(self, fd, "400 Bad Request");
     } else {
         std.log.warn("origin stat failed for {s} (errno {d})", .{ rel, -rc });
@@ -3091,10 +3091,10 @@ test "serveHave refuses a bitmap above the fetch body bound before opening a cac
     const nbits: u32 = @intCast(over_bytes * 8 - 7);
     try std.testing.expectEqual(over_bytes, piece.Bitfield.bytesLen(nbits));
     var fbuf: [192]u8 = undefined;
-    var fz: [sys.c.PATH_MAX]u8 = undefined;
+    var fz: [c.PATH_MAX]u8 = undefined;
     const fp = try std.mem.print(&fbuf, "{s}/huge.bin", .{origin_d});
     const z = try sys.toZ(&fz, fp);
-    const ofd = sys.open(z, sys.c.O_CREAT | sys.c.O_RDWR | sys.c.O_NOFOLLOW, 0o644);
+    const ofd = sys.open(z, c.O_CREAT | c.O_RDWR | c.O_NOFOLLOW, 0o644);
     try std.testing.expect(ofd >= 0);
     try std.testing.expectEqual(@as(i32, 0), sys.ftruncate(ofd, nbits));
     try std.testing.expectEqual(@as(i32, 0), sys.closeWrite(ofd));
@@ -3367,7 +3367,7 @@ test "serveData replies 500 when the cache refuses hydrated bytes" {
 
     // Directory at cache data path forces EISDIR on `openCache` even as root.
     try std.testing.expectEqual(@as(i32, 0), srv.store.ensureLayout());
-    var dbuf: [sys.c.PATH_MAX]u8 = undefined;
+    var dbuf: [c.PATH_MAX]u8 = undefined;
     const dp = try srv.store.cacheDataPath(&dbuf, "ro.bin");
     try std.testing.expectEqual(@as(i32, 0), sys.mkdirAll(std.mem.span(dp), 0o755));
 
@@ -3676,7 +3676,7 @@ test "serveData serves a legal path whose encoded form exceeds 8KiB" {
     const rel = rel_buf[0..rl];
     try std.testing.expect(proto.relOk(rel));
 
-    var pbuf: [sys.c.PATH_MAX]u8 = undefined;
+    var pbuf: [c.PATH_MAX]u8 = undefined;
     const fp = try sys.joinZ(&pbuf, origin_d, rel);
     try std.testing.expectEqual(@as(i32, 0), sys.mkdirAll(sys.parentOf(std.mem.span(fp)), 0o755));
     const body = "payload";
@@ -4107,9 +4107,6 @@ fn stageWire(wire: []const u8, out: *[2]c_int) bool {
     return staged;
 }
 
-/// Alias of `proto.refDigitsU64` (see its doc in src/proto.zig); peer.zig
-/// carries no second copy.
-const refDigitsU64 = proto.refDigitsU64;
 /// Independent `HaveBits.hasPiece` oracle (direct bit-shift, independent of `piece.bitIsSet`).
 fn refHasPiece(bits: []const u8, piece_size: u32, idx: u32, local_piece_size: u32) bool {
     if (piece_size != 0 and piece_size != local_piece_size) return false;
@@ -4118,15 +4115,11 @@ fn refHasPiece(bits: []const u8, piece_size: u32, idx: u32, local_piece_size: u3
     return bits[byte_i] & (@as(u8, 1) << @intCast(idx % 8)) != 0;
 }
 
-/// Alias of `proto.refHttpStatusIs` (see its doc in src/proto.zig); peer.zig
-/// carries no second copy.
-const refHttpStatusIs = proto.refHttpStatusIs;
-
 /// Independent `checkRangeReply` oracle: 206, first `Content-Range` in
 /// `[start, end]`, and `Content-Length` (absent -> 0) matching span length.
 fn refCheckRangeReply(head: []const u8, start: u64, end: u64) !void {
     const status_end = std.mem.find(u8, head, "\r\n") orelse return error.BadHttp;
-    if (!refHttpStatusIs(head[0..status_end], 206)) return error.HttpStatus;
+    if (!proto.refHttpStatusIs(head[0..status_end], 206)) return error.HttpStatus;
     const cr = blk: {
         var pos: usize = status_end + 2;
         while (pos <= head.len) {
@@ -4155,12 +4148,12 @@ fn refCheckRangeReply(head: []const u8, start: u64, end: u64) !void {
     const dash = std.mem.findScalar(u8, body, '-') orelse return error.BadContentRange;
     const rest = body[dash + 1 ..];
     const slash = std.mem.findScalar(u8, rest, '/') orelse return error.BadContentRange;
-    const a = refDigitsU64(body[0..dash]) orelse return error.BadContentRange;
-    const b = refDigitsU64(rest[0..slash]) orelse return error.BadContentRange;
+    const a = proto.refDigitsU64(body[0..dash]) orelse return error.BadContentRange;
+    const b = proto.refDigitsU64(rest[0..slash]) orelse return error.BadContentRange;
     if (b < a) return error.BadContentRange;
     const complete_s = rest[slash + 1 ..];
     if (!(complete_s.len == 1 and complete_s[0] == '*')) {
-        const complete = refDigitsU64(complete_s) orelse return error.BadContentRange;
+        const complete = proto.refDigitsU64(complete_s) orelse return error.BadContentRange;
         if (complete <= b) return error.BadContentRange;
     }
     if (a != start or b < start or b > end) return error.RangeMismatch;
@@ -4182,7 +4175,7 @@ fn refCheckRangeReply(head: []const u8, start: u64, end: u64) !void {
         }
         break :blk "0";
     };
-    const cl = refDigitsU64(cl_str) orelse return error.BadContentLength;
+    const cl = proto.refDigitsU64(cl_str) orelse return error.BadContentLength;
     const want = std.math.add(u64, b - a, 1) catch return error.LengthMismatch;
     if (cl != want) return error.LengthMismatch;
 }
@@ -4206,9 +4199,9 @@ fn fuzzHaveReplyOne(_: void, smith: *std.testing.Smith) anyerror!void {
                     const head = head_buf[0..head_len];
                     const status_end = std.mem.find(u8, head, "\r\n") orelse return error.TestUnexpectedResult;
                     try std.testing.expect(proto.httpStatusIs(head[0..status_end], 200));
-                    try std.testing.expect(refHttpStatusIs(head[0..status_end], 200));
-                    try std.testing.expect(!refHttpStatusIs(head[0..status_end], 206));
-                    try std.testing.expect(!refHttpStatusIs(head[0..status_end], 404));
+                    try std.testing.expect(proto.refHttpStatusIs(head[0..status_end], 200));
+                    try std.testing.expect(!proto.refHttpStatusIs(head[0..status_end], 206));
+                    try std.testing.expect(!proto.refHttpStatusIs(head[0..status_end], 404));
                     const cl_str, const ps_str = proto.headerGet2(head, "Content-Length", "X-Piece-Size");
                     const want_len = std.math.cast(usize, proto.parseU64Fast(cl_str orelse "0") orelse 0) orelse 0;
                     try std.testing.expectEqual(want_len, rep.bits.len);
@@ -4254,15 +4247,15 @@ fn fuzzHaveReplyOne(_: void, smith: *std.testing.Smith) anyerror!void {
                 }
                 const status_end = std.mem.find(u8, dest_head, "\r\n") orelse return;
                 try std.testing.expectEqual(
-                    refHttpStatusIs(dest_head[0..status_end], 200),
+                    proto.refHttpStatusIs(dest_head[0..status_end], 200),
                     proto.httpStatusIs(dest_head[0..status_end], 200),
                 );
                 try std.testing.expectEqual(
-                    refHttpStatusIs(dest_head[0..status_end], 206),
+                    proto.refHttpStatusIs(dest_head[0..status_end], 206),
                     proto.httpStatusIs(dest_head[0..status_end], 206),
                 );
                 try std.testing.expectEqual(
-                    refHttpStatusIs(dest_head[0..status_end], 404),
+                    proto.refHttpStatusIs(dest_head[0..status_end], 404),
                     proto.httpStatusIs(dest_head[0..status_end], 404),
                 );
                 const dest_status = proto.httpStatusCode(dest_head[0..status_end]);
@@ -4490,7 +4483,7 @@ fn classifyServedHead(head: []const u8) ServeClass {
         (!std.mem.eql(u8, version, "HTTP/1.1") and !std.mem.eql(u8, version, "HTTP/1.0")) or
         it.next() != null) return .bad_path;
     if (cl_h) |length| {
-        if (refDigitsU64(length) == null) return .bad_path;
+        if (proto.refDigitsU64(length) == null) return .bad_path;
     }
     const path = proto.pathOnly(target);
     if (std.mem.eql(u8, path, "/ping")) return .ping_ok;
@@ -4689,7 +4682,7 @@ fn classifyDataHead(head: []const u8) DataClass {
         (!std.mem.eql(u8, version, "HTTP/1.1") and !std.mem.eql(u8, version, "HTTP/1.0")) or
         it.next() != null) return .bad_path;
     if (cl_h) |length| {
-        if (refDigitsU64(length) == null) return .bad_path;
+        if (proto.refDigitsU64(length) == null) return .bad_path;
     }
     const path = proto.pathOnly(target);
     if (std.mem.eql(u8, path, "/ping")) return .ping_ok;
@@ -5095,7 +5088,7 @@ test "RangeScratch allocates zero buffers when cached and one buffer across mult
     const cache_d = try sys.scratchDir(&cb, "modelfs-c-scratch-alloc");
     defer sys.deleteTree(std.testing.io, cache_d);
 
-    var pbuf: [sys.c.PATH_MAX]u8 = undefined;
+    var pbuf: [c.PATH_MAX]u8 = undefined;
     const origin_z = try sys.joinZ(&pbuf, origin_d, "multi.bin");
     var content: [piece_size * 3]u8 = undefined;
     for (&content, 0..) |*b, i| b.* = @truncate(i);
@@ -5266,7 +5259,7 @@ test "handleConn records real http_nanos for served /have and /data replies" {
     const cache_d = try sys.scratchDir(&cb, "modelfs-c-httpnanos");
     defer sys.deleteTree(std.testing.io, cache_d);
 
-    var pbuf: [sys.c.PATH_MAX]u8 = undefined;
+    var pbuf: [c.PATH_MAX]u8 = undefined;
     const origin_z = try sys.joinZ(&pbuf, origin_d, "timed.bin");
     const content: [64]u8 = @splat('T');
     try std.testing.expectEqual(@as(i32, 0), sys.writeFile(origin_z, &content));
@@ -5536,7 +5529,7 @@ test "hydrateRange replies 500 when a concurrent shrink races the range" {
     const cache_d = try sys.scratchDir(&cb, "modelfs-c-hrshrink");
     defer sys.deleteTree(std.testing.io, cache_d);
 
-    var pbuf: [sys.c.PATH_MAX]u8 = undefined;
+    var pbuf: [c.PATH_MAX]u8 = undefined;
     const origin_z = try sys.joinZ(&pbuf, origin_d, "shrink.bin");
     const content: [32]u8 = @splat('S');
     try std.testing.expectEqual(@as(i32, 0), sys.writeFile(origin_z, &content));

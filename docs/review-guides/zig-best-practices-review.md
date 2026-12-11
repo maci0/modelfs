@@ -33,7 +33,7 @@ proto -> piece             # proto reads piece's bitfield codec; same leaf group
 
 **B. Concern ownership.** Put code in its owning module. Recurring drift: path gates outside `proto.relOk`/`proto.relIsCluster` (no `store.relOk`), cache-artifact paths outside `Store` (`cacheMetaPath`, `sidecarPieceSize`, `manifestPath`, `manifestsDirPath`), wire helpers outside `proto.zig`, syscalls outside `sys.zig`. Any second copy -> P1 even if byte-correct.
 
-**C. The C door.** `src/c.h` is the sole header door, translated once in `build.zig`, reached via `c.zig` or `sys.c`. New `@cImport` in `src/` -> P0. Hand-written C declaration in Zig instead of `c.h` -> P1 (silently drifts on vendored libfuse3 bumps). Exception: kernel ABI wire structs omitted by headers (`FuseInitMsg`-style), documented with a comment naming the mirrored ABI.
+**C. The C door.** `src/c.h` is the sole header door, translated once in `build.zig`, reached via `c.zig`. New `@cImport` in `src/` -> P0. Hand-written C declaration in Zig instead of `c.h` -> P1 (silently drifts on vendored libfuse3 bumps). Exception: kernel ABI wire structs omitted by headers (`FuseInitMsg`-style), documented with a comment naming the mirrored ABI.
 
 **D. Filenames.** Lowercase, one concern per file matching `docs/architecture.md`. Pattern names (`helpers.zig`, `util.zig`, `common.zig`) -> finding. `src/*.zig` missing from `src/root.zig` belongs to `zig-src-review.md` item 12.
 

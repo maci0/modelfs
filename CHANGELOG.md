@@ -9,6 +9,9 @@
 - **Lease `mbps` prior clamped to the 1 TB/s goodput ceiling (`pushPath` in `src/discover.zig`).** Unclamped `mbps` of u32 max converted to 5.37e14 B/s, above every `rangeBps` sample (capped at 1e12), so a peer-declared prior would outrank all measurements indefinitely. Priors now clamp at 1e12 B/s; ordinary values unchanged.
 - **Benchmark sweep means divide by the actual sweep count; degenerate passes rate 0 (`_mean_best_rate_mibs`/`_pass_rate_mibs`/`_rate_range_mibs`/`_summarize_sweep_rates` in `scripts/run_benchmarks_and_plots.py`).** Hardcoded `0.5 *` divisor misreported any sweep count other than two, empty pass lists crashed `min()`, and zero/negative/NaN durations invented rates via the 0.1 ms floor. Self-test `_self_test` pins all cases. No daemon changes.
 
+### Refactored - 2026-12-11
+- **Single C door and consolidated module surfaces (`src/c.zig`, `src/sys.zig`, `src/peer.zig`, `src/proto.zig`, `src/main.zig`).** Raw libfuse3/libc bindings import via `c.zig` only (`sys.c` re-export removed; syscall wrappers stay in `sys.zig`); `main.zig` joins its split import blocks; `peer.zig` calls `proto.refDigitsU64`/`proto.refHttpStatusIs` directly instead of local aliases. No runtime, wire, or on-disk changes.
+
 ### Documentation - 2026-12-11
 - **Threat model and security policy reconciled with `v0.28.0` code (`docs/threat-model.md`, `SECURITY.md`).** Corrected cache-root 0700 tightening (`Store.ensureLayout`/`tightenCacheDir` in `src/store.zig`, B4), self-update `O_EXCL` staging (`replaceVerifiedPath` in `src/update.zig`, B7), added `modelfs pull` LFS SHA-256 verify (`listedSha256`/`fetchOne` in `src/hf.zig`, B6) and https downgrade refusal (`fetchNoRedirectLeak` in `src/httpfetch.zig`), and bumped Last reviewed to 2026-12-11. No runtime changes.
 - **Corrected dependency graph and stale former-behavior comments (`docs/architecture.md`, `src/httpfetch.zig`, `src/determinism.zig`, `src/peer.zig`, `src/fuse_fs.zig`, `docs/benchmarks.md`, `docs/recovery.md`).** Graph now lists direct `discover` imports in `peer`/`fuse_fs` and `fuse_fs` -> `store`; `httpfetch` imports only `std`; removed references to former `undialablePeerIp`, double-`httpStatusIs` path, and old 64 MiB cap; normalized section references to sentence case. No runtime or wire changes.
@@ -699,7 +702,7 @@ Token lookup, cache piece-size alignment, cluster ID bounds, and peer request va
 
 ## [0.14.1] - 2026-09-17
 
-Musl static release builds restore SIGUSR2 without `sys.c.SIG_DFL` (avoids musl translate-c macro `@compileError`).
+Musl static release builds restore SIGUSR2 without `c.SIG_DFL` (avoids musl translate-c macro `@compileError`).
 
 ### Build
 - **`removeHandoverSignal` uses a null handler** (same bits as `SIG_DFL`), fixing `scripts/build_static.sh` / `release.yml`.

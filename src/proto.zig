@@ -1780,7 +1780,7 @@ fn refQueryGet(target: []const u8, key: []const u8) ?[]const u8 {
 }
 
 /// Digit-only `u64` oracle using `std.fmt.parseInt` (independent of `parseU64Fast`
-/// mul/add ladder). Test-only; aliased by `peer.zig`.
+/// mul/add ladder). Test-only; called by `peer.zig` as `proto.refDigitsU64`.
 pub fn refDigitsU64(s: []const u8) ?u64 {
     if (s.len == 0) return null;
     for (s) |ch| {

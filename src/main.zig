@@ -2,6 +2,19 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
+const piece = @import("piece.zig");
+const proto = @import("proto.zig");
+const sys = @import("sys.zig");
+const store_mod = @import("store.zig");
+const discover = @import("discover.zig");
+const fuse_fs = @import("fuse_fs.zig");
+const cull = @import("cull.zig");
+const fuzzcorpus = @import("fuzzcorpus.zig");
+const handover = @import("handover.zig");
+const hf = @import("hf.zig");
+const update_mod = @import("update.zig");
+const clispec = @import("clispec.zig");
+const c = @import("c.zig").c;
 
 /// Runtime log ceiling set by MODELFS_LOG/--log in parseArgs (default info).
 var active_log_level: std.log.Level = .info;
@@ -21,19 +34,6 @@ fn logFilter(
     if (@backingInt(level) > @backingInt(active_log_level)) return;
     std.log.defaultLog(level, scope, format, args);
 }
-
-const piece = @import("piece.zig");
-const proto = @import("proto.zig");
-const sys = @import("sys.zig");
-const store_mod = @import("store.zig");
-const discover = @import("discover.zig");
-const fuse_fs = @import("fuse_fs.zig");
-const cull = @import("cull.zig");
-const fuzzcorpus = @import("fuzzcorpus.zig");
-const handover = @import("handover.zig");
-const hf = @import("hf.zig");
-const update_mod = @import("update.zig");
-const clispec = @import("clispec.zig");
 
 const usage =
     \\modelfs: POSIX mount for model files. Local NVMe, then peers, then NFS.
@@ -832,8 +832,8 @@ fn pathsOverlap(a: []const u8, b: []const u8) bool {
 
 /// True when a realpathed path is an existing directory (gates `--origin` so files fail fast instead of ENOTDIR/empty scans).
 fn pathIsDir(zp: [*:0]const u8) bool {
-    var st: sys.c.struct_stat = undefined;
-    return sys.statPath(zp, &st) == 0 and (st.st_mode & sys.c.S_IFMT) == sys.c.S_IFDIR;
+    var st: c.struct_stat = undefined;
+    return sys.statPath(zp, &st) == 0 and (st.st_mode & c.S_IFMT) == c.S_IFDIR;
 }
 
 /// Resolves `--origin` to a realpath directory; fails with named diagnostics on missing or non-dir paths.
@@ -844,7 +844,7 @@ fn resolveOriginDir(io: std.Io, gpa: std.mem.Allocator, origin: []const u8) ![]u
         return error.BadPath;
     };
     errdefer gpa.free(real);
-    var zbuf: [sys.c.PATH_MAX]u8 = undefined;
+    var zbuf: [c.PATH_MAX]u8 = undefined;
     if (!if (sys.toZ(&zbuf, real)) |z| pathIsDir(z) else |_| false) {
         diagFailed("origin {s} is not a directory\n", .{origin});
         return error.NotDir;
@@ -901,8 +901,8 @@ const dispatched_commands = all_commands[0 .. all_commands.len - 2];
 
 /// True for commands dispatched after parseArgs (excludes pre-dispatched help/version).
 fn knownCommand(cmd: []const u8) bool {
-    for (dispatched_commands) |c| {
-        if (std.mem.eql(u8, cmd, c)) return true;
+    for (dispatched_commands) |known| {
+        if (std.mem.eql(u8, cmd, known)) return true;
     }
     return false;
 }
@@ -911,24 +911,24 @@ fn knownCommand(cmd: []const u8) bool {
 fn commandList() []const u8 {
     const total = comptime blk: {
         var n: usize = 0;
-        for (all_commands, 0..) |c, i| {
+        for (all_commands, 0..) |cmd_name, i| {
             if (i != 0) n += 2;
-            n += c.len;
+            n += cmd_name.len;
         }
         break :blk n;
     };
     const buf = comptime blk: {
         var out: [total]u8 = undefined;
         var n: usize = 0;
-        for (all_commands, 0..) |c, i| {
+        for (all_commands, 0..) |cmd_name, i| {
             if (i != 0) {
                 out[n] = ',';
                 n += 1;
                 out[n] = ' ';
                 n += 1;
             }
-            @memcpy(out[n .. n + c.len], c);
-            n += c.len;
+            @memcpy(out[n .. n + cmd_name.len], cmd_name);
+            n += cmd_name.len;
         }
         break :blk out;
     };
@@ -939,23 +939,23 @@ fn commandList() []const u8 {
 fn closestCommand(typed: []const u8) ?[]const u8 {
     if (typed.len == 0) return null;
     // Check exact match before prefix so `pin` does not suggest `pins`.
-    for (all_commands) |c| {
-        if (std.mem.eql(u8, c, typed)) return c;
+    for (all_commands) |cand| {
+        if (std.mem.eql(u8, cand, typed)) return cand;
     }
     // Require >=3 chars for prefix matches so short inputs do not over-match.
     if (typed.len >= 3) {
-        for (all_commands) |c| {
-            if (c.len > typed.len and std.mem.startsWith(u8, c, typed)) return c;
+        for (all_commands) |cand| {
+            if (cand.len > typed.len and std.mem.startsWith(u8, cand, typed)) return cand;
         }
     }
     // Budget: 1 edit per 3 typed chars (min 1).
     const budget = @max(typed.len / 3, 1);
     var best: ?[]const u8 = null;
     var best_d: usize = std.math.maxInt(usize);
-    for (all_commands) |c| {
-        const d = editDistance(typed, c);
+    for (all_commands) |cand| {
+        const d = editDistance(typed, cand);
         if (d <= budget and d < best_d) {
-            best = c;
+            best = cand;
             best_d = d;
         }
     }
@@ -1322,14 +1322,14 @@ fn loadPsk(gpa: std.mem.Allocator, opts: Opts) ![]u8 {
         }
         return dupeHeaderSafePsk(gpa, trimmed);
     }
-    var z: [sys.c.PATH_MAX]u8 = undefined;
+    var z: [c.PATH_MAX]u8 = undefined;
     const p = try sys.toZ(&z, opts.psk_file);
     var open_errno: i32 = 0;
-    var file_mode: sys.c.mode_t = 0;
+    var file_mode: c.mode_t = 0;
     const raw = sys.readFileAllocOpenErrno(gpa, p, max_psk_file_bytes, &open_errno, &file_mode) catch |err| switch (err) {
         // Distinguish unreadable (EACCES/EISDIR) from missing (ENOENT) for accurate remediation.
         error.OpenFailed => {
-            if (open_errno != sys.c.ENOENT) {
+            if (open_errno != c.ENOENT) {
                 diagFailed("cannot read PSK at {s} (errno {d}); check the file's permissions\n", .{ opts.psk_file, open_errno });
                 return error.PskUnreadable;
             }
@@ -1399,7 +1399,7 @@ fn ensureDirReal(io: std.Io, gpa: std.mem.Allocator, path: []const u8, label: []
         };
     };
     // realpath accepts regular files; verify it is a directory before ensureLayout.
-    var zbuf: [sys.c.PATH_MAX]u8 = undefined;
+    var zbuf: [c.PATH_MAX]u8 = undefined;
     if (!if (sys.toZ(&zbuf, abs)) |z| pathIsDir(z) else |_| false) {
         diagFailed("{s} {s} is not a directory\n", .{ label, path });
         gpa.free(abs);
@@ -1464,9 +1464,9 @@ fn checkCachePieceSize(piece_size: u32, block_size: u64) !void {
 /// Checks that `piece_size` is a positive multiple of the cache fs block size;
 /// `what` names the source (flag or sidecar) in failure diagnostics.
 fn validateCachePieceSize(store: *const store_mod.Store, piece_size: u32, what: []const u8) !void {
-    var buf: [sys.c.PATH_MAX]u8 = undefined;
+    var buf: [c.PATH_MAX]u8 = undefined;
     const path = try store.cacheDataPath(&buf, "");
-    var fs: sys.c.struct_statfs = undefined;
+    var fs: c.struct_statfs = undefined;
     const rc = sys.statfsNoFollow(path, &fs);
     if (rc != 0) {
         diagFailed("cannot inspect cache filesystem {s} (errno {d})\n", .{ path, -rc });
@@ -1499,9 +1499,9 @@ test "cache piece size validation probes the data filesystem" {
     try std.testing.expectError(error.CacheStatfs, validateCachePieceSize(&store, piece.default_size, "--piece"));
 
     try std.testing.expectEqual(@as(i32, 0), store.ensureLayout());
-    var path_buf: [sys.c.PATH_MAX]u8 = undefined;
+    var path_buf: [c.PATH_MAX]u8 = undefined;
     const data = try store.cacheDataPath(&path_buf, "");
-    var fs: sys.c.struct_statfs = undefined;
+    var fs: c.struct_statfs = undefined;
     try std.testing.expectEqual(@as(i32, 0), sys.statfsNoFollow(data, &fs));
     const block_size = std.math.cast(u32, fs.f_bsize) orelse return error.TestUnexpectedResult;
     try std.testing.expect(block_size > 1);
@@ -1717,7 +1717,7 @@ fn statusAgeSecs(io: std.Io, doc: StatusLiveness) ?i64 {
 /// (caller frees) on success; prints via printErr and returns NotLive otherwise.
 fn liveDaemon(io: std.Io, gpa: std.mem.Allocator, cache: []const u8, blob_out: *?[]u8) error{ NotLive, OutOfMemory }!i64 {
     blob_out.* = null;
-    var z: [sys.c.PATH_MAX]u8 = undefined;
+    var z: [c.PATH_MAX]u8 = undefined;
     const p = store_mod.Store.cacheStatusPath(cache, &z) catch {
         printErr("modelfs: cache path too long to name {s}/{s}\n", .{ cache, store_mod.status_file });
         return error.NotLive;
@@ -1729,7 +1729,7 @@ fn liveDaemon(io: std.Io, gpa: std.mem.Allocator, cache: []const u8, blob_out: *
         // Distinguish oversized/unreadable files from missing status.json.
         if (err == error.FileTooBig)
             printErr("modelfs: not running ({s}/{s} is larger than any document the daemon writes)\n", .{ cache, store_mod.status_file })
-        else if (err == error.OpenFailed and open_errno != sys.c.ENOENT)
+        else if (err == error.OpenFailed and open_errno != c.ENOENT)
             printErr("modelfs: cannot read {s}/{s} (errno {d}); cannot tell whether the daemon is running\n", .{ cache, store_mod.status_file, open_errno })
         else
             printErr("modelfs: not running (no {s}/{s})\n", .{ cache, store_mod.status_file });
@@ -1885,11 +1885,11 @@ test "adoptUpdateToken copies on success and reports allocation failure as null"
 
 /// Atomically publishes `update.req` via a per-pid staging file; unlinks the stage on any failure.
 fn publishReqStaged(cache: []const u8, req: []const u8) !void {
-    var pbuf: [sys.c.PATH_MAX]u8 = undefined;
+    var pbuf: [c.PATH_MAX]u8 = undefined;
     const req_path = sys.joinZ(&pbuf, cache, handover.req_file) catch return error.StageNameTooLong;
     var sbuf: [32]u8 = undefined;
     const ext = std.mem.print(&sbuf, ".tmp.{d}", .{sys.pidSelf()}) catch return error.StageNameTooLong;
-    var tbuf: [sys.c.PATH_MAX]u8 = undefined;
+    var tbuf: [c.PATH_MAX]u8 = undefined;
     const staged = sys.appendExt(&tbuf, req_path, ext) catch return error.StageNameTooLong;
     if (sys.writeFileOwnerOnlyDurable(staged, req) != 0) {
         _ = sys.unlink(staged);
@@ -1909,7 +1909,7 @@ fn cmdReload(io: std.Io, gpa: std.mem.Allocator, opts: Opts) !u8 {
     };
     defer if (blob) |b| gpa.free(b);
 
-    var exe_buf: [sys.c.PATH_MAX]u8 = undefined;
+    var exe_buf: [c.PATH_MAX]u8 = undefined;
     const bin = sys.selfExe(io, &exe_buf) catch {
         printErr("modelfs: cannot resolve this binary via /proc/self/exe\n", .{});
         return 1;
@@ -1921,7 +1921,7 @@ fn cmdReload(io: std.Io, gpa: std.mem.Allocator, opts: Opts) !u8 {
     };
     const req = handover.encodeReq(gpa, bin, &tok) catch return 1;
     defer gpa.free(req);
-    var pbuf: [sys.c.PATH_MAX]u8 = undefined;
+    var pbuf: [c.PATH_MAX]u8 = undefined;
     const req_path = sys.joinZ(&pbuf, opts.cache, handover.req_file) catch {
         printErr("modelfs: cache path too long to name {s}/{s}\n", .{ opts.cache, handover.req_file });
         return 1;
@@ -1941,7 +1941,7 @@ fn cmdReload(io: std.Io, gpa: std.mem.Allocator, opts: Opts) !u8 {
         return 1;
     };
 
-    var ack_buf: [sys.c.PATH_MAX]u8 = undefined;
+    var ack_buf: [c.PATH_MAX]u8 = undefined;
     const ack_path = sys.joinZ(&ack_buf, opts.cache, handover.ack_file) catch {
         printErr("modelfs: cache path too long to name {s}/{s}\n", .{ opts.cache, handover.ack_file });
         return 1;
@@ -2422,7 +2422,7 @@ fn cmdHandover(init: std.process.Init, args: []const []const u8) !u8 {
     // Consume update.req to adopt the CLI's ack token and prevent SIGUSR2 replay.
     // Quiet on ENOENT; log read/decode/OOM errors since the waiting CLI will time out.
     {
-        var pbuf: [sys.c.PATH_MAX]u8 = undefined;
+        var pbuf: [c.PATH_MAX]u8 = undefined;
         if (sys.joinZ(&pbuf, owned.cache, handover.req_file)) |rp| {
             var open_errno: i32 = 0;
             if (sys.readFileAllocNoFollowOpenErrno(gpa, rp, handover.req_max_bytes, &open_errno, null)) |req_blob| {
@@ -2438,7 +2438,7 @@ fn cmdHandover(init: std.process.Init, args: []const []const u8) !u8 {
                     printErr("modelfs: cannot decode {s} ({t}); no update token, no ack\n", .{ rp, err });
                 }
             } else |err| {
-                if (err != error.OpenFailed or open_errno != sys.c.ENOENT)
+                if (err != error.OpenFailed or open_errno != c.ENOENT)
                     printErr("modelfs: cannot read {s} ({t} errno {d}); no update token, no ack\n", .{ rp, err, open_errno });
             }
             _ = sys.unlink(rp);
@@ -2742,11 +2742,11 @@ fn cmdPins(io: std.Io, gpa: std.mem.Allocator, opts: Opts) !u8 {
 /// Quiet pid + 120s heartbeat probe (no diagnostics). Fails closed (`true`) if
 /// `status.json` exists but is unreadable/unparseable so tools avoid rewriting live sidecars.
 fn daemonRunning(io: std.Io, gpa: std.mem.Allocator, cache: []const u8) bool {
-    var z: [sys.c.PATH_MAX]u8 = undefined;
+    var z: [c.PATH_MAX]u8 = undefined;
     const p = store_mod.Store.cacheStatusPath(cache, &z) catch return true;
     var open_errno: i32 = 0;
     const blob = sys.readFileAllocNoFollowOpenErrno(gpa, p, fuse_fs.status_doc_max_bytes, &open_errno, null) catch |err| {
-        return !(err == error.OpenFailed and open_errno == sys.c.ENOENT);
+        return !(err == error.OpenFailed and open_errno == c.ENOENT);
     };
     defer gpa.free(blob);
     const doc = std.json.parseFromSlice(StatusLiveness, gpa, blob, .{ .ignore_unknown_fields = true }) catch return true;
@@ -2764,7 +2764,7 @@ fn daemonRunning(io: std.Io, gpa: std.mem.Allocator, cache: []const u8) bool {
     return true;
 }
 
-fn metaStatSame(a: sys.c.struct_stat, b: sys.c.struct_stat) bool {
+fn metaStatSame(a: c.struct_stat, b: c.struct_stat) bool {
     return a.st_dev == b.st_dev and
         a.st_ino == b.st_ino and
         a.st_size == b.st_size and
@@ -2809,13 +2809,13 @@ fn cmdVerify(io: std.Io, gpa: std.mem.Allocator, opts: Opts, path: []const u8) !
     }
     const piece_size = store.piece_size;
     // Require regular origin file to establish size and identity.
-    var st: sys.c.struct_stat = undefined;
+    var st: c.struct_stat = undefined;
     const sstat = store.statOrigin(rel, &st);
     if (sstat != 0) {
         diagFailed("origin stat failed for {s} (errno {d})\n", .{ rel, -sstat });
         return 1;
     }
-    if ((st.st_mode & sys.c.S_IFMT) != sys.c.S_IFREG) {
+    if ((st.st_mode & c.S_IFMT) != c.S_IFREG) {
         diagFailed("verify: {s} is not a regular file\n", .{rel});
         return 1;
     }
@@ -2823,9 +2823,9 @@ fn cmdVerify(io: std.Io, gpa: std.mem.Allocator, opts: Opts, path: []const u8) !
         diagFailed("origin size unusable for {s}\n", .{rel});
         return 1;
     };
-    var meta_path_buf: [sys.c.PATH_MAX]u8 = undefined;
+    var meta_path_buf: [c.PATH_MAX]u8 = undefined;
     const meta_path: ?[*:0]u8 = store.cacheMetaPath(&meta_path_buf, rel) catch null;
-    var meta_st0: sys.c.struct_stat = undefined;
+    var meta_st0: c.struct_stat = undefined;
     const meta_st0_ok = if (meta_path) |mp| sys.lstatPath(mp, &meta_st0) == 0 else false;
 
     const file = store.getIdentifiedReadOnly(rel, size, store_mod.OriginId.fromStat(st), sys.monoSec(io)) catch |err| {
@@ -2898,7 +2898,7 @@ fn cmdVerify(io: std.Io, gpa: std.mem.Allocator, opts: Opts, path: []const u8) !
         file.mu.unlock(io);
     }
     if (mismatches > 0) {
-        var meta_st1: sys.c.struct_stat = undefined;
+        var meta_st1: c.struct_stat = undefined;
         const meta_unchanged = meta_st0_ok and (if (meta_path) |mp|
             sys.lstatPath(mp, &meta_st1) == 0 and metaStatSame(meta_st0, meta_st1)
         else
@@ -3405,7 +3405,7 @@ test "cmdStatus rejects a future monotonic stamp inside the heartbeat grace peri
     const cache_d = try sys.scratchDir(&cb, "modelfs-status-future");
     defer sys.deleteTree(io, cache_d);
 
-    var zbuf: [sys.c.PATH_MAX]u8 = undefined;
+    var zbuf: [c.PATH_MAX]u8 = undefined;
     const path = try store_mod.Store.cacheStatusPath(cache_d, &zbuf);
     var doc_buf: [192]u8 = undefined;
     const doc = try std.mem.print(&doc_buf, "{{\"pid\":{d},\"now_s\":{d},\"mono_s\":{d}}}\n", .{
@@ -3557,8 +3557,8 @@ test "cmdStatus retires a crashed daemon's status.json as not running" {
     // Unopenable status.json (self-symlink ELOOP) exits 1 via cannot-read branch.
     {
         var sbuf: [192]u8 = undefined;
-        try std.testing.expectEqual(@as(i32, 0), sys.c.unlink(try sys.toZ(&zbuf, fp)));
-        try std.testing.expectEqual(@as(i32, 0), sys.c.symlink(try sys.toZ(&zbuf, fp), try sys.toZ(&sbuf, fp)));
+        try std.testing.expectEqual(@as(i32, 0), c.unlink(try sys.toZ(&zbuf, fp)));
+        try std.testing.expectEqual(@as(i32, 0), c.symlink(try sys.toZ(&zbuf, fp), try sys.toZ(&sbuf, fp)));
         try std.testing.expectEqual(@as(u8, 1), try cmdStatus(std.testing.io, gpa, .{ .cache = cache_d }));
     }
 
@@ -3568,9 +3568,9 @@ test "cmdStatus retires a crashed daemon's status.json as not running" {
         var sbuf: [192]u8 = undefined;
         const other = try std.mem.print(&live_path_buf, "{s}/other.json", .{cache_d});
         try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zbuf, other), live_doc));
-        try std.testing.expectEqual(@as(i32, 0), sys.c.unlink(try sys.toZ(&zbuf, fp)));
+        try std.testing.expectEqual(@as(i32, 0), c.unlink(try sys.toZ(&zbuf, fp)));
         // Relative symlink must fail O_NOFOLLOW instead of serving other.json.
-        try std.testing.expectEqual(@as(i32, 0), sys.c.symlink("other.json", try sys.toZ(&sbuf, fp)));
+        try std.testing.expectEqual(@as(i32, 0), c.symlink("other.json", try sys.toZ(&sbuf, fp)));
         try std.testing.expectEqual(@as(u8, 1), try cmdStatus(std.testing.io, gpa, .{ .cache = cache_d }));
     }
 }
@@ -3697,7 +3697,7 @@ test "cmdUpdate retires missing stale dead and requests handover for live" {
     const ready = try std.mem.print(&ready_buf, "{s}/child.ready", .{cache_d});
     var waited: u32 = 0;
     while (waited < 2000) : (waited += 20) {
-        var stbuf: sys.c.struct_stat = undefined;
+        var stbuf: c.struct_stat = undefined;
         if (sys.statPath(try sys.toZ(&zbuf, ready), &stbuf) == 0) break;
         sys.sleepMs(std.testing.io, 20);
     }
@@ -3731,14 +3731,14 @@ test "publishReqStaged leaves no staging file on a failed publish and republishe
 
     var reqp: [256]u8 = undefined;
     const req_path = try std.mem.print(&reqp, "{s}/{s}", .{ cache_d, handover.req_file });
-    var req_z: [sys.c.PATH_MAX]u8 = undefined;
+    var req_z: [c.PATH_MAX]u8 = undefined;
     var sbuf: [32]u8 = undefined;
     const ext = try std.mem.print(&sbuf, ".tmp.{d}", .{sys.pidSelf()});
     var spp: [300]u8 = undefined;
     const staged_path = try std.mem.print(&spp, "{s}{s}", .{ req_path, ext });
-    var sp_z: [sys.c.PATH_MAX]u8 = undefined;
+    var sp_z: [c.PATH_MAX]u8 = undefined;
     const staged_z = try sys.toZ(&sp_z, staged_path);
-    var stbuf: sys.c.struct_stat = undefined;
+    var stbuf: c.struct_stat = undefined;
 
     // Rename onto a directory fails; staging file must be unlinked immediately.
     try std.testing.expectEqual(@as(i32, 0), sys.mkdirAll(req_path, 0o755));
@@ -3986,7 +3986,7 @@ test "cmdPeers skips an unleasable lease entry instead of failing the listing" {
     var sbuf: [192]u8 = undefined;
     var pbuf: [192]u8 = undefined;
     const poison_fp = try std.mem.print(&pbuf, "{s}/poison.json", .{cluster_d});
-    try std.testing.expectEqual(@as(i32, 0), sys.c.symlink(try sys.toZ(&zbuf, poison_fp), try sys.toZ(&sbuf, poison_fp)));
+    try std.testing.expectEqual(@as(i32, 0), c.symlink(try sys.toZ(&zbuf, poison_fp), try sys.toZ(&sbuf, poison_fp)));
     const live_fp = try std.mem.print(&pbuf, "{s}/spark9.json", .{cluster_d});
     try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zbuf, live_fp), "{\"id\":\"spark9\",\"until\":4102444800,\"addrs\":[]}"));
     // Keep expired leases visible (sorted by filename).
@@ -4052,7 +4052,7 @@ test "cmdPeers skips a planted lease symlink instead of ingesting its target" {
     const outside_fp = try std.mem.print(&pbuf, "{s}/outside.lease", .{cluster_d});
     try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zbuf, outside_fp), live));
     const planted_fp = try std.mem.print(&pbuf, "{s}/evil.json", .{cluster_d});
-    try std.testing.expectEqual(@as(i32, 0), sys.c.symlink("outside.lease", try sys.toZ(&sbuf, planted_fp)));
+    try std.testing.expectEqual(@as(i32, 0), c.symlink("outside.lease", try sys.toZ(&sbuf, planted_fp)));
     const healthy_fp = try std.mem.print(&pbuf, "{s}/spark9.json", .{cluster_d});
     try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zbuf, healthy_fp), "{\"id\":\"spark9\",\"until\":4102444800,\"addrs\":[]}"));
 
@@ -4085,7 +4085,7 @@ test "cmdPin pins through the /models prefix, refuses escapes, and unpins" {
 
     var zb: [192]u8 = undefined;
     var pbuf: [192]u8 = undefined;
-    var stbuf: sys.c.struct_stat = undefined;
+    var stbuf: c.struct_stat = undefined;
 
     // Strips `/models/` prefix and writes marker at `cache/pin/<rel>` (consulted by culling).
     try std.testing.expectEqual(@as(u8, 0), try cmdPin(std.testing.io, gpa, opts, "/models/gguf/big.gguf", true));
@@ -4126,7 +4126,7 @@ test "cmdPin pins through the /models prefix, refuses escapes, and unpins" {
     // Unpin removes the artifact so the file becomes cullable again.
     try std.testing.expectEqual(@as(i32, 0), sys.statPath(try sys.toZ(&zb, pin_fp), &stbuf));
     try std.testing.expectEqual(@as(u8, 0), try cmdPin(std.testing.io, gpa, opts, "gguf/big.gguf", false));
-    try std.testing.expectEqual(@as(i32, -sys.c.ENOENT), sys.statPath(try sys.toZ(&zb, pin_fp), &stbuf));
+    try std.testing.expectEqual(@as(i32, -c.ENOENT), sys.statPath(try sys.toZ(&zb, pin_fp), &stbuf));
     const remaining_pin = try std.mem.print(&pbuf, "{s}/pin/.clusterfoo", .{cache_d});
     try std.testing.expectEqual(@as(i32, 0), sys.statPath(try sys.toZ(&zb, remaining_pin), &stbuf));
 }
@@ -4143,7 +4143,7 @@ test "cmdPins lists every pin sorted, skips planted entries, and is origin-free"
     // Absent pin dir is empty and creates no cache layout.
     var zb: [224]u8 = undefined;
     var pbuf: [224]u8 = undefined;
-    var stbuf: sys.c.struct_stat = undefined;
+    var stbuf: c.struct_stat = undefined;
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(gpa);
     captured_stdout = &out;
@@ -4170,7 +4170,7 @@ test "cmdPins lists every pin sorted, skips planted entries, and is origin-free"
     _ = sys.writeFileOwnerOnly(try sys.toZ(&zb2, cluster_file), "");
     var zb4: [224]u8 = undefined;
     const link_to = try std.mem.print(&pbuf, "{s}/pin/link.gguf", .{cache_d});
-    _ = sys.c.symlink("a.gguf", try sys.toZ(&zb4, link_to));
+    _ = c.symlink("a.gguf", try sys.toZ(&zb4, link_to));
     out.clearRetainingCapacity();
     try std.testing.expectEqual(@as(u8, 0), try cmdPins(std.testing.io, gpa, .{ .cache = cache_d, .output = .text }));
     try std.testing.expectEqualStrings(".clusterfoo\na.gguf\ngguf/big.gguf\n", out.items);
@@ -4237,7 +4237,7 @@ test "cmdPin refuses a missing origin instead of pinning into the default cache"
     defer sys.deleteTree(std.testing.io, cache_d);
     var zb: [192]u8 = undefined;
     var pbuf: [192]u8 = undefined;
-    var stbuf: sys.c.struct_stat = undefined;
+    var stbuf: c.struct_stat = undefined;
 
     // Missing --origin exits 2 without creating cache layout.
     for ([_]bool{ true, false }) |on| {
@@ -4259,9 +4259,9 @@ fn cacheFsBlockSize(gpa: std.mem.Allocator, origin: []const u8, cache: []const u
     var store = store_mod.Store.init(gpa, std.testing.io, origin, cache, piece.default_size);
     defer store.deinit();
     try std.testing.expectEqual(@as(i32, 0), store.ensureLayout());
-    var buf: [sys.c.PATH_MAX]u8 = undefined;
+    var buf: [c.PATH_MAX]u8 = undefined;
     const path = try store.cacheDataPath(&buf, "");
-    var fs: sys.c.struct_statfs = undefined;
+    var fs: c.struct_statfs = undefined;
     try std.testing.expectEqual(@as(i32, 0), sys.statfsNoFollow(path, &fs));
     return std.math.cast(u32, fs.f_bsize) orelse error.TestUnexpectedResult;
 }
@@ -4307,7 +4307,7 @@ test "cmdVerify checks cached pieces against the origin manifest and clears mism
     // Corrupt cached bytes; verify uses sidecar's recorded grid (not mismatched --piece), clears mark, exits 1.
     var dpb: [256]u8 = undefined;
     const dp = try std.mem.print(&dpb, "{s}/data/m.bin", .{cache_d});
-    const cfd = sys.open(try sys.toZ(&zb, dp), sys.c.O_WRONLY, 0);
+    const cfd = sys.open(try sys.toZ(&zb, dp), c.O_WRONLY, 0);
     try std.testing.expect(cfd >= 0);
     defer sys.close(cfd);
     const junk: [16]u8 = @splat(0xAA);
@@ -4343,7 +4343,7 @@ test "cmdVerify refuses a sidecar grid the cache filesystem cannot back" {
     const grid = try cacheFsBlockSize(gpa, origin_d, cache_d);
 
     // Bare 8B sidecar header with non-block-aligned grid (1000) must fail validation before sizing allocations.
-    var mb: [sys.c.PATH_MAX]u8 = undefined;
+    var mb: [c.PATH_MAX]u8 = undefined;
     const mp = blk: {
         var store = store_mod.Store.init(gpa, std.testing.io, origin_d, cache_d, piece.default_size);
         defer store.deinit();
@@ -4407,7 +4407,7 @@ test "cmdVerify opens cache read-only and unlinks sidecar on mismatch when a dae
     var dpb: [256]u8 = undefined;
     const dp = try std.mem.print(&dpb, "{s}/data/m.bin", .{cache_d});
     const dpz = try sys.toZ(&zb, dp);
-    const cfd = sys.open(dpz, sys.c.O_RDWR, 0);
+    const cfd = sys.open(dpz, c.O_RDWR, 0);
     try std.testing.expect(cfd >= 0);
     const junk: [16]u8 = @splat(0x55);
     try std.testing.expectEqual(@as(isize, 16), sys.pwriteAll(cfd, &junk, 0));
@@ -4416,11 +4416,11 @@ test "cmdVerify opens cache read-only and unlinks sidecar on mismatch when a dae
     sys.close(cfd);
 
     // Plant a live status.json naming our own pid and current monotonic clock.
-    var spb: [sys.c.PATH_MAX]u8 = undefined;
+    var spb: [c.PATH_MAX]u8 = undefined;
     const sp = try store_mod.Store.cacheStatusPath(cache_d, &spb);
     var sdoc: [256]u8 = undefined;
     const doc_slice = try std.mem.print(&sdoc, "{{\"pid\":{d},\"mono_s\":{d},\"boot_s\":{d}}}\n", .{
-        sys.c.getpid(),
+        c.getpid(),
         sys.monoSec(std.testing.io),
         sys.bootSec(std.testing.io),
     });
@@ -4433,11 +4433,11 @@ test "cmdVerify opens cache read-only and unlinks sidecar on mismatch when a dae
         .piece = grid,
     }, "m.bin"));
 
-    var stbuf: sys.c.struct_stat = undefined;
+    var stbuf: c.struct_stat = undefined;
     try std.testing.expectEqual(@as(i32, 0), sys.lstatPath(dpz, &stbuf));
     try std.testing.expectEqual(@as(i64, @intCast(extended_len)), stbuf.st_size);
 
-    var mb: [sys.c.PATH_MAX]u8 = undefined;
+    var mb: [c.PATH_MAX]u8 = undefined;
     var tmp_store = store_mod.Store.init(gpa, std.testing.io, origin_d, cache_d, grid);
     defer tmp_store.deinit();
     const mp = try tmp_store.cacheMetaPath(&mb, "m.bin");
@@ -4459,7 +4459,7 @@ test "cmdVerify leaves trailer-less sidecar untouched on clean verify alongside 
     const origin_fp = try std.mem.print(&pbuf, "{s}/m.bin", .{origin_d});
     try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zb, origin_fp), "0123456789abcdef"));
 
-    var mp_buf: [sys.c.PATH_MAX]u8 = undefined;
+    var mp_buf: [c.PATH_MAX]u8 = undefined;
     var mp: [*:0]u8 = undefined;
     {
         var store = store_mod.Store.init(gpa, std.testing.io, origin_d, cache_d, grid);
@@ -4483,24 +4483,24 @@ test "cmdVerify leaves trailer-less sidecar untouched on clean verify alongside 
         try std.testing.expectEqual(@as(i32, 0), sys.writeFileOwnerOnly(mp, blob));
     }
 
-    var spb: [sys.c.PATH_MAX]u8 = undefined;
+    var spb: [c.PATH_MAX]u8 = undefined;
     const sp = try store_mod.Store.cacheStatusPath(cache_d, &spb);
     var sdoc: [256]u8 = undefined;
     const doc_slice = try std.mem.print(&sdoc, "{{\"pid\":{d},\"mono_s\":{d},\"boot_s\":{d}}}\n", .{
-        sys.c.getpid(),
+        c.getpid(),
         sys.monoSec(std.testing.io),
         sys.bootSec(std.testing.io),
     });
     try std.testing.expectEqual(@as(i32, 0), sys.writeFileOwnerOnly(sp, doc_slice));
 
-    var st0: sys.c.struct_stat = undefined;
+    var st0: c.struct_stat = undefined;
     try std.testing.expectEqual(@as(i32, 0), sys.lstatPath(mp, &st0));
     try std.testing.expectEqual(@as(u8, 0), try cmdVerify(std.testing.io, gpa, .{
         .origin = origin_d,
         .cache = cache_d,
         .piece = grid,
     }, "m.bin"));
-    var st1: sys.c.struct_stat = undefined;
+    var st1: c.struct_stat = undefined;
     try std.testing.expectEqual(@as(i32, 0), sys.lstatPath(mp, &st1));
     try std.testing.expect(metaStatSame(st0, st1));
 }
@@ -4522,7 +4522,7 @@ test "cmdVerify exits 1 and leaves the mark when cached bytes cannot be read" {
     const origin_fp = try std.mem.print(&pbuf, "{s}/m.bin", .{origin_d});
     try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zb, origin_fp), "0123456789abcdef"));
 
-    var dp_buf: [sys.c.PATH_MAX]u8 = undefined;
+    var dp_buf: [c.PATH_MAX]u8 = undefined;
     var data_path: [*:0]u8 = undefined;
     {
         var store = store_mod.Store.init(gpa, std.testing.io, origin_d, cache_d, grid);
@@ -4561,7 +4561,7 @@ fn cmdDupesAll(io: std.Io, gpa: std.mem.Allocator, opts: Opts) !u8 {
     defer gpa.free(origin);
     var store = store_mod.Store.init(gpa, io, origin, opts.cache, opts.piece);
     defer store.deinit();
-    var dbuf: [sys.c.PATH_MAX]u8 = undefined;
+    var dbuf: [c.PATH_MAX]u8 = undefined;
     const dirz = store.manifestsDirPath(&dbuf) catch {
         diagFailed("manifest dir path too long at {s}\n", .{origin});
         return 1;
@@ -4569,7 +4569,7 @@ fn cmdDupesAll(io: std.Io, gpa: std.mem.Allocator, opts: Opts) !u8 {
     // O_NOFOLLOW prevents following a planted `.cluster/manifests` symlink.
     const dir = sys.opendirNoFollow(dirz) orelse {
         const e = sys.errno();
-        if (e == sys.c.ENOENT) {
+        if (e == c.ENOENT) {
             // Missing manifests dir is an empty origin (zero counts in JSON, text notice).
             if (clispec.asJson(opts.output, false)) {
                 return if (writeDupesAllJson(io, gpa, 0, 0, 0, 0)) 0 else 1;
@@ -4595,12 +4595,12 @@ fn cmdDupesAll(io: std.Io, gpa: std.mem.Allocator, opts: Opts) !u8 {
         if (name.len != 2 * piece.digest_len or
             std.mem.findNone(u8, name, "0123456789abcdef") != null) continue;
         // Gate shared-storage names via displayName in skip warnings to prevent log injection.
-        var fbuf: [sys.c.PATH_MAX]u8 = undefined;
+        var fbuf: [c.PATH_MAX]u8 = undefined;
         const fp = sys.joinZ(&fbuf, std.mem.span(dirz), name) catch continue;
         var open_errno: i32 = 0;
         const blob = sys.readFileAllocNoFollowOpenErrno(gpa, fp, store_mod.Store.max_manifest_bytes, &open_errno, null) catch |err| switch (err) {
             error.OpenFailed => {
-                if (open_errno != sys.c.ENOENT) {
+                if (open_errno != c.ENOENT) {
                     if (!builtin.is_test) std.log.warn("manifest open failed for {s} (errno {d}); skipping", .{ proto.displayName(name), open_errno });
                     skipped += 1;
                 }
@@ -4741,8 +4741,8 @@ fn countManifestPairs(
                     }
                 }
                 if (all_same) {
-                    const c: u64 = @intCast(run.len);
-                    identical_pairs += c * (c - 1) / 2;
+                    const n: u64 = @intCast(run.len);
+                    identical_pairs += n * (n - 1) / 2;
                 } else {
                     for (run, 0..) |ka, i| {
                         for (run[i + 1 ..]) |kb| {
@@ -4911,7 +4911,7 @@ fn cmdDupes(io: std.Io, gpa: std.mem.Allocator, opts: Opts, paths: []const []con
     }
     for (paths) |path| {
         const rel = mountRel(path);
-        var mbuf: [sys.c.PATH_MAX]u8 = undefined;
+        var mbuf: [c.PATH_MAX]u8 = undefined;
         const mp = store.manifestPath(&mbuf, rel) catch {
             diagFailed("manifest path too long for {s}\n", .{rel});
             return 1;
@@ -4919,7 +4919,7 @@ fn cmdDupes(io: std.Io, gpa: std.mem.Allocator, opts: Opts, paths: []const []con
         var open_errno: i32 = 0;
         const blob = sys.readFileAllocNoFollowOpenErrno(gpa, mp, store_mod.Store.max_manifest_bytes, &open_errno, null) catch |err| switch (err) {
             error.OpenFailed => {
-                if (open_errno == sys.c.ENOENT) {
+                if (open_errno == c.ENOENT) {
                     fail_lines.append(gpa, gpa.print("{s}: no piece-hash manifest (not ingested through modelfs, or never fully hashed)", .{rel}) catch return 1) catch return 1;
                     missing = true;
                 } else {
@@ -5238,7 +5238,7 @@ test "cmdDupesAll rejects unusable published manifests without a partial report"
     try writeManifestForTest(gpa, origin, "bad.bin", 16, 16, &entries);
     var store = store_mod.Store.init(gpa, io, origin, "", 16);
     defer store.deinit();
-    var pb: [sys.c.PATH_MAX]u8 = undefined;
+    var pb: [c.PATH_MAX]u8 = undefined;
     const path = try store.manifestPath(&pb, "bad.bin");
 
     var out: std.ArrayList(u8) = .empty;
@@ -5695,7 +5695,7 @@ test "closestCommand names the word a typo was aiming at" {
     // A plural or gerund of a command is a typo, not a separate verb.
     try std.testing.expectEqualStrings("mount", closestCommand("mounts").?);
     // A real command resolves to itself, so a suggestion is never a redirect.
-    for (all_commands) |c| try std.testing.expectEqualStrings(c, closestCommand(c).?);
+    for (all_commands) |cmd_name| try std.testing.expectEqualStrings(cmd_name, closestCommand(cmd_name).?);
 }
 
 test "editDistance counts the three single-character operations" {
@@ -6358,7 +6358,7 @@ test "loadPsk refuses empty secrets and trims file contents" {
         var pb: [160]u8 = undefined;
         const fp = try std.mem.print(&pb, "{s}/trimmed.psk", .{scratch});
         try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zb, fp), "  topsecret padded well past the floor \r\n"));
-        try std.testing.expectEqual(@as(i32, 0), sys.c.chmod(try sys.toZ(&zb, fp), 0o600));
+        try std.testing.expectEqual(@as(i32, 0), c.chmod(try sys.toZ(&zb, fp), 0o600));
         const psk = try loadPsk(gpa, .{ .psk_file = fp });
         defer gpa.free(psk);
         try std.testing.expectEqualStrings("topsecret padded well past the floor", psk);
@@ -6368,7 +6368,7 @@ test "loadPsk refuses empty secrets and trims file contents" {
         var pb: [160]u8 = undefined;
         const fp = try std.mem.print(&pb, "{s}/blank.psk", .{scratch});
         try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zb, fp), "\n\t  \n"));
-        try std.testing.expectEqual(@as(i32, 0), sys.c.chmod(try sys.toZ(&zb, fp), 0o600));
+        try std.testing.expectEqual(@as(i32, 0), c.chmod(try sys.toZ(&zb, fp), 0o600));
         try std.testing.expectError(error.EmptyPsk, loadPsk(gpa, .{ .psk_file = fp }));
     }
     // Refuse world-readable (0644); allow group-readable (0640, logs warning).
@@ -6376,11 +6376,11 @@ test "loadPsk refuses empty secrets and trims file contents" {
         var pb: [160]u8 = undefined;
         const world = try std.mem.print(&pb, "{s}/world.psk", .{scratch});
         try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zb, world), "secret"));
-        try std.testing.expectEqual(@as(i32, 0), sys.c.chmod(try sys.toZ(&zb, world), 0o644));
+        try std.testing.expectEqual(@as(i32, 0), c.chmod(try sys.toZ(&zb, world), 0o644));
         try std.testing.expectError(error.PskWorldReadable, loadPsk(gpa, .{ .psk_file = world }));
         const group = try std.mem.print(&pb, "{s}/group.psk", .{scratch});
         try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zb, group), "secret padded well past the floor"));
-        try std.testing.expectEqual(@as(i32, 0), sys.c.chmod(try sys.toZ(&zb, group), 0o640));
+        try std.testing.expectEqual(@as(i32, 0), c.chmod(try sys.toZ(&zb, group), 0o640));
         const psk = try loadPsk(gpa, .{ .psk_file = group });
         defer gpa.free(psk);
         try std.testing.expectEqualStrings("secret padded well past the floor", psk);
@@ -6390,7 +6390,7 @@ test "loadPsk refuses empty secrets and trims file contents" {
         var pb: [160]u8 = undefined;
         const fp = try std.mem.print(&pb, "{s}/short.psk", .{scratch});
         try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zb, fp), "secret"));
-        try std.testing.expectEqual(@as(i32, 0), sys.c.chmod(try sys.toZ(&zb, fp), 0o600));
+        try std.testing.expectEqual(@as(i32, 0), c.chmod(try sys.toZ(&zb, fp), 0o600));
         try std.testing.expectError(error.PskTooShort, loadPsk(gpa, .{ .psk_file = fp }));
     }
 }
@@ -6440,7 +6440,7 @@ test "loadPsk refuses line breaks but rides every other byte header-safe" {
         var pb: [160]u8 = undefined;
         const fp = try std.mem.print(&pb, "{s}/wrapped.psk", .{scratch});
         try std.testing.expectEqual(@as(i32, 0), sys.writeFile(try sys.toZ(&zb, fp), "first part padded\r\nsecond part padded\n"));
-        try std.testing.expectEqual(@as(i32, 0), sys.c.chmod(try sys.toZ(&zb, fp), 0o600));
+        try std.testing.expectEqual(@as(i32, 0), c.chmod(try sys.toZ(&zb, fp), 0o600));
         try std.testing.expectError(error.PskNotHeaderSafe, loadPsk(gpa, .{ .psk_file = fp }));
     }
     // Interior spaces/tabs, high bytes, and UTF-8 survive verbatim.
@@ -6460,10 +6460,10 @@ test "disableCoreDumps zeros RLIMIT_CORE" {
 
 test "scrubPskEnv X-fills MODELFS_PSK_VALUE in place" {
     // Keep '=' intact (std's Environ.scan panics without '='); only X-fill value bytes.
-    try std.testing.expectEqual(@as(c_int, 0), sys.c.setenv("MODELFS_PSK_VALUE", "inline-secret", 1));
-    try std.testing.expect(sys.c.getenv("MODELFS_PSK_VALUE") != null);
+    try std.testing.expectEqual(@as(c_int, 0), c.setenv("MODELFS_PSK_VALUE", "inline-secret", 1));
+    try std.testing.expect(c.getenv("MODELFS_PSK_VALUE") != null);
     scrubPskEnv();
-    const scrubbed = sys.c.getenv("MODELFS_PSK_VALUE") orelse return error.TestUnexpectedValue;
+    const scrubbed = c.getenv("MODELFS_PSK_VALUE") orelse return error.TestUnexpectedValue;
     // getenv returns the X-filled value past '=' with identical length.
     const scrubbed_str = std.mem.span(scrubbed);
     try std.testing.expectEqual(@as(usize, "inline-secret".len), scrubbed_str.len);

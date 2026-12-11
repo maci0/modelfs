@@ -5,7 +5,7 @@ const std = @import("std");
 const proto = @import("proto.zig");
 const sys = @import("sys.zig");
 const fuzzcorpus = @import("fuzzcorpus.zig");
-const c = sys.c;
+const c = @import("c.zig").c;
 
 /// Goodput ceiling (1 TB/s) matching `rangeBps` in `src/peer.zig`: samples
 /// above it are clock-resolution artifacts, and a lease `mbps` prior above it
@@ -163,7 +163,7 @@ const lease_file_max: usize = 4096;
 /// open/read/parse failures. Shared by `Catalog.refresh` and `modelfs peers` for
 /// consistent `O_NOFOLLOW` and error handling.
 pub fn walkLeases(gpa: std.mem.Allocator, origin: []const u8, visitor: anytype) LeaseWalk {
-    var dbuf: [sys.c.PATH_MAX]u8 = undefined;
+    var dbuf: [c.PATH_MAX]u8 = undefined;
     const dirz = sys.joinZ(&dbuf, origin, cluster_dir) catch return .path_too_long;
     // O_NOFOLLOW prevents a planted `.cluster` symlink from redirecting walks/sweeps.
     // ENOENT stays `.missing_dir`.
@@ -179,7 +179,7 @@ pub fn walkLeases(gpa: std.mem.Allocator, origin: []const u8, visitor: anytype) 
         const name = sys.dirName(ent);
         if (name.len == 0 or name[0] == '.') continue;
         if (!std.mem.endsWith(u8, name, ".json")) continue;
-        var fbuf: [sys.c.PATH_MAX]u8 = undefined;
+        var fbuf: [c.PATH_MAX]u8 = undefined;
         const fp = sys.joinZ(&fbuf, std.mem.span(dirz), name) catch continue;
         var lease_buf: [lease_file_max]u8 = undefined;
         // O_NOFOLLOW blocks symlink redirection outside `.cluster`. ENOENT is a normal
@@ -735,20 +735,20 @@ pub const Catalog = struct {
     /// Publishes `<id>.json` with `until = now_sec + lease_ttl_secs` (epoch seconds).
     pub fn publish(self: *Catalog, now_sec: i64) void {
         // Log every skip; config skips leave `publish_rc = 0` so they do not trip `origin_down`.
-        var dbuf: [sys.c.PATH_MAX]u8 = undefined;
+        var dbuf: [c.PATH_MAX]u8 = undefined;
         const dir = self.clusterDir(&dbuf) catch {
             std.log.warn("lease publish skipped: origin path too long ({s})", .{self.origin});
             self.publish_rc = 0;
             return;
         };
-        var fbuf: [sys.c.PATH_MAX]u8 = undefined;
+        var fbuf: [c.PATH_MAX]u8 = undefined;
         const path = sys.joinZ(&fbuf, std.mem.span(dir), self.self_id) catch {
             std.log.warn("lease publish skipped: id \"{s}\" does not fit the lease path", .{self.self_id});
             self.publish_rc = 0;
             return;
         };
         // <id>.json, staged through <id>.json.tmp + rename
-        var with: [sys.c.PATH_MAX]u8 = undefined;
+        var with: [c.PATH_MAX]u8 = undefined;
         const zpath = sys.appendExt(&with, path, ".json") catch {
             std.log.warn("lease publish skipped: id \"{s}\" does not fit the lease path", .{self.self_id});
             self.publish_rc = 0;
@@ -763,7 +763,7 @@ pub const Catalog = struct {
             return;
         };
 
-        var tmp: [sys.c.PATH_MAX]u8 = undefined;
+        var tmp: [c.PATH_MAX]u8 = undefined;
         const ztmp = sys.appendExt(&tmp, zpath, ".tmp") catch {
             std.log.warn("lease publish skipped: id \"{s}\" does not fit the lease path", .{self.self_id});
             self.publish_rc = 0;
@@ -899,13 +899,13 @@ pub const Catalog = struct {
     /// `sweep_min_age_secs` relative to our own lease mtime (origin clock). Never sweeps
     /// our own lease; skips if own lease is missing (`sweepCutoff`). Also sweeps manifest staging files.
     pub fn sweepLeases(self: *Catalog) void {
-        var dbuf: [sys.c.PATH_MAX]u8 = undefined;
+        var dbuf: [c.PATH_MAX]u8 = undefined;
         const dirz = self.clusterDir(&dbuf) catch return;
         const cutoff = self.sweepCutoff(dirz) orelse return;
         self.sweepDir(dirz, cutoff.sec, cutoff.nsec, .leases);
 
         // Sweep abandoned manifest staging files (`<hex>.tmp.<pid>.<seq>`); unique pid/seq prevents reuse.
-        var mbuf: [sys.c.PATH_MAX]u8 = undefined;
+        var mbuf: [c.PATH_MAX]u8 = undefined;
         const mdirz = sys.joinZ(&mbuf, std.mem.span(dirz), proto.manifests_dir_leaf) catch return;
         self.sweepDir(mdirz, cutoff.sec, cutoff.nsec, .staging);
     }
@@ -976,7 +976,7 @@ pub const Catalog = struct {
         }.lessThan);
 
         for (names.items) |name| {
-            var fbuf: [sys.c.PATH_MAX]u8 = undefined;
+            var fbuf: [c.PATH_MAX]u8 = undefined;
             const fp = sys.joinZ(&fbuf, std.mem.span(dirz), name) catch continue;
             var st: c.struct_stat = undefined;
             if (sys.lstatPath(fp, &st) != 0) continue;
@@ -1004,9 +1004,9 @@ pub const Catalog = struct {
     /// Sweep cutoff = own lease mtime minus `sweep_min_age_secs` (origin clock).
     /// Null when own lease is absent (no wall-clock fallback to avoid NAS skew unlinking live peers).
     fn sweepCutoff(self: *const Catalog, dirz: [*:0]const u8) ?struct { sec: i64, nsec: i64 } {
-        var ibuf: [sys.c.PATH_MAX]u8 = undefined;
+        var ibuf: [c.PATH_MAX]u8 = undefined;
         const ipath = sys.joinZ(&ibuf, std.mem.span(dirz), self.self_id) catch return null;
-        var ebuf: [sys.c.PATH_MAX]u8 = undefined;
+        var ebuf: [c.PATH_MAX]u8 = undefined;
         const zown = sys.appendExt(&ebuf, ipath, ".json") catch return null;
         var ost: c.struct_stat = undefined;
         if (sys.lstatPath(zown, &ost) != 0) return null;
@@ -2479,7 +2479,7 @@ test "refresh keeps the previous peer list when the cluster path is too long" {
     cat.refresh(sys.nowSec(std.testing.io));
     try std.testing.expectEqual(@as(u32, 1), cat.peerCount());
 
-    var long_buf: [sys.c.PATH_MAX]u8 = undefined;
+    var long_buf: [c.PATH_MAX]u8 = undefined;
     @memset(&long_buf, 'x');
     const prev_origin = cat.origin;
     cat.origin = &long_buf;
@@ -2913,7 +2913,7 @@ test "sweepLeases unlinks abandoned manifest staging files and keeps published o
     try std.testing.expectEqual(@as(i32, 0), sys.lstatPath(kept, &want));
     for ([_][]const u8{ "deadbeef01234567.tmp.4242.0", "cafebabe89abcdef.tmp.99", "0123abcd.tmp.31337.2" }) |leaf| {
         const p = try sys.joinZ(&sb, std.mem.span(mdir), leaf);
-        try std.testing.expectEqual(@as(i32, -sys.c.ENOENT), sys.lstatPath(p, &want));
+        try std.testing.expectEqual(@as(i32, -c.ENOENT), sys.lstatPath(p, &want));
     }
 }
 

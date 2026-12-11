@@ -9,6 +9,7 @@ const build_options = @import("build_options");
 const sys = @import("sys.zig");
 const httpfetch = @import("httpfetch.zig");
 const elf_check = @import("elf_check.zig");
+const c = @import("c.zig").c;
 
 pub const default_repo = "maci0/modelfs";
 pub const tool_name = "modelfs";
@@ -111,8 +112,8 @@ pub fn thisAssetName() ?[]const u8 {
 fn repoPartOk(part: []const u8) bool {
     if (part.len == 0 or part.len > 100) return false;
     if (std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, "..")) return false;
-    for (part) |c| {
-        if (!(std.ascii.isAlphanumeric(c) or c == '_' or c == '.' or c == '-')) return false;
+    for (part) |ch| {
+        if (!(std.ascii.isAlphanumeric(ch) or ch == '_' or ch == '.' or ch == '-')) return false;
     }
     return true;
 }
@@ -137,7 +138,7 @@ pub fn releaseApiUrl(buf: []u8, repo: []const u8) error{ BadRepo, NameTooLong }!
 fn hostTrusted(host: []const u8) bool {
     var lower: [253]u8 = undefined;
     if (host.len == 0 or host.len > lower.len) return false;
-    for (host, 0..) |c, i| lower[i] = std.ascii.toLower(c);
+    for (host, 0..) |ch, i| lower[i] = std.ascii.toLower(ch);
     const h = lower[0..host.len];
     if (std.mem.eql(u8, h, "github.com")) return true;
     if (std.mem.endsWith(u8, h, ".github.com")) return true;
@@ -150,8 +151,8 @@ fn hostTrusted(host: []const u8) bool {
 pub fn trustedGithubUrl(url: []const u8) bool {
     const prefix = "https://";
     if (url.len < prefix.len) return false;
-    for (prefix, 0..) |c, i| {
-        if (std.ascii.toLower(url[i]) != c) return false;
+    for (prefix, 0..) |pc, i| {
+        if (std.ascii.toLower(url[i]) != pc) return false;
     }
     const rest = url[prefix.len..];
     if (std.mem.findAny(u8, rest, "@\\ \t\r\n") != null) return false;
@@ -160,7 +161,7 @@ pub fn trustedGithubUrl(url: []const u8) bool {
     if (std.mem.findScalar(u8, host, ':')) |colon| {
         const port = host[colon + 1 ..];
         if (port.len == 0) return false;
-        for (port) |c| if (!std.ascii.isDigit(c)) return false;
+        for (port) |ch| if (!std.ascii.isDigit(ch)) return false;
         host = host[0..colon];
     }
     return hostTrusted(host);
@@ -174,8 +175,8 @@ pub fn parseChecksum(sums_text: []const u8, asset_name: []const u8) ?[]const u8 
         if (line.len < 66) continue;
         const hex = line[0..64];
         var is_hex = true;
-        for (hex) |c| {
-            if (!std.ascii.isHex(c)) {
+        for (hex) |ch| {
+            if (!std.ascii.isHex(ch)) {
                 is_hex = false;
                 break;
             }
@@ -197,8 +198,8 @@ pub fn checksumMatches(asset_bytes: []const u8, expected_hex: []const u8) bool {
     var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(asset_bytes, &digest, .{});
     const got = std.fmt.bytesToHex(digest, .lower);
-    for (expected_hex, 0..) |c, i| {
-        if (std.ascii.toLower(c) != got[i]) return false;
+    for (expected_hex, 0..) |ch, i| {
+        if (std.ascii.toLower(ch) != got[i]) return false;
     }
     return true;
 }
@@ -361,20 +362,20 @@ pub fn fetchUrl(
 }
 
 pub fn replaceVerifiedPath(io: std.Io, dest_path: []const u8, asset_bytes: []const u8) !void {
-    var dest_z: [sys.c.PATH_MAX + 1]u8 = undefined;
+    var dest_z: [c.PATH_MAX + 1]u8 = undefined;
     const dest_z_slice = try sys.toZ(&dest_z, dest_path);
 
     var ext_buf: [32]u8 = undefined;
     const ext = std.mem.print(&ext_buf, ".tmp.{d}", .{sys.pidSelf()}) catch return error.NameTooLong;
-    var stage_buf: [sys.c.PATH_MAX]u8 = undefined;
+    var stage_buf: [c.PATH_MAX]u8 = undefined;
     const staged = sys.appendExt(&stage_buf, dest_z_slice, ext) catch return error.NameTooLong;
 
     // Create exclusively (`O_EXCL | O_NOFOLLOW`) so a pre-planted staged file
     // cannot be truncated or swapped before verify/rename.
-    const sfd = sys.open(staged, sys.c.O_WRONLY | sys.c.O_CREAT | sys.c.O_EXCL | sys.c.O_NOFOLLOW | sys.c.O_NONBLOCK, 0o755);
+    const sfd = sys.open(staged, c.O_WRONLY | c.O_CREAT | c.O_EXCL | c.O_NOFOLLOW | c.O_NONBLOCK, 0o755);
     if (sfd < 0) return error.WriteFailed;
     defer sys.close(sfd);
-    if (sys.c.fchmod(sfd, 0o755) != 0) {
+    if (c.fchmod(sfd, 0o755) != 0) {
         _ = sys.unlink(staged);
         return error.WriteFailed;
     }
@@ -389,7 +390,7 @@ pub fn replaceVerifiedPath(io: std.Io, dest_path: []const u8, asset_bytes: []con
     // Enforce build-time ELF hardening (`verifyHardenedElf`: PIE, full RELRO/BIND_NOW,
     // RW GNU_STACK, no RPATH/RUNPATH) before rename, defending against compromised
     // release artifacts or non-ELF payloads even with matching `SHA256SUMS`.
-    const fd = sys.open(staged, sys.c.O_RDONLY | sys.c.O_NOFOLLOW, 0);
+    const fd = sys.open(staged, c.O_RDONLY | c.O_NOFOLLOW, 0);
     if (fd < 0) {
         _ = sys.unlink(staged);
         return error.UnverifiedElf;
@@ -408,7 +409,7 @@ pub fn replaceVerifiedPath(io: std.Io, dest_path: []const u8, asset_bytes: []con
 }
 
 pub fn replaceExecutable(io: std.Io, gpa: std.mem.Allocator, asset_bytes: []const u8) ![]u8 {
-    var exe_buf: [sys.c.PATH_MAX]u8 = undefined;
+    var exe_buf: [c.PATH_MAX]u8 = undefined;
     const exe = try sys.selfExe(io, &exe_buf);
     try replaceVerifiedPath(io, exe, asset_bytes);
     return try gpa.dupe(u8, exe);
@@ -821,9 +822,9 @@ test "replaceVerifiedPath atomically installs binary with 0755 permissions" {
     const read = try sys.readFileBuf(&rbuf, bin_path);
     try std.testing.expectEqualStrings(new_bin_data, read);
 
-    var st: sys.c.struct_stat = undefined;
+    var st: c.struct_stat = undefined;
     try std.testing.expectEqual(@as(i32, 0), sys.statPath(bin_path, &st));
-    try std.testing.expectEqual(@as(sys.c.mode_t, 0o755), st.st_mode & 0o777);
+    try std.testing.expectEqual(@as(c.mode_t, 0o755), st.st_mode & 0o777);
 }
 
 test "replaceVerifiedPath refuses non-ELF and script asset bytes" {
@@ -863,6 +864,6 @@ test "replaceVerifiedPath refuses a pre-planted staged file" {
     const err = replaceVerifiedPath(io, dest, "x");
     try std.testing.expectError(error.WriteFailed, err);
     // Pre-planted file remains untouched.
-    var st: sys.c.struct_stat = undefined;
+    var st: c.struct_stat = undefined;
     try std.testing.expectEqual(@as(i32, 0), sys.lstatPath(staged, &st));
 }

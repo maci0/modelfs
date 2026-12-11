@@ -6,6 +6,7 @@ const proto = @import("proto.zig");
 const sys = @import("sys.zig");
 const fuzzcorpus = @import("fuzzcorpus.zig");
 const httpfetch = @import("httpfetch.zig");
+const c = @import("c.zig").c;
 
 pub const host = "huggingface.co";
 pub const default_revision = "main";
@@ -36,7 +37,7 @@ const partial_ext = ".part";
 
 /// Pulled origin file mode: 0600 (matches `cache_data_mode`), enforced via `fchmod`
 /// regardless of umask or pre-existing files. Origin dirs stay 0755 for peer mounts.
-const pull_file_mode: sys.c.mode_t = 0o600;
+const pull_file_mode: c.mode_t = 0o600;
 
 /// Token sources (never CLI flags -- `/proc/<pid>/cmdline` is world-readable):
 /// `HF_TOKEN`, else `$HF_HOME/token`, else `$XDG_CACHE_HOME/huggingface/token`,
@@ -186,9 +187,9 @@ fn listedSha256(item: TreeItem) ?[64]u8 {
     const oid = (item.lfs orelse return null).oid;
     if (oid.len != 64) return null;
     var out: [64]u8 = undefined;
-    for (oid, 0..) |c, i| {
-        if (!std.ascii.isHex(c)) return null;
-        out[i] = std.ascii.toLower(c);
+    for (oid, 0..) |ch, i| {
+        if (!std.ascii.isHex(ch)) return null;
+        out[i] = std.ascii.toLower(ch);
     }
     return out;
 }
@@ -206,7 +207,7 @@ fn parseTree(gpa: std.mem.Allocator, json: []const u8, dest: []const u8) !Listin
     for (parsed.value) |item| {
         if (!std.mem.eql(u8, item.type, "file")) continue;
         if (!proto.relOk(item.path)) return error.BadEntryPath;
-        var rel_buf: [sys.c.PATH_MAX]u8 = undefined;
+        var rel_buf: [c.PATH_MAX]u8 = undefined;
         const rel = joinRel(&rel_buf, dest, item.path) catch return error.BadEntryPath;
         if (!proto.relOk(rel) or proto.relIsCluster(rel)) return error.BadEntryPath;
         try list.append(a, .{ .path = try a.dupe(u8, item.path), .size = item.size, .sha256 = listedSha256(item) });
@@ -246,7 +247,7 @@ pub fn loadToken(gpa: std.mem.Allocator, environ: *const std.process.Environ.Map
             return try gpa.dupe(u8, trimmed);
         }
     }
-    var path_buf: [sys.c.PATH_MAX]u8 = undefined;
+    var path_buf: [c.PATH_MAX]u8 = undefined;
     const path = blk: {
         if (environ.get(home_env)) |raw_home| {
             const hf_home = std.mem.trim(u8, raw_home, " \t\r\n");
@@ -264,7 +265,7 @@ pub fn loadToken(gpa: std.mem.Allocator, environ: *const std.process.Environ.Map
     };
     var open_errno: i32 = 0;
     const blob = sys.readFileAllocOpenErrno(gpa, path, max_token_bytes, &open_errno, null) catch |err| switch (err) {
-        error.OpenFailed => if (open_errno == sys.c.ENOENT) return null else return error.TokenFileUnreadable,
+        error.OpenFailed => if (open_errno == c.ENOENT) return null else return error.TokenFileUnreadable,
         error.FileTooBig => return error.TokenTooLarge,
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.TokenFileUnreadable,
@@ -359,19 +360,19 @@ pub fn pull(
     defer gpa.free(body_buf);
 
     for (listing.entries) |entry| {
-        var rel_buf: [sys.c.PATH_MAX]u8 = undefined;
+        var rel_buf: [c.PATH_MAX]u8 = undefined;
         const rel = try joinRel(&rel_buf, dest, entry.path);
-        var path_buf: [sys.c.PATH_MAX]u8 = undefined;
+        var path_buf: [c.PATH_MAX]u8 = undefined;
         const path = try sys.joinZ(&path_buf, origin, rel);
 
-        var st: sys.c.struct_stat = undefined;
+        var st: c.struct_stat = undefined;
         // Use `lstat` and require `S_IFREG`: a planted symlink is never treated as
         // present and gets atomically replaced by `.part` rename below. A rerun
         // skips only when size matches and, for LFS entries, the listed SHA-256
         // also matches the bytes on disk; a same-size corrupt/foreign file is
         // refetched instead of being certified by size alone.
         if (sys.lstatPath(path, &st) == 0) {
-            const regular = (st.st_mode & sys.c.S_IFMT) == sys.c.S_IFREG;
+            const regular = (st.st_mode & c.S_IFMT) == c.S_IFREG;
             const have = sys.sizeFromStatSaturating(st.st_size);
             if (regular and have == entry.size and presentMatchesListed(path, entry, body_buf)) {
                 report.addSkipped();
@@ -394,12 +395,12 @@ pub fn pull(
 fn presentMatchesListed(path: [*:0]const u8, entry: Entry, buf: []u8) bool {
     const want = entry.sha256 orelse return true;
     if (buf.len == 0) return false;
-    const fd = sys.open(path, sys.c.O_RDONLY | sys.c.O_NOFOLLOW | sys.c.O_NONBLOCK, 0);
+    const fd = sys.open(path, c.O_RDONLY | c.O_NOFOLLOW | c.O_NONBLOCK, 0);
     if (fd < 0) return false;
     defer sys.close(fd);
-    var fst: sys.c.struct_stat = undefined;
+    var fst: c.struct_stat = undefined;
     if (sys.fstat(fd, &fst) != 0) return false;
-    if ((fst.st_mode & sys.c.S_IFMT) != sys.c.S_IFREG) return false;
+    if ((fst.st_mode & c.S_IFMT) != c.S_IFREG) return false;
     if (sys.sizeFromStatSaturating(fst.st_size) != entry.size) return false;
     var hasher = std.crypto.hash.sha2.Sha256.init(.{});
     var off: u64 = 0;
@@ -432,7 +433,7 @@ fn fetchOne(
     const parent = sys.parentOf(rel);
     // "." means top-level under `origin`; no parent directory to create.
     if (!std.mem.eql(u8, parent, ".")) {
-        var dir_buf: [sys.c.PATH_MAX]u8 = undefined;
+        var dir_buf: [c.PATH_MAX]u8 = undefined;
         const dir = try sys.joinZ(&dir_buf, origin, parent);
         const rc = sys.mkdirAll(std.mem.span(dir), 0o755);
         if (rc != 0) {
@@ -441,7 +442,7 @@ fn fetchOne(
         }
     }
 
-    var part_buf: [sys.c.PATH_MAX]u8 = undefined;
+    var part_buf: [c.PATH_MAX]u8 = undefined;
     const part = try sys.appendExt(&part_buf, path, partial_ext);
     const fd = try openPartial(rel, part);
     var closed = false;
@@ -484,7 +485,7 @@ fn fetchOne(
         if (!std.mem.eql(u8, &got, &want)) return error.DownloadFailed;
     }
     // Verify landed size matches listed size before publishing.
-    var done: sys.c.struct_stat = undefined;
+    var done: c.struct_stat = undefined;
     if (sys.fstat(fd, &done) != 0) return error.WriteFailed;
     const wrote = sys.sizeFromStat(done.st_size) orelse return error.WriteFailed;
     if (wrote != entry.size) {
@@ -514,7 +515,7 @@ test "presentMatchesListed refuses a same-size file with wrong bytes and accepts
     var dir_buf: [128]u8 = undefined;
     const origin = try sys.scratchDir(&dir_buf, "modelfs-hf-present");
     defer sys.deleteTree(std.testing.io, origin);
-    var path_buf: [sys.c.PATH_MAX]u8 = undefined;
+    var path_buf: [c.PATH_MAX]u8 = undefined;
     const path = try sys.joinZ(&path_buf, origin, "model.bin");
     const good = "0123456789abcdef0123456789abcdef";
     const bad = "fedcba9876543210fedcba9876543210";
@@ -539,14 +540,14 @@ test "presentMatchesListed refuses a same-size file with wrong bytes and accepts
 /// `fchmod`, verifies `S_IFREG`, and clears `O_NONBLOCK` for streaming writes.
 /// Caller closes (and unlinks on failure).
 fn stagePartial(part: [*:0]const u8) !std.c.fd_t {
-    const fd = sys.open(part, sys.c.O_CREAT | sys.c.O_WRONLY | sys.c.O_TRUNC | sys.c.O_NOFOLLOW | sys.c.O_NONBLOCK, pull_file_mode);
+    const fd = sys.open(part, c.O_CREAT | c.O_WRONLY | c.O_TRUNC | c.O_NOFOLLOW | c.O_NONBLOCK, pull_file_mode);
     if (fd < 0) return error.OpenFailed;
     errdefer sys.close(fd);
-    if (sys.c.fchmod(fd, pull_file_mode) != 0) return error.OpenFailed;
+    if (c.fchmod(fd, pull_file_mode) != 0) return error.OpenFailed;
     // Verify regular file before restoring blocking mode for the writer.
-    var fst: sys.c.struct_stat = undefined;
+    var fst: c.struct_stat = undefined;
     if (sys.fstat(fd, &fst) != 0) return error.OpenFailed;
-    if ((fst.st_mode & sys.c.S_IFMT) != sys.c.S_IFREG) return error.NotRegular;
+    if ((fst.st_mode & c.S_IFMT) != c.S_IFREG) return error.NotRegular;
     if (sys.setNonblocking(fd, false) != 0) return error.OpenFailed;
     return fd;
 }
@@ -556,27 +557,27 @@ test "stagePartial lands a part file at 0600 under a permissive umask and tighte
     const origin = try sys.scratchDir(&dir_buf, "modelfs-hf-stage");
     defer sys.deleteTree(std.testing.io, origin);
 
-    var path_buf: [sys.c.PATH_MAX]u8 = undefined;
+    var path_buf: [c.PATH_MAX]u8 = undefined;
     const path = try sys.joinZ(&path_buf, origin, "sub/model.bin");
     try std.testing.expectEqual(@as(i32, 0), sys.mkdirAll(sys.parentOf(std.mem.span(path)), 0o755));
 
-    var part_buf: [sys.c.PATH_MAX]u8 = undefined;
+    var part_buf: [c.PATH_MAX]u8 = undefined;
     const part = try sys.appendExt(&part_buf, path, partial_ext);
-    const saved = sys.c.umask(0);
-    defer _ = sys.c.umask(saved);
+    const saved = c.umask(0);
+    defer _ = c.umask(saved);
     const fd = try stagePartial(part);
     sys.close(fd);
-    var st: sys.c.struct_stat = undefined;
+    var st: c.struct_stat = undefined;
     try std.testing.expectEqual(@as(i32, 0), sys.lstatPath(part, &st));
-    try std.testing.expectEqual(@as(sys.c.mode_t, 0o600), st.st_mode & 0o777);
-    try std.testing.expect((st.st_mode & sys.c.S_IFMT) == sys.c.S_IFREG);
+    try std.testing.expectEqual(@as(c.mode_t, 0o600), st.st_mode & 0o777);
+    try std.testing.expect((st.st_mode & c.S_IFMT) == c.S_IFREG);
 
     // Leftover world-readable `.part` is tightened to 0600 on reopen.
-    try std.testing.expectEqual(@as(i32, 0), sys.c.chmod(part, 0o644));
+    try std.testing.expectEqual(@as(i32, 0), c.chmod(part, 0o644));
     const again = try stagePartial(part);
     sys.close(again);
     try std.testing.expectEqual(@as(i32, 0), sys.lstatPath(part, &st));
-    try std.testing.expectEqual(@as(sys.c.mode_t, 0o600), st.st_mode & 0o777);
+    try std.testing.expectEqual(@as(c.mode_t, 0o600), st.st_mode & 0o777);
 }
 
 test "revision slashes are encoded as one URL segment" {
@@ -805,7 +806,7 @@ test "loadToken distinguishes missing files from invalid token configuration" {
 
     try env.put(home_env, std.mem.span(path));
     try std.testing.expectError(error.TokenFileUnreadable, loadToken(gpa, &env));
-    const path_max: [sys.c.PATH_MAX]u8 = @splat('x');
+    const path_max: [c.PATH_MAX]u8 = @splat('x');
     try env.put(home_env, &path_max);
     try std.testing.expectError(error.TokenPathTooLong, loadToken(gpa, &env));
     _ = env.orderedRemove(home_env);
@@ -899,7 +900,7 @@ fn fuzzTreeParseOne(_: void, smith: *std.testing.Smith) anyerror!void {
 
         for (mut_dest.entries) |item| {
             try std.testing.expect(proto.relOk(item.path));
-            var rel_buf: [sys.c.PATH_MAX]u8 = undefined;
+            var rel_buf: [c.PATH_MAX]u8 = undefined;
             const rel = try joinRel(&rel_buf, "models/dest", item.path);
             try std.testing.expect(proto.relOk(rel));
             try std.testing.expect(!proto.relIsCluster(rel));
