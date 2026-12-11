@@ -4074,7 +4074,9 @@ pub const Store = struct {
             self.mu.unlock(self.io);
         }
         // Write-ahead (like `punchPiece`): durably persist cleared sidecar before punching.
-        const w = sys.writeFileOwnerOnlyDurable(mp, blob);
+        // `writeFileMakingParent` mirrors `punchDiskUnclaimed`/`saveBits` so a pruned
+        // `meta/<subdir>` does not strand disk bytes on ENOENT forever.
+        const w = writeFileMakingParent(mp, blob, true);
         if (w != 0) {
             std.log.warn("bitfield save failed for {s} (errno {d}); piece {d} stays cached", .{ rel, -w, first_idx });
             return 0;
@@ -7047,6 +7049,47 @@ test "punchDisk reclaims a data file no sidecar vouches for" {
     var sb: c.struct_stat = undefined;
     try std.testing.expect(sys.statPath(dp, &sb) == 0);
     try std.testing.expectEqual(@as(u64, pattern.len), @as(u64, @intCast(sb.st_size)));
+}
+
+test "punchDisk recreates a pruned meta parent for a disk victim with bits" {
+    const gpa = std.testing.allocator;
+    var ob: [128]u8 = undefined;
+    var cb: [128]u8 = undefined;
+    const origin_d = try sys.scratchDir(&ob, "modelfs-o-pd-pruned");
+    defer sys.deleteTree(std.testing.io, origin_d);
+    const cache_d = try sys.scratchDir(&cb, "modelfs-c-pd-pruned");
+    defer sys.deleteTree(std.testing.io, cache_d);
+
+    var st = Store.init(gpa, std.testing.io, origin_d, cache_d, 16);
+    defer st.deinit();
+    try std.testing.expectEqual(@as(i32, 0), st.ensureLayout());
+
+    // Disk victim in a subdir whose `meta/<subdir>` parent was pruned: the
+    // durable cleared-sidecar write must recreate the parent (like
+    // `punchDiskUnclaimed`) instead of stranding bytes on ENOENT every round.
+    const pattern = "0123456789abcdef";
+    var db: [c.PATH_MAX]u8 = undefined;
+    const dp = try st.cacheDataPath(&db, "sub/victim.bin");
+    try std.testing.expectEqual(@as(i32, 0), sys.mkdirAll(sys.parentOf(std.mem.span(dp)), 0o755));
+    try std.testing.expectEqual(@as(i32, 0), sys.writeFile(dp, pattern));
+    var mb0: [c.PATH_MAX]u8 = undefined;
+    const mp0 = try st.cacheMetaPath(&mb0, "sub/victim.bin");
+    try std.testing.expectEqual(@as(i32, 0), sys.mkdirAll(sys.parentOf(std.mem.span(mp0)), 0o755));
+    try writeFilledSidecar(&st, "sub/victim.bin", pattern.len, &.{0});
+    var mb: [c.PATH_MAX]u8 = undefined;
+    const mp = try st.cacheMetaPath(&mb, "sub/victim.bin");
+    try std.testing.expectEqual(@as(i32, 0), sys.unlink(mp));
+    var pb: [c.PATH_MAX]u8 = undefined;
+    const parent_z = try sys.toZ(&pb, sys.parentOf(std.mem.span(mp)));
+    try std.testing.expectEqual(@as(i32, 0), sys.rmdir(parent_z));
+
+    try std.testing.expect(st.punchDisk("sub/victim.bin"));
+    try std.testing.expectEqual(@as(u64, 1), st.stats.pieces_culled.load(.monotonic));
+    const blob = try sys.readFileAlloc(gpa, mp, 4096);
+    defer gpa.free(blob);
+    var decoded = try piece.Bitfield.decode(gpa, blob, st.piece_size, pattern.len);
+    defer decoded.deinit(gpa);
+    try std.testing.expectEqual(@as(u32, 0), decoded.filled());
 }
 
 test "punchDisk reclaims a data file whose sidecar names another geometry" {
