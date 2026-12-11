@@ -848,6 +848,12 @@ test "parseHostPort splits and defaults" {
     // Sign prefixes and underscore separators must not pass as ports.
     try std.testing.expectError(error.InvalidCharacter, parseHostPort("10.0.0.9:+18080"));
     try std.testing.expectError(error.InvalidCharacter, parseHostPort("10.0.0.9:18_080"));
+    // Trailing colon: empty port is InvalidCharacter, never the default port;
+    // the top valid port passes and one past it overflows.
+    try std.testing.expectError(error.InvalidCharacter, parseHostPort("10.0.0.9:"));
+    try std.testing.expectError(error.InvalidCharacter, parseHostPort("10.0.0.9: 18080"));
+    try std.testing.expectEqual(@as(u16, 65535), (try parseHostPort("10.0.0.9:65535")).port);
+    try std.testing.expectError(error.Overflow, parseHostPort("10.0.0.9:65536"));
 }
 
 test "parseStrictUint accepts digits only and detects overflow" {

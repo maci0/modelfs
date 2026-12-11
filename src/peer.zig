@@ -2334,7 +2334,11 @@ test "adoptListenFd serves /ping on the inherited fd without bind" {
         _ = c.shutdown(adopted.listen_fds.items[0], c.SHUT_RDWR);
         accept_thread.join();
         adopted.closePool();
-        while (adopted.isBusy()) sys.sleepMs(std.testing.io, 1);
+        {
+            const deadline = sys.monoMs(std.testing.io) +| 5_000;
+            while (adopted.isBusy() and sys.monoMs(std.testing.io) < deadline)
+                sys.sleepMs(std.testing.io, 1);
+        }
     }
 
     {
@@ -3053,6 +3057,14 @@ test "serveHave answers with the exact cached bitfield blob" {
     try std.testing.expectEqual(@as(u64, 2), srv.store.stats.fills_origin.load(.monotonic));
     try std.testing.expectEqual(@as(u64, 32), srv.store.stats.bytes_from_origin.load(.monotonic));
     // Data-plane replies move `http_nanos` (unlike untimed `/ping`).
+    // `http_completed`/`http_nanos` are charged in a defer after the reply is
+    // sent, so poll for completion instead of racing the serving thread.
+    {
+        const deadline = sys.monoMs(std.testing.io) +| 5_000;
+        while (srv.store.stats.http_completed.load(.monotonic) < 2 and sys.monoMs(std.testing.io) < deadline)
+            sys.sleepMs(std.testing.io, 1);
+        try std.testing.expectEqual(@as(u64, 2), srv.store.stats.http_completed.load(.monotonic));
+    }
     try std.testing.expect(srv.store.stats.http_nanos.load(.monotonic) > 0);
 
     // Directories answer 404 (regular files only).
@@ -3298,6 +3310,12 @@ test "peer http dispatch answers ping, wrong method, and unknown paths" {
             try std.testing.expect(std.mem.endsWith(u8, res.items, "\r\n\r\ndata"));
             // Data-plane 206 must bump `http_ok` and `http_nanos`.
             try std.testing.expectEqual(@as(u64, 1), srv.store.stats.http_ok.load(.monotonic));
+            {
+                const deadline = sys.monoMs(std.testing.io) +| 5_000;
+                while (srv.store.stats.http_completed.load(.monotonic) < 1 and sys.monoMs(std.testing.io) < deadline)
+                    sys.sleepMs(std.testing.io, 1);
+                try std.testing.expectEqual(@as(u64, 1), srv.store.stats.http_completed.load(.monotonic));
+            }
             try std.testing.expect(srv.store.stats.http_nanos.load(.monotonic) > 0);
         }
         // Directory on `/data` answers 404 (matches `/have`), never 502.
@@ -5276,7 +5294,13 @@ test "handleConn records real http_nanos for served /have and /data replies" {
                 f.mu.unlock(std.testing.io);
             }
         }.run, .{ file, &ready });
-        while (!ready.load(.acquire)) sys.sleepMs(std.testing.io, 1);
+        {
+            const deadline = sys.monoMs(std.testing.io) +| 5_000;
+            while (!ready.load(.acquire) and sys.monoMs(std.testing.io) < deadline)
+                sys.sleepMs(std.testing.io, 1);
+            // Fail in seconds, not by hanging the suite, if the holder never runs.
+            try std.testing.expect(ready.load(.acquire));
+        }
         const have_reply = try stageRequest(&srv, "GET /have?path=timed.bin HTTP/1.1\r\nAuthorization: Bearer s\r\n\r\n", &rbuf);
         holder.join();
         try std.testing.expect(std.mem.startsWith(u8, have_reply, "HTTP/1.1 200"));
@@ -5303,7 +5327,12 @@ test "handleConn records real http_nanos for served /have and /data replies" {
                 f.content_mu.unlock(std.testing.io);
             }
         }.run, .{ file, &ready });
-        while (!ready.load(.acquire)) sys.sleepMs(std.testing.io, 1);
+        {
+            const deadline = sys.monoMs(std.testing.io) +| 5_000;
+            while (!ready.load(.acquire) and sys.monoMs(std.testing.io) < deadline)
+                sys.sleepMs(std.testing.io, 1);
+            try std.testing.expect(ready.load(.acquire));
+        }
         const data_reply = try stageRequest(&srv, "GET /data?path=timed.bin HTTP/1.1\r\nAuthorization: Bearer s\r\nRange: bytes=0-63\r\n\r\n", &rbuf);
         holder.join();
         try std.testing.expect(std.mem.startsWith(u8, data_reply, "HTTP/1.1 206"));
@@ -5452,7 +5481,9 @@ test "fillFromPeers releases probe_inflight before data transfer starts" {
                 var buf: [1024]u8 = undefined;
                 _ = sys.readOnce(fd2, &buf) catch {};
                 entered_data.store(true, .release);
-                while (!go.load(.acquire)) sys.sleepMs(std.testing.io, 1);
+                const peer_deadline = sys.monoMs(std.testing.io) +| 10_000;
+                while (!go.load(.acquire) and sys.monoMs(std.testing.io) < peer_deadline)
+                    sys.sleepMs(std.testing.io, 1);
                 const rep = "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-15/16\r\nContent-Length: 16\r\nConnection: close\r\n\r\n0123456789abcdef";
                 _ = sys.writeAll(fd2, rep);
             }
@@ -5472,7 +5503,13 @@ test "fillFromPeers releases probe_inflight before data transfer starts" {
         }
     }.run, .{ gpa, &cat, &out, &st.stats, &fill_ok });
 
-    while (!in_data.load(.acquire)) sys.sleepMs(std.testing.io, 1);
+    {
+        const deadline = sys.monoMs(std.testing.io) +| 5_000;
+        while (!in_data.load(.acquire) and sys.monoMs(std.testing.io) < deadline)
+            sys.sleepMs(std.testing.io, 1);
+        release_data.store(true, .release);
+        try std.testing.expect(in_data.load(.acquire));
+    }
     // While filler is blocked inside /data transfer, probe_inflight must
     // already have been released so concurrent readers are not stranded.
     const claim = cat.probeTryClaim("rel.bin");

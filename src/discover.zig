@@ -1817,6 +1817,9 @@ test "hostname copies into buf" {
     @memset(&buf, 0xaa);
     const name = hostname(&buf);
     try std.testing.expect(name.len > 0);
+    // The result is a cluster id: it must pass the lease-filename gate, not
+    // merely be non-empty and dot-free ("bad/name" would pass those two).
+    try std.testing.expect(validId(name));
     try std.testing.expect(std.mem.findScalar(u8, name, '.') == null);
     if (name.ptr == buf[0..].ptr) {
         // Copied into caller `buf` (not aliasing stack storage).

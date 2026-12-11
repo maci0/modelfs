@@ -1187,6 +1187,11 @@ test "kernelReleaseOk enforces the documented 3.17 floor" {
     try std.testing.expect(kernelReleaseOk("6.8.0-31-generic"));
     try std.testing.expect(kernelReleaseOk("7.3.7-2-cachyos"));
     try std.testing.expect(kernelReleaseOk("5.15.0"));
+    // Numeric, not lexicographic, compare: kernel 10.x sorts before "3.17" as
+    // text, and any major above the floor passes regardless of minor.
+    try std.testing.expect(kernelReleaseOk("10.0.0"));
+    try std.testing.expect(kernelReleaseOk("4.0"));
+    try std.testing.expect(!kernelReleaseOk("2.99.0"));
     try std.testing.expect(!kernelReleaseOk("3.16.9"));
     try std.testing.expect(!kernelReleaseOk("3.16"));
     try std.testing.expect(!kernelReleaseOk("2.6.32"));

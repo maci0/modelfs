@@ -3457,10 +3457,12 @@ test "status age prefers the suspend-inclusive stamp" {
     const boot = sys.bootSec(io);
     const mono = sys.monoSec(io);
     try std.testing.expect(boot >= mono);
-    // Fresh boot_s wins over hours-old mono_s.
+    // Fresh boot_s wins over hours-old mono_s: age is the 5s gap (plus a
+    // one-second tick), not merely under the 120s staleness bound — a
+    // minutes-granularity or wrong-clock reading must fail here.
     const doc: StatusLiveness = .{ .pid = 1, .mono_s = mono - 7200, .boot_s = boot - 5 };
     const age = statusAgeSecs(io, doc).?;
-    try std.testing.expect(age >= 0 and age <= max_status_age_secs);
+    try std.testing.expect(age >= 4 and age <= 10);
     // Without boot_s the older document still ages on the awake clock.
     const legacy: StatusLiveness = .{ .pid = 1, .mono_s = mono - 7200 };
     try std.testing.expect(statusAgeSecs(io, legacy).? >= 7200);

@@ -4861,9 +4861,15 @@ test "cacheFillIdentified shrink drops an in-flight fill of a surviving piece" {
             }
         }.run, .{ &st, f, stale[0..], &claimed });
 
-        // Spin until filler sets `claimed` (always terminates).
-        while (!claimed.load(.acquire))
-            std.Thread.yield() catch {};
+        // Bounded spin until filler sets `claimed`: a filler that fails to
+        // run must fail this test, not hang the suite ("always terminates"
+        // held only while beginFill kept its side of the bargain).
+        {
+            const deadline = sys.monoMs(std.testing.io) +| 5_000;
+            while (!claimed.load(.acquire) and sys.monoMs(std.testing.io) < deadline)
+                std.Thread.yield() catch {};
+            try std.testing.expect(claimed.load(.acquire));
+        }
         st.cacheFillIdentified("race.bin", 32, 16, &fresh, OriginId{}, sys.monoSec(std.testing.io));
         filler.join();
 
