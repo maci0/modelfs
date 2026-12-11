@@ -194,6 +194,17 @@ timings_error_count="$(grep -cE '^[[:space:]]+if-no-files-found: error' "${ROOT_
 [[ "${timings_error_count}" -eq 2 ]] \
     || fail "ci.yml must carry exactly two gate-timings uploads with if-no-files-found: error (found ${timings_error_count}); a dropped or ignore-spelled upload loses the silent-skip guard"
 
+# Native smoke-runs: `version` proves startup without /dev/fuse, origin, or network.
+# shellcheck disable=SC2016 # literal workflow text, not an expansion here
+grep -Fq 'run: .scratch/static/modelfs-${{ matrix.target }} version' "${ROOT_DIR}/.github/workflows/ci.yml" \
+    || fail "ci.yml static-linux lost its native smoke-run"
+
+# Release parity: tag pushes do not trigger ci.yml and publish smoke-runs only
+# x86_64, so the release build leg must smoke-run natively before upload.
+# shellcheck disable=SC2016 # literal workflow text, not an expansion here
+grep -Fq 'run: .scratch/release/modelfs-${{ matrix.target }} version' "${ROOT_DIR}/.github/workflows/release.yml" \
+    || fail "release.yml build lost its native smoke-run"
+
 # ── Hermetic build pins (checkout-zig explicit version, tree-local caches, SDE) ──
 checkout_zig="${ROOT_DIR}/.github/actions/checkout-zig/action.yml"
 grep -Fq 'id: zig' "${checkout_zig}" \

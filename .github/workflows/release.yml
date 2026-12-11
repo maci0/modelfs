@@ -39,6 +39,12 @@ jobs:
           zig build test "${STATIC_TEST_FLAGS[@]}"
       - name: build static single-file binary
         run: ./scripts/build_static.sh ${{ matrix.target }} --prefix .scratch/release
+      # Native smoke-run like ci.yml's static-linux leg: tag pushes do not trigger
+      # ci.yml, and the publish job can only smoke-run the x86_64 binary, so this
+      # leg proves the aarch64 binary starts on its native runner before upload.
+      # `version` proves startup without touching /dev/fuse, origin, or network.
+      - name: Run the static single-file binary
+        run: .scratch/release/modelfs-${{ matrix.target }} version
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: rel-${{ matrix.target }}
