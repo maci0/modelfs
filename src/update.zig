@@ -24,11 +24,19 @@ pub const max_asset_bytes: usize = 100 << 20; // 100 MiB
 /// Larger downloads scale via `assetFetchTimeout`.
 pub const fetch_timeout_ms: i64 = 30_000;
 
-/// Download timeout: 30s base plus 1s per MiB of `max_bytes`.
+/// Cap on `assetFetchTimeout` (7 days, matching `hf.downloadTimeout` in
+/// `src/hf.zig`).
+pub const max_fetch_timeout_ms: i64 = 7 * 24 * 60 * 60 * 1000;
+
+/// Download timeout for a fetch capped at `max_bytes`: 30s base plus 1s per
+/// MiB, capped at `max_fetch_timeout_ms` so an absurd cap saturates at the
+/// ceiling instead of `i64` max.
 pub fn assetFetchTimeout(max_bytes: usize) std.Io.Timeout {
     const mib = @divFloor(max_bytes, 1024 * 1024);
-    const ms = fetch_timeout_ms +| @as(i64, @intCast(mib)) *| 1_000;
-    return .{ .duration = .{ .raw = .fromMilliseconds(ms), .clock = .awake } };
+    // Cap MiB count before multiplying so `base + capped_mib * 1000` hits cap exactly.
+    const extra_cap_mib: u64 = @intCast(@divFloor(max_fetch_timeout_ms - fetch_timeout_ms, 1_000));
+    const extra = @as(i64, @intCast(@min(mib, extra_cap_mib))) *| 1_000;
+    return .{ .duration = .{ .raw = .fromMilliseconds(fetch_timeout_ms +| extra), .clock = .awake } };
 }
 
 pub const Verdict = enum {
@@ -778,6 +786,12 @@ test "fetch timeouts scale with the read cap" {
     try std.testing.expectEqual(@as(i64, 31_000), @divTrunc(small.duration.raw.nanoseconds, std.time.ns_per_ms));
     const asset = assetFetchTimeout(max_asset_bytes);
     try std.testing.expectEqual(@as(i64, 130_000), @divTrunc(asset.duration.raw.nanoseconds, std.time.ns_per_ms));
+    // Absurd cap saturates at the 7-day ceiling, not i64 max.
+    const huge = assetFetchTimeout(std.math.maxInt(usize));
+    try std.testing.expectEqual(max_fetch_timeout_ms, @divTrunc(huge.duration.raw.nanoseconds, std.time.ns_per_ms));
+    // Exact boundary hits `max_fetch_timeout_ms`.
+    const at_cap = assetFetchTimeout(@as(usize, @intCast(@divFloor(max_fetch_timeout_ms - fetch_timeout_ms, 1_000))) * 1024 * 1024);
+    try std.testing.expectEqual(max_fetch_timeout_ms, @divTrunc(at_cap.duration.raw.nanoseconds, std.time.ns_per_ms));
 }
 
 /// Minimal hardened ELF fixture accepted by `verifyHardenedElf` (PIE, RELRO, RW stack, BIND_NOW/DF_1_PIE, no RPATH).

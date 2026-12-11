@@ -482,6 +482,8 @@ pub fn fadviseDontneed(fd: c_int, off: u64, len: u64) void {
 }
 
 pub fn punchHole(fd: c_int, off: u64, len: u64) i32 {
+    // A zero-length punch is `EINVAL` on Linux; treat it as a no-op success.
+    if (len == 0) return 0;
     const o = offT(off) orelse return -c.EFBIG;
     const n = offT(len) orelse return -c.EFBIG;
     const rc = c.fallocate(fd, c.FALLOC_FL_PUNCH_HOLE | c.FALLOC_FL_KEEP_SIZE, o, n);
@@ -1289,6 +1291,8 @@ test "I/O wrappers refuse offsets that do not fit off_t" {
     try std.testing.expectEqual(@as(isize, -c.EFBIG), pwriteAll(fd, &buf, too_big));
     try std.testing.expectEqual(@as(i32, -c.EFBIG), ftruncate(fd, too_big));
     try std.testing.expectEqual(@as(i32, -c.EFBIG), punchHole(fd, too_big, 1));
+    // Zero-length punch is a no-op success, not the kernel's EINVAL.
+    try std.testing.expectEqual(@as(i32, 0), punchHole(fd, 0, 0));
     try std.testing.expectEqual(@as(isize, -c.EFBIG), sendfileAll(fd, fd, too_big, 1));
     // void path: must not panic on the same too-big offset.
     fadviseDontneed(fd, too_big, 1);
