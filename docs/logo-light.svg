@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 440 112" width="440" height="112" role="img" aria-label="modelfs">
+  <title>modelfs</title>
+  <g transform="translate(4 4) scale(0.40625)">
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#1b2533"/>
+      <stop offset="100%" stop-color="#0e141d"/>
+    </linearGradient>
+    <linearGradient id="rim" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.24"/>
+      <stop offset="100%" stop-color="#000000" stop-opacity="0.38"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="50%" cy="45%" r="48%">
+      <stop offset="0%" stop-color="#f59e0b" stop-opacity="0.24"/>
+      <stop offset="100%" stop-color="#f59e0b" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect x="14" y="14" width="228" height="228" rx="54" fill="url(#tile)"/>
+  <rect x="14" y="14" width="228" height="228" rx="54" fill="url(#glow)"/>
+  <rect x="15.5" y="15.5" width="225" height="225" rx="52.5" fill="none" stroke="url(#rim)" stroke-width="2.5"/>
+  <defs>
+    <linearGradient id="mfTop" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#ffd56b"/>
+      <stop offset="100%" stop-color="#f59e0b"/>
+    </linearGradient>
+    <linearGradient id="mfMid" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#7dd3fc"/>
+      <stop offset="100%" stop-color="#0284c7"/>
+    </linearGradient>
+  </defs>
+  <!-- Bottom layer (NVMe cache) -->
+  <polygon points="128,154 202,120 128,86 54,120" fill="#334155" stroke="#64748b" stroke-width="3" stroke-linejoin="round" transform="translate(0 44)"/>
+  <!-- Middle layer (P2P pieces) -->
+  <polygon points="128,154 202,120 128,86 54,120" fill="url(#mfMid)" stroke="#bae6fd" stroke-width="2.5" stroke-linejoin="round" transform="translate(0 16)"/>
+  <!-- Top layer (FUSE /models) -->
+  <polygon points="128,128 202,94 128,60 54,94" fill="url(#mfTop)" stroke="#fef3c7" stroke-width="2.5" stroke-linejoin="round" transform="translate(0 -12)"/>
+  <!-- Crisp POSIX mount slash on top face -->
+  <line x1="118" y1="96" x2="138" y2="68" stroke="#1e293b" stroke-width="9" stroke-linecap="round"/>
+
+  </g>
+  <text x="128" y="75" font-family="system-ui, -apple-system, 'Segoe UI', Inter, sans-serif" font-size="56" letter-spacing="-1.2"><tspan font-weight="700" fill="#0f172a">Model</tspan><tspan font-weight="750" fill="#d97706">FS</tspan></text>
+</svg>
