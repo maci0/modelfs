@@ -204,8 +204,11 @@ fn cli(
         .help => return if (printOut(io, gpa, usage, .{proto.default_port})) 0 else 1,
         .version => return if (printOut(io, gpa, "modelfs {s}\n", .{build_options.version})) 0 else 1,
         .bad => {
-            const what: []const u8 = if (isHelpTok(peeled.args[0])) "help" else "version";
-            diagUsage("{s} takes no arguments (see 'modelfs help')\n", .{what});
+            if (isHelpTok(peeled.args[0])) {
+                diagUsage("help takes at most one command (see 'modelfs help')\n", .{});
+            } else {
+                diagUsage("version takes no arguments (see 'modelfs help')\n", .{});
+            }
             return 2;
         },
         .bad_output => {
@@ -699,14 +702,16 @@ fn isVersionTok(s: []const u8) bool {
 }
 
 /// Pre-parseArgs classifier for help/version and their flag spellings. Allows
-/// extra help/version flags, `help <known-cmd>`, and trailing `-o`/`--output`
-/// (returning `.bad_output` on bad/missing output value, `.bad` on other extras).
+/// extra help/version flags, at most one `help <known-cmd>` topic, and trailing
+/// `-o`/`--output` (returning `.bad_output` on bad/missing output value,
+/// `.bad` on other extras).
 fn classifyMeta(args: []const []const u8) enum { none, help, version, bad, bad_output } {
     if (args.len == 0) return .none;
     const first_help = isHelpTok(args[0]);
     const first_ver = isVersionTok(args[0]);
     if (!first_help and !first_ver) return .none;
     var help = first_help;
+    var topic_seen = false;
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
         const a = args[i];
@@ -714,8 +719,11 @@ fn classifyMeta(args: []const []const u8) enum { none, help, version, bad, bad_o
             help = true;
             continue;
         }
-        // Allow `help <known-cmd>` as a help topic; unknown words stay `.bad`.
-        if (first_help and knownCommand(a)) continue;
+        // Allow one `help <known-cmd>` topic; a second topic or unknown word is `.bad`.
+        if (first_help and !topic_seen and knownCommand(a)) {
+            topic_seen = true;
+            continue;
+        }
         if (isVersionTok(a)) continue;
         if (std.mem.eql(u8, a, "-o") or std.mem.eql(u8, a, "--output")) {
             if (i + 1 >= args.len) return .bad_output;
@@ -2085,12 +2093,8 @@ fn cmdUpdate(io: std.Io, gpa: std.mem.Allocator, environ: ?*const std.process.En
             printErr("error: could not format the version comparison\n", .{});
             return 1;
         };
-        // Success status (exit 0): stdout in JSON mode so stderr stays clean; stderr in text mode.
-        if (clispec.errors_as_json) {
-            if (!printOut(io, gpa, "{s}\n", .{line})) return 1;
-        } else {
-            std.debug.print("{s}\n", .{line});
-        }
+        // Command result (exit 0) prints on stdout in every mode; stderr stays clean.
+        if (!printOut(io, gpa, "{s}\n", .{line})) return 1;
         // `--check` prints the release page URL even when already current/ahead.
         if (opts.update_check) {
             if (!printOut(io, gpa, "{s}\n", .{rel.page})) return 1;
@@ -2102,11 +2106,7 @@ fn cmdUpdate(io: std.Io, gpa: std.mem.Allocator, environ: ?*const std.process.En
         printErr("error: could not format the version comparison\n", .{});
         return 1;
     };
-    if (clispec.errors_as_json) {
-        if (!printOut(io, gpa, "{s}\n", .{line})) return 1;
-    } else {
-        std.debug.print("{s}\n", .{line});
-    }
+    if (!printOut(io, gpa, "{s}\n", .{line})) return 1;
 
     if (opts.update_check) {
         if (!printOut(io, gpa, "{s}\n", .{rel.page})) return 1;
@@ -4923,12 +4923,17 @@ fn cmdDupes(io: std.Io, gpa: std.mem.Allocator, opts: Opts, paths: []const []con
     var files: std.ArrayList(File) = .empty;
     var failed = false;
     var missing = false;
+    // Per-path failures collect here; flush emits prose lines in text mode
+    // or one JSON error object (last stderr line) in JSON mode.
+    var fail_lines: std.ArrayList([]u8) = .empty;
     defer {
         for (files.items) |f| {
             gpa.free(f.by_digest);
             gpa.free(f.manifest.entries);
         }
         files.deinit(gpa);
+        for (fail_lines.items) |l| gpa.free(l);
+        fail_lines.deinit(gpa);
     }
     for (paths) |path| {
         const rel = mountRel(path);
@@ -4941,27 +4946,27 @@ fn cmdDupes(io: std.Io, gpa: std.mem.Allocator, opts: Opts, paths: []const []con
         const blob = sys.readFileAllocNoFollowOpenErrno(gpa, mp, store_mod.Store.max_manifest_bytes, &open_errno, null) catch |err| switch (err) {
             error.OpenFailed => {
                 if (open_errno == sys.c.ENOENT) {
-                    diagFailed("{s}: no piece-hash manifest (not ingested through modelfs, or never fully hashed)\n", .{rel});
+                    fail_lines.append(gpa, gpa.print("{s}: no piece-hash manifest (not ingested through modelfs, or never fully hashed)", .{rel}) catch return 1) catch return 1;
                     missing = true;
                 } else {
-                    diagFailed("manifest open failed for {s} (errno {d})\n", .{ rel, open_errno });
+                    fail_lines.append(gpa, gpa.print("manifest open failed for {s} (errno {d})", .{ rel, open_errno }) catch return 1) catch return 1;
                     failed = true;
                 }
                 continue;
             },
             else => {
-                diagFailed("manifest read failed for {s}: {t}\n", .{ rel, err });
+                fail_lines.append(gpa, gpa.print("manifest read failed for {s}: {t}", .{ rel, err }) catch return 1) catch return 1;
                 failed = true;
                 continue;
             },
         };
         defer gpa.free(blob);
         const m = piece.manifestDecode(gpa, blob) catch {
-            diagFailed("corrupt piece-hash manifest for {s}\n", .{rel});
+            fail_lines.append(gpa, gpa.print("corrupt piece-hash manifest for {s}", .{rel}) catch return 1) catch return 1;
             failed = true;
             continue;
         } orelse {
-            diagFailed("unusable piece-hash manifest for {s}\n", .{rel});
+            fail_lines.append(gpa, gpa.print("unusable piece-hash manifest for {s}", .{rel}) catch return 1) catch return 1;
             failed = true;
             continue;
         };
@@ -4982,7 +4987,11 @@ fn cmdDupes(io: std.Io, gpa: std.mem.Allocator, opts: Opts, paths: []const []con
     }
 
     // Abort without report on corrupt/unreadable manifests; missing ones still report loaded pairs then exit 1.
-    if (failed) return 1;
+    // Structured mode: one joined error object as the last stderr line, after any stdout records.
+    if (failed) {
+        emitDupesFailures(gpa, fail_lines.items);
+        return 1;
+    }
     if (clispec.asJson(opts.output, false)) {
         // Zero records when nothing was ingested. Text keeps the sentence.
         for (files.items) |f| {
@@ -4998,11 +5007,13 @@ fn cmdDupes(io: std.Io, gpa: std.mem.Allocator, opts: Opts, paths: []const []con
                 if (!writeJsonParts(io, gpa, &.{ "{\"left\":", a.rel, ",\"right\":", b.rel, tail })) return 1;
             }
         }
+        if (missing) emitDupesFailures(gpa, fail_lines.items);
         return if (missing) 1 else 0;
     }
     if (files.items.len == 0) {
         // Empty report goes to stdout (same as cmdDupesAll), separate from stderr diagnostics.
         if (!printOut(io, gpa, "no manifests to compare\n", .{})) return 1;
+        if (missing) emitDupesFailures(gpa, fail_lines.items);
         return if (missing) 1 else 0;
     }
     for (files.items) |f| {
@@ -5028,7 +5039,25 @@ fn cmdDupes(io: std.Io, gpa: std.mem.Allocator, opts: Opts, paths: []const []con
             })) return 1;
         }
     }
+    if (missing) emitDupesFailures(gpa, fail_lines.items);
     return if (missing) 1 else 0;
+}
+
+/// Emits collected dupes failures: one prose line per path in text mode, or
+/// one `{"error":...}` object (messages joined with `; `) in JSON mode.
+fn emitDupesFailures(gpa: std.mem.Allocator, lines: []const []const u8) void {
+    if (lines.len == 0) return;
+    if (!clispec.errors_as_json) {
+        for (lines) |l| diagFailed("{s}\n", .{l});
+        return;
+    }
+    var joined: std.ArrayList(u8) = .empty;
+    defer joined.deinit(gpa);
+    for (lines, 0..) |l, i| {
+        if (i != 0) joined.appendSlice(gpa, "; ") catch break;
+        joined.appendSlice(gpa, l) catch break;
+    }
+    diagKind("failed", "", "{s}\n", .{joined.items});
 }
 
 test "cmdDupes counts shifted digests independently of repeated aligned pieces" {
@@ -5110,6 +5139,37 @@ test "cmdDupes reports manifest overlap and gates its paths" {
     const mp = try std.mem.print(&pbuf, "{s}/.cluster/manifests/{s}", .{ origin_d, mname });
     try std.testing.expectEqual(@as(i32, 0), sys.writeFileNoFollow(try sys.toZ(&zb, mp), "MFSM junk"));
     try std.testing.expectEqual(@as(u8, 1), try cmdDupes(std.testing.io, gpa, opts, &.{ "a.bin", "c.bin" }));
+}
+
+test "cmdDupes JSON failures emit one error object as the last stderr line" {
+    // Regression: two missing manifests emitted two JSON error objects; structured
+    // mode appends exactly one object, joining per-path messages.
+    const gpa = std.testing.allocator;
+    var ob: [128]u8 = undefined;
+    const origin_d = try sys.scratchDir(&ob, "modelfs-o-dupes-jsonerr");
+    defer sys.deleteTree(std.testing.io, origin_d);
+    const prev = clispec.errors_as_json;
+    defer clispec.errors_as_json = prev;
+    clispec.errors_as_json = true;
+    var err: std.ArrayList(u8) = .empty;
+    defer err.deinit(gpa);
+    captured_stderr = &err;
+    defer captured_stderr = null;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    captured_stdout = &out;
+    defer captured_stdout = null;
+    const opts = Opts{ .origin = origin_d, .output = .json };
+    try std.testing.expectEqual(@as(u8, 1), try cmdDupes(std.testing.io, gpa, opts, &.{ "missing-a.bin", "missing-b.bin" }));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, err.items, "{\"error\""));
+    try std.testing.expect(std.mem.find(u8, err.items, "missing-a.bin") != null);
+    try std.testing.expect(std.mem.find(u8, err.items, "missing-b.bin") != null);
+    try std.testing.expect(std.mem.endsWith(u8, err.items, "}\n"));
+    // Text mode keeps one prose line per missing path.
+    clispec.errors_as_json = false;
+    err.clearRetainingCapacity();
+    try std.testing.expectEqual(@as(u8, 1), try cmdDupes(std.testing.io, gpa, .{ .origin = origin_d }, &.{ "missing-a.bin", "missing-b.bin" }));
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, err.items, "no piece-hash manifest"));
 }
 
 /// Test helper: writes a piece-hash manifest directly under `origin/.cluster/manifests/`.
@@ -5988,6 +6048,10 @@ test "classifyMeta answers help/version and refuses real extras" {
     // Regression: `help <known-cmd>` is accepted as a topic; unknown words stay `.bad`.
     try std.testing.expectEqual(.help, classifyMeta(&.{ "help", "status" }));
     try std.testing.expectEqual(.help, classifyMeta(&.{ "--help", "pin" }));
+    // A second help topic is `.bad` (exit 2), not silently accepted like the first.
+    try std.testing.expectEqual(.bad, classifyMeta(&.{ "help", "status", "peers" }));
+    try std.testing.expectEqual(.bad, classifyMeta(&.{ "help", "status", "status" }));
+    try std.testing.expectEqual(.bad, classifyMeta(&.{ "--help", "mount", "status" }));
     try std.testing.expectEqual(.bad, classifyMeta(&.{ "version", "status" }));
     try std.testing.expectEqual(.bad, classifyMeta(&.{ "version", "junk" }));
     try std.testing.expectEqual(.none, classifyMeta(&.{"mount"}));
