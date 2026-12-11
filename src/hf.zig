@@ -390,8 +390,8 @@ pub fn pull(
 /// listed digest (size already matched by the caller); with one, true only when
 /// the on-disk SHA-256 equals it. Open/read failures refuse the skip so `fetchOne`
 /// refetches (and surfaces any real origin error) instead of trusting the bytes.
-// ponytail: full rehash on every verified rerun trades bandwidth for local reads;
-// keep size-only skip only when no digest is listed.
+/// Full rehash on every verified rerun trades bandwidth for local reads;
+/// keep the size-only skip only when no digest is listed.
 fn presentMatchesListed(path: [*:0]const u8, entry: Entry, buf: []u8) bool {
     const want = entry.sha256 orelse return true;
     if (buf.len == 0) return false;

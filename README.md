@@ -33,7 +33,7 @@ Status: Linux only; tested on the target cluster (two DGX Spark nodes + ZFS/NFS 
 * **libfuse3** for dynamic builds (headers: `libfuse3-dev` / `fuse3-devel`; source builds use distro `libfuse3`). Sparks deploy `aarch64-linux-gnu.2.39` (Ubuntu 24.04 glibc); CI runs the full gate natively on `x86_64` and `aarch64` and cross-compiles that ABI. GitHub releases publish static single-file binaries (`x86_64-linux-musl`, `aarch64-linux-musl`: libfuse3 compiled in, no shared libraries) plus `aarch64-linux-gnu`, with `SHA256SUMS`, CycloneDX SBOM (`sbom.cdx.json`), and signed SLSA build-provenance attestation (`gh attestation verify <asset> --repo maci0/modelfs --signer-workflow maci0/modelfs/.github/workflows/release.yml`).
 * **Zig 0.17.1**, matching `minimum_zig_version` in `build.zig.zon` exactly (other versions rejected).
 * **Shared POSIX origin directory** visible to every node (NFS or equivalent).
-* **Contributing only:** `uv` + `shellcheck >= 0.10` on `PATH`, then `uv sync --frozen` creates the pinned `.venv` (`scripts/check.sh` refuses to run without it). Full steps: [CONTRIBUTING.md](CONTRIBUTING.md).
+* **Contributing only:** `uv` + `shellcheck >= 0.11.0` on `PATH`, then `uv sync --frozen` creates the pinned `.venv` (`scripts/check.sh` refuses to run without it). Full steps: [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Build
 
