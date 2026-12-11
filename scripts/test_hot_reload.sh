@@ -22,7 +22,9 @@ EOF
 cd "${ROOT_DIR}"
 
 PORT="${MF_HOTRELOAD_PORT:-19556}"
-W="${SCRATCH_DIR}/hot-reload"
+# mktemp -d is 0700 so the per-run PSK under ${W} is never recreated in a
+# world-traversable leftover dir from a prior run (unlike a fixed path).
+W="$(mktemp -d "${SCRATCH_DIR}/hot-reload-XXXXXX")"
 MNT="${W}/mnt"
 LOG="${W}/daemon.log"
 BIN="${W}/out/bin/modelfs"
@@ -35,6 +37,7 @@ fail() {
 }
 
 cleanup() {
+    rm -rf "${W}"
     if [[ -n "${holder}" ]] && kill -0 "${holder}" 2>/dev/null; then
         kill -KILL "${holder}" 2>/dev/null || true
         wait "${holder}" 2>/dev/null || true

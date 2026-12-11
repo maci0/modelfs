@@ -8,6 +8,7 @@
 ### Fixed - 2026-12-11
 - **`assert_static_elf` decodes little-endian ELF fields host-independently (`elf_le_uint` in `scripts/lib.sh`, `scripts/test_extract_fuse3_arm64.sh`).** `od -t u8/u2` decodes in host byte order, so a big-endian host misread `e_phoff`/`e_phentsize`/`e_phnum`, `PT_DYNAMIC.p_offset`, and dynamic tags/values and rejected valid static-PIE releases. Fields now assemble from `od -t x1` bytes; regression pin shims `od` to big-endian answers. LE hosts unchanged.
 - **Gate now probes GNU `od` capabilities instead of presence (`require_gnu_od` in `scripts/lib.sh`).** Verifies `od -An -t x1|u2|u8 -j -N` (used by `assert_aarch64_elf`/`assert_static_elf`) before ELF checks run; `require_gnu_tools`, `check.sh`, `cross_aarch64.sh`, and `build_static.sh` call it, so BusyBox/musl-userland hosts fail early naming GNU coreutils rather than mid-ELF-check. Pinned in `scripts/test_extract_fuse3_arm64.sh`; prerequisites in `CONTRIBUTING.md` now state the glibc/GNU-host requirement matching the README claim.
+- **`test_hot_reload.sh` keeps its per-run PSK in a 0700 `mktemp -d` dir (`scripts/test_hot_reload.sh`).** The fixed `SCRATCH_DIR/hot-reload` path recreated the PSK in a world-traversable leftover dir (644 window under umask 022); now per-run 0700 temp dir removed on exit trap, matching sibling harnesses. No daemon, wire, or test-behavior changes.
 
 ## [0.29.0] - 2026-12-09
 
