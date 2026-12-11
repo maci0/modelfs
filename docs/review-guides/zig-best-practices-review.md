@@ -36,15 +36,15 @@ proto -> piece             # proto reads piece's bitfield codec; same leaf group
 
 **B. Concern ownership.** Put code in its owning module. Recurring drift: path gates outside `proto.relOk`/`proto.relIsCluster` (no `store.relOk`), cache-artifact paths outside `Store` (`cacheMetaPath`, `sidecarPieceSize`, `manifestPath`, `manifestsDirPath`), wire helpers outside `proto.zig`, syscalls outside `sys.zig`. Any second copy -> P1 even if byte-correct.
 
-**C. The C door.** `src/c.h` is the sole header door, translated once in `build.zig`, reached via `c.zig`. New `@cImport` in `src/` -> P0. Hand-written C declaration in Zig instead of `c.h` -> P1 (silently drifts on vendored libfuse3 bumps). Exception: kernel ABI wire structs omitted by headers (`FuseInitMsg`-style), documented with a comment naming the mirrored ABI.
+**C. The C door.** `src/c.h` is the sole header door, translated once in `build.zig`, reached via `c.zig`. New `@cImport` in `src/` -> P0. Hand-written C declaration in Zig instead of `c.h` -> P1 (silently drifts on vendored libfuse3 bumps). Exception: kernel ABI wire structs omitted by headers (`FuseInHeader` in `src/fuse_fs.zig`, mirroring `linux/fuse.h`), documented with a comment naming the mirrored ABI.
 
 **D. Filenames.** Lowercase, one concern per file matching `docs/architecture.md`. Pattern names (`helpers.zig`, `util.zig`, `common.zig`) -> finding. `src/*.zig` missing from `src/root.zig` belongs to `zig-src-review.md` item 12.
 
-**E. Naming.** Types `PascalCase`, functions/variables `camelCase`, constants/module tunables `snake_case`, namespaces lowercase. Names state what they do (`relOk` gates, `distrust` drops marks, `healPiece` clears a mark to trigger refill); a name reading as its opposite -> P1 even without a behavior bug.
+**E. Naming.** Types `PascalCase`, functions/variables `camelCase`, constants/module tunables `snake_case`, namespaces lowercase. Names state what they do (`relOk` gates, `distrust` drops marks, `healPieceIfGen` clears a mark to trigger refill); a name reading as its opposite -> P1 even without a behavior bug.
 
 **F. No magic numbers.** Thresholds and tunables are named module constants with doc comments (`max_have_body_bytes`, `have_ttl_ms`, `manifest_retry_ms`, `max_inflight`, `max_status_age_secs`, `cache_data_mode`). Bare literal on policy -> P2; on security bound -> P1. Protocol/spec/ABI constants carry a comment citing the spec.
 
-**G. Comptime discipline.** A closed build-time set does not justify replacing runtime dispatch with `inline for`. Changing either direction requires traced callers plus a required compile-time op, reproduced diagnostic issue, or measured runtime cost while preserving behavior/testability. Keep existing justified uses (`commandList` comptime-built string in `src/main.zig`; `knownCommand` there is a plain runtime loop, not `inline for`; `fuzzcorpus.zig` framing). Single-instantiation generics belong to `abstractions-review.md` (count alone is not a finding).
+**G. Comptime discipline.** A closed build-time set does not justify replacing runtime dispatch with `inline for`. Changing either direction requires traced callers plus a required compile-time op, reproduced diagnostic issue, or measured runtime cost while preserving behavior/testability. Keep existing justified uses (`commandList` comptime-built string in `src/main.zig`; `parseCommand` there uses `inline for` over `std.enums.values(Command)`; `fuzzcorpus.zig` framing). Single-instantiation generics belong to `abstractions-review.md` (count alone is not a finding).
 
 **H. `@builtin` selection.** Provable from the value's range:
 

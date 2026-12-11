@@ -4,7 +4,7 @@ Summary: whether `AGENTS.md` works as instructions for AI coding agents
 
 Senior prompt engineer reviewing `AGENTS.md` (with `CLAUDE.md` pointer) as instructions for AI coding agents.
 
-Goal: evaluate whether `AGENTS.md` is an actionable rubric -- states what the binary is, what a correct change respects, which constraints are search-checkable, and where agents must stop. Distinct from `docs-drift-review.md` (code factual match), `zig-src-review.md`/`scripts-review.md` (enforcement in `src/`/`scripts/`), and the five other `src/` guides (`zig-src-review.md`, `zig-idiomatic-review.md`, `zig-best-practices-review.md`, `abstractions-review.md`, `net-send-review.md`). Do not review sibling prompts in this directory.
+Goal: evaluate whether `AGENTS.md` is an actionable rubric -- states what the binary is, what a correct change respects, which constraints are search-checkable, and where agents must stop. Distinct from `docs-drift-review.md` (code factual match), `zig-src-review.md`/`scripts-review.md` (enforcement in `src/`/`scripts/`), and the five `src/` guides (`zig-src-review.md`, `zig-idiomatic-review.md`, `zig-best-practices-review.md`, `abstractions-review.md`, `net-send-review.md`). Do not review sibling prompts in this directory.
 
 ## Execution contract
 
