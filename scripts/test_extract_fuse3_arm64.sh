@@ -151,6 +151,38 @@ grep -q 'without DF_1_PIE' <<<"${nopie_log}" \
     || fail "missing DF_1_PIE was not named: ${nopie_log}"
 echo "=== static ELF header check ok ==="
 
+# Little-endian fields must decode identically on a big-endian host: shim `od`
+# to answer host-endian (`-t u8/u2` big-endian) and require the good fixture
+# still verifies via explicit `od -t x1` assembly (`elf_le_uint` in lib.sh).
+echo "=== static ELF check on a simulated big-endian host ==="
+be_shim="${static_dir}/be-shim"
+mkdir -p "${be_shim}"
+real_od="$(command -v od)"
+cat >"${be_shim}/od" <<EOF
+#!/usr/bin/env python3
+import os, sys
+args, t, j, n, f = sys.argv[1:], None, None, None, None
+i = 0
+while i < len(args):
+    if args[i] == "-t": t = args[i + 1]; i += 2; continue
+    if args[i] == "-j": j = int(args[i + 1]); i += 2; continue
+    if args[i] == "-N": n = int(args[i + 1]); i += 2; continue
+    if not args[i].startswith("-"): f = args[i]
+    i += 1
+if t and t.startswith("u"):
+    size = int(t[1:]) // 8
+    data = open(f, "rb").read()
+    off = j or 0
+    print(int.from_bytes(data[off:off + (n or size)], "big"))
+else:
+    os.execv("${real_od}", ["od"] + args)
+EOF
+chmod +x "${be_shim}/od"
+# shellcheck disable=SC2310 # assert_static_elf returns explicitly, never relies on set -e
+PATH="${be_shim}:${PATH}" assert_static_elf "${static_dir}/good" 3e00 && be_rc=0 || be_rc=$?
+[[ "${be_rc}" -eq 0 ]] || fail "assert_static_elf rejected a good LE ELF under a big-endian host od (od -t u8/u2 regression)"
+echo "=== static ELF check on a simulated big-endian host ok ==="
+
 fixture="$(mktemp -d "${SCRATCH_DIR}/fuse-manifest-test.XXXXXX")"
 trap 'rm -rf "${fixture}"' EXIT
 cp "${ROOT_DIR}/build.zig" "${ROOT_DIR}/build.zig.zon" "${fixture}/"

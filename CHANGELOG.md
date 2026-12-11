@@ -5,6 +5,9 @@
 ### Documentation - 2026-12-11
 - **Threat model and security policy reconciled with `v0.28.0` code (`docs/threat-model.md`, `SECURITY.md`).** Corrected cache-root 0700 tightening (`Store.ensureLayout`/`tightenCacheDir` in `src/store.zig`, B4), self-update `O_EXCL` staging (`replaceVerifiedPath` in `src/update.zig`, B7), added `modelfs pull` LFS SHA-256 verify (`listedSha256`/`fetchOne` in `src/hf.zig`, B6) and https downgrade refusal (`fetchNoRedirectLeak` in `src/httpfetch.zig`), and bumped Last reviewed to 2026-12-11. No runtime changes.
 
+### Fixed - 2026-12-11
+- **`assert_static_elf` decodes little-endian ELF fields host-independently (`elf_le_uint` in `scripts/lib.sh`, `scripts/test_extract_fuse3_arm64.sh`).** `od -t u8/u2` decodes in host byte order, so a big-endian host misread `e_phoff`/`e_phentsize`/`e_phnum`, `PT_DYNAMIC.p_offset`, and dynamic tags/values and rejected valid static-PIE releases. Fields now assemble from `od -t x1` bytes; regression pin shims `od` to big-endian answers. LE hosts unchanged.
+
 ## [0.29.0] - 2026-12-09
 
 ### Documentation - 2026-12-09

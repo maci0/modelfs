@@ -256,8 +256,24 @@ require_gnu_dd() {
     fi
 }
 
-# Return 0 if $1 is a 64-bit LE ELF with EM_AARCH64 (raw od bytes, not file(1));
-# safe under &&/|| without set -e.
+# Print the unsigned little-endian integer of $3 bytes at offset $2 in file $1.
+# Assembles `od -t x1` bytes explicitly: `od -t u8/u2` decodes in host byte
+# order, so a big-endian host misreads every little-endian ELF field.
+elf_le_uint() {
+    local file="$1" off="$2" n="$3" hex byte i val=0
+    hex="$(od -An -t x1 -j "${off}" -N "${n}" "${file}")" || return 1
+    hex="${hex//[[:space:]]/}"
+    hex="$(printf '%s' "${hex}" | tr '[:upper:]' '[:lower:]')"
+    [[ "${#hex}" -eq $(( 2 * n )) ]] || return 1
+    for ((i = 0; i < n; i++)); do
+        byte="${hex:$(( 2 * i )):2}"
+        val=$(( val + ((16#${byte}) << (8 * i)) ))
+    done
+    printf '%s\n' "${val}"
+}
+
+# Return 0 if $1 is a 64-bit LE ELF with EM_AARCH64 (raw `od -t x1` bytes via
+# `elf_le_uint`, not file(1)); safe under &&/|| without set -e.
 assert_aarch64_elf() {
     local bin="$1" ident machine
     ident="$(od -An -t x1 -N 6 "${bin}")" || return 1
@@ -302,12 +318,9 @@ assert_static_elf() {
         echo "wrong machine (e_machine ${machine}, want ${machine_want}): ${bin}" >&2
         return 1
     fi
-    phoff="$(od -An -t u8 -j 32 -N 8 "${bin}")" || return 1
-    phoff="${phoff//[[:space:]]/}"
-    phentsize="$(od -An -t u2 -j 54 -N 2 "${bin}")" || return 1
-    phentsize="${phentsize//[[:space:]]/}"
-    phnum="$(od -An -t u2 -j 56 -N 2 "${bin}")" || return 1
-    phnum="${phnum//[[:space:]]/}"
+    phoff="$(elf_le_uint "${bin}" 32 8)" || return 1
+    phentsize="$(elf_le_uint "${bin}" 54 2)" || return 1
+    phnum="$(elf_le_uint "${bin}" 56 2)" || return 1
     for ((i = 0; i < phnum; i++)); do
         off=$(( phoff + i * phentsize ))
         ptype="$(od -An -t x1 -j "${off}" -N 4 "${bin}")" || return 1
@@ -331,8 +344,7 @@ assert_static_elf() {
                 ;;
             02000000)
                 saw_dyn=1
-                dyn_off="$(od -An -t u8 -j $(( off + 8 )) -N 8 "${bin}")" || return 1
-                dyn_off="${dyn_off//[[:space:]]/}"
+                dyn_off="$(elf_le_uint "${bin}" $(( off + 8 )) 8)" || return 1
                 ;;
             *) ;;
         esac
@@ -357,11 +369,9 @@ assert_static_elf() {
     # DT_NEEDED=1 (forbidden), DT_BIND_NOW=24, DT_FLAGS=30 (DF_BIND_NOW=0x8),
     # DT_FLAGS_1=0x6ffffffb (DF_1_NOW=0x1, DF_1_PIE=0x08000000).
     for ((i = 0; i < 4096; i++)); do
-        dtag="$(od -An -t u8 -j $(( dyn_off + i * 16 )) -N 8 "${bin}")" || return 1
-        dtag="${dtag//[[:space:]]/}"
+        dtag="$(elf_le_uint "${bin}" $(( dyn_off + i * 16 )) 8)" || return 1
         [[ "${dtag}" == "0" ]] && break
-        dval="$(od -An -t u8 -j $(( dyn_off + i * 16 + 8 )) -N 8 "${bin}")" || return 1
-        dval="${dval//[[:space:]]/}"
+        dval="$(elf_le_uint "${bin}" $(( dyn_off + i * 16 + 8 )) 8)" || return 1
         if [[ "${dtag}" == "1" ]]; then
             echo "not static: DT_NEEDED present in the dynamic table: ${bin}" >&2
             return 1
