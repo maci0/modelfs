@@ -7358,8 +7358,10 @@ test "cli json mode reports usage as the last stderr line" {
         defer parsed.deinit();
         const body = parsed.value.object.get("error").?.object;
         try std.testing.expectEqualStrings("usage", body.get("kind").?.string);
-        try std.testing.expect(body.get("message").?.string.len > 0);
-        try std.testing.expect(body.get("hint") != null);
+        // Exact message: a length-only check lets a wrong/empty-substitution
+        // message through (e.g. "unknown command \"\"" for input `nope`).
+        try std.testing.expectEqualStrings("unknown command \"nope\" (want mount, status, peers, pin, pins, unpin, verify, dupes, pull, update, config, schema, version, help)", body.get("message").?.string);
+        try std.testing.expectEqualStrings("see 'modelfs help'", body.get("hint").?.string);
     }
     // Bad flag value in JSON mode emits one error object on stderr and empty stdout.
     out.clearRetainingCapacity();

@@ -1561,7 +1561,17 @@ test "lease json roundtrip" {
     try std.testing.expectError(error.LeaseStringUnclean, formatLease(&tight, "a\x7fb", 1710000060, &single));
     try std.testing.expectError(error.LeaseStringUnclean, formatLease(&tight, "spark1", 1710000060, &[_]LeaseAddr{.{ .ip = "\xff", .port = default_port }}));
     // Valid UTF-8 passes here; `discover.validId` is the ASCII gate at publish.
-    try std.testing.expect((try formatLease(&tight, "caf\xc3\xa9", 1710000060, &single)).len > 0);
+    // Exact bytes: verbatim id embedding must survive, and the lease must parse back.
+    {
+        const cafe = try formatLease(&tight, "caf\xc3\xa9", 1710000060, &single);
+        try std.testing.expectEqualStrings(
+            "{\"id\":\"caf\xc3\xa9\",\"until\":1710000060,\"addrs\":[{\"ip\":\"192.168.0.11\",\"port\":18080,\"mbps\":7}]}",
+            cafe,
+        );
+        const back = try parseLease(std.testing.allocator, cafe);
+        defer back.deinit();
+        try std.testing.expectEqualStrings("caf\xc3\xa9", back.value.id);
+    }
 }
 
 const seed_lease_ok = fuzzcorpus.entry("{\"id\":\"spark1\",\"until\":1710000060,\"addrs\":[{\"ip\":\"192.168.100.1\",\"port\":18080,\"mbps\":200000},{\"ip\":\"192.168.0.11\",\"port\":18080,\"mbps\":10000}]}");

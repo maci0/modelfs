@@ -5394,26 +5394,59 @@ test "Server worker pool runs every concurrent job exactly once" {
     const srv = try TestServer.start(gpa, origin_d, cache_d, 16, "secret");
     defer srv.stop();
 
-    // Batch sizes across 1, <ring, and full ring: every wrong-PSK job must
-    // run exactly once (exact `http_unauthorized` delta catches drops/replays).
-    // Batches above `max_inflight` are refused at accept (counted in
-    // `http_dropped`, covered by the inflight-cap test), so they cannot be
-    // queued here; seeding 31 at once raced the cap and flaked on slow hosts.
-    const req = "GET /ping HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer wrong\r\nConnection: close\r\n\r\n";
-    for ([_]usize{ 1, 7, Server.max_inflight, Server.max_inflight - 1 }) |n_jobs| {
-        const before = srv.store.stats.http_unauthorized.load(.monotonic);
-        var clients: [31]c_int = undefined;
-        var addr = loopbackAddr(srv.port());
-        for (clients[0..n_jobs]) |*fd| {
-            fd.* = c.socket(c.AF_INET, c.SOCK_STREAM, 0);
-            try std.testing.expect(fd.* >= 0);
-            try std.testing.expectEqual(@as(i32, 0), sys.connectIn(std.testing.io, fd.*, &addr, 5000));
-            try std.testing.expect(sys.writeAll(fd.*, req) == @as(isize, @intCast(req.len)));
-        }
-        defer for (clients[0..n_jobs]) |fd| sys.close(fd);
+    // Deterministic pool scaling: no live accept loop. Each batch dispatches
+    // socketpair jobs straight to dispatchConn while a gate file's mu is held,
+    // so every correct-PSK /have handler blocks inside serveHave until the
+    // gate releases. With all workers busy and queued work ahead, each
+    // dispatchCond must spawn a new worker until max_inflight -- spawning no
+    // longer depends on accept/thread scheduling winning a race.
+    srv.server.running.store(false, .release);
+    if (srv.accept_thread) |t| {
+        t.join();
+        srv.accept_thread = null;
+    }
+    // Gate file for /have handlers.
+    var pbuf: [c.PATH_MAX]u8 = undefined;
+    const gate_z = try sys.joinZ(&pbuf, origin_d, "gate.bin");
+    try std.testing.expectEqual(@as(i32, 0), sys.writeFile(gate_z, "0123456789abcdef"));
+    const gate_file = try srv.store.get("gate.bin", 16, 1_000);
+    defer srv.store.releaseFile(gate_file);
 
-        // Wait for the batch to fully drain: a job still queued beside a
-        // live worker would run during the next batch and smear the count.
+    const req = "GET /have?path=gate.bin HTTP/1.1\r\nAuthorization: Bearer secret\r\n\r\n";
+    for ([_]usize{ 1, 7, Server.max_inflight }) |n_jobs| {
+        // Hold gate.mu: serveHave acquires it, so dispatched handlers block.
+        gate_file.mu.lockUncancelable(std.testing.io);
+        const before_ok = srv.store.stats.http_ok.load(.monotonic);
+        var pairs: [Server.max_inflight][2]c_int = undefined;
+        for (pairs[0..n_jobs]) |*pair| {
+            try std.testing.expectEqual(@as(c_int, 0), c.socketpair(c.AF_UNIX, c.SOCK_STREAM, 0, pair));
+            _ = sys.setSockTimeout(pair[1], 5000);
+            try std.testing.expect(sys.writeAll(pair[0], req) == @as(isize, @intCast(req.len)));
+            _ = c.shutdown(pair[0], c.SHUT_WR);
+            _ = srv.server.http_inflight.fetchAdd(1, .monotonic);
+            dispatchConn(&srv.server, pair[1], std.mem.zeroes(c.struct_sockaddr_in));
+            pair[1] = -2; // ownership transferred to pool (closed by handleConn)
+        }
+        // By construction every dispatch past the first spawned a worker:
+        // handlers are all blocked on gate.mu, so idle workers cannot cover
+        // queued work. Wait until spawned reaches n_jobs (cap: max_inflight).
+        {
+            const deadline = sys.monoMs(std.testing.io) +| 10_000;
+            var scaled = false;
+            while (sys.monoMs(std.testing.io) < deadline) {
+                srv.server.pool_mu.lockUncancelable(std.testing.io);
+                const spawned = srv.server.pool_spawned;
+                srv.server.pool_mu.unlock(std.testing.io);
+                if (spawned >= @as(u32, @intCast(n_jobs))) {
+                    scaled = true;
+                    break;
+                }
+                sys.sleepMs(std.testing.io, 1);
+            }
+            gate_file.mu.unlock(std.testing.io);
+            try std.testing.expect(scaled);
+        }
+        // Release gate, drain fully, then assert exactly-once via http_ok.
         const deadline = sys.monoMs(std.testing.io) +| 10_000;
         var done = false;
         while (sys.monoMs(std.testing.io) < deadline) {
@@ -5421,22 +5454,25 @@ test "Server worker pool runs every concurrent job exactly once" {
             const len = srv.server.pool_len;
             srv.server.pool_mu.unlock(std.testing.io);
             const inflight = srv.server.http_inflight.load(.monotonic);
-            const cnt = srv.store.stats.http_unauthorized.load(.monotonic);
-            if (len == 0 and inflight == 0 and cnt - before == n_jobs) {
+            const cnt = srv.store.stats.http_ok.load(.monotonic);
+            if (len == 0 and inflight == 0 and cnt - before_ok == n_jobs) {
                 done = true;
                 break;
             }
-            // A double-run overshoots as soon as it lands; fail at once
-            // instead of draining into the surrounding test.
-            if (cnt - before > n_jobs) break;
+            if (cnt - before_ok > n_jobs) break;
             sys.sleepMs(std.testing.io, 1);
         }
+        for (pairs[0..n_jobs]) |pair| {
+            var drain: [64]u8 = undefined;
+            while (sys.readOnce(pair[0], &drain) catch @as(isize, 0) > 0) {}
+            sys.close(pair[0]);
+        }
         try std.testing.expect(done);
-
-        // Pool scaling is covered by the dedicated scaling test below, which
-        // blocks a worker so queued jobs cannot drain on one thread. Here a
-        // fast drain on a single worker is legitimate (`pool_idle < pool_len`
-        // at dispatch decides spawning), so no spawn-count assertion.
+        // Pool must actually have scaled beyond 1 worker.
+        srv.server.pool_mu.lockUncancelable(std.testing.io);
+        const spawned = srv.server.pool_spawned;
+        srv.server.pool_mu.unlock(std.testing.io);
+        if (n_jobs > 1) try std.testing.expect(spawned > 1);
     }
 }
 
