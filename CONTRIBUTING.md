@@ -51,12 +51,13 @@ CI also runs native `check-aarch64`, `cross-aarch64`, both `static-linux` musl s
 ```bash
 zig build test --summary all           # full unit suite
 zig build test -Dtest-filter=relOk     # only tests whose names contain this substring
+zig build test -Dtest-filter=peer.test # only tests declared in src/peer.zig (file substring)
 zig build test --watch                 # rebuild and re-run on change
 zig build fmt                          # apply zig fmt (check.sh only --checks)
 .venv/bin/ruff format                  # apply pinned ruff format (check.sh only --checks)
 ```
 
-Unit tests live beside code in `src/*.zig`; a new file runs only after importing it in [src/root.zig](src/root.zig). `-Dtest-filter=` matches test *names* across the import graph, not file names (`-Dtest-filter=relOk` matches `relOk` tests; a module name misses most tests). `zig build test` also links `modelfs` and enforces PIE, full RELRO, `BIND_NOW`, non-executable stack, and no `DT_RPATH`/`DT_RUNPATH`. `--watch` exits non-zero on first failure.
+Unit tests live beside code in `src/*.zig`; a new file runs only after importing it in [src/root.zig](src/root.zig). `-Dtest-filter=` matches test *names* across the import graph (`-Dtest-filter=relOk` matches `relOk` tests). Test names are file-qualified (`peer.test.…`, `sys.test.…`), so `-Dtest-filter=peer.test` runs only the tests declared in `src/peer.zig` — the fast loop for one edited file; a bare module name (`peer`) also matches, but pulls in tests mentioning it by name. `zig build test` also links `modelfs` and enforces PIE, full RELRO, `BIND_NOW`, non-executable stack, and no `DT_RPATH`/`DT_RUNPATH`. `--watch` exits non-zero on first failure.
 
 ## End-to-end suites
 

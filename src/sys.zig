@@ -180,7 +180,10 @@ pub fn appendExt(buf: []u8, src: [*:0]const u8, ext: []const u8) ![*:0]u8 {
     return buf[0 .. base.len + ext.len :0];
 }
 
-/// `mkdir -p`: existing dirs succeed; planted non-dirs fail `-ENOTDIR` and symlinks `-ELOOP`.
+/// `mkdir -p`: existing dirs succeed; planted final symlinks/non-dirs fail
+/// `-ELOOP`/`-ENOTDIR`. Ancestor symlinks pass (kernel resolves them on
+/// `mkdir`); only the final component is link-checked, so cloned/symlinked
+/// worktrees and `/workspace -> /agent/...`-style mounts work.
 pub fn mkdirAll(path: []const u8, mode: c.mode_t) i32 {
     var tmp: [c.PATH_MAX]u8 = undefined;
     if (path.len == 0 or path.len >= tmp.len) return -c.ENAMETOOLONG;
@@ -198,20 +201,22 @@ pub fn mkdirAll(path: []const u8, mode: c.mode_t) i32 {
                 tmp[i] = save;
                 return -e;
             }
-            var st: c.struct_stat = undefined;
-            const lst = lstatPath(tmp[0..i :0], &st);
-            if (lst != 0) {
-                tmp[i] = save;
-                return lst;
-            }
-            const kind = st.st_mode & c.S_IFMT;
-            if (kind == c.S_IFLNK) {
-                tmp[i] = save;
-                return -c.ELOOP;
-            }
-            if (kind != c.S_IFDIR) {
-                tmp[i] = save;
-                return -c.ENOTDIR;
+            if (i == path.len) {
+                var st: c.struct_stat = undefined;
+                const lst = lstatPath(tmp[0..i :0], &st);
+                if (lst != 0) {
+                    tmp[i] = save;
+                    return lst;
+                }
+                const kind = st.st_mode & c.S_IFMT;
+                if (kind == c.S_IFLNK) {
+                    tmp[i] = save;
+                    return -c.ELOOP;
+                }
+                if (kind != c.S_IFDIR) {
+                    tmp[i] = save;
+                    return -c.ENOTDIR;
+                }
             }
         }
         tmp[i] = save;
@@ -1010,7 +1015,8 @@ pub fn deleteTree(io: std.Io, path: []const u8) void {
 }
 
 /// Creates a unique test fixture dir `.zig-cache/tmp/<name>-<sec>-<pid>-<seq>`
-/// (`pid` isolates concurrent processes; atomic `seq` isolates same-second calls).
+/// (`pid` isolates concurrent processes; atomic `seq` isolates same-second calls;
+/// relative path so symlinked checkout ancestors never enter `mkdirAll`).
 /// Remove with `deleteTree`.
 var scratch_seq: std.atomic.Value(u64) = .init(0);
 pub fn scratchDir(buf: []u8, name: []const u8) ![]const u8 {
@@ -1082,6 +1088,17 @@ test "mkdirAll twice converges and refuses a file or symlink at the name" {
     const link = try std.mem.print(&lb, "{s}/planted", .{scratch});
     try std.testing.expectEqual(@as(i32, 0), c.symlink("a", try toZ(&lz, link)));
     try std.testing.expectEqual(@as(i32, -c.ELOOP), mkdirAll(link, 0o755));
+
+    // Ancestor symlink passes (kernel resolves it); only the final
+    // component is link-checked. Symlinked worktrees (e.g. /workspace ->
+    // /agent/...) carry cache/origin paths through a linked ancestor.
+    var vb: [256]u8 = undefined;
+    var vz: [256]u8 = undefined;
+    const via_link = try std.mem.print(&vb, "{s}/planted/via/b", .{scratch});
+    try std.testing.expectEqual(@as(i32, 0), mkdirAll(via_link, 0o755));
+    var vst: c.struct_stat = undefined;
+    try std.testing.expectEqual(@as(i32, 0), statPath(try toZ(&vz, via_link), &vst));
+    try std.testing.expectEqual(@as(c.mode_t, c.S_IFDIR), vst.st_mode & c.S_IFMT);
 }
 
 test "errno follows a failed libc call" {

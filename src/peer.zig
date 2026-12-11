@@ -5357,10 +5357,13 @@ test "Server worker pool runs every concurrent job exactly once" {
     const srv = try TestServer.start(gpa, origin_d, cache_d, 16, "secret");
     defer srv.stop();
 
-    // Batch sizes across 1, <ring, full ring, and >ring: every wrong-PSK job
-    // must run exactly once (exact `http_unauthorized` delta catches drops/replays).
+    // Batch sizes across 1, <ring, and full ring: every wrong-PSK job must
+    // run exactly once (exact `http_unauthorized` delta catches drops/replays).
+    // Batches above `max_inflight` are refused at accept (counted in
+    // `http_dropped`, covered by the inflight-cap test), so they cannot be
+    // queued here; seeding 31 at once raced the cap and flaked on slow hosts.
     const req = "GET /ping HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer wrong\r\nConnection: close\r\n\r\n";
-    for ([_]usize{ 1, 7, Server.max_inflight, Server.max_inflight - 1, 31 }) |n_jobs| {
+    for ([_]usize{ 1, 7, Server.max_inflight, Server.max_inflight - 1 }) |n_jobs| {
         const before = srv.store.stats.http_unauthorized.load(.monotonic);
         var clients: [31]c_int = undefined;
         var addr = loopbackAddr(srv.port());

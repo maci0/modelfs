@@ -27,6 +27,7 @@ answers --help):
   .venv/bin/ruff format                     apply pinned ruff format
   zig build test                            unit tests
   zig build test -Dtest-filter=relOk        tests whose names contain this substring
+  zig build test -Dtest-filter=peer.test    tests declared in src/peer.zig (file-qualified name)
   zig build test --watch                    rebuild and re-run on change (exits non-zero on first failure)
   zig build check                           this script
   zig build ci / ./scripts/ci.sh            host-runnable CI jobs (this, aarch64 cross, this host's static leg, repro; see ci.sh --help)

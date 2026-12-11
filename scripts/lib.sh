@@ -2,7 +2,7 @@
 # Shared helper library for scripts using ROOT_DIR/SCRATCH_DIR (standalone alarm/installer
 # scripts omit it). Resolves ROOT_DIR by walking up to build.zig.zon.
 
-ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 while [[ ! -f "${ROOT_DIR}/build.zig.zon" ]]; do
     if [[ "${ROOT_DIR}" == "/" || -z "${ROOT_DIR}" ]]; then
         echo "cannot find build.zig.zon above ${BASH_SOURCE[0]}" >&2
