@@ -101,6 +101,9 @@ jobs:
         run: |
           # shellcheck disable=SC1091 # stdin lint cannot follow; lib.sh is in-tree
           source ./scripts/lib.sh
+          pin_zig_caches
+          pin_source_date_epoch
+          export LC_ALL=C TZ=UTC
           static_test_flags "${{ matrix.target }}"
           zig build test "${STATIC_TEST_FLAGS[@]}"
       - name: Build and verify the static single-file binary

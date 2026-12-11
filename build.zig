@@ -394,6 +394,13 @@ pub fn build(b: *std.Build) void {
         .use_lld = true,
         .filters = if (test_filter) |f| &.{f} else &.{},
     });
+    // Mirror exe hardening at link level (module flags alone leave PIE/RELRO/
+    // build-id to Zig defaults, and DT_RPATH could embed -Dfuse-lib paths).
+    unit.pie = true;
+    unit.link_z_relro = true;
+    unit.link_z_lazy = false;
+    unit.each_lib_rpath = false;
+    unit.build_id = .none;
     const run_unit = b.addRunArtifact(unit);
     test_step.dependOn(&run_unit.step);
 }

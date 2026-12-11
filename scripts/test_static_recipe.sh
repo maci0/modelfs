@@ -286,5 +286,15 @@ grep -Fq 'SOURCE_DATE_EPOCH=1234567890 zig build' "${ROOT_DIR}/scripts/repro_che
 # shellcheck disable=SC2016 # literal harness text, not an expansion here
 grep -Fq 'SOURCE_DATE_EPOCH=1704067200' "${ROOT_DIR}/scripts/run_vm_cluster_e2e.sh" \
     || fail "run_vm_cluster_e2e.sh guest zig build does not pin SOURCE_DATE_EPOCH"
+# Inline CI test steps must pin caches/epoch/locale like require_zig, or the
+# test binary floats on runner wall clock, locale, and ~/.cache/zig.
+for wf in ".github/workflows/ci.yml" ".github/workflows/release.yml"; do
+    grep -Fq 'pin_source_date_epoch' "${ROOT_DIR}/${wf}" \
+        || fail "${wf} inline zig build test lacks pin_source_date_epoch"
+    grep -Fq 'pin_zig_caches' "${ROOT_DIR}/${wf}" \
+        || fail "${wf} inline zig build test lacks pin_zig_caches"
+    grep -Fq 'export LC_ALL=C TZ=UTC' "${ROOT_DIR}/${wf}" \
+        || fail "${wf} inline zig build test lacks LC_ALL=C/TZ=UTC pin"
+done
 
 echo "=== static test recipe pinned ok ==="
