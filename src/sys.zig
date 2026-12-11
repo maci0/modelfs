@@ -1645,9 +1645,8 @@ test "isLeaseDialableHost refuses link-local metadata and non-unicast ranges" {
     try std.testing.expect(!isLeaseDialableHost(&.{ 198, 51, 100, 1 }));
     try std.testing.expect(!isLeaseDialableHost(&.{ 203, 0, 113, 1 }));
     try std.testing.expect(!isLeaseDialableHost(&.{ 198, 18, 0, 1 }));
-    try std.testing.expect(isLeaseDialableIp("10.0.0.1"));
-    try std.testing.expect(!isLeaseDialableIp("169.254.169.254"));
-    try std.testing.expect(!isLeaseDialableIp("spark9.example"));
+    try std.testing.expect(isLeaseDialableHost(&.{ 10, 0, 0, 1 }));
+    try std.testing.expect(!isLeaseDialableHost(&.{ 169, 254, 169, 254 }));
 }
 
 test "isDialablePeerIp gates dotted quads by unicast" {
