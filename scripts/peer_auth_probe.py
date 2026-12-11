@@ -16,8 +16,9 @@ MAX_PORT = 65535
 
 
 def _parse_port(port_s: str) -> int | None:
-    # ASCII digits only: str.isdigit() also accepts Unicode digits (some crash
-    # int(), e.g. '²'; others parse, e.g. Arabic-Indic), unlike Zig parseStrictUint.
+    # ASCII digits only (matching daemon `parseStrictUint`): `str.isdigit()`
+    # also accepts Unicode digits (some crash `int()`, e.g. '²'; others parse,
+    # e.g. Arabic-Indic, fullwidth), silently accepting forms the daemon refuses.
     if not port_s or not port_s.isascii() or not port_s.isdigit():
         return None
     port = int(port_s)

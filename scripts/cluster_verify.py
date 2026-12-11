@@ -23,7 +23,10 @@ READY_TIMEOUT_S = 30.0
 
 def _strict_int(s: str) -> int:
     # Strict ASCII decimal like Zig parseStrictUint / peer_auth_probe._parse_port:
-    # int() alone accepts '+18080', ' 18080 ', '1_8080', and Unicode digits.
+    # bare `int()` accepts '+18080', ' 18080 ', '1_8080', signs, surrounding
+    # whitespace, and non-ASCII digits (`str.isdigit()` accepts Unicode digits
+    # `int()` rejects, e.g. superscript two, or silently accepts, e.g.
+    # Arabic-Indic) that the daemon refuses.
     if not s or not s.isascii() or not s.isdigit():
         raise ValueError(s)
     return int(s)

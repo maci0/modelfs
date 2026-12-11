@@ -1960,21 +1960,90 @@ fn writeStatusTable(io: std.Io, gpa: std.mem.Allocator, blob: []const u8) bool {
     return true;
 }
 
-/// Code-point count of valid UTF-8 `s` (`s.len` bytes on invalid input, matching
-/// the old byte-counted `{s:<16}` pad for non-UTF-8 keys).
-fn utf8CodePointCount(s: []const u8) usize {
+/// Terminal display width of valid UTF-8 `s`, capped at 2: CJK/wide and
+/// fullwidth scalars count 2, combining marks (incl. variation selectors)
+/// count 0, everything else 1; invalid input falls back to byte count
+/// (matching the old `{s:<16}` pad for non-UTF-8 keys). Code points alone
+/// misalign: 2-code-point CJK needs 4 columns, NFD `cafe\u{301}` needs 4 not 5.
+fn utf8DisplayWidth(s: []const u8) usize {
     var it = std.unicode.Utf8View.init(s) catch return s.len;
     var iter = it.iterator();
     var n: usize = 0;
-    while (iter.nextCodepoint() != null) n += 1;
+    while (iter.nextCodepoint()) |cp| {
+        if (isWideCodepoint(cp)) {
+            n += 2;
+        } else if (!isZeroWidthCodepoint(cp)) {
+            n += 1;
+        }
+    }
     return n;
 }
 
-/// `{s:<width}` pads by bytes, so a 2-code-point CJK key got 10 spaces instead
-/// of 14 and misaligned the value column; pad by code points instead.
+fn isWideCodepoint(cp: u21) bool {
+    // East Asian Wide/Fullwidth ranges (wcwidth table).
+    return (cp >= 0x1100 and cp <= 0x115f) or
+        (cp >= 0x2329 and cp <= 0x232a) or
+        (cp >= 0x2e80 and cp <= 0x303e) or
+        (cp >= 0x3041 and cp <= 0xa4cf) or
+        (cp >= 0xac00 and cp <= 0xd7a3) or
+        (cp >= 0xf900 and cp <= 0xfaff) or
+        (cp >= 0xfe10 and cp <= 0xfe19) or
+        (cp >= 0xfe30 and cp <= 0xfe6f) or
+        (cp >= 0xff00 and cp <= 0xff60) or
+        (cp >= 0xffe0 and cp <= 0xffe6) or
+        (cp >= 0x1f300 and cp <= 0x1f64f) or
+        (cp >= 0x1f900 and cp <= 0x1f9ff) or
+        (cp >= 0x20000 and cp <= 0x3fffd);
+}
+
+fn isZeroWidthCodepoint(cp: u21) bool {
+    // Combining marks, variation selectors, ZWJ/ZWNJ, and format controls
+    // occupy no column. `containsControl` already withholds most Cf via
+    // `displayName`, but ordinary combining marks (e.g. U+0301) reach here.
+    return (cp >= 0x0300 and cp <= 0x036f) or
+        (cp >= 0x0483 and cp <= 0x0489) or
+        (cp >= 0x0591 and cp <= 0x05bd) or
+        cp == 0x05bf or
+        (cp >= 0x05c1 and cp <= 0x05c2) or
+        (cp >= 0x05c4 and cp <= 0x05c7) or
+        (cp >= 0x0610 and cp <= 0x061a) or
+        (cp >= 0x064b and cp <= 0x065f) or
+        cp == 0x0670 or
+        (cp >= 0x06d6 and cp <= 0x06dc) or
+        (cp >= 0x0e31 and cp <= 0x0e3a) or
+        (cp >= 0x0e47 and cp <= 0x0e4e) or
+        (cp >= 0x200b and cp <= 0x200f) or
+        (cp >= 0x202a and cp <= 0x202e) or
+        (cp >= 0x2060 and cp <= 0x2064) or
+        (cp >= 0x20d0 and cp <= 0x20f0) or
+        (cp >= 0xfe00 and cp <= 0xfe0f) or
+        (cp >= 0xfe20 and cp <= 0xfe2f) or
+        (cp >= 0x1f3fb and cp <= 0x1f3ff) or
+        (cp >= 0xe0100 and cp <= 0xe01ef);
+}
+
+/// Longest prefix of `s` at most `max_bytes` long that does not split a
+/// UTF-8 sequence. Invalid bytes pass through byte-exact: a straddled lead
+/// byte retreats to its boundary so echoed diagnostics stay valid UTF-8.
+fn utf8Prefix(s: []const u8, max_bytes: usize) []const u8 {
+    if (s.len <= max_bytes) return s;
+    var end = max_bytes;
+    // Retreat past continuation bytes to the sequence start, then drop a
+    // straddled sequence whole (lead byte plus any continuation bytes).
+    while (end > 0 and (s[end] & 0xc0) == 0x80) end -= 1;
+    if (end > 0 and end < s.len) {
+        const seq_len = std.unicode.utf8ByteSequenceLength(s[end]) catch 0;
+        if (seq_len > 1 and end + seq_len > max_bytes) return s[0..end];
+        if (seq_len == 0 and (s[end] & 0x80) != 0) return s[0..end];
+    }
+    return s[0..end];
+}
+
+/// `{s:<width}` pads by bytes and code-point count misaligns wide/combining
+/// keys; pad by display width instead.
 fn printPaddedCell(io: std.Io, gpa: std.mem.Allocator, key: []const u8, shown: []const u8) bool {
     const shown_key = proto.displayName(key);
-    const pad = 16 -| utf8CodePointCount(shown_key);
+    const pad = 16 -| utf8DisplayWidth(shown_key);
     if (pad == 0) return printOut(io, gpa, "{s} {s}\n", .{ shown_key, shown });
     var spaces_buf: [16]u8 = @splat(' ');
     const spaces = spaces_buf[0..pad];
@@ -2028,26 +2097,54 @@ test "json string bytes escape non-UTF-8 paths as strings" {
     try std.testing.expectEqualStrings("\"a\\u00c3\"", trunc);
 }
 
-test "status text table pads keys by code points, not bytes" {
+test "status text table pads keys by display width, not bytes or code points" {
     const gpa = std.testing.allocator;
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(gpa);
     captured_stdout = &out;
     defer captured_stdout = null;
-    // 2-codepoint CJK key (6 bytes): 14 pad spaces + separator = value at column 17.
+    // Wide CJK key (2 code points, 6 bytes, width 4): 12 pad + separator.
     try std.testing.expect(writeStatusTable(std.testing.io, gpa, "{\"权重\":1}"));
-    try std.testing.expect(std.mem.find(u8, out.items, "权重               1") != null);
+    try std.testing.expect(std.mem.find(u8, out.items, "权重             1") != null);
+    out.clearRetainingCapacity();
+    // NFD key `cafe` + U+0301 (5 code points, width 4): same padding as NFC.
+    try std.testing.expect(writeStatusTable(std.testing.io, gpa, "{\"cafe\\u0301\":1}"));
+    try std.testing.expect(std.mem.find(u8, out.items, "cafe\u{301}             1") != null);
     out.clearRetainingCapacity();
     // ASCII keys unchanged.
     try std.testing.expect(writeStatusTable(std.testing.io, gpa, "{\"id\":\"n1\"}"));
     try std.testing.expect(std.mem.find(u8, out.items, "id               n1") != null);
 }
 
-test "utf8CodePointCount counts code points and falls back to bytes on invalid UTF-8" {
-    try std.testing.expectEqual(@as(usize, 4), utf8CodePointCount("café"));
-    try std.testing.expectEqual(@as(usize, 2), utf8CodePointCount("权重"));
-    try std.testing.expectEqual(@as(usize, 0), utf8CodePointCount(""));
-    try std.testing.expectEqual(@as(usize, 3), utf8CodePointCount("a\xffb"));
+test "utf8DisplayWidth counts columns and falls back to bytes on invalid UTF-8" {
+    try std.testing.expectEqual(@as(usize, 4), utf8DisplayWidth("café"));
+    try std.testing.expectEqual(@as(usize, 4), utf8DisplayWidth("权重"));
+    try std.testing.expectEqual(@as(usize, 4), utf8DisplayWidth("cafe\u{301}"));
+    try std.testing.expectEqual(@as(usize, 4), utf8DisplayWidth("caf\u{e9}"));
+    try std.testing.expectEqual(@as(usize, 0), utf8DisplayWidth(""));
+    try std.testing.expectEqual(@as(usize, 3), utf8DisplayWidth("a\xffb"));
+    // Astral emoji is wide (2), skin-tone modifier zero-width here.
+    try std.testing.expectEqual(@as(usize, 2), utf8DisplayWidth("\u{1f600}"));
+}
+
+test "utf8Prefix never splits a UTF-8 sequence" {
+    try std.testing.expectEqualStrings("abc", utf8Prefix("abc", 80));
+    try std.testing.expectEqualStrings("", utf8Prefix("", 80));
+    // 79 ASCII + 3-byte CJK: byte 80 cuts inside the sequence; prefix drops it.
+    var buf: [90]u8 = undefined;
+    @memset(buf[0..79], 'a');
+    @memcpy(buf[79..82], "权");
+    @memcpy(buf[82..84], "/x");
+    const cut = utf8Prefix(buf[0..84], 80);
+    try std.testing.expectEqual(@as(usize, 79), cut.len);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(cut));
+    // Exact-fit multibyte sequence is kept whole.
+    try std.testing.expectEqualStrings("权", utf8Prefix("权", 3));
+    // Invalid byte inside the budget passes byte-exact (displayName withholds
+    // it later); the cut itself never splits a valid sequence.
+    try std.testing.expectEqualStrings("a\xff", utf8Prefix("a\xffb", 2));
+    // 2-byte sequence straddling the cut drops whole.
+    try std.testing.expectEqualStrings("a", utf8Prefix("aébc", 2));
 }
 
 test "status text table withholds control bytes in keys and values" {
@@ -2221,7 +2318,7 @@ fn cmdUpdate(io: std.Io, gpa: std.mem.Allocator, environ: ?*const std.process.En
     const repo = opts.update_repo orelse update_mod.default_repo;
     var api_buf: [240]u8 = undefined;
     const api = update_mod.releaseApiUrl(&api_buf, repo) catch {
-        const shown = repo[0..@min(repo.len, 80)];
+        const shown = utf8Prefix(repo, 80);
         diagUsage("want owner/repo, not a URL (got '{s}')\n", .{proto.displayName(shown)});
         return 2;
     };
