@@ -404,17 +404,10 @@ fn printErr(comptime fmt: []const u8, args: anytype) void {
     diagKind(.failed, "", fmt, args);
 }
 
-/// Error kind: single closed set shared with the `modelfs schema` document
-/// (`errors` in `src/clispec.zig`). Exit codes stay at the `cli` dispatch
-/// / command returns; this type only fixes which wire name is emitted.
-const DiagKind = enum {
-    usage,
-    failed,
-
-    pub fn name(self: DiagKind) []const u8 {
-        return @tagName(self);
-    }
-};
+/// Error kind: alias of the single closed set in `src/clispec.zig` so the
+/// JSON wire name and the `schema` document cannot drift apart. Exit codes
+/// stay at the `cli` dispatch / command returns (`ErrorKind.exitCode`).
+const DiagKind = clispec.ErrorKind;
 /// Emits a text line or single JSON error object (last stderr line) to stderr,
 /// or to `captured_stderr` under test.
 fn diagKind(kind: DiagKind, hint: []const u8, comptime fmt: []const u8, args: anytype) void {

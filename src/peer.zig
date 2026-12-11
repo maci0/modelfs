@@ -5433,11 +5433,70 @@ test "Server worker pool runs every concurrent job exactly once" {
         }
         try std.testing.expect(done);
 
-        // Ensure pool actually scales beyond 1 worker for multi-job batches.
-        srv.server.pool_mu.lockUncancelable(std.testing.io);
-        const spawned = srv.server.pool_spawned;
-        srv.server.pool_mu.unlock(std.testing.io);
-        if (n_jobs > 1) try std.testing.expect(spawned > 1);
+        // Pool scaling is covered by the dedicated scaling test below, which
+        // blocks a worker so queued jobs cannot drain on one thread. Here a
+        // fast drain on a single worker is legitimate (`pool_idle < pool_len`
+        // at dispatch decides spawning), so no spawn-count assertion.
+    }
+}
+
+test "Server worker pool spawns a second worker when the first is blocked" {
+    const gpa = std.testing.allocator;
+    var ob: [128]u8 = undefined;
+    var cb: [128]u8 = undefined;
+    const origin_d = try sys.scratchDir(&ob, "modelfs-o-pool-scale");
+    defer sys.deleteTree(std.testing.io, origin_d);
+    const cache_d = try sys.scratchDir(&cb, "modelfs-c-pool-scale");
+    defer sys.deleteTree(std.testing.io, cache_d);
+
+    const srv = try TestServer.start(gpa, origin_d, cache_d, 16, "secret");
+    defer srv.stop();
+    var addr = loopbackAddr(srv.port());
+
+    // First connection: partial head with no terminator keeps its worker in
+    // `readHeadFull` (10s deadline) until we complete it below.
+    const held = c.socket(c.AF_INET, c.SOCK_STREAM, 0);
+    try std.testing.expect(held >= 0);
+    defer sys.close(held);
+    try std.testing.expectEqual(@as(i32, 0), sys.connectIn(std.testing.io, held, &addr, 5000));
+    const partial = "GET /ping HTTP/1.1\r\nHost: x\r\n";
+    try std.testing.expect(sys.writeAll(held, partial) == @as(isize, @intCast(partial.len)));
+
+    // Wait until the pool has exactly one busy worker (spawned, not idle).
+    {
+        const deadline = sys.monoMs(std.testing.io) +| 5_000;
+        var ready = false;
+        while (sys.monoMs(std.testing.io) < deadline) {
+            srv.server.pool_mu.lockUncancelable(std.testing.io);
+            const one_busy = srv.server.pool_spawned == 1 and srv.server.pool_idle == 0;
+            srv.server.pool_mu.unlock(std.testing.io);
+            if (one_busy) {
+                ready = true;
+                break;
+            }
+            sys.sleepMs(std.testing.io, 1);
+        }
+        try std.testing.expect(ready);
+    }
+
+    // Second connection must spawn a second worker; its reply proves it ran
+    // while the first worker stayed blocked on the partial head.
+    var res = try roundTrip(srv.port(), "GET /ping HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer secret\r\nConnection: close\r\n\r\n");
+    defer res.deinit(gpa);
+    try std.testing.expect(std.mem.startsWith(u8, res.items, "HTTP/1.1 200 OK\r\n"));
+    srv.server.pool_mu.lockUncancelable(std.testing.io);
+    const spawned = srv.server.pool_spawned;
+    srv.server.pool_mu.unlock(std.testing.io);
+    try std.testing.expect(spawned > 1);
+
+    // Release the held worker by completing its head; drain before stop.
+    const rest = "Authorization: Bearer secret\r\nConnection: close\r\n\r\n";
+    _ = sys.writeAll(held, rest);
+    sys.setSockTimeout(held, 5000);
+    var drain: [256]u8 = undefined;
+    while (true) {
+        const n = sys.readOnce(held, &drain) catch break;
+        if (n == 0) break;
     }
 }
 

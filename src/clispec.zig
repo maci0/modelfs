@@ -62,7 +62,31 @@ pub const Effects = enum { read_only, idempotent, non_idempotent };
 pub const OutputKind = enum { data, stream, @"opaque" };
 pub const Cardinality = enum { single };
 pub const StreamFormat = enum { ndjson };
-pub const ErrorKind = enum { usage, failed };
+/// Single closed set for CLI diagnostics and the `schema` error document.
+/// Exit code is derived here so `schema` and dispatch cannot drift.
+pub const ErrorKind = enum {
+    usage,
+    failed,
+
+    pub fn name(self: ErrorKind) []const u8 {
+        return @tagName(self);
+    }
+
+    pub fn exitCode(self: ErrorKind) u8 {
+        return switch (self) {
+            .usage => 2,
+            .failed => 1,
+        };
+    }
+};
+
+pub fn parseErrorKind(raw: []const u8) ?ErrorKind {
+    inline for (std.enums.values(ErrorKind)) |v| {
+        if (std.mem.eql(u8, raw, @tagName(v))) return v;
+    }
+    return null;
+}
+
 /// JSON-schema-ish field/arg types (`"path"` is documented, not valid JSON Schema).
 pub const ValueType = enum { string, boolean, integer, path, object, array };
 
@@ -447,13 +471,13 @@ fn commands() [command_total]Command {
 const errors = [_]ErrKind{
     .{
         .kind = .usage,
-        .exit_code = 2,
+        .exit_code = ErrorKind.usage.exitCode(),
         .retryable = false,
         .description = "The invocation was wrong. Nothing was attempted.",
     },
     .{
         .kind = .failed,
-        .exit_code = 1,
+        .exit_code = ErrorKind.failed.exitCode(),
         .retryable = false,
         .description = "The command could not finish. The message names the cause. A retry is not automatically safe.",
     },
@@ -524,16 +548,25 @@ test "schema document is clispec 0.4 and names output, errors, and effects" {
     for (root.get("errors").?.array.items) |err| {
         const kind = err.object.get("kind").?.string;
         const code = err.object.get("exit_code").?.integer;
-        if (std.mem.eql(u8, kind, "usage")) {
-            saw_usage = true;
-            try std.testing.expectEqual(@as(i64, 2), code);
-            try std.testing.expect(!err.object.get("retryable").?.bool);
-        } else if (std.mem.eql(u8, kind, "failed")) {
-            saw_failed = true;
-            try std.testing.expectEqual(@as(i64, 1), code);
-        } else return error.UnexpectedKind;
+        const parsed_kind = parseErrorKind(kind) orelse return error.UnexpectedKind;
+        // Exhaustive switch over the closed set: a new kind without an
+        // exit-code arm fails compilation here and in `exitCode`.
+        try std.testing.expectEqual(@as(i64, parsed_kind.exitCode()), code);
+        switch (parsed_kind) {
+            .usage => {
+                saw_usage = true;
+                try std.testing.expectEqual(@as(i64, 2), code);
+                try std.testing.expect(!err.object.get("retryable").?.bool);
+            },
+            .failed => {
+                saw_failed = true;
+                try std.testing.expectEqual(@as(i64, 1), code);
+            },
+        }
     }
     try std.testing.expect(saw_usage and saw_failed);
+    // Schema document covers every kind in the closed set, derived not hardcoded.
+    try std.testing.expectEqual(std.enums.values(ErrorKind).len, root.get("errors").?.array.items.len);
 
     const names = [_][]const u8{ "mount", "status", "peers", "pin", "pins", "unpin", "verify", "dupes", "pull", "update", "config", "schema", "version" };
     try std.testing.expectEqual(names.len, root.get("commands").?.array.items.len);
