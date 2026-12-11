@@ -23,10 +23,11 @@ PrivateTmp=yes
 NoNewPrivileges=yes
 Environment=MF_SYNCOID_SRC=nas:tank/ai
 Environment=MF_SYNCOID_DEST=tank/ai
-# BatchMode fails immediately on host-key/password prompts; ConnectTimeout bounds
-# blackholed NAS; --recursive matches sanoid.conf so future child datasets (e.g.
-# tank/ai/gguf) replicate instead of dropping from pool-loss restore.
-ExecStart=/usr/bin/syncoid --recursive --no-privilege-elevation --sshoption=BatchMode=yes --sshoption=ConnectTimeout=30 ${MF_SYNCOID_SRC} ${MF_SYNCOID_DEST}
+# BatchMode fails immediately on password prompts; StrictHostKeyChecking=yes refuses
+# an unverified or changed NAS host key (/root/.ssh/known_hosts must pin it first);
+# ConnectTimeout bounds blackholed NAS; --recursive matches sanoid.conf so future
+# child datasets (e.g. tank/ai/gguf) replicate instead of dropping from pool-loss restore.
+ExecStart=/usr/bin/syncoid --recursive --no-privilege-elevation --sshoption=BatchMode=yes --sshoption=StrictHostKeyChecking=yes --sshoption=ConnectTimeout=30 ${MF_SYNCOID_SRC} ${MF_SYNCOID_DEST}
 # Hold monthlies against recursive destroy until `zfs release`. scripts/hold_monthlies.sh
 # treats already-held as success and fails the unit on any other error (no `|| true`).
 ExecStartPost=/usr/local/sbin/modelfs-hold-monthlies ${MF_SYNCOID_DEST}

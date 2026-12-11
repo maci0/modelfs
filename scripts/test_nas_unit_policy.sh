@@ -86,6 +86,14 @@ secret_out="$(run_case "${case_tree}")"
 [[ "${secret_out}" == *secret\ on\ ExecStart* ]] \
     || fail "a secret on a drop-in ExecStart was not flagged (scan said: '${secret_out}')"
 
+# ExecStartPost/Pre argv is equally world-readable in /proc/<pid>/cmdline.
+new_case_tree secret-post
+printf '[Service]\nExecStartPost=/bin/logger --token=abc123\n' \
+    >"${case_tree}/nas/drop-ins/sanoid.service.d/secret-post.conf"
+secret_post_out="$(run_case "${case_tree}")"
+[[ "${secret_post_out}" == *secret\ on\ ExecStart* ]] \
+    || fail "a secret on a drop-in ExecStartPost was not flagged (scan said: '${secret_post_out}')"
+
 # A /tmp payload in a drop-in is charged to RAM, same as a bare mktemp.
 new_case_tree tmp
 printf '[Service]\nEnvironment=MF_DRILL_SCRATCH=/tmp/modelfs-drill\n' \

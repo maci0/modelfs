@@ -176,7 +176,7 @@ print_plan() {
     if [[ -n "${LOCAL_FROM}" ]]; then
         echo "  recv        zfs send -R ${SEND_SNAP} | zfs recv -Fs ${DEST}"
     else
-        echo "  recv        syncoid --recursive --no-privilege-elevation --force-delete --sshoption=BatchMode=yes --sshoption=ConnectTimeout=30 ${FROM} ${DEST}"
+        echo "  recv        syncoid --recursive --no-privilege-elevation --force-delete --sshoption=BatchMode=yes --sshoption=StrictHostKeyChecking=yes --sshoption=ConnectTimeout=30 ${FROM} ${DEST}"
     fi
     echo "  then        zfs set mountpoint=${MOUNTPOINT} compression=lz4 recordsize=1M atime=off xattr=sa relatime=off sharenfs=${SHARENFS} ${DEST}"
     echo "  then        hold monthlies on ${DEST}"
@@ -220,7 +220,7 @@ else
     command -v syncoid >/dev/null 2>&1 \
         || die "syncoid not found; install sanoid (docs/recovery.md section 3) or use --local-from"
     syncoid --recursive --no-privilege-elevation --force-delete \
-        --sshoption=BatchMode=yes --sshoption=ConnectTimeout=30 \
+        --sshoption=BatchMode=yes --sshoption=StrictHostKeyChecking=yes --sshoption=ConnectTimeout=30 \
         "${FROM}" "${DEST}" \
         || die "syncoid pull from ${FROM} to ${DEST} failed"
 fi

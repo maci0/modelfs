@@ -1341,6 +1341,9 @@ else
     elif ! grep -q "BatchMode=yes" \
         "${INSTALL_DEST}/etc/systemd/system/syncoid-models.service"; then
         fail "installer --install syncoid unit lost SSH BatchMode"
+    elif ! grep -q "StrictHostKeyChecking=yes" \
+        "${INSTALL_DEST}/etc/systemd/system/syncoid-models.service"; then
+        fail "installer --install syncoid unit lost SSH StrictHostKeyChecking"
     elif ! grep -q "^Environment=MF_SYNCOID_SRC=nas:tank/ai$" \
         "${INSTALL_DEST}/etc/systemd/system/syncoid-models.service"; then
         fail "installer --install syncoid unit lost MF_SYNCOID_SRC default"
@@ -1487,6 +1490,9 @@ elif ! grep -q "Environment=MF_SYNCOID_SRC=replica@nas:tank/ai" \
 elif ! grep -q "BatchMode=yes" \
     "${INSTALL_DEST}/etc/systemd/system/syncoid-models.service"; then
     fail "installer second --install lost syncoid BatchMode"
+elif ! grep -q "StrictHostKeyChecking=yes" \
+    "${INSTALL_DEST}/etc/systemd/system/syncoid-models.service"; then
+    fail "installer second --install lost syncoid StrictHostKeyChecking"
 else
     pass "installer --install leaves a syncoid drop-in override in place"
 fi
@@ -2314,6 +2320,8 @@ elif ! grep -q -- "--recursive" "${RESTORE_STATE}/syncoid.args"; then
     fail "pool restore syncoid lost --recursive: $(cat "${RESTORE_STATE}/syncoid.args" 2>/dev/null || true)"
 elif ! grep -q -- "BatchMode=yes" "${RESTORE_STATE}/syncoid.args"; then
     fail "pool restore syncoid lost SSH BatchMode: $(cat "${RESTORE_STATE}/syncoid.args" 2>/dev/null || true)"
+elif ! grep -q -- "StrictHostKeyChecking=yes" "${RESTORE_STATE}/syncoid.args"; then
+    fail "pool restore syncoid lost SSH StrictHostKeyChecking: $(cat "${RESTORE_STATE}/syncoid.args" 2>/dev/null || true)"
 elif [[ ! -f "${RESTORE_STATE}/set.log" ]]; then
     fail "pool restore --execute --from did not zfs set"
 elif ! grep -q "mp=${RESTORE_PAYLOAD}" "${RESTORE_STATE}/set.log"; then

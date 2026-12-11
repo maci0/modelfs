@@ -181,7 +181,7 @@ make_vm() {
 runcmd:
   - mkdir -p /export/ai
   - chown ubuntu:ubuntu /export/ai
-  - printf '/export/ai 192.168.122.0/24(rw,sync,no_subtree_check,no_root_squash)\n' > /etc/exports
+  - printf '/export/ai 192.168.122.0/24(rw,sync,no_subtree_check,root_squash)\n' > /etc/exports
   - exportfs -a
   - systemctl enable --now nfs-server
 RUNC
@@ -228,8 +228,12 @@ done
 
 # --- wait for SSH (bounded; cloud-init then finishes in the background) --
 # Pin each guest's host key (TOFU on isolated libvirt NAT) before sending secrets.
+# Fail here, not at the first ssh, when a guest never answers keyscan: an empty
+# known_hosts passed to ssh with StrictHostKeyChecking=yes fails opaquely later.
 for vm in "${VMS[@]}"; do
-    ssh-keyscan -T 5 -t ed25519,rsa,ecdsa "${VM_IP[$vm]}" >> "${SSH_KNOWN_HOSTS}" 2>/dev/null || true
+    if ! ssh-keyscan -T 30 -t ed25519,rsa,ecdsa "${VM_IP[$vm]}" >> "${SSH_KNOWN_HOSTS}" 2>/dev/null; then
+        fail "ssh-keyscan found no host key for ${vm} (${VM_IP[$vm]}); guest SSH did not come up within 30s"
+    fi
 done
 SSH_READY_DEADLINE="$(mono_deadline_s 180)"
 for vm in "${VMS[@]}"; do

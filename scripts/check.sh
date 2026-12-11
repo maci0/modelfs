@@ -599,10 +599,10 @@ for unit in "${nas_unit_files[@]}"; do
     if grep -qE '^[[:space:]]*Environment=.*MODELFS_' "${unit}"; then
         nas_unit_violations="${nas_unit_violations} ${unit#*"${SCRIPTS_DIR}"/nas/}:Environment=MODELFS_"
     fi
-    if grep -qiE '^[[:space:]]*ExecStart=.*(psk|token|secret)' "${unit}"; then
+    if grep -qiE '^[[:space:]]*ExecStart(Post|Pre)?=.*(psk|token|secret)' "${unit}"; then
         nas_unit_violations="${nas_unit_violations} ${unit#*"${SCRIPTS_DIR}"/nas/}:secret on ExecStart"
     fi
-    if grep -qE '^[[:space:]]*(Environment|ExecStart)=.*[^A-Za-z0-9_]/tmp(/|[^A-Za-z0-9_])' "${unit}"; then
+    if grep -qE '^[[:space:]]*(Environment|ExecStart(Post|Pre)?)=.*[^A-Za-z0-9_]/tmp(/|[^A-Za-z0-9_])' "${unit}"; then
         nas_unit_violations="${nas_unit_violations} ${unit#*"${SCRIPTS_DIR}"/nas/}:/tmp payload"
     fi
 done
