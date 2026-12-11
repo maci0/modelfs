@@ -140,9 +140,10 @@ Nine `modelfs` instances on **one host over TCP loopback** (bounds software, not
 ## Tests
 
 ```bash
-zig build test --summary all              # unit tests
-./scripts/check.sh                        # the blocking gate, exactly what CI runs
-./scripts/ci.sh                           # that gate plus the aarch64 and reproducibility jobs
+zig build test --summary all                     # unit tests (full suite)
+zig build test -Dtest-filter=peer.test           # only tests in src/peer.zig (fast loop)
+./scripts/check.sh                               # the blocking gate, exactly what CI runs
+./scripts/ci.sh                                  # that gate plus the aarch64 and reproducibility jobs
 ```
 
 Setup, edit-test loop, E2E suites, and PR expectations: [CONTRIBUTING.md](CONTRIBUTING.md). `./scripts/check.sh --help` lists all contributor commands; each script accepts `--help`.

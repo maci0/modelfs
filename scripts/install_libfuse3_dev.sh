@@ -10,8 +10,9 @@ if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
 Usage: ./scripts/install_libfuse3_dev.sh
 
 Install libfuse3-dev via apt-get, retrying a failed update/install up to
-three times. Used by CI; locally, install libfuse3-dev / fuse3-devel from
-your package manager (CONTRIBUTING.md).
+three times. Requires passwordless sudo -n; without it, fails fast naming
+the manual apt remedy. Used by CI; locally, install libfuse3-dev /
+fuse3-devel from your package manager (CONTRIBUTING.md).
 EOF
     exit 0
 fi
@@ -41,6 +42,14 @@ APT_SNAPSHOT_DATE="${MF_APT_SNAPSHOT_DATE-20260101T000000Z}"
 APT_OPTS=()
 if [[ -n "${APT_SNAPSHOT_DATE}" ]]; then
     APT_OPTS=(-o "Acquire::SnapshotDate=${APT_SNAPSHOT_DATE}")
+fi
+
+# Every attempt runs `sudo -n`; without passwordless sudo the first failure is
+# permanent, not a flaky mirror -- fail fast naming the manual remedy instead
+# of burning the retry loop on "a password is required".
+if ! sudo -n true 2>/dev/null; then
+    echo "FAIL: passwordless sudo (sudo -n) required; install manually with: sudo apt-get install -y libfuse3-dev=${FUSE_DEV_VERSION} (or grant NOPASSWD sudo for apt-get)" >&2
+    exit 1
 fi
 
 # Pass DEBIAN_FRONTEND via sudo env (sudo resets env by default) to prevent interactive prompts.

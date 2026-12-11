@@ -14,11 +14,11 @@ Every tool below is pinned in a file CI also reads:
 | ruff, ty | exact | `[dependency-groups] dev` in [pyproject.toml](pyproject.toml), hash-locked in [uv.lock](uv.lock) |
 | shellcheck | `>= 0.11.0` | `check.sh` (`version_ge` floor); [.shellcheckrc](.shellcheckrc) `enable=` names verified against `shellcheck --list-optional` |
 
-`shellcheck` is a distro package (CI uses the runner image copy, currently 0.11.0). `check.sh` requires `>= 0.11.0` and verifies every `.shellcheckrc` `enable=` name against `shellcheck --list-optional`, so an older `shellcheck` that silently ignores unknown optional names (notably `check-set-e-suppressed`) fails closed.
+`shellcheck` is a distro package on CI runners (currently 0.11.0). `check.sh` requires `>= 0.11.0` and verifies every `.shellcheckrc` `enable=` name against `shellcheck --list-optional`, so an older `shellcheck` that silently ignores unknown optional names (notably `check-set-e-suppressed`) fails closed. Ubuntu 24.04 apt ships only 0.9.0, which the gate refuses by name; install a newer binary instead (https://github.com/koalaman/shellcheck/releases, https://www.shellcheck.net/wiki/Install) onto `PATH` ahead of the apt copy, e.g. into `~/.local/bin`.
 
 Install host prerequisites before the first gate run — the gate needs **GNU coreutils on a glibc host** (CI runs `ubuntu-24.04`; the static musl binaries are outputs, not build hosts — BusyBox/musl-userland builds fail on `od -j`/`-t u8`, GNU `tar`, `dd status=none`, and ELF checks, named by `require_gnu_od`/`require_gnu_tar`/`require_gnu_dd`/`require_gnu_tools` in `scripts/lib.sh`; Debian/Ubuntu names):
-* `shellcheck`, `coreutils` (`timeout`, `sha256sum`, `dd`, `cmp`, `od`; `check.sh` names any missing and probes GNU `od` capabilities via `require_gnu_od`), and `uv` (install per https://docs.astral.sh/uv/getting-started/installation/ onto `PATH`).
-* `libfuse3` headers (`libfuse3-dev` / `fuse3-devel`). On Debian/Ubuntu, `./scripts/install_libfuse3_dev.sh` runs CI's apt install (requires passwordless `sudo -n`); or pass `-Dfuse-include=<dir>` if `zig build` reports `"libfuse3 headers not found"`.
+* `shellcheck` (`>= 0.11.0`; Ubuntu 24.04 apt's 0.9.0 is refused by name — install a newer binary per the table note above), `coreutils` (`timeout`, `sha256sum`, `dd`, `cmp`, `od`; `check.sh` names any missing and probes GNU `od` capabilities via `require_gnu_od`), and `uv` (install per https://docs.astral.sh/uv/getting-started/installation/ onto `PATH`).
+* `libfuse3` headers (`libfuse3-dev` / `fuse3-devel`). On Debian/Ubuntu, `./scripts/install_libfuse3_dev.sh` runs CI's apt install (requires passwordless `sudo -n`; without it the script fails fast naming the manual `sudo apt-get install libfuse3-dev=<pin>` remedy); or pass `-Dfuse-include=<dir>` if `zig build` reports `"libfuse3 headers not found"`.
 * Arm64 `.deb` extraction tools (used by the gate on every host): `dpkg-deb` (`dpkg`), or `binutils` (`ar`) + GNU `tar` + `zstd` (GNU `tar --zstd` requires the `zstd` binary; BusyBox `tar` is rejected upfront by `require_gnu_tar` in `scripts/lib.sh`).
 * Zig `0.17.1` (`minimum_zig_version` in [build.zig.zon](build.zig.zon)) from https://ziglang.org/download/ on `PATH` (`require_zig` in [scripts/lib.sh](scripts/lib.sh) rejects other versions by name). Verify the tarball for your host against `ZIG_TARBALL_SHA256` (x86_64) or `ZIG_AARCH64_TARBALL_SHA256` (aarch64) in `scripts/lib.sh` before extracting (`run_vm_cluster_e2e.sh` checks the same x86_64 digest).
 
@@ -52,12 +52,15 @@ CI also runs native `check-aarch64`, `cross-aarch64`, both `static-linux` musl s
 zig build test --summary all           # full unit suite
 zig build test -Dtest-filter=relOk     # only tests whose names contain this substring
 zig build test -Dtest-filter=peer.test # only tests declared in src/peer.zig (file substring)
-zig build test --watch                 # rebuild and re-run on change
+zig build test --watch                 # rebuild and re-run on change (stays running; Ctrl-C to stop)
 zig build fmt                          # apply zig fmt (check.sh only --checks)
 .venv/bin/ruff format                  # apply pinned ruff format (check.sh only --checks)
+.venv/bin/ruff check scripts/sbom.py   # single-file Python lint (gate runs the whole tree)
+.venv/bin/ty check scripts/sbom.py     # single-file Python type check
+shellcheck -x scripts/check.sh         # single-file shell lint (gate runs every script; -x follows lib.sh)
 ```
 
-Unit tests live beside code in `src/*.zig`; a new file runs only after importing it in [src/root.zig](src/root.zig). `-Dtest-filter=` matches test *names* across the import graph (`-Dtest-filter=relOk` matches `relOk` tests). Test names are file-qualified (`peer.test.…`, `sys.test.…`), so `-Dtest-filter=peer.test` runs only the tests declared in `src/peer.zig` — the fast loop for one edited file; a bare module name (`peer`) also matches, but pulls in tests mentioning it by name. `zig build test` also links `modelfs` and enforces PIE, full RELRO, `BIND_NOW`, non-executable stack, and no `DT_RPATH`/`DT_RUNPATH`. `--watch` exits non-zero on first failure.
+Unit tests live beside code in `src/*.zig`; a new file runs only after importing it in [src/root.zig](src/root.zig). `-Dtest-filter=` matches test *names* across the import graph (`-Dtest-filter=relOk` matches `relOk` tests). Test names are file-qualified (`peer.test.…`, `sys.test.…`), so `-Dtest-filter=peer.test` runs only the tests declared in `src/peer.zig` — the fast loop for one edited file; a bare module name (`peer`) also matches, but pulls in tests mentioning it by name. `zig build test` also links `modelfs` and enforces PIE, full RELRO, `BIND_NOW`, non-executable stack, and no `DT_RPATH`/`DT_RUNPATH`. `--watch` stays running across failures (prints them, keeps watching); Ctrl-C stops it.
 
 ## End-to-end suites
 

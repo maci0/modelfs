@@ -46,6 +46,11 @@ grep -Fq 'export TZ=UTC' "${ROOT_DIR}/scripts/install_libfuse3_dev.sh" \
 # shellcheck disable=SC2016 # literal installer text, not an expansion here
 grep -Fq 'APT_SNAPSHOT_DATE="${MF_APT_SNAPSHOT_DATE-' "${ROOT_DIR}/scripts/install_libfuse3_dev.sh" \
     || fail "install_libfuse3_dev.sh empty-override form drifted; see check.sh snapshot pin"
+# Fail-fast passwordless-sudo probe must precede the retry loop (see CONTRIBUTING.md setup).
+grep -Fq 'sudo -n true' "${ROOT_DIR}/scripts/install_libfuse3_dev.sh" \
+    || fail "install_libfuse3_dev.sh lost the passwordless-sudo fail-fast probe; local runs without NOPASSWD would burn the retry loop"
+grep -Fq 'passwordless sudo (sudo -n) required' "${ROOT_DIR}/scripts/install_libfuse3_dev.sh" \
+    || fail "install_libfuse3_dev.sh sudo probe lost its named manual remedy"
 
 # VM harness must pin apt snapshot via write_files (before package install), not runcmd.
 vm_harness="${ROOT_DIR}/scripts/run_vm_cluster_e2e.sh"

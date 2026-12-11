@@ -28,7 +28,7 @@ answers --help):
   zig build test                            unit tests
   zig build test -Dtest-filter=relOk        tests whose names contain this substring
   zig build test -Dtest-filter=peer.test    tests declared in src/peer.zig (file-qualified name)
-  zig build test --watch                    rebuild and re-run on change (exits non-zero on first failure)
+  zig build test --watch                    rebuild and re-run on change (stays running; Ctrl-C to stop)
   zig build check                           this script
   zig build ci / ./scripts/ci.sh            host-runnable CI jobs (this, aarch64 cross, this host's static leg, repro; see ci.sh --help)
   ./scripts/cross_aarch64.sh                aarch64 ReleaseFast (extracts vendored libfuse3)
@@ -174,7 +174,7 @@ fi
 shellcheck_have="$(shellcheck --version | sed -n 's/^version:[[:space:]]*//p')"
 # shellcheck disable=SC2310 # version_ge is a pure awk compare; it never relies on set -e
 version_ge "${shellcheck_have}" "0.11.0" \
-    || fail "shellcheck is ${shellcheck_have:-unknown}, want >= 0.11.0 (see CONTRIBUTING.md)"
+    || fail "shellcheck is ${shellcheck_have:-unknown}, want >= 0.11.0; Ubuntu 24.04 apt ships only 0.9.0 -- install a newer binary ahead of it (see CONTRIBUTING.md setup)"
 # Shellcheck silently ignores unknown enable= names in .shellcheckrc. Verify
 # every enabled optional check exists in `shellcheck --list-optional` so an
 # older/divergent install fails closed even at the right version.
@@ -190,7 +190,7 @@ while IFS= read -r opt; do
     grep -qxF -- "${opt}" <<<"${optional_checks}" || unknown_optional="${unknown_optional} ${opt}"
 done <<<"${enabled_optional}"
 [[ -z "${unknown_optional}" ]] \
-    || fail "shellcheck on PATH (${shellcheck_have}) does not define the optional checks${unknown_optional} enabled in .shellcheckrc; install ShellCheck 0.11.0 or newer (see CONTRIBUTING.md)"
+    || fail "shellcheck on PATH (${shellcheck_have}) does not define the optional checks${unknown_optional} enabled in .shellcheckrc; install ShellCheck 0.11.0 or newer ahead of any distro copy (see CONTRIBUTING.md setup)"
 
 # Pin venv ruff/ty versions against uv.lock (ruff checks required-version itself,
 # but ty has no equivalent).
