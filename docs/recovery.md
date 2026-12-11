@@ -94,7 +94,7 @@ The unit uses `--recursive` to match `sanoid.conf` so future child datasets (e.g
 
 Rotate a disk weekly or run `syncoid --recursive` to a hosted ZFS box (encrypt transport or target).
 
-Verify with [`scripts/check_offsite.sh`](../scripts/check_offsite.sh) (`modelfs-check-offsite`) on disk attach, or enable `modelfs-offsite-age.timer` on a hosted box with `MF_OFFSITE_DATASET` set via `systemctl edit modelfs-offsite-age.service` (intentionally no live-NAS default). Fails if newest snapshot exceeds `MF_OFFSITE_MAX_AGE` (default 8 days), the dataset is unimported/unmounted (`-`), or it has zero files outside `.cluster` and `.zfs` (catching partial rotations and lease-only copies).
+Verify with [`scripts/check_offsite.sh`](../scripts/check_offsite.sh) (`modelfs-check-offsite`) on disk attach, or enable `modelfs-offsite-age.timer` on a hosted box with `MF_OFFSITE_DATASET` set via `systemctl edit modelfs-offsite-age.service` (intentionally no live-NAS default). Fails if newest snapshot exceeds `MF_OFFSITE_MAX_AGE` (default 8 days), the dataset is unimported/unmounted (`-`), it has zero files outside `.cluster` and `.zfs` (catching partial rotations and lease-only copies), or any `*_monthly` snapshot lacks the `modelfs-dr` hold (finish the offsite pull with `modelfs-hold-monthlies` as the replica does, or the receiving root deletes the site-loss copy with one `zfs destroy -r`).
 
 ### Failure visibility
 
@@ -192,7 +192,7 @@ Before receiving anything, fence clients (section B) and fence the old NAS from 
 
 Section 3's replica is a syncoid pull (not `latest.zfsstream`). Replay from the replica host or a locally imported replica dataset via [`scripts/dr_pool_restore.sh`](../scripts/dr_pool_restore.sh) (`modelfs-pool-restore`, dry-run default, `--execute` pulls):
 
-* `--from` runs `syncoid --recursive` with `BatchMode=yes`, `StrictHostKeyChecking=yes`, and `ConnectTimeout=30`. `--local-from` runs `zfs send -R`; a second `--execute --local-from` skips `zfs recv -F` if `DEST@<snap>` already exists (preserving post-recv snapshots/holds) while still applying properties and holds.
+* `--from` runs `syncoid --recursive` with `BatchMode=yes`, `StrictHostKeyChecking=yes`, and `ConnectTimeout=30`. `--local-from` runs `zfs send -R`; a second `--execute --local-from` skips `zfs recv -F` only when `DEST@<snap>` exists with the same ZFS `guid` as the source snapshot (preserving post-recv snapshots/holds; any guid mismatch or unreadable guid re-receives) while still applying properties and holds.
 * Verifies DEST is mounted and contains >= 1 file outside `.cluster` and `.zfs` (matching `check_offsite.sh`), exiting nonzero without logging `ok`/`recv_s` otherwise.
 * Re-applies `modelfs-dr` holds on monthly snapshots (holds do not travel in streams).
 * Refuses a mounted DEST without `--force` (preventing accidental `--force-delete` of the live export).

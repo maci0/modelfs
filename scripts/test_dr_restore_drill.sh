@@ -1624,7 +1624,18 @@ case "${sub}" in
         done
         if [[ "${t}" == "snapshot" ]]; then
             if [[ "${dataset}" == "${ORIGIN}" && -n "${SNAP_NAME:-}" ]]; then
-                printf '%s\t%s\n' "${SNAP_NAME}" "${SNAP_CREATION}"
+                if [[ "${fields}" == "name" ]]; then
+                    printf '%s\n' "${SNAP_NAME}"
+                else
+                    printf '%s\t%s\n' "${SNAP_NAME}" "${SNAP_CREATION}"
+                fi
+            fi
+            if [[ "${dataset}" == "${ORIGIN}" && -n "${EXTRA_SNAP:-}" ]]; then
+                if [[ "${fields}" == "name" ]]; then
+                    printf '%s\n' "${EXTRA_SNAP}"
+                else
+                    printf '%s\t%s\n' "${EXTRA_SNAP}" "${SNAP_CREATION}"
+                fi
             fi
             exit 0
         fi
@@ -1638,6 +1649,14 @@ case "${sub}" in
         fi
         exit 1
         ;;
+    holds)
+        read_state
+        snap="${@: -1}"
+        if [[ "${EXTRA_HELD:-}" == "yes" && "${EXTRA_SNAP:-}" == "${snap}" ]]; then
+            printf '%s\tmodelfs-dr\t-\n' "${snap}"
+        fi
+        exit 0
+        ;;
     *)
         echo "offsite stub zfs: unsupported subcommand ${sub}" >&2
         exit 1
@@ -1647,8 +1666,8 @@ OFFSTUB
 chmod +x "${OFFSITE_BIN}/zfs"
 
 write_offsite_env() {
-    printf 'ORIGIN=%q\nSNAP_NAME=%q\nSNAP_CREATION=%q\nMOUNTPOINT=%q\nMOUNTED=%q\n' \
-        "$1" "$2" "$3" "${4:-${OFFSITE_PAYLOAD}}" "${5:-yes}" >"${OFFSITE_STATE}/env"
+    printf 'ORIGIN=%q\nSNAP_NAME=%q\nSNAP_CREATION=%q\nMOUNTPOINT=%q\nMOUNTED=%q\nEXTRA_SNAP=%q\nEXTRA_HELD=%q\n' \
+        "$1" "$2" "$3" "${4:-${OFFSITE_PAYLOAD}}" "${5:-yes}" "${6:-}" "${7:-no}" >"${OFFSITE_STATE}/env"
 }
 
 expect_offsite() {
@@ -1732,6 +1751,17 @@ expect_offsite "offsite mountpoint missing from disk is an alarm" 1 "not a direc
 
 write_offsite_env tank/ai-offsite tank/ai-offsite@ok "${OFFSITE_FRESH}" "${OFFSITE_PAYLOAD}"
 expect_offsite "fresh offsite copy holding files is ok" 0 "offsite OK" \
+    "${OFFSITE}" tank/ai-offsite
+
+# An unheld monthly on the site-loss copy is one recursive destroy by the
+# receiving root; check_offsite must require modelfs-dr like the replica.
+write_offsite_env tank/ai-offsite tank/ai-offsite@ok "${OFFSITE_FRESH}" "${OFFSITE_PAYLOAD}" yes \
+    "tank/ai-offsite@autosnap_m_monthly" no
+expect_offsite "unheld offsite monthly is an alarm" 1 "not held under modelfs-dr" \
+    "${OFFSITE}" tank/ai-offsite
+write_offsite_env tank/ai-offsite tank/ai-offsite@ok "${OFFSITE_FRESH}" "${OFFSITE_PAYLOAD}" yes \
+    "tank/ai-offsite@autosnap_m_monthly" yes
+expect_offsite "held offsite monthly is ok" 0 "offsite OK" \
     "${OFFSITE}" tank/ai-offsite
 
 # --- dr_point_restore.sh: procedure B copy-back
@@ -2128,6 +2158,17 @@ case "${sub}" in
             esac
         done
         case "${prop}" in
+            guid)
+                if [[ "${dataset}" == "${LOCAL_SNAP:-}" && -n "${SRC_GUID:-}" ]]; then
+                    printf '%s\n' "${SRC_GUID}"
+                    exit 0
+                fi
+                if [[ "${dataset}" == "${DEST_RECV_SNAP:-}" && -n "${DST_GUID:-}" ]]; then
+                    printf '%s\n' "${DST_GUID}"
+                    exit 0
+                fi
+                exit 1
+                ;;
             mounted)
                 if [[ "${dataset}" == "${DEST:-}" ]]; then
                     printf '%s\n' "${DEST_MOUNTED_AFTER:-${DEST_MOUNTED:-no}}"
@@ -2234,6 +2275,8 @@ LOCAL_SNAP=$(printf '%q' "${6-}")
 LOCAL_CREATION=$(printf '%q' "${7-}")
 RESTORE_PAYLOAD_MP=$(printf '%q' "${8-${RESTORE_PAYLOAD}}")
 RESTORE_MOUNTED_AFTER=$(printf '%q' "${9-yes}")
+SRC_GUID=$(printf '%q' "${10-111}")
+DST_GUID=$(printf '%q' "${11-111}")
 EOF
     rm -f "${RESTORE_STATE}/runtime" "${RESTORE_STATE}/commands.log" \
         "${RESTORE_STATE}/syncoid.args" "${RESTORE_STATE}/set.log" \
@@ -2386,8 +2429,9 @@ elif ! grep -q "zfs send" "${RESTORE_STATE}/commands.log" || ! grep -q "zfs recv
 else
     pass "pool restore --execute --local-from used send/recv, held monthlies, and printed the cache wipe"
 fi
-# Rerun with DEST@autosnap_ok already present must skip `zfs recv -F` (--force
-# needed because prior recv mounted DEST).
+# Rerun with DEST@autosnap_ok already present (same guid) must skip
+# `zfs recv -F` (--force needed because prior recv mounted DEST); a same-named
+# snapshot with a different guid must re-receive, not log ok over other data.
 RECV_BEFORE="$(grep -c 'zfs recv' "${RESTORE_STATE}/commands.log" || true)"
 expect_restore "pool restore --local-from rerun skips recv -F" 0 "already present" \
     MF_RESTORE_LOG="${RLOG2}" "${RESTORE}" --execute --force --local-from tank/ai-backup
@@ -2396,6 +2440,19 @@ if [[ "${RECV_AFTER}" == "${RECV_BEFORE}" ]]; then
     pass "pool restore --local-from rerun did not recv -F again"
 else
     fail "pool restore --local-from rerun ran recv -F again (${RECV_BEFORE} -> ${RECV_AFTER})"
+fi
+write_restore_env tank/ai 1 yes "${RESTORE_PAYLOAD}" \
+    tank/ai-backup tank/ai-backup@autosnap_ok "${FRESH}" "${RESTORE_PAYLOAD}" yes 111 222
+printf 'DEST_EXISTS=1\nDEST_MOUNTED=yes\nDEST_MP=%q\nDEST_RECV_SNAP=%q\n' \
+    "${RESTORE_PAYLOAD}" "tank/ai@autosnap_ok" >"${RESTORE_STATE}/runtime"
+RECV_BEFORE=0
+expect_restore "pool restore --local-from guid mismatch re-receives" 0 "guid differs" \
+    MF_RESTORE_LOG="${RLOG2}" "${RESTORE}" --execute --force --local-from tank/ai-backup
+RECV_AFTER="$(grep -c 'zfs recv' "${RESTORE_STATE}/commands.log" || true)"
+if [[ "${RECV_AFTER}" -eq $((RECV_BEFORE + 1)) ]]; then
+    pass "pool restore --local-from rerun with mismatched guid ran recv -F again"
+else
+    fail "pool restore --local-from rerun logged ok over a different same-named snapshot (recv ${RECV_BEFORE} -> ${RECV_AFTER})"
 fi
 
 # Empty (lease-only) or unmounted (mounted=no) recv must fail without logging

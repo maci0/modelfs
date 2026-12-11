@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 
+- **Offsite monthlies require the `modelfs-dr` hold; pool-restore rerun matches by ZFS `guid`, not name (`scripts/check_offsite.sh`, `scripts/dr_pool_restore.sh`).** `check_offsite.sh` blessed an offsite copy whose monthlies were unheld, so the receiving root could `zfs destroy -r` the site-loss copy in one command (the replica already requires the hold); it now fails any unheld `*_monthly`. `dr_pool_restore.sh --local-from` skipped `zfs recv -F` on a same-named `DEST@<snap>` and logged `ok` over a different snapshot from another stream; the skip now requires matching `guid` (mismatch or unreadable guid re-receives). Stub-zfs tests pin both.
 - **ShellCheck floor and VM-harness SBOM inventory (`scripts/sbom.py`, `scripts/check.sh`).** README Requirements now name `shellcheck >=0.11.0,<0.12.0` (was stale `>= 0.10`, below the gated floor); `check.sh` gates that spelling. SBOM now inventories the VM harness cloud image and pinned guest apt packages (`make_vm`, `nfs-kernel-server`/`fuse3`/`nfs-common`/`curl`/`xz-utils`/`libfuse3-*`) as excluded components.
 
 ### Fixed - 2026-12-11

@@ -202,16 +202,26 @@ print_cache_wipe() {
 # while suspend time still counts per recovery.md.
 T0="$(awk '{print $1}' /proc/uptime)"
 if [[ -n "${LOCAL_FROM}" ]]; then
-    # Skip `zfs recv -F` on rerun if DEST@<snap> already exists (otherwise -F
-    # rolls DEST back and wipes post-restore snapshots/holds). Matches by name,
-    # not ZFS guid; compare `zfs get -H -o value guid` if name collisions arise.
+    # Skip `zfs recv -F` on rerun only when DEST@<snap> is the same snapshot
+    # (otherwise -F rolls DEST back and wipes post-restore snapshots/holds).
+    # Name match alone is not proof: a same-named snapshot from a different
+    # replica stream would log `ok` over different data. On any guid read
+    # failure or mismatch, fall through to recv -F, which is always safe.
     snap_short="${SEND_SNAP#*@}"
     dest_snap="${DEST}@${snap_short}"
     if [[ -z "${snap_short}" || "${snap_short}" == "${SEND_SNAP}" ]]; then
         die "local replica snapshot ${SEND_SNAP} has no short name"
     fi
     if zfs list -H -o name "${dest_snap}" >/dev/null 2>&1; then
-        echo "pool-restore: ${dest_snap} already present; skipping zfs recv -F"
+        SRC_GUID="$(zfs get -H -o value guid "${SEND_SNAP}" 2>/dev/null || true)"
+        DST_GUID="$(zfs get -H -o value guid "${dest_snap}" 2>/dev/null || true)"
+        if [[ -n "${SRC_GUID}" && "${SRC_GUID}" == "${DST_GUID}" ]]; then
+            echo "pool-restore: ${dest_snap} already present (guid match); skipping zfs recv -F"
+        else
+            echo "pool-restore: ${dest_snap} present but guid differs or unreadable; re-receiving with zfs recv -F"
+            zfs send -R "${SEND_SNAP}" | zfs recv -Fs "${DEST}" \
+                || die "zfs send/recv from ${SEND_SNAP} to ${DEST} failed"
+        fi
     else
         zfs send -R "${SEND_SNAP}" | zfs recv -Fs "${DEST}" \
             || die "zfs send/recv from ${SEND_SNAP} to ${DEST} failed"

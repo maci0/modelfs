@@ -16,8 +16,12 @@ Usage: ./scripts/check_offsite.sh [DATASET]
 
 Fail if the site-loss copy DATASET (or any child dataset) is missing,
 has no snapshots, is older than MF_OFFSITE_MAX_AGE seconds (default
-691200 = 8 days, weekly rotation plus slack), is not mounted, or holds
-no files outside the .cluster lease dir and the .zfs snapdir. DATASET
+691200 = 8 days, weekly rotation plus slack), is not mounted, holds
+no files outside the .cluster lease dir and the .zfs snapdir, or any
+*_monthly snapshot is not held under modelfs-dr (the offsite pull
+must end with modelfs-hold-monthlies, as syncoid-models.service does
+on the replica, or the receiving root deletes the copy with one
+`zfs destroy -r`). DATASET
 comes from the operand or MF_OFFSITE_DATASET; there is no live-NAS
 default, because checking tank/ai on the NAS would bless production
 snapshots as the offsite copy. Exit 0 means the copy is a usable
@@ -154,5 +158,32 @@ while IFS= read -r child; do
     [[ -n "${child}" ]] || continue
     verify_payload "${child}"
 done <<<"${CHILD_LIST}"
+
+# Deletion-resistance, matching the replica (syncoid-models.service
+# ExecStartPost): every *_monthly snapshot must carry hold tag
+# modelfs-dr, or the same root that received the copy destroys it with
+# one recursive destroy. Only require a hold when monthlies exist —
+# a young copy with none is held by nothing yet, like hold_monthlies.sh.
+ALL_OFFSITE_DS="${DATASET}
+${CHILD_LIST}"
+while IFS= read -r mp_ds; do
+    [[ -n "${mp_ds}" ]] || continue
+    SNAP_LIST="$(zfs list -H -t snapshot -o name "${mp_ds}")" \
+        || die "cannot list snapshots of offsite ${mp_ds} (docs/recovery.md section 3)"
+    while IFS= read -r msnap; do
+        [[ -n "${msnap}" ]] || continue
+        case "${msnap}" in
+            *_monthly)
+                HELD_OUT="$(zfs holds -H "${msnap}" 2>/dev/null)" \
+                    || die "cannot read holds of offsite snapshot ${msnap} (docs/recovery.md section 3)"
+                if ! awk -F '\t' -v tag="modelfs-dr" '$2 == tag { found=1 } END { exit !found }' <<<"${HELD_OUT}"; then
+                    die "offsite monthly ${msnap} is not held under modelfs-dr: the receiving root can zfs destroy -r the site-loss copy in one command; finish the pull with modelfs-hold-monthlies as syncoid-models.service does on the replica (docs/recovery.md section 3)"
+                fi
+                ;;
+            *)
+                ;;
+        esac
+    done <<<"${SNAP_LIST}"
+done <<<"${ALL_OFFSITE_DS}"
 
 echo "offsite OK: ${SNAP} age ${SNAP_AGE}s"
