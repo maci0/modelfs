@@ -293,7 +293,18 @@ zig_ver="$(sed -n 's/^[[:space:]]*\.minimum_zig_version *= *"\([^"]*\)".*/\1/p' 
     done < "${tracked_list}"
     tar --null -T "${tracked_list}" -czf -
 ) | ssh "${ssh_opts[@]}" "ubuntu@${NFS_IP}" "mkdir -p /home/ubuntu/src && tar xzf - -C /home/ubuntu/src"
-zig_cmd="test -x /home/ubuntu/zig/zig || { mkdir -p /home/ubuntu/zig && curl -fSL --retry 3 --retry-all-errors --retry-delay 5 --connect-timeout 30 -o /home/ubuntu/zig/zig.tar.xz https://ziglang.org/download/${zig_ver}/zig-x86_64-linux-${zig_ver}.tar.xz && echo '${ZIG_TARBALL_SHA256}  /home/ubuntu/zig/zig.tar.xz' | sha256sum -c - && tar -xJ --strip-components=1 -f /home/ubuntu/zig/zig.tar.xz -C /home/ubuntu/zig && rm /home/ubuntu/zig/zig.tar.xz; }"
+# Guest arch is pinned x86_64 by the HOST_ARCH gate above; derive the tarball
+# arch from it (never the host's `uname -m` spelling) and verify against the
+# matching lib.sh digest.
+zig_arch="${HOST_ARCH}"
+if [[ "${zig_arch}" == "x86_64" ]]; then
+    zig_tarball_sha256="${ZIG_TARBALL_SHA256}"
+elif [[ "${zig_arch}" == "aarch64" ]]; then
+    zig_tarball_sha256="${ZIG_AARCH64_TARBALL_SHA256}"
+else
+    fail "unsupported guest arch for Zig download: ${zig_arch} (expected x86_64 or aarch64)"
+fi
+zig_cmd="test -x /home/ubuntu/zig/zig || { mkdir -p /home/ubuntu/zig && curl -fSL --retry 3 --retry-all-errors --retry-delay 5 --connect-timeout 30 -o /home/ubuntu/zig/zig.tar.xz https://ziglang.org/download/${zig_ver}/zig-${zig_arch}-linux-${zig_ver}.tar.xz && echo '${zig_tarball_sha256}  /home/ubuntu/zig/zig.tar.xz' | sha256sum -c - && tar -xJ --strip-components=1 -f /home/ubuntu/zig/zig.tar.xz -C /home/ubuntu/zig && rm /home/ubuntu/zig/zig.tar.xz; }"
 # shellcheck disable=SC2029 # command is built client-side by design (pinned digest/flags expand here)
 if ! ssh "${ssh_opts[@]}" "ubuntu@${NFS_IP}" "${zig_cmd}"; then
     echo "Error: could not fetch zig ${zig_ver} into the NFS VM" >&2

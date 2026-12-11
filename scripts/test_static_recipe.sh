@@ -78,6 +78,19 @@ if grep -Fq 'Acquire::SnapshotDate' <<<"${runcmd_block}"; then
     fail "run_vm_cluster_e2e.sh writes the apt snapshot conf from runcmd, after packages install"
 fi
 
+# VM harness Zig download must derive tarball arch/digest from the gated
+# HOST_ARCH (x86_64 -> ZIG_TARBALL_SHA256, aarch64 -> ZIG_AARCH64_TARBALL_SHA256),
+# never a literal arch whose digest can drift from lib.sh.
+# shellcheck disable=SC2016 # literal harness text, not an expansion here
+grep -Fq 'zig_tarball_sha256="${ZIG_TARBALL_SHA256}"' "${vm_harness}" \
+    || fail "run_vm_cluster_e2e.sh does not select ZIG_TARBALL_SHA256 for x86_64 guests"
+# shellcheck disable=SC2016 # literal harness text, not an expansion here
+grep -Fq 'zig_tarball_sha256="${ZIG_AARCH64_TARBALL_SHA256}"' "${vm_harness}" \
+    || fail "run_vm_cluster_e2e.sh does not select ZIG_AARCH64_TARBALL_SHA256 for aarch64 guests"
+if grep -Fq 'zig-x86_64-linux-' "${vm_harness}"; then
+    fail "run_vm_cluster_e2e.sh hardcodes the Zig tarball arch past HOST_ARCH"
+fi
+
 # static_test_flags and build_static_flags must emit the exact shipped recipe for both targets.
 for target in x86_64-linux-musl aarch64-linux-musl; do
     static_test_flags "${target}"

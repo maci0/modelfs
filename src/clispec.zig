@@ -22,14 +22,15 @@ pub fn bindIo(io: std.Io) void {
 
 pub fn stdoutIsTty() bool {
     if (tty_override) |v| return v;
-    const io = bound_io orelse return false;
-    var buf: [96]u8 = undefined;
-    const n = std.Io.Dir.readLinkAbsolute(io, "/proc/self/fd/1", &buf) catch return false;
-    const target = buf[0..n];
-    if (std.mem.eql(u8, target, "/dev/console")) return true;
-    if (std.mem.startsWith(u8, target, "/dev/pts/")) return true;
-    if (std.mem.startsWith(u8, target, "/dev/tty")) return true;
-    return false;
+    _ = bound_io orelse return false;
+    // Capability probe, not a `/proc/self/fd/1` path guess: `isatty(1)` is
+    // true for every terminal (pts/console/serial, wherever devpts is
+    // mounted) and false for pipes/files/sockets/`/dev/null`, with no
+    // `/proc` dependency. The path heuristic missed ttys outside
+    // `/dev/pts|/dev/tty|/dev/console`, aliased `/dev/pts/ptmx` (the pty
+    // master, not a tty) as a terminal, and silently fell back to JSON
+    // in `/proc`-less sandboxes.
+    return std.c.isatty(@intCast(1)) == 1;
 }
 
 /// `legacy_json_on_auto` preserves pre-`-o` test behavior (status JSON, other commands text).
