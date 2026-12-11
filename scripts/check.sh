@@ -138,7 +138,7 @@ fi
 
 # Report all missing tools up front (sources documented in CONTRIBUTING.md).
 missing=""
-for tool in zig shellcheck ruff ty python3 sha256sum timeout; do
+for tool in zig shellcheck ruff ty python3 sha256sum timeout od; do
     command -v "${tool}" >/dev/null 2>&1 || missing="${missing} ${tool}"
 done
 if [[ -n "${missing}" ]]; then
@@ -192,6 +192,9 @@ esac
 
 # zig fmt ignores build.zig.zon; verify toolchain version up front.
 require_zig
+# ELF header checks (assert_aarch64_elf/assert_static_elf via test_extract_fuse3_arm64.sh)
+# need GNU od (-An -t x1|u2|u8 -j -N); probe capabilities, not just presence.
+require_gnu_od
 
 # Ensure CONTRIBUTING.md manual Zig install still instructs verifying against
 # lib.sh's ZIG_TARBALL_SHA256 / ZIG_AARCH64_TARBALL_SHA256 digests (also in SBOM).

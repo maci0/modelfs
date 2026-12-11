@@ -72,6 +72,7 @@ fail() {
 }
 
 require_zig
+require_gnu_od
 
 build_static_flags "${target}"
 flags=("${STATIC_BUILD_FLAGS[@]}")

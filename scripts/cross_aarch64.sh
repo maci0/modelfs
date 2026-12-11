@@ -37,7 +37,7 @@ if [[ $# -gt 0 ]]; then
     PREFIX="$2"
 fi
 
-command -v od >/dev/null 2>&1 || fail "od not found on PATH (used to assert the aarch64 ELF machine type)"
+require_gnu_od
 require_zig
 
 "${SCRIPTS_DIR}/extract_fuse3_arm64.sh"

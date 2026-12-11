@@ -183,6 +183,25 @@ PATH="${be_shim}:${PATH}" assert_static_elf "${static_dir}/good" 3e00 && be_rc=0
 [[ "${be_rc}" -eq 0 ]] || fail "assert_static_elf rejected a good LE ELF under a big-endian host od (od -t u8/u2 regression)"
 echo "=== static ELF check on a simulated big-endian host ok ==="
 
+# require_gnu_od must reject a BusyBox-shaped od (no -j/-t u8) before the ELF checks
+# emit bare `command not found`/empty diagnostics.
+od_shadow="${OUT}/od-shadow"
+mkdir -p "${od_shadow}"
+printf '#!/usr/bin/env bash\nexit 1\n' >"${od_shadow}/od"
+chmod +x "${od_shadow}/od"
+od_rc=0
+# shellcheck disable=SC2310 # require_gnu_od exits explicitly; rc captured below
+(PATH="${od_shadow}:${PATH}" require_gnu_od) >"${OUT}/bad-od.log" 2>&1 || od_rc=$?
+[[ "${od_rc}" -eq 1 ]] || fail "require_gnu_od accepted an od without GNU -j/-t u8 (rc=${od_rc})"
+# shellcheck disable=SC2312 # log cat only formats the failure diagnostic
+bad_od_log="$(cat "${OUT}/bad-od.log")"
+grep -q 'GNU coreutils' "${OUT}/bad-od.log" \
+    || fail "require_gnu_od did not name GNU coreutils: ${bad_od_log}"
+# shellcheck disable=SC2310 # require_gnu_tools exits explicitly; rc captured below
+(PATH="${od_shadow}:${PATH}" require_gnu_tools) >"${OUT}/bad-od-tools.log" 2>&1 || od_rc=$?
+[[ "${od_rc}" -eq 1 ]] || fail "require_gnu_tools accepted an od without GNU -j/-t u8 (rc=${od_rc})"
+echo "=== GNU od capability probe ok ==="
+
 fixture="$(mktemp -d "${SCRATCH_DIR}/fuse-manifest-test.XXXXXX")"
 trap 'rm -rf "${fixture}"' EXIT
 cp "${ROOT_DIR}/build.zig" "${ROOT_DIR}/build.zig.zon" "${fixture}/"

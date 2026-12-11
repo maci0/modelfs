@@ -224,11 +224,48 @@ require_gnu_tar() {
     fi
 }
 
+# Probe GNU od capabilities for ELF header checks (assert_aarch64_elf/assert_static_elf):
+# `-An -t x1|u2|u8 -j OFFSET -N BYTES` (BusyBox od lacks -j/-N and the u2/u8 types).
+# Probe by reading bytes rather than --version to reject BusyBox/BSD od cleanly.
+require_gnu_od() {
+    if ! command -v od >/dev/null 2>&1; then
+        echo "cannot run: od not found on PATH (need GNU coreutils od; see CONTRIBUTING.md setup)" >&2
+        exit 1
+    fi
+    local probe
+    # shellcheck disable=SC2312 # probe reads stdin; non-GNU od failure surfaces as empty probe below
+    probe="$(printf '\177ELF\300\000\000\000\000\000' | od -An -t x1 -N 4 - 2>/dev/null | tr -d '[:space:]')" || probe=""
+    if [[ "${probe}" != "7f454c46" ]]; then
+        echo "cannot run: od on PATH lacks GNU options (-An -t x1 -N; got '${probe:-}'); install GNU coreutils" >&2
+        exit 1
+    fi
+    # shellcheck disable=SC2312 # probe reads stdin; non-GNU od failure surfaces as empty probe below
+    probe="$(printf '\001\002\003\004\005\006\007\010' | od -An -t x1 -j 4 -N 4 - 2>/dev/null | tr -d '[:space:]')" || probe=""
+    if [[ "${probe}" != "05060708" ]]; then
+        echo "cannot run: od on PATH lacks GNU options (-j skip; got '${probe:-}'); install GNU coreutils" >&2
+        exit 1
+    fi
+    # shellcheck disable=SC2312 # probe reads stdin; non-GNU od failure surfaces as empty probe below
+    probe="$(printf '\001\002\003\004\005\006\007\010' | od -An -t u8 -N 8 - 2>/dev/null | tr -d '[:space:]')" || probe=""
+    # u8 prints a host-endian integer; accept either byte order (value or byte-reversed).
+    if [[ "${probe}" != "72623859790382848" && "${probe}" != "578437695752307201" ]]; then
+        echo "cannot run: od on PATH lacks GNU options (-t u8; got '${probe:-}'); install GNU coreutils" >&2
+        exit 1
+    fi
+    # shellcheck disable=SC2312 # probe reads stdin; non-GNU od failure surfaces as empty probe below
+    probe="$(printf '\001\002\003\004' | od -An -t u2 -N 4 - 2>/dev/null | tr -d '[:space:]')" || probe=""
+    if [[ -z "${probe}" ]]; then
+        echo "cannot run: od on PATH lacks GNU options (-t u2); install GNU coreutils" >&2
+        exit 1
+    fi
+}
+
 # Probe coreutils/GNU gzip capabilities for release/repro recipes: gzip -n
 # (deterministic header), stdin sha256sum, cmp, and od.
 require_gnu_tools() {
+    require_gnu_od
     local tool
-    for tool in gzip sha256sum cmp od; do
+    for tool in gzip sha256sum cmp; do
         if ! command -v "${tool}" >/dev/null 2>&1; then
             echo "cannot run: ${tool} not found on PATH (need GNU coreutils/gzip; see CONTRIBUTING.md setup)" >&2
             exit 1

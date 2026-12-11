@@ -16,8 +16,8 @@ Every tool below is pinned in a file CI also reads:
 
 `shellcheck` is unpinned because it is a distro package (CI uses the runner image copy). An older `shellcheck` silently ignores unknown optional names in `.shellcheckrc` (notably `check-set-e-suppressed`, requiring `>= 0.10`), so the name check prevents a weaker local gate.
 
-Install host prerequisites before the first gate run (Debian/Ubuntu names):
-* `shellcheck`, `coreutils` (`timeout`, `sha256sum`, `dd`, `cmp`, `od`; `check.sh` names any missing), and `uv` (install per https://docs.astral.sh/uv/getting-started/installation/ onto `PATH`).
+Install host prerequisites before the first gate run — the gate needs **GNU coreutils on a glibc host** (CI runs `ubuntu-24.04`; the static musl binaries are outputs, not build hosts — BusyBox/musl-userland builds fail on `od -j`/`-t u8`, GNU `tar`, `dd status=none`, and ELF checks, named by `require_gnu_od`/`require_gnu_tar`/`require_gnu_dd`/`require_gnu_tools` in `scripts/lib.sh`; Debian/Ubuntu names):
+* `shellcheck`, `coreutils` (`timeout`, `sha256sum`, `dd`, `cmp`, `od`; `check.sh` names any missing and probes GNU `od` capabilities via `require_gnu_od`), and `uv` (install per https://docs.astral.sh/uv/getting-started/installation/ onto `PATH`).
 * `libfuse3` headers (`libfuse3-dev` / `fuse3-devel`). On Debian/Ubuntu, `./scripts/install_libfuse3_dev.sh` runs CI's apt install (requires passwordless `sudo -n`); or pass `-Dfuse-include=<dir>` if `zig build` reports `"libfuse3 headers not found"`.
 * Arm64 `.deb` extraction tools (used by the gate on every host): `dpkg-deb` (`dpkg`), or `binutils` (`ar`) + GNU `tar` + `zstd` (GNU `tar --zstd` requires the `zstd` binary; BusyBox `tar` is rejected upfront by `require_gnu_tar` in `scripts/lib.sh`).
 * Zig `0.17.1` (`minimum_zig_version` in [build.zig.zon](build.zig.zon)) from https://ziglang.org/download/ on `PATH` (`require_zig` in [scripts/lib.sh](scripts/lib.sh) rejects other versions by name). Verify the tarball for your host against `ZIG_TARBALL_SHA256` (x86_64) or `ZIG_AARCH64_TARBALL_SHA256` (aarch64) in `scripts/lib.sh` before extracting (`run_vm_cluster_e2e.sh` checks the same x86_64 digest).
