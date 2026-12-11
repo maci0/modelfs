@@ -42,9 +42,16 @@ if [[ ! -e /dev/kvm ]]; then
     fail "/dev/kvm not present: four VMs need KVM acceleration (TCG is impractically slow)"
 fi
 # Cloud image and in-guest Zig tarball are amd64/x86_64 only; fail fast on other arches.
+# Normalize `uname -m` spellings once (`arm64` on some Linux/macOS hosts) so the
+# gate and the guest-arch derivation below cannot disagree past this point.
 HOST_ARCH="$(uname -m)"
+case "${HOST_ARCH}" in
+    amd64) HOST_ARCH=x86_64 ;;
+    arm64) HOST_ARCH=aarch64 ;;
+    *) ;;
+esac
 if [[ "${HOST_ARCH}" != "x86_64" ]]; then
-    fail "x86_64 host required: the pinned cloud image and Zig toolchain are amd64/x86_64 only"
+    fail "x86_64 host required: the pinned cloud image and Zig toolchain are amd64/x86_64 only (got ${HOST_ARCH})"
 fi
 
 # --- topology ----------------------------------------------------------

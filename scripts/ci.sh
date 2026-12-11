@@ -72,9 +72,16 @@ ci_done
 CI_CURRENT_JOB=static-linux
 echo "=== CI job: static-linux (this host) ==="
 host_arch="$(uname -m)"
+# Normalize `uname -m` spellings once (`arm64`/`amd64` on some hosts); the skip
+# message below reports the normalized name so it cannot drift from the case labels.
+case "${host_arch}" in
+    amd64) host_arch=x86_64 ;;
+    arm64) host_arch=aarch64 ;;
+    *) ;;
+esac
 case "${host_arch}" in
     x86_64) static_target=x86_64-linux-musl ;;
-    aarch64 | arm64) static_target=aarch64-linux-musl ;;
+    aarch64) static_target=aarch64-linux-musl ;;
     *) static_target="" ;;
 esac
 if [[ -z "${static_target}" ]]; then
