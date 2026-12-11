@@ -45,13 +45,6 @@ pub fn fetchWithTimeout(
 /// Max redirect hops (matches stdlib `fetch` default of 3).
 const max_redirects: usize = 3;
 
-/// Case-insensitive URI scheme check (returns false on parse error).
-/// Used to enforce no-downgrade from https to cleartext http on redirects.
-pub fn uriSchemeIs(url: []const u8, want: []const u8) bool {
-    const uri = std.Uri.parse(url) catch return false;
-    return std.ascii.eqlIgnoreCase(uri.scheme, want);
-}
-
 /// Fetches with manual redirect handling so `privileged_headers` are emitted on
 /// hop 1 only and stripped on every redirect (regardless of host/subdomain; CDN
 /// targets are pre-signed). Works around Zig 0.17.1 stdlib issues: `sendHead`
@@ -284,12 +277,4 @@ test "a redirect hop is followed without the privileged header" {
     try std.testing.expect(probe.first_had_token);
     try std.testing.expect(!probe.second_had_token);
     try std.testing.expect(probe.second_body_seen);
-}
-
-test "uriSchemeIs matches case-insensitively and fails closed" {
-    try std.testing.expect(uriSchemeIs("https://github.com/x", "https"));
-    try std.testing.expect(uriSchemeIs("HTTPS://github.com/x", "https"));
-    try std.testing.expect(!uriSchemeIs("http://github.com/x", "https"));
-    try std.testing.expect(!uriSchemeIs("not a url", "https"));
-    try std.testing.expect(!uriSchemeIs("/relative", "https"));
 }

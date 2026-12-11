@@ -3051,7 +3051,7 @@ fn execHandover(st: *State) !void {
         std.crypto.secureZero(u8, blob);
         gpa.free(blob);
     }
-    const state_fd = try handover.writeStateFd(blob);
+    const state_fd = try sys.memfdSealed(blob);
     // Close sealed memfd (contains PSK) on any failure before/at `execve`.
     errdefer sys.close(state_fd);
     // Everything the next image must find has to survive execve; the sealed

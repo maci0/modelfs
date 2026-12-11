@@ -288,12 +288,6 @@ pub fn freeExecArgvZ(gpa: std.mem.Allocator, argv: [:null]?[*:0]const u8) void {
     gpa.free(argv);
 }
 
-/// The sealed memfd `execArgvZ` names: caller closes it.
-pub fn writeStateFd(blob: []const u8) !c_int {
-    const fd = try sys.memfdSealed(blob);
-    return fd;
-}
-
 /// Reads and wipes the state memfd, then decodes it. Caller calls
 /// `Owned.deinit` on the result. Does not close `fd`.
 pub fn readStateFd(gpa: std.mem.Allocator, fd: c_int) !Owned {
@@ -432,7 +426,7 @@ test "handover encode/decode round-trips knobs and keeps the PSK off argv" {
         try std.testing.expect(std.mem.find(u8, std.mem.span(word), psk) == null);
     }
 
-    const fd = try writeStateFd(blob);
+    const fd = try sys.memfdSealed(blob);
     defer sys.close(fd);
     var from_fd = try readStateFd(gpa, fd);
     defer from_fd.deinit();
