@@ -25,7 +25,7 @@ pub const fetch_timeout_ms: i64 = 30_000;
 
 /// Download timeout: 30s base plus 1s per MiB of `max_bytes`.
 pub fn assetFetchTimeout(max_bytes: usize) std.Io.Timeout {
-    const mib = @divTrunc(max_bytes, 1024 * 1024);
+    const mib = @divFloor(max_bytes, 1024 * 1024);
     const ms = fetch_timeout_ms +| @as(i64, @intCast(mib)) *| 1_000;
     return .{ .duration = .{ .raw = .fromMilliseconds(ms), .clock = .awake } };
 }

@@ -21,9 +21,9 @@ pub const listing_timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromMillis
 /// listings (`u64` max) cannot disable the timeout.
 pub const max_download_timeout_ms: i64 = 7 * 24 * 60 * 60 * 1000;
 pub fn downloadTimeout(size: u64) std.Io.Timeout {
-    const mib = @divTrunc(size, 1024 * 1024);
+    const mib = @divFloor(size, 1024 * 1024);
     // Cap MiB count before multiplying so `base + capped_mib * 1000` hits cap exactly.
-    const extra_cap_mib: u64 = @intCast(@divTrunc(max_download_timeout_ms - listing_timeout_ms, 1_000));
+    const extra_cap_mib: u64 = @intCast(@divFloor(max_download_timeout_ms - listing_timeout_ms, 1_000));
     const extra = @as(i64, @intCast(@min(mib, extra_cap_mib))) *| 1_000;
     return .{ .duration = .{ .raw = .fromMilliseconds(listing_timeout_ms +| extra), .clock = .awake } };
 }
@@ -1052,7 +1052,7 @@ test "download timeout scales with the listed size" {
     const huge = downloadTimeout(std.math.maxInt(u64));
     try std.testing.expectEqual(max_download_timeout_ms, @divTrunc(huge.duration.raw.nanoseconds, std.time.ns_per_ms));
     // Exact boundary hits `max_download_timeout_ms`.
-    const at_cap = downloadTimeout(@as(u64, @intCast(@divTrunc(max_download_timeout_ms - listing_timeout_ms, 1000))) * 1024 * 1024);
+    const at_cap = downloadTimeout(@as(u64, @intCast(@divFloor(max_download_timeout_ms - listing_timeout_ms, 1000))) * 1024 * 1024);
     try std.testing.expectEqual(max_download_timeout_ms, @divTrunc(at_cap.duration.raw.nanoseconds, std.time.ns_per_ms));
 }
 

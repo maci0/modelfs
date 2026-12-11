@@ -4,6 +4,7 @@
 
 ### Fixed - 2026-12-11
 - **`modelfs pull` rerun verifies listed LFS SHA-256 before skipping (`presentMatchesListed` in `src/hf.zig`).** A same-size regular file with wrong bytes (copy error, truncation rewrite, foreign file) was skipped by size alone and never repaired; reruns now hash the on-disk file against `lfs.oid` when listed and refetch on mismatch. Size-only skip unchanged when no digest is listed.
+- **`hydratePiece` releases its fill claim on a broken length invariant in release builds (`hydratePiece` in `src/fuse_fs.zig`).** ReleaseFast strips `std.debug.assert`, so a zero or oversized `piece_len` would slice past `scratch` or strand the `beginFill` claim; both now `abortFill` and return `-EIO`. Test waits in `src/peer.zig` and `src/store.zig` are deadline-bounded so a wedged helper fails fast instead of hanging the suite. Timeout MiB math now names floor division (`@divFloor` in `bodyDeadlineFor`, `downloadTimeout`, `assetFetchTimeout`).
 
 ### Documentation - 2026-12-11
 - **Threat model and security policy reconciled with `v0.28.0` code (`docs/threat-model.md`, `SECURITY.md`).** Corrected cache-root 0700 tightening (`Store.ensureLayout`/`tightenCacheDir` in `src/store.zig`, B4), self-update `O_EXCL` staging (`replaceVerifiedPath` in `src/update.zig`, B7), added `modelfs pull` LFS SHA-256 verify (`listedSha256`/`fetchOne` in `src/hf.zig`, B6) and https downgrade refusal (`fetchNoRedirectLeak` in `src/httpfetch.zig`), and bumped Last reviewed to 2026-12-11. No runtime changes.

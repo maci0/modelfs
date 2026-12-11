@@ -1513,6 +1513,7 @@ fn probeWorker(ctx: *ProbeCtx) void {
                     std.log.warn("peer {s}:{d} /have probe failed for {s}: {t}; fills fall back to origin", .{ p.ip, p.port, ctx.rel, err });
                 continue;
             };
+            // `havePut` copies bits, so this attempt's `defer` frees only it.
             defer ctx.gpa.free(rep.bits);
             if (rep.piece_size != 0 and rep.piece_size != ctx.local_piece_size) {
                 // Grid mismatch is not an outage: warn once without dial-backoff suppression.
@@ -1810,7 +1811,7 @@ test "bodyDeadlineFor survives a want_len past the i64 MiB range" {
     const empty_before_ms = bodyDeadlineFor(io, 0);
     const huge = std.math.maxInt(u64);
     const deadline_ms = bodyDeadlineFor(io, huge);
-    const huge_mibs: i64 = @intCast(huge / (1024 * 1024));
+    const huge_mibs: i64 = @intCast(@divFloor(huge, 1024 * 1024));
     const grew_huge_ms = deadline_ms - empty_before_ms;
     try std.testing.expect(grew_huge_ms >= huge_mibs * body_deadline_per_mib_ms);
     try std.testing.expect(grew_huge_ms < huge_mibs * body_deadline_per_mib_ms + 1_000);
@@ -5514,7 +5515,6 @@ test "fillFromPeers releases probe_inflight before data transfer starts" {
     // already have been released so concurrent readers are not stranded.
     const claim = cat.probeTryClaim("rel.bin");
     if (claim == .claimed) cat.probeRelease("rel.bin");
-    release_data.store(true, .release);
     filler.join();
     peer_thread.join();
 

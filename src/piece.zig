@@ -122,7 +122,6 @@ pub const Bitfield = struct {
     nbits: u32,
 
     pub fn bytesLen(nbits: u32) usize {
-        // ceil(nbits / 8)
         return @divCeil(@as(usize, nbits), 8);
     }
 

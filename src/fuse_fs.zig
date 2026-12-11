@@ -1112,9 +1112,15 @@ fn hydratePiece(st: *State, file: *store_mod.Store.Cached, idx: u32, scratch: []
             .len => |n| n,
         };
         // beginFill's .len arm already dropped a zero-length (past-EOF) claim
-        // as .raced, and piece.len never exceeds the piece grid.
-        std.debug.assert(piece_len > 0);
-        std.debug.assert(piece_len <= scratch.len);
+        // as .raced, and piece.len never exceeds the piece grid. Release the
+        // claim in ReleaseFast (asserts off) if either invariant breaks, so
+        // `scratch[0..piece_len]` cannot panic or strand the fill claim.
+        if (piece_len == 0 or piece_len > scratch.len) {
+            std.debug.assert(piece_len > 0);
+            std.debug.assert(piece_len <= scratch.len);
+            st.store.abortFill(file, idx, sys.monoSec(st.io));
+            return -sys.c.EIO;
+        }
         const buf = scratch[0..piece_len];
         from_peer = !prefer_origin;
         var expect: ?[piece.digest_len]u8 = null;
