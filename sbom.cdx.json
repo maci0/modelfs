@@ -382,10 +382,10 @@
         }
       ],
       "name": "uv",
-      "purl": "pkg:github/astral-sh/uv@0.12.13",
+      "purl": "pkg:github/astral-sh/uv@0.13.6",
       "scope": "excluded",
       "type": "application",
-      "version": "0.12.13"
+      "version": "0.13.6"
     },
     {
       "hashes": [

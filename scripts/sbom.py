@@ -1203,7 +1203,7 @@ def _self_test_bom_vm_pins(root: Path, by_name: dict[str, dict[str, object]]) ->
 
 def _self_test_toolchain_pins(root: Path) -> None:
     # Real tree: both pins parse and are exact patches.
-    if uv_version(root) != "0.12.13":
+    if uv_version(root) != "0.13.6":
         sys.exit(f"self-test failed: uv_version {uv_version(root)!r}")
     if python_version(root) != "3.12.16":
         sys.exit(f"self-test failed: python_version {python_version(root)!r}")

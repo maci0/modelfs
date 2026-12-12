@@ -4,6 +4,7 @@
 
 ### Fixed - 2026-12-12
 - **CI and release jobs check out before loading the local Zig action (`.github/workflows/ci.yml`, `.github/workflows/release.yml`, `.github/actions/zig-toolchain/action.yml`, `scripts/test_static_recipe.sh`).** The composite `checkout-zig` ran `actions/checkout` itself, but the runner loads a local `uses: ./...` action from the workspace, so every job using it failed with `Can't find 'action.yml'` (every `ci.yml` run and the `v0.26.0`--`v0.30.0` release runs). Each job now runs the pinned `actions/checkout` (`persist-credentials: false`, `fetch-tags: true`) first; the composite, renamed `zig-toolchain`, only installs the pinned Zig. `test_static_recipe.sh` fails any job that uses a local action before `actions/checkout` and any composite that checks out. No daemon changes.
+- **Gate `uv` pin moves to `0.13.6` (`pyproject.toml`, `.github/actions/setup-gate-tooling/action.yml`, `CONTRIBUTING.md`, `scripts/sbom.py`).** `uv` `0.12.13` ships managed CPython only up to `3.12.14`, so `setup-uv` could not create the venv for the exact `.python-version` pin `3.12.16` and both CI `check` jobs failed (`No interpreter found for Python 3.12.16`). `0.13.6` is the first `uv` release shipping `3.12.16`; `uv.lock` is unchanged and `sbom.cdx.json` is regenerated. Contributors run `uv self update 0.13.6`.
 
 ## [0.30.0] - 2026-12-12
 
