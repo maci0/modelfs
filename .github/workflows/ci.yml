@@ -35,7 +35,6 @@ jobs:
           fetch-tags: true
       - uses: ./.github/actions/zig-toolchain
       - uses: ./.github/actions/setup-gate-tooling
-      # shellcheck is preinstalled on ubuntu-24.04 runners.
       - name: Static analysis gate
         run: ./scripts/check.sh
       # Upload per-step timings (pass or fail) for attribution. Use if-no-files-found: error

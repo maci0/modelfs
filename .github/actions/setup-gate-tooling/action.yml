@@ -1,13 +1,33 @@
 # Shared gate toolchain setup for both x86_64 and aarch64 check jobs (runs after actions/checkout and zig-toolchain).
 # Composite action run steps require explicit `shell:`.
 name: setup-gate-tooling
-description: Install the libfuse3 headers and the hash-pinned .venv that scripts/check.sh refuses to run without.
+description: Install the libfuse3 headers, pinned shellcheck, and the hash-pinned .venv that scripts/check.sh refuses to run without.
 runs:
   using: composite
   steps:
     # Same pinned installer used by reproducibility so the retry/version recipe never drifts.
     - name: Install libfuse3 development files
       run: ./scripts/install_libfuse3_dev.sh
+      shell: bash
+
+    # Ubuntu 24.04 apt ships shellcheck 0.9.0, below check.sh's >=0.11.0,<0.12.0 window.
+    # Install the digest-pinned upstream binary into /usr/local/bin, ahead of /usr/bin on PATH.
+    - name: Install pinned shellcheck
+      run: |
+        sc_arch="$(uname -m)"
+        case "${sc_arch}" in
+          x86_64) sc_sha256="8c3be12b05d5c177a04c29e3c78ce89ac86f1595681cab149b65b97c4e227198" ;;
+          aarch64) sc_sha256="12b331c1d2db6b9eb13cfca64306b1b157a86eb69db83023e261eaa7e7c14588" ;;
+          *) echo "no pinned shellcheck for ${sc_arch}" >&2; exit 1 ;;
+        esac
+        sc_name="shellcheck-v0.11.0.linux.${sc_arch}.tar.xz"
+        mkdir -p .scratch/shellcheck
+        curl -fsSL --retry 3 -o ".scratch/shellcheck/${sc_name}" \
+          "https://github.com/koalaman/shellcheck/releases/download/v0.11.0/${sc_name}"
+        echo "${sc_sha256}  .scratch/shellcheck/${sc_name}" | sha256sum -c -
+        tar -xJf ".scratch/shellcheck/${sc_name}" -C .scratch/shellcheck
+        sudo install -m 0755 .scratch/shellcheck/shellcheck-v0.11.0/shellcheck /usr/local/bin/shellcheck
+        shellcheck --version
       shell: bash
 
     # Read .python-version once (setup-uv v7 has no python-version-file input); uv itself is

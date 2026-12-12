@@ -322,4 +322,11 @@ for action in "${ROOT_DIR}"/.github/actions/*/action.yml; do
     fi
 done
 
+# Runner apt shellcheck (0.9.0) is below the gate window; CI must install the pinned binary.
+gate_tooling="${ROOT_DIR}/.github/actions/setup-gate-tooling/action.yml"
+grep -Fq 'releases/download/v0.11.0/' "${gate_tooling}" \
+    || fail "setup-gate-tooling does not install shellcheck 0.11.0; CI check jobs fail preflight on apt 0.9.0"
+grep -Fq 'sha256sum -c -' "${gate_tooling}" \
+    || fail "setup-gate-tooling installs shellcheck without a digest check"
+
 echo "=== static test recipe pinned ok ==="
