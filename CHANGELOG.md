@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.30.0] - 2026-12-12
+
 ### Dependency pinning - 2026-12-11
 - **Exact-pin contributor `uv` to the CI version (`pyproject.toml`, `scripts/check.sh`, `AGENTS.md`, `CONTRIBUTING.md`).** `[tool.uv] required-version` was `>=0.12.13`, letting any newer local `uv` resolve the gate venv unreviewed while CI pinned `0.12.13` (`uv_version` in `scripts/sbom.py`); it is now `==0.12.13` with an equality gate against `setup-gate-tooling`, and the unpinned `uvx ty` fallback in `AGENTS.md` is removed (pinned `.venv/bin/ty` only). No daemon changes.
 - **Inline CI test steps and the test binary pin the same reproducible hardening as shipped builds (`.github/workflows/ci.yml`, `.github/workflows/release.yml`, `build.zig`).** The static-test `zig build test` steps sourced `lib.sh` but ran without `pin_zig_caches`/`pin_source_date_epoch`/`LC_ALL=C TZ=UTC`, floating on runner wall clock, locale, and `~/.cache/zig`; they now pin all three (pinned by `scripts/test_static_recipe.sh`). The `modelfs-test` Compile step carried exe module flags but no link-level PIE/full-RELRO/`BIND_NOW`/no-`DT_RPATH`/`build_id=none`, leaving those to Zig defaults; it now mirrors `exe`. No daemon/wire changes.
@@ -1431,7 +1433,8 @@ Changes made for the tag itself:
 ### Fresh Autoresearch Session - 2026-08-22
 - **64 MB piece transfer benchmark:** unchunked `sendfile` reached **3.43 to 3.94 GB/s** zero-copy throughput; preserved read-ahead bytes in `readHeadFull`; optimal loopback socket buffers at 2 MB (`SO_RCVBUF`/`SO_SNDBUF`). All 31 unit tests and 3 E2E suites passed with 0 memory leaks.
 
-[Unreleased]: https://github.com/maci0/modelfs/compare/v0.29.0...HEAD
+[Unreleased]: https://github.com/maci0/modelfs/compare/v0.30.0...HEAD
+[0.30.0]: https://github.com/maci0/modelfs/releases/tag/v0.30.0
 [0.29.0]: https://github.com/maci0/modelfs/releases/tag/v0.29.0
 [0.28.0]: https://github.com/maci0/modelfs/releases/tag/v0.28.0
 [0.27.0]: https://github.com/maci0/modelfs/releases/tag/v0.27.0

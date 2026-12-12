@@ -23,7 +23,7 @@ Writes: **origin first -> local cache**.
 
 A cache miss blocks until that single piece fills from one source. If the local cache cannot store the fill (full or failed cache disk), the read is served from origin and the piece stays unmarked. No background whole-file striping: it OOMed unified memory on the target hardware.
 
-Status: Linux only; tested on the target cluster (two DGX Spark nodes + ZFS/NFS NAS). Current release `v0.29.0` (printed by a build from this tree). Upgrade notes, including breaking changes: [CHANGELOG.md](CHANGELOG.md). Security reports: [SECURITY.md](SECURITY.md).
+Status: Linux only; tested on the target cluster (two DGX Spark nodes + ZFS/NFS NAS). Current release `v0.30.0` (printed by a build from this tree). Upgrade notes, including breaking changes: [CHANGELOG.md](CHANGELOG.md). Security reports: [SECURITY.md](SECURITY.md).
 
 ---
 
