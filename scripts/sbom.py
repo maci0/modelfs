@@ -63,7 +63,7 @@ _APT_SNAPSHOT = re.compile(
     r'^APT_SNAPSHOT_DATE="\$\{MF_APT_SNAPSHOT_DATE-([0-9]{8}T[0-9]{6}Z)\}"$',
     re.MULTILINE,
 )
-# Exact CI uv version in setup-uv's `version` input (pyproject.toml [tool.uv] is only a floor).
+# Exact CI uv version in setup-uv's `version` input (pyproject.toml [tool.uv] pins the same).
 _SETUP_UV_ACTION_REL = ".github/actions/setup-gate-tooling/action.yml"
 _UV_VERSION = re.compile(r'^\s+version: "([0-9]+\.[0-9]+\.[0-9]+)"$', re.MULTILINE)
 _PYTHON_VERSION_REL = ".python-version"

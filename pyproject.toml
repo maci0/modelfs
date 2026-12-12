@@ -1,10 +1,9 @@
 # Static analysis configuration and tooling pins for the Python under scripts/.
 
-# Minimum uv floor for local clones (an exact pin breaks patch-newer local uv).
-# CI pins the exact version in .github/actions/setup-gate-tooling/action.yml;
-# scripts/check.sh gates that the floor still bounds the CI pin.
+# Exact uv pin for local clones, matching CI (.github/actions/setup-gate-tooling/
+# action.yml `version` input); scripts/check.sh gates the two agree.
 [tool.uv]
-required-version = ">=0.12.13"
+required-version = "==0.12.13"
 
 # Gate Python tools only (exact pins so `uv lock` cannot float; zig/shellcheck
 # are system tools). On bump: `uv lock`, then `.venv/bin/python3 scripts/sbom.py --write`.

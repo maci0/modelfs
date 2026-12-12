@@ -64,4 +64,4 @@ Suites outside the gate (`run_e2e_tests.sh` and `repro_check.sh` need no extra h
 
 ## Python type checking
 
-Use `ty` for local Python type checking: `uv run ty check` (or `uvx ty check` on relevant paths from repo root).
+Use pinned `.venv/bin/ty` from repo root: `uv sync --frozen` first, then `.venv/bin/ty check`. Never `uvx ty` unpinned.

@@ -10,7 +10,7 @@ Every tool below is pinned in a file CI also reads:
 |---|---|---|
 | Zig | exact `0.17.1` | `minimum_zig_version` in [build.zig.zon](build.zig.zon) (`setup-zig` reads it; build rejects others) |
 | Python | exact `3.12.16` | [.python-version](.python-version) (`setup-uv` reads it; `check.sh` pins venv patch) |
-| uv | `>=0.12.13` | `[tool.uv] required-version` in [pyproject.toml](pyproject.toml); CI installs `0.12.13` via `setup-uv`'s `version` input |
+| uv | exact `0.12.13` | `[tool.uv] required-version` in [pyproject.toml](pyproject.toml); CI installs `0.12.13` via `setup-uv`'s `version` input |
 | ruff, ty | exact | `[dependency-groups] dev` in [pyproject.toml](pyproject.toml), hash-locked in [uv.lock](uv.lock) |
 | shellcheck | `>=0.11.0,<0.12.0` | `check.sh` (`version_ge` window); [.shellcheckrc](.shellcheckrc) `enable=` names verified both directions against `shellcheck --list-optional` (every optional enabled) |
 
