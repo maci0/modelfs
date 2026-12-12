@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+## [0.31.0] - 2026-12-12
+
+### Release note - 2026-12-12
+- **`v0.30.0` has no published GitHub release or binaries.** Its tag exists, but its release workflow failed before building (`checkout-zig` local action loaded before checkout, fixed below); `v0.31.0` carries every `[0.30.0]` change plus these CI fixes. No daemon changes since `v0.30.0`.
+
 ### Fixed - 2026-12-12
 - **CI and release jobs check out before loading the local Zig action (`.github/workflows/ci.yml`, `.github/workflows/release.yml`, `.github/actions/zig-toolchain/action.yml`, `scripts/test_static_recipe.sh`).** The composite `checkout-zig` ran `actions/checkout` itself, but the runner loads a local `uses: ./...` action from the workspace, so every job using it failed with `Can't find 'action.yml'` (every `ci.yml` run and the `v0.26.0`--`v0.30.0` release runs). Each job now runs the pinned `actions/checkout` (`persist-credentials: false`, `fetch-tags: true`) first; the composite, renamed `zig-toolchain`, only installs the pinned Zig. `test_static_recipe.sh` fails any job that uses a local action before `actions/checkout` and any composite that checks out. No daemon changes.
 - **Gate `uv` pin moves to `0.13.6` (`pyproject.toml`, `.github/actions/setup-gate-tooling/action.yml`, `CONTRIBUTING.md`, `scripts/sbom.py`).** `uv` `0.12.13` ships managed CPython only up to `3.12.14`, so `setup-uv` could not create the venv for the exact `.python-version` pin `3.12.16` and both CI `check` jobs failed (`No interpreter found for Python 3.12.16`). `0.13.6` is the first `uv` release shipping `3.12.16`; `uv.lock` is unchanged and `sbom.cdx.json` is regenerated. Contributors run `uv self update 0.13.6`.
@@ -1438,7 +1443,8 @@ Changes made for the tag itself:
 ### Fresh Autoresearch Session - 2026-08-22
 - **64 MB piece transfer benchmark:** unchunked `sendfile` reached **3.43 to 3.94 GB/s** zero-copy throughput; preserved read-ahead bytes in `readHeadFull`; optimal loopback socket buffers at 2 MB (`SO_RCVBUF`/`SO_SNDBUF`). All 31 unit tests and 3 E2E suites passed with 0 memory leaks.
 
-[Unreleased]: https://github.com/maci0/modelfs/compare/v0.30.0...HEAD
+[Unreleased]: https://github.com/maci0/modelfs/compare/v0.31.0...HEAD
+[0.31.0]: https://github.com/maci0/modelfs/releases/tag/v0.31.0
 [0.30.0]: https://github.com/maci0/modelfs/releases/tag/v0.30.0
 [0.29.0]: https://github.com/maci0/modelfs/releases/tag/v0.29.0
 [0.28.0]: https://github.com/maci0/modelfs/releases/tag/v0.28.0

@@ -4,7 +4,7 @@
 |---|---|
 | Status | Living document; describes `src/` and shipped NAS units/wrappers as of Last reviewed |
 | Last reviewed | 2026-12-11 |
-| Covers | modelfs daemon (`mount`) and CLI as of `v0.30.0`, peer HTTP protocol, lease discovery, FUSE surface, handover IPC, Hugging Face pull, GitHub release self-update, and shipped NAS snapshot/replica/drill/offsite plane (`scripts/nas/`, restore and alarm wrappers) |
+| Covers | modelfs daemon (`mount`) and CLI as of `v0.31.0`, peer HTTP protocol, lease discovery, FUSE surface, handover IPC, Hugging Face pull, GitHub release self-update, and shipped NAS snapshot/replica/drill/offsite plane (`scripts/nas/`, restore and alarm wrappers) |
 | Security owner | Unassigned |
 | Review cadence | Unassigned; re-verify against `src/` after any protocol, auth, or listener change |
 
@@ -534,7 +534,7 @@ Preconditions: 1-5 require PSK (curious/compromised node or R1 wire capture); 6 
 ## Response readiness
 
 - **Audit trail**: per-node journald logs failure-only events -- source-attributed 401/405 (<=1/s), failed fetches (`ip:port`), origin errors (per-request on peer HTTP; edge-triggered via `Store.noteOriginIo` for FUSE origin I/O and discovery ticks), pin/unpin changes, handover events (`updated pid {d}`, exec/restore errors, pre-init signals; unopenable requests silent), membership changes (`cluster peers N -> M`). Tick counters add `http_ok`, `bytes_to_peer`, `http_405`, `http_us`, `md_us`, `lease_err`, `meta_err`, `http_dropped`; `status.json` exposes lifetime aggregates, `origin_down`, `now_s`, `mono_s`, `boot_s` (`logStatsTick` and status write, `src/fuse_fs.zig`). Missing: persistent centralized audit and per-client logging of successful requests. Recovery plane logs one local line per drill/restore (`/var/log/modelfs-drill.log`, `/var/log/modelfs-pool-restore.log`) and one local `logger` line on `OnFailure=` -- no remote copy or per-run identity.
-- **Vulnerability handling**: [SECURITY.md](../SECURITY.md) names `v0.30.0` as current (fixes land on `main` and ship as next tag, no backports) and specifies private email intake (no public issues; GitHub private vulnerability reporting is not enabled, nothing tracks email receipt).
+- **Vulnerability handling**: [SECURITY.md](../SECURITY.md) names `v0.31.0` as current (fixes land on `main` and ship as next tag, no backports) and specifies private email intake (no public issues; GitHub private vulnerability reporting is not enabled, nothing tracks email receipt).
 - **Compromise recovery**: [recovery.md](recovery.md) covers PSK regeneration and cache wipes before remount after rollback; `modelfs verify <rel>` detects and clears post-upgrade poison once manifests exist.
 - **Undocumented bad-self-update incident**: `modelfs update` overwrites `/proc/self/exe` and hands over a live mount, but nothing documents identifying running image bytes (`modelfs version` prints version, not digest), rolling back, or revoking a bad release; belongs with R11/R12.
 

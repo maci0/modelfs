@@ -4,7 +4,7 @@ This policy covers both the `modelfs` binary and the recovery plane shipped alon
 
 ## Supported versions
 
-Current release: `v0.30.0` (tag `v0.30.0`, matching `.version = "0.30.0"` in [build.zig.zon](build.zig.zon), printed by `modelfs version`).
+Current release: `v0.31.0` (tag `v0.31.0`, matching `.version = "0.31.0"` in [build.zig.zon](build.zig.zon), printed by `modelfs version`).
 
 Fixes land on `main` only; older lines receive no backports. Remediate deployments by upgrading to the current tag. Fixes affecting a released line are recorded in [CHANGELOG.md](CHANGELOG.md) with affected and fixed versions and shipped as the next `v<version>` per [CONTRIBUTING.md](CONTRIBUTING.md).
 
