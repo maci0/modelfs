@@ -244,6 +244,11 @@ grep -Fq 'SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-1704067200}"' "${ROOT_DIR}/scr
     || fail "lib.sh pin_source_date_epoch does not pin SOURCE_DATE_EPOCH; Zig 0.17 embeds a wall-clock timestamp"
 grep -Fq 'pin_source_date_epoch' "${ROOT_DIR}/scripts/lib.sh" \
     || fail "lib.sh does not define pin_source_date_epoch"
+# A second definition would shadow the first (SC2329 in the gate caught one);
+# pin exactly one so a duplicate cannot hide behind the later definition.
+pin_epoch_defs="$(grep -c '^pin_source_date_epoch() {' "${ROOT_DIR}/scripts/lib.sh" || true)"
+[[ "${pin_epoch_defs}" -eq 1 ]] \
+    || fail "lib.sh defines pin_source_date_epoch ${pin_epoch_defs} times, want exactly 1 (duplicate definition shadows the first)"
 for recipe in build_static.sh cross_aarch64.sh; do
     # shellcheck disable=SC2016 # literal recipe text, not an expansion here
     grep -Eq "^require_epoch$" "${ROOT_DIR}/scripts/${recipe}" \

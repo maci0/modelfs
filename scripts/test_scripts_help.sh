@@ -307,6 +307,7 @@ GATE_TIMINGS_FILE="${clamp_file}" bash -c '
     GATE_STEPS_OK=0
     source "$1"
     gate_step "next step"
+    GATE_STEP_START=9999999999
     gate_fail
 ' _ "${clamp_tree}/timing.sh" "${SCRIPTS_DIR}/lib.sh" >/dev/null 2>&1 \
     || fail "the gate timing clamp case failed"
