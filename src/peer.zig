@@ -3203,6 +3203,33 @@ test "haveFromHead refuses a bitmap above the /have body bound before allocating
         defer sys.close(pair[1]);
         try std.testing.expectError(error.BodyTooLarge, haveFromHead(gpa, std.testing.io, pair[1], head, head.len, head.len));
     }
+    // Exactly at the bound is admitted (body staged below); one past the
+    // piece-size u32 range fails `BadPieceSize`, not a truncating cast.
+    {
+        const head = "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nX-Piece-Size: 4294967296\r\nConnection: close\r\n\r\nz";
+        const pair = try responsePair(head);
+        defer sys.close(pair[0]);
+        defer sys.close(pair[1]);
+        try std.testing.expectError(error.BadPieceSize, haveFromHead(gpa, std.testing.io, pair[1], head, head.len, head.len));
+    }
+    {
+        const head = "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nX-Piece-Size: 4294967295\r\nConnection: close\r\n\r\n";
+        const pair = try responsePair(head ++ "z");
+        defer sys.close(pair[0]);
+        defer sys.close(pair[1]);
+        const rep = try haveFromHead(gpa, std.testing.io, pair[1], head ++ "z", head.len, head.len + 1);
+        defer gpa.free(rep.bits);
+        try std.testing.expectEqual(@as(u32, std.math.maxInt(u32)), rep.piece_size);
+        try std.testing.expectEqualStrings("z", rep.bits);
+    }
+    // Malformed Content-Length fails `BadContentLength` (not coerced to 0).
+    {
+        const head = "HTTP/1.1 200 OK\r\nContent-Length: nope\r\nX-Piece-Size: 16\r\nConnection: close\r\n\r\nz";
+        const pair = try responsePair(head);
+        defer sys.close(pair[0]);
+        defer sys.close(pair[1]);
+        try std.testing.expectError(error.BadContentLength, haveFromHead(gpa, std.testing.io, pair[1], head, head.len, head.len));
+    }
 }
 
 test "peer http dispatch answers ping, wrong method, and unknown paths" {

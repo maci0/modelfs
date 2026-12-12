@@ -1757,6 +1757,38 @@ test "resolveIpv4 passes numeric quads and resolves localhost" {
     try std.testing.expect(resolveIpv4(&big, &out) == null);
 }
 
+test "exoticNumericHost and numericIpv4Host gate resolveIpv4 fallthrough" {
+    // `resolveIpv4` probes above pass even if the numeric|exotic guard is
+    // deleted on hosts where `getaddrinfo` also fails these inputs.
+    // Pin the predicates directly so the glibc/musl divergence stays covered.
+    try std.testing.expect(numericIpv4Host("192.168.000.001"));
+    try std.testing.expect(numericIpv4Host("127.0.0.256"));
+    try std.testing.expect(numericIpv4Host("1.2.3"));
+    try std.testing.expect(!numericIpv4Host("0x7f.0.0.1"));
+    try std.testing.expect(!numericIpv4Host("localhost"));
+    try std.testing.expect(!numericIpv4Host(""));
+    try std.testing.expect(exoticNumericHost("0x7f.0.0.1"));
+    try std.testing.expect(exoticNumericHost("0x7f000001"));
+    try std.testing.expect(exoticNumericHost("0X7F.0.0.1"));
+    // Digit-led DNS names stay on the `getaddrinfo` path (documented intent):
+    // `example` has non-hex letters, so the whole host is not exotic-numeric.
+    try std.testing.expect(!exoticNumericHost("1cafe.example"));
+    try std.testing.expect(!exoticNumericHost("spark9.example"));
+    try std.testing.expect(!exoticNumericHost("localhost"));
+    try std.testing.expect(!exoticNumericHost(""));
+    try std.testing.expect(!exoticNumericHost("0x7f..0.1"));
+    // String path (`parseV4` + `isLeaseDialableHost`, as in `pushPath`) must
+    // reject the same ranges, incl. metadata IP.
+    {
+        var quad: [4]u8 = undefined;
+        try std.testing.expect(parseV4("10.0.0.1", &quad) and isLeaseDialableHost(&quad));
+        try std.testing.expect(!parseV4("169.254.169.254", &quad) or !isLeaseDialableHost(&quad));
+        try std.testing.expect(!parseV4("192.168.000.001", &quad));
+        try std.testing.expect(!parseV4("spark9.example", &quad));
+        try std.testing.expect(!parseV4("224.0.0.1", &quad) or !isLeaseDialableHost(&quad));
+    }
+}
+
 test "sendfileAll zero copy" {
     var path_buf: [128]u8 = undefined;
     var z_buf: [128]u8 = undefined;

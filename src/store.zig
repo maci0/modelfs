@@ -9718,17 +9718,23 @@ test "reconcile re-checks origin_id under sidecar_mu and wipes on concurrent con
     const id_b = OriginId{ .known = true, .ino = 200, .mtime_sec = 20, .mtime_nsec = 0 };
 
     f.sidecar_mu.lockUncancelable(std.testing.io);
+    var thread_err: ?anyerror = null;
     const t = try std.Thread.spawn(.{}, struct {
-        fn run(s: *Store, file: *Store.Cached, id: OriginId) void {
-            _ = s.reconcile(file, 16, id) catch {};
+        fn run(s: *Store, file: *Store.Cached, id: OriginId, err: *?anyerror) void {
+            _ = s.reconcile(file, 16, id) catch |e| {
+                err.* = e;
+            };
         }
-    }.run, .{ &st, f, id_b });
+    }.run, .{ &st, f, id_b, &thread_err });
     sys.sleepMs(std.testing.io, 15);
     f.mu.lockUncancelable(std.testing.io);
     f.origin_id = id_a;
     f.mu.unlock(std.testing.io);
     f.sidecar_mu.unlock(std.testing.io);
     t.join();
+    // A swallowed error in the racing thread must not masquerade as a pass:
+    // the wipes/asserts below would still run against the pre-race state.
+    if (thread_err) |e| return e;
 
     f.mu.lockUncancelable(std.testing.io);
     defer f.mu.unlock(std.testing.io);
