@@ -1006,15 +1006,6 @@ pub fn isLeaseDialableHost(oct: *const [4]u8) bool {
     return true;
 }
 
-/// True when lease `ip` is a dotted quad passing `isLeaseDialableHost`.
-/// Module-private: production callers gate on the `[4]u8` form
-/// (`isLeaseDialableHost` in `discover.pushPath`); kept for the unit test.
-fn isLeaseDialableIp(ip: []const u8) bool {
-    var quad: [4]u8 = undefined;
-    if (!parseV4(ip, &quad)) return false;
-    return isLeaseDialableHost(&quad);
-}
-
 /// True when `ip` is a dialable dotted quad (`parseV4` + `isDialableHost`; rejects hostnames).
 pub fn isDialablePeerIp(ip: []const u8) bool {
     var quad: [4]u8 = undefined;

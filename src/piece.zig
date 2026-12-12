@@ -297,8 +297,7 @@ pub const Bitfield = struct {
         const fs = std.mem.readInt(u64, blob[8..16], .little);
         if (ps == 0) return error.BadBitfield;
         const body_len = 16 + bytesLen(count(fs, ps));
-        if (blob.len != body_len and blob.len != body_len + manifest_identity_len and blob.len != body_len + manifest_identity_len_v2)
-            return error.BadBitfield;
+        if (!trailerOk(blob.len, body_len)) return error.BadBitfield;
         const n = count(file_size, piece_size);
         var bf = try init(gpa, n);
         if (ps != piece_size or fs != file_size) {
@@ -307,7 +306,7 @@ pub const Bitfield = struct {
         }
         // Also check length against caller's geometry so extra bit bytes from a
         // larger blob are not misread as an identity trailer at `16 + bf.bytes.len`.
-        if (blob.len != 16 + bf.bytes.len and blob.len != 16 + bf.bytes.len + manifest_identity_len and blob.len != 16 + bf.bytes.len + manifest_identity_len_v2) {
+        if (!trailerOk(blob.len, 16 + bf.bytes.len)) {
             bf.deinit(gpa);
             return error.BadBitfield;
         }
@@ -343,6 +342,11 @@ pub const manifest_identity_len: usize = 24;
 /// rewrites with preserved mtime, e.g. `cp -a`/`rsync -t`). Publishers write v2;
 /// decoders accept both v1 and v2 for mixed-version fleets.
 pub const manifest_identity_len_v2: usize = 40;
+
+/// True when `total` is `body` alone, or `body` plus a v1/v2 identity trailer.
+fn trailerOk(total: usize, body: usize) bool {
+    return total == body or total == body + manifest_identity_len or total == body + manifest_identity_len_v2;
+}
 
 /// Decoded piece-hash manifest from untrusted shared storage: grid geometry,
 /// strictly ascending `entries` (caller frees with `gpa.free`), and optional
@@ -1267,9 +1271,9 @@ fn fuzzBitfieldDecodeOne(_: void, smith: *std.testing.Smith) anyerror!void {
         // Both recorded and caller geometries must match body (+ optional v1/v2 trailer).
         const recorded_n = @min(@divCeil(fs, @as(u64, ps)), std.math.maxInt(u32));
         const recorded_body = 16 + Bitfield.bytesLen(@intCast(recorded_n));
-        if (blob.len != recorded_body and blob.len != recorded_body + manifest_identity_len and blob.len != recorded_body + manifest_identity_len_v2) break :blk false;
+        if (!trailerOk(blob.len, recorded_body)) break :blk false;
         const caller_body = 16 + Bitfield.bytesLen(count(geo.fs, geo.ps));
-        break :blk blob.len == caller_body or blob.len == caller_body + manifest_identity_len or blob.len == caller_body + manifest_identity_len_v2;
+        break :blk trailerOk(blob.len, caller_body);
     };
     if (!valid) {
         try std.testing.expectError(error.BadBitfield, Bitfield.decode(gpa, blob, geo.ps, geo.fs));

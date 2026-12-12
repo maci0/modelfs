@@ -421,22 +421,16 @@ fn bodyDeadlineFor(io: std.Io, want_len: u64) i64 {
     return sys.monoMs(io) +| body_deadline_base_ms +| (mibs *| body_deadline_per_mib_ms);
 }
 
-/// Clamps socket recv/send timeout to remaining `deadline_ms` budget; returns
-/// false if expired (saturating subtraction avoids negative wrap). Shared by
-/// all head/body loops; `finishBodyLen` restores `sock_timeout_ms` after head.
-fn armRcvTimeout(io: std.Io, fd: c_int, deadline_ms: i64) bool {
+/// Clamps socket recv (`recv=true`) or send timeout to the remaining
+/// `deadline_ms` budget; returns false if expired (saturating subtraction
+/// avoids negative wrap). Shared by all head/body loops; `finishBodyLen`
+/// restores `sock_timeout_ms` after head.
+fn armTimeout(io: std.Io, fd: c_int, deadline_ms: i64, recv: bool) bool {
     const remain_ms = deadline_ms -| sys.monoMs(io);
     if (remain_ms <= 0) return false;
-    if (remain_ms < sock_timeout_ms)
-        sys.setSockRcvTimeout(fd, @intCast(remain_ms));
-    return true;
-}
-
-fn armSndTimeout(io: std.Io, fd: c_int, deadline_ms: i64) bool {
-    const remain_ms = deadline_ms -| sys.monoMs(io);
-    if (remain_ms <= 0) return false;
-    if (remain_ms < sock_timeout_ms)
-        sys.setSockSndTimeout(fd, @intCast(remain_ms));
+    if (remain_ms < sock_timeout_ms) {
+        if (recv) sys.setSockRcvTimeout(fd, @intCast(remain_ms)) else sys.setSockSndTimeout(fd, @intCast(remain_ms));
+    }
     return true;
 }
 
@@ -455,7 +449,7 @@ fn readHeadFull(io: std.Io, fd: c_int, buf: []u8, out_head_len: *usize, out_tota
 fn readHeadFullDeadline(io: std.Io, fd: c_int, buf: []u8, out_head_len: *usize, out_total_read: *usize, deadline_ms: i64) !void {
     var n: usize = 0;
     while (n < buf.len) {
-        if (!armRcvTimeout(io, fd, deadline_ms)) return error.HeadTimeout;
+        if (!armTimeout(io, fd, deadline_ms, true)) return error.HeadTimeout;
         const r = sys.readOnce(fd, buf[n..]) catch {
             if (deadline_ms -| sys.monoMs(io) <= 0) return error.HeadTimeout;
             return error.Head;
@@ -506,7 +500,7 @@ fn drainDeclaredBody(io: std.Io, fd: c_int, cl: ?[]const u8, head_len: usize, to
     const deadline_ms = sys.monoMs(io) +| drain_deadline_ms;
     var buf: [4096]u8 = undefined;
     while (left > 0) {
-        if (!armRcvTimeout(io, fd, deadline_ms)) return;
+        if (!armTimeout(io, fd, deadline_ms, true)) return;
         const take: usize = @intCast(@min(left, @as(u64, buf.len)));
         const n = sys.readOnce(fd, buf[0..take]) catch return;
         if (n == 0) return;
@@ -780,7 +774,7 @@ fn serveHave(self: *Server, fd: c_int, rel: []const u8) void {
     const deadline_ms = bodyDeadlineFor(self.io, snap.len);
     var done: usize = 0;
     while (done < snap.len) {
-        if (!armSndTimeout(self.io, fd, deadline_ms)) {
+        if (!armTimeout(self.io, fd, deadline_ms, false)) {
             std.log.warn("have send budget expired for {s} at {d}/{d} bytes; dropping peer transfer", .{ rel, done, snap.len });
             return;
         }
@@ -959,7 +953,7 @@ fn hydrateRange(self: *Server, fd: c_int, file: *store_mod.Store.Cached, span: p
 
 /// Streams `span` via piece-sized kernel `sendfile` (or bounded user-space
 /// fallback) under caller's `xfer` guard. Piece-sized chunking re-checks
-/// `deadline_ms` via `armSndTimeout` between chunks so trickling receivers
+/// `deadline_ms` via `armTimeout` between chunks so trickling receivers
 /// cannot pin a handler past budget. 206 header is already sent; errors drop
 /// the connection.
 fn streamRange(self: *Server, fd: c_int, file: *store_mod.Store.Cached, span: piece.Span, file_size: u64, pre_cfd: c_int, deadline_ms: i64) void {
@@ -973,12 +967,12 @@ fn streamRange(self: *Server, fd: c_int, file: *store_mod.Store.Cached, span: pi
     const want = span.len;
     const cache_ok = piece.rangeTracked(span, file_size, self.store.piece_size);
     const cfd: c_int = if (!cache_ok) -1 else if (pre_cfd >= 0) pre_cfd else self.store.openCache(file);
-    // Single `monoSec` sample for recency stamps; `armSndTimeout` keeps per-chunk clock checks.
+    // Single `monoSec` sample for recency stamps; `armTimeout` keeps per-chunk clock checks.
     const now_sec = sys.monoSec(self.io);
     if (cfd >= 0) {
         var done: u64 = 0;
         while (done < want) {
-            if (!armSndTimeout(self.io, fd, deadline_ms)) {
+            if (!armTimeout(self.io, fd, deadline_ms, false)) {
                 std.log.warn("range send budget expired for {s} at offset {d} ({d}/{d}); dropping peer transfer", .{ file.rel, start + done, done, want });
                 return;
             }
@@ -1014,7 +1008,7 @@ fn streamRange(self: *Server, fd: c_int, file: *store_mod.Store.Cached, span: pi
     var off = start;
     var remaining = want;
     while (remaining > 0) {
-        if (!armSndTimeout(self.io, fd, deadline_ms)) {
+        if (!armTimeout(self.io, fd, deadline_ms, false)) {
             std.log.warn("range send budget expired for {s} at offset {d} ({d}/{d}); dropping peer transfer", .{ file.rel, off, want - remaining, want });
             return;
         }
