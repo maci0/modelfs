@@ -143,7 +143,7 @@ grep -Fq 'source ./scripts/lib.sh && static_test_flags x86_64-linux-musl && zig 
 ci_shell="$(awk -f "${ROOT_DIR}/scripts/ci_run_steps.awk" \
     "${ROOT_DIR}/.github/workflows/ci.yml" \
     "${ROOT_DIR}/.github/workflows/release.yml" \
-    "${ROOT_DIR}/.github/actions/checkout-zig/action.yml" \
+    "${ROOT_DIR}/.github/actions/zig-toolchain/action.yml" \
     "${ROOT_DIR}/.github/actions/setup-gate-tooling/action.yml")"
 # shellcheck disable=SC2016 # literal extracted shell, not an expansion here
 [[ "${ci_shell}" == *'zig build test "${STATIC_TEST_FLAGS[@]}"'* ]] \
@@ -224,15 +224,15 @@ grep -Fq 'run: .scratch/static/modelfs-${{ matrix.target }} version' "${ROOT_DIR
 grep -Fq 'run: .scratch/release/modelfs-${{ matrix.target }} version' "${ROOT_DIR}/.github/workflows/release.yml" \
     || fail "release.yml build lost its native smoke-run"
 
-# ── Hermetic build pins (checkout-zig explicit version, tree-local caches, SDE) ──
-checkout_zig="${ROOT_DIR}/.github/actions/checkout-zig/action.yml"
-grep -Fq 'id: zig' "${checkout_zig}" \
-    || fail "checkout-zig does not read the Zig pin (steps.zig); empty-version fallback to latest would float the toolchain"
-grep -Fq 'minimum_zig_version' "${checkout_zig}" \
-    || fail "checkout-zig does not name minimum_zig_version in build.zig.zon"
+# ── Hermetic build pins (zig-toolchain explicit version, tree-local caches, SDE) ──
+zig_toolchain="${ROOT_DIR}/.github/actions/zig-toolchain/action.yml"
+grep -Fq 'id: zig' "${zig_toolchain}" \
+    || fail "zig-toolchain does not read the Zig pin (steps.zig); empty-version fallback to latest would float the toolchain"
+grep -Fq 'minimum_zig_version' "${zig_toolchain}" \
+    || fail "zig-toolchain does not name minimum_zig_version in build.zig.zon"
 # shellcheck disable=SC2016 # literal YAML text, not an expansion here
-grep -Fq 'version: ${{ steps.zig.outputs.version }}' "${checkout_zig}" \
-    || fail "checkout-zig does not pass the explicit Zig version to setup-zig"
+grep -Fq 'version: ${{ steps.zig.outputs.version }}' "${zig_toolchain}" \
+    || fail "zig-toolchain does not pass the explicit Zig version to setup-zig"
 # shellcheck disable=SC2016 # literal lib.sh text, not an expansion here
 grep -Fq 'ZIG_GLOBAL_CACHE_DIR="${ROOT_DIR}/.zig-global-cache"' "${ROOT_DIR}/scripts/lib.sh" \
     || fail "lib.sh pin_zig_caches does not pin ZIG_GLOBAL_CACHE_DIR under the tree"
@@ -300,6 +300,26 @@ for wf in ".github/workflows/ci.yml" ".github/workflows/release.yml"; do
         || fail "${wf} inline zig build test lacks pin_zig_caches"
     grep -Fq 'export LC_ALL=C TZ=UTC' "${ROOT_DIR}/${wf}" \
         || fail "${wf} inline zig build test lacks LC_ALL=C/TZ=UTC pin"
+done
+
+# A local `uses: ./...` action loads from the workspace, so each job must run
+# actions/checkout first or the runner cannot find the action.
+for wf in ".github/workflows/ci.yml" ".github/workflows/release.yml"; do
+    job="" checked_out=0
+    while IFS= read -r line; do
+        if [[ "${line}" =~ ^\ \ ([A-Za-z0-9_-]+):$ ]]; then
+            job="${BASH_REMATCH[1]}" checked_out=0
+        elif [[ "${line}" == *'uses: actions/checkout@'* ]]; then
+            checked_out=1
+        elif [[ "${line}" == *'uses: ./'* && "${checked_out}" -eq 0 ]]; then
+            fail "${wf} job ${job} uses a local action before actions/checkout"
+        fi
+    done < "${ROOT_DIR}/${wf}"
+done
+for action in "${ROOT_DIR}"/.github/actions/*/action.yml; do
+    if grep -Fq 'uses: actions/checkout@' "${action}"; then
+        fail "${action#"${ROOT_DIR}/"} checks out the repo, but the runner loads it only after a checkout"
+    fi
 done
 
 echo "=== static test recipe pinned ok ==="

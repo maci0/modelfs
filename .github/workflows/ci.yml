@@ -18,7 +18,7 @@ concurrency:
   group: check-${{ github.ref }}
   cancel-in-progress: true
 
-# Zig version is resolved solely from minimum_zig_version in build.zig.zon via checkout-zig.
+# Zig version is resolved solely from minimum_zig_version in build.zig.zon via zig-toolchain.
 
 jobs:
   check:
@@ -27,8 +27,13 @@ jobs:
     # Bound hung runs instead of burning the 6-hour default.
     timeout-minutes: 30
     steps:
-      # Checkout without leftover write token + pinned Zig from build.zig.zon.
-      - uses: ./.github/actions/checkout-zig
+      # Drop checkout credentials so later steps cannot push; fetch v* tags so check.sh
+      # changelog/tag parity runs (default shallow clone carries no tags).
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-tags: true
+      - uses: ./.github/actions/zig-toolchain
       - uses: ./.github/actions/setup-gate-tooling
       # shellcheck is preinstalled on ubuntu-24.04 runners.
       - name: Static analysis gate
@@ -51,7 +56,11 @@ jobs:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 30
     steps:
-      - uses: ./.github/actions/checkout-zig
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-tags: true
+      - uses: ./.github/actions/zig-toolchain
       - uses: ./.github/actions/setup-gate-tooling
       - name: Static analysis gate
         run: ./scripts/check.sh
@@ -74,7 +83,11 @@ jobs:
     # Same hang guard as the check job.
     timeout-minutes: 30
     steps:
-      - uses: ./.github/actions/checkout-zig
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-tags: true
+      - uses: ./.github/actions/zig-toolchain
       # Shared with scripts/ci.sh (ReleaseFast): extracts and hash-verifies vendored .debs
       # against .deps/fuse3-arm64/SHA256SUMS (re-verified by build.zig).
       - name: Cross-compile the spark-node binary
@@ -95,7 +108,11 @@ jobs:
           - target: aarch64-linux-musl
             runner: ubuntu-24.04-arm
     steps:
-      - uses: ./.github/actions/checkout-zig
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-tags: true
+      - uses: ./.github/actions/zig-toolchain
       - name: Test native static release build
         # Consume lib.sh's static_test_flags (shared with ci.sh and release.yml) to avoid drift.
         run: |
@@ -121,7 +138,11 @@ jobs:
     # Bound 8 cold ReleaseFast builds (4 recipes x 2) plus checkout.
     timeout-minutes: 45
     steps:
-      - uses: ./.github/actions/checkout-zig
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-tags: true
+      - uses: ./.github/actions/zig-toolchain
       # System libfuse3 headers are read-only inputs for the host-glibc leg.
       - name: Install libfuse3 development files
         run: ./scripts/install_libfuse3_dev.sh

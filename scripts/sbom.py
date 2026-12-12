@@ -1037,11 +1037,11 @@ def _self_test_load_actions(root: Path) -> None:
         (fake / ".github" / "workflows").mkdir(parents=True)
         (fake / ".github" / "workflows" / "ci.yml").write_text(
             "    steps:\n"
-            "      - uses: ./.github/actions/checkout-zig\n"
+            "      - uses: ./.github/actions/zig-toolchain\n"
             f"      - uses: actions/checkout@{sha_a}\n",
             encoding="utf-8",
         )
-        composite = fake / ".github" / "actions" / "checkout-zig"
+        composite = fake / ".github" / "actions" / "zig-toolchain"
         composite.mkdir(parents=True)
         (composite / "action.yml").write_text(
             f"    steps:\n"

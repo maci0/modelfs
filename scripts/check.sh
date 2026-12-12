@@ -393,7 +393,7 @@ done
 # Verify every CHANGELOG.md heading >= zon_ver has a matching v* git tag, unless
 # its section explicitly records `No \`vX.Y.Z\` tag` (e.g. commit-only 0.22.0 and
 # 0.25.0). Tagless checkouts (tarballs, shallow clones) skip via gate_skipped,
-# announced in the pass summary; CI fetches tags (checkout-zig) so it runs there.
+# announced in the pass summary; CI fetches tags (actions/checkout in ci.yml) so it runs there.
 if git -C "${ROOT_DIR}" rev-parse --git-dir >/dev/null 2>&1; then
     known_tags="$(git -C "${ROOT_DIR}" tag -l 'v*')"
     if [[ -n "${known_tags}" ]]; then

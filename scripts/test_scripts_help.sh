@@ -232,8 +232,8 @@ grep -Fq 'gate_skipped "changelog/tag parity" "not a git checkout' "${SCRIPTS_DI
 # shellcheck disable=SC2016 # literal summary text, not an expansion here
 grep -Fq 'SKIPPED (not passed):${GATE_SKIPPED}' "${SCRIPTS_DIR}/check.sh" \
     || fail "check.sh pass summary does not carry GATE_SKIPPED; a skipped sub-check reads as passed"
-grep -Fq 'fetch-tags: true' "${ROOT_DIR}/.github/actions/checkout-zig/action.yml" \
-    || fail "checkout-zig does not fetch tags; CI checkouts skip changelog/tag parity under a green summary"
+grep -Fq 'fetch-tags: true' "${ROOT_DIR}/.github/workflows/ci.yml" \
+    || fail "ci.yml checkout does not fetch tags; CI checkouts skip changelog/tag parity under a green summary"
 grep -Fq '          pyproject.toml' "${ROOT_DIR}/.github/actions/setup-gate-tooling/action.yml" \
     || fail "setup-gate-tooling venv cache key omits pyproject.toml; a ruff/ty pin bump restores a stale venv"
 # gate_skipped records into GATE_SKIPPED and echoes SKIP: (extracted like the timing block).

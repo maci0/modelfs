@@ -1,4 +1,4 @@
-# Shared gate toolchain setup for both x86_64 and aarch64 check jobs (runs after checkout-zig).
+# Shared gate toolchain setup for both x86_64 and aarch64 check jobs (runs after actions/checkout and zig-toolchain).
 # Composite action run steps require explicit `shell:`.
 name: setup-gate-tooling
 description: Install the libfuse3 headers and the hash-pinned .venv that scripts/check.sh refuses to run without.

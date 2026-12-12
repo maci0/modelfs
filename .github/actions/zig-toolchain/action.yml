@@ -1,18 +1,10 @@
-# Shared checkout + pinned Zig setup for ci.yml and release.yml build jobs (keeps pins and
-# credential flags in one place). release.yml's publish job keeps its own checkout since it
-# uses contents: write and needs no Zig toolchain.
-name: checkout-zig
-description: Check out the repo without a leftover write token, then install the Zig toolchain build.zig.zon names.
+# Pinned Zig toolchain for ci.yml and release.yml build jobs. Callers run actions/checkout
+# first: the runner loads this local action from the checked-out workspace.
+name: zig-toolchain
+description: Install the Zig toolchain build.zig.zon names.
 runs:
   using: composite
   steps:
-    # Drop checkout credentials so later steps cannot push; workflow stays contents: read.
-    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      with:
-        persist-credentials: false
-        # Fetch v* tags so scripts/check.sh changelog/tag parity runs instead of skipping
-        # in every CI checkout (default shallow clone carries no tags).
-        fetch-tags: true
     # Read minimum_zig_version from build.zig.zon here and pass it explicitly:
     # setup-zig's empty version falls back to latest when the .zon read fails,
     # and only require_zig would catch that drift, after the toolchain is in.

@@ -27,7 +27,11 @@ jobs:
           - target: aarch64-linux-musl
             runner: ubuntu-24.04-arm
     steps:
-      - uses: ./.github/actions/checkout-zig
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-tags: true
+      - uses: ./.github/actions/zig-toolchain
       - name: tag names the build.zig.zon version
         run: ./scripts/check_release_tag.sh
       - name: test native static release build
@@ -64,7 +68,11 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: ./.github/actions/checkout-zig
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-tags: true
+      - uses: ./.github/actions/zig-toolchain
       - name: tag names the build.zig.zon version
         run: ./scripts/check_release_tag.sh
       - name: cross-compile the spark binary
