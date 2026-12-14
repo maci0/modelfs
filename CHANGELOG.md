@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Dependency pinning - 2026-12-14
+- **Gate tooling moves to `uv` `0.13.15`, `ruff` `0.17.7` and `ty` `1.4.0`, and `setup-uv` to `v10.4.2` (`pyproject.toml`, `uv.lock`, `.github/actions/setup-gate-tooling/action.yml`, `CONTRIBUTING.md`, `scripts/sbom.py`).** `sbom.cdx.json` is regenerated. Contributors run `uv self update 0.13.15` and `uv sync --frozen`.
+
 ## [0.31.0] - 2026-12-12
 
 ### Release note - 2026-12-12

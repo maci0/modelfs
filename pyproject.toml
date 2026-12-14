@@ -3,20 +3,20 @@
 # Exact uv pin for local clones, matching CI (.github/actions/setup-gate-tooling/
 # action.yml `version` input); scripts/check.sh gates the two agree.
 [tool.uv]
-required-version = "==0.13.6"
+required-version = "==0.13.15"
 
 # Gate Python tools only (exact pins so `uv lock` cannot float; zig/shellcheck
 # are system tools). On bump: `uv lock`, then `.venv/bin/python3 scripts/sbom.py --write`.
 # uv.lock pins artifact SHA-256s for `uv sync --frozen`.
 [dependency-groups]
-dev = ["ty==1.3.0", "ruff==0.17.6"]
+dev = ["ty==1.4.0", "ruff==0.17.7"]
 
 [tool.ruff]
 line-length = 100
 # Matches .python-version and CI interpreter.
 target-version = "py312"
 # Matches [dependency-groups] and uv.lock so a mismatched bare ruff fails closed.
-required-version = "==0.17.6"
+required-version = "==0.17.7"
 
 [tool.ruff.lint]
 # Enable all lint rules + preview (formatter preview stays off). Use rule names,
